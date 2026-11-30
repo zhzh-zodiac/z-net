@@ -131,7 +131,7 @@ mod tests {
         }
         #[cfg(not(unix))]
         {
-            assert_eq!(path.to_string_lossy(), DEFAULT_TCP_CONTROL_ADDR);
+            assert_eq!(path.to_string_lossy(), "tcp://127.0.0.1:17890");
         }
     }
 
