@@ -61,7 +61,16 @@ Wave 0 完成后，**Codex** 与 **atomcode-z** 按以下边界并行开发，�
 
 ---
 
-## 6. 历史 Wave 0/1 提示词归档
+## 6. Wave 3.5（方案 B）：Windows 真机单 TUN 闭环（串行锁接口 → 并行验收）
+
+| 任务 | 负责目录 | 具体交付 | 验收标准 |
+| --- | --- | --- | --- |
+| **B1** | `z-net/crates/znet-platform/` + `znet-transport/` | 纯 Rust 动态加载 `wintun.dll`（Wintun 0.14.1 C ABI，零 C/bindgen 依赖）创建真实适配器与收发 IP 包；`znet-transport` 补齐 Windows `IP_UNICAST_IF` 物理网卡防环路绑定（大端序索引，回环跳过） | macOS & Windows `cargo test -p znet-platform -p znet-transport` 全绿零警告 |
+| **B2** | `z-net/crates/znet-daemon/` + `apps/flutter/` | `znetd` 接通 Windows 真实 Wintun 主循环（探测物理网卡防环路 → 建 Wintun → 下发路由与 NRPT DNS → UDP:53 `FakeIpDns` + TCP/UDP `SceneRouter` 转发并写入 `ConnectionRegistry` → 退出逆序回滚还原）；Flutter 启动器支持真实 TUN 模式（有 `wintun.dll` + 管理员权限自动开真 TUN，否则回退空跑并明示） | `AtomCodeDev` 管理员运行 `znetd.exe` + 刷网页在「实时连接」看到真实连接，退出后 `route print` 与 NRPT 干净还原 |
+
+---
+
+## 7. 历史 Wave 0/1 提示词归档
 
 ### 发给 Wave 0 执行方（先跑这一条）
 ```text

@@ -24,15 +24,132 @@ pub trait PacketIo: Send + Sync {
 /// ownership and driver loading remain with the privileged service.
 pub struct WintunDevice {
     io: Arc<dyn PacketIo>,
+    name: Option<String>,
+    interface_index: Option<u32>,
 }
 impl WintunDevice {
     pub fn from_session(io: Arc<dyn PacketIo>) -> Self {
-        Self { io }
+        Self {
+            io,
+            name: None,
+            interface_index: None,
+        }
     }
-    pub fn read_packet(&self) -> Result<Vec<u8>, PlatformError> {
+    #[cfg(windows)]
+    pub fn open(
+        name: &str,
+        tunnel_type: &str,
+        dll_path: Option<&std::path::Path>,
+    ) -> Result<Self, PlatformError> {
+        let session = super::wintun::WintunSession::open(name, tunnel_type, dll_path)?;
+        let interface_index = session.interface_index();
+        let name = session.name().to_owned();
+        Ok(Self {
+            io: Arc::new(session),
+            name: Some(name),
+            interface_index: Some(interface_index),
+        })
+    }
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+    pub fn interface_index(&self) -> Option<u32> {
+        self.interface_index
+    }
+    pub fn read_packet(&self, buf: &mut [u8]) -> Result<usize, PlatformError> {
         let packet = self.io.read_packet()?;
         decode_packet(&packet)?;
-        Ok(packet)
+        if packet.len() > buf.len() {
+            return Err(PlatformError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "packet buffer too small",
+            )));
+        }
+        buf[..packet.len()].copy_from_slice(&packet);
+        Ok(packet.len())
+    }
+    /// Netsh address change paired with the previous static address or DHCP state.
+    /// Pass this pair to `Takeover::apply` so rollback is recorded.
+    pub fn ipv4_address_pair(
+        &self,
+        address: std::net::Ipv4Addr,
+        mask: std::net::Ipv4Addr,
+        previous: Option<(std::net::Ipv4Addr, std::net::Ipv4Addr)>,
+    ) -> Result<crate::CommandPair, PlatformError> {
+        let name = self
+            .name
+            .as_ref()
+            .ok_or_else(|| PlatformError::Tun("device has no adapter name".into()))?;
+        let target = format!("name={name}");
+        let apply = crate::SystemCommand::new(
+            "netsh",
+            [
+                "interface".into(),
+                "ipv4".into(),
+                "set".into(),
+                "address".into(),
+                target.clone(),
+                "static".into(),
+                address.to_string(),
+                mask.to_string(),
+            ],
+        );
+        let restore = match previous {
+            Some((ip, mask)) => crate::SystemCommand::new(
+                "netsh",
+                [
+                    "interface".into(),
+                    "ipv4".into(),
+                    "set".into(),
+                    "address".into(),
+                    target,
+                    "static".into(),
+                    ip.to_string(),
+                    mask.to_string(),
+                ],
+            ),
+            None => crate::SystemCommand::new(
+                "netsh",
+                [
+                    "interface".into(),
+                    "ipv4".into(),
+                    "set".into(),
+                    "address".into(),
+                    target,
+                    "dhcp".into(),
+                ],
+            ),
+        };
+        Ok(crate::CommandPair::new(apply, restore))
+    }
+    /// Netsh MTU change paired with the original MTU for rollback.
+    pub fn mtu_pair(
+        &self,
+        mtu: u32,
+        previous_mtu: u32,
+    ) -> Result<crate::CommandPair, PlatformError> {
+        if mtu < 576 || previous_mtu < 576 {
+            return Err(PlatformError::Plan("IPv4 MTU must be at least 576".into()));
+        }
+        let name = self
+            .name
+            .as_ref()
+            .ok_or_else(|| PlatformError::Tun("device has no adapter name".into()))?;
+        let args = |value| {
+            [
+                "interface".into(),
+                "ipv4".into(),
+                "set".into(),
+                "subinterface".into(),
+                name.clone(),
+                format!("mtu={value}"),
+                "store=active".into(),
+            ]
+        };
+        Ok(crate::CommandPair::new(
+            crate::SystemCommand::new("netsh", args(mtu)),
+            crate::SystemCommand::new("netsh", args(previous_mtu)),
+        ))
     }
     pub fn write_packet(&self, packet: &[u8]) -> Result<(), PlatformError> {
         decode_packet(packet)?;
@@ -87,84 +204,12 @@ mod tests {
         for byte in [0x45, 0x60] {
             let packet = vec![byte, 1, 2, 3];
             driver.write_packet(&packet).unwrap();
-            assert_eq!(device.read_packet().unwrap(), packet);
+            let mut buf = [0u8; 64];
+            let len = device.read_packet(&mut buf).unwrap();
+            assert_eq!(&buf[..len], packet);
             device.write_packet(&packet).unwrap();
             assert_eq!(driver.read_packet().unwrap(), packet);
         }
         assert!(device.write_packet(&[0, 0, 0, 2, 0x45]).is_err());
-    }
-}
-
-/// Wintun ABI supplied by a privileged Windows service after it loads wintun.dll.
-/// The service retains ownership of the adapter and session; this wrapper only
-/// borrows the session and calls the documented packet functions.
-#[cfg(target_os = "windows")]
-pub struct WindowsWintunSession {
-    session: usize,
-    receive: unsafe extern "system" fn(*mut std::ffi::c_void, *mut u32) -> *mut u8,
-    release: unsafe extern "system" fn(*mut std::ffi::c_void, *mut u8),
-    allocate: unsafe extern "system" fn(*mut std::ffi::c_void, u32) -> *mut u8,
-    send: unsafe extern "system" fn(*mut std::ffi::c_void, *mut u8),
-    lock: Mutex<()>,
-}
-#[cfg(target_os = "windows")]
-impl WindowsWintunSession {
-    /// # Safety
-    /// `session` and function pointers must refer to a live Wintun session for
-    /// this wrapper's lifetime. The owner must end the session only afterward.
-    pub unsafe fn from_raw(
-        session: *mut std::ffi::c_void,
-        receive: unsafe extern "system" fn(*mut std::ffi::c_void, *mut u32) -> *mut u8,
-        release: unsafe extern "system" fn(*mut std::ffi::c_void, *mut u8),
-        allocate: unsafe extern "system" fn(*mut std::ffi::c_void, u32) -> *mut u8,
-        send: unsafe extern "system" fn(*mut std::ffi::c_void, *mut u8),
-    ) -> Result<Self, PlatformError> {
-        if session.is_null() {
-            return Err(PlatformError::Tun("null Wintun session".into()));
-        }
-        Ok(Self {
-            session: session as usize,
-            receive,
-            release,
-            allocate,
-            send,
-            lock: Mutex::new(()),
-        })
-    }
-}
-#[cfg(target_os = "windows")]
-impl PacketIo for WindowsWintunSession {
-    fn read_packet(&self) -> Result<Vec<u8>, PlatformError> {
-        let _guard = self
-            .lock
-            .lock()
-            .map_err(|e| PlatformError::Tun(e.to_string()))?;
-        let mut length = 0u32;
-        let ptr = unsafe { (self.receive)(self.session as *mut _, &mut length) };
-        if ptr.is_null() {
-            return Err(PlatformError::Io(std::io::Error::last_os_error()));
-        }
-        let packet = unsafe { std::slice::from_raw_parts(ptr, length as usize) }.to_vec();
-        unsafe {
-            (self.release)(self.session as *mut _, ptr);
-        }
-        decode_packet(&packet)?;
-        Ok(packet)
-    }
-    fn write_packet(&self, packet: &[u8]) -> Result<(), PlatformError> {
-        decode_packet(packet)?;
-        let _guard = self
-            .lock
-            .lock()
-            .map_err(|e| PlatformError::Tun(e.to_string()))?;
-        let ptr = unsafe { (self.allocate)(self.session as *mut _, packet.len() as u32) };
-        if ptr.is_null() {
-            return Err(PlatformError::Io(std::io::Error::last_os_error()));
-        }
-        unsafe {
-            std::ptr::copy_nonoverlapping(packet.as_ptr(), ptr, packet.len());
-            (self.send)(self.session as *mut _, ptr);
-        }
-        Ok(())
     }
 }

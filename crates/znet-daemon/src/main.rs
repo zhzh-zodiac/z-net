@@ -15,24 +15,32 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(windows)]
+mod windows_mode;
 use std::time::Duration;
 
 use znet_core::Endpoint;
+#[cfg(not(windows))]
 use znet_daemon::bypass::BypassList;
 use znet_daemon::config::ZnetConfig;
 use znet_daemon::conns::{ConnectionRegistry, DnsCachePurge};
+#[cfg(not(windows))]
 use znet_daemon::dispatch::{Dispatcher, Egress};
-use znet_daemon::forward::{Line, LineRouter, TcpRelay, UdpRelay};
+#[cfg(not(windows))]
+use znet_daemon::forward::{Line, LineRouter};
+use znet_daemon::forward::{TcpRelay, UdpRelay};
+#[cfg(not(windows))]
 use znet_daemon::packet;
 use znet_daemon::pipeline::DnsAction;
 use znet_daemon::runtime::Runtime;
 use znet_daemon::state::normalize_virtual_cidr;
 use znet_daemon::{ControlServer, DaemonState, Phase};
 use znet_overlay::{EasyTierProvider, OverlayTransport, SubprocessEasyTierProvider};
-use znet_platform::{
-    DnsPlan, RoutePlan, SystemRunner, TakeoverPlan, TunDevice, FRAME_HEADER_LEN, MAX_PACKET_LEN,
-};
+use znet_platform::{DnsPlan, RoutePlan, SystemRunner, TakeoverPlan};
+#[cfg(not(windows))]
+use znet_platform::{TunDevice, FRAME_HEADER_LEN, MAX_PACKET_LEN};
 use znet_stack::parse_udp;
+#[cfg(not(windows))]
 use znet_transport::{BoxDatagram, BoxFuture, BoxStreamAcceptor, BoxStreamConn, Datagram};
 use znet_transport::{OsTransport, Transport};
 
@@ -148,6 +156,23 @@ async fn run(args: Args) -> Result<(), String> {
         config.scenes.len()
     );
 
+    #[cfg(windows)]
+    let transport: Arc<dyn Transport> = if args.dry_run {
+        Arc::new(OsTransport::new())
+    } else {
+        let source = Arc::new(znet_platform::windows::SystemInterfaceSource);
+        let monitor = znet_platform::windows::WindowsNetworkMonitor::new(source);
+        use znet_platform::NetworkMonitor;
+        let interface = monitor
+            .probe()
+            .map_err(|e| format!("physical interface: {e}"))?
+            .ok_or("no physical default IPv4 interface found")?;
+        let index =
+            std::num::NonZeroU32::new(interface.index).ok_or("physical interface index is zero")?;
+        println!("physical     {} (index {})", interface.name, index);
+        Arc::new(OsTransport::with_interface_index(index))
+    };
+    #[cfg(not(windows))]
     let transport: Arc<dyn Transport> = Arc::new(OsTransport::new());
     let overlay = if args.dry_run {
         None
@@ -230,7 +255,14 @@ async fn run(args: Args) -> Result<(), String> {
     if args.dry_run {
         return dry_run(config, runtime, state, socket).await;
     }
-    real_mode(config, transport, runtime, state, socket, overlay).await
+    #[cfg(windows)]
+    {
+        windows_mode::real_mode(config, transport, runtime, state, socket, overlay).await
+    }
+    #[cfg(not(windows))]
+    {
+        real_mode(config, transport, runtime, state, socket, overlay).await
+    }
 }
 
 struct OverlaySession(Arc<dyn EasyTierProvider>);
@@ -242,8 +274,10 @@ impl Drop for OverlaySession {
 }
 
 /// Adapt the NAT's direct-address UDP contract to EasyTier's SOCKS5 data plane.
+#[cfg(not(windows))]
 struct OverlayNatTransport(Arc<dyn znet_overlay::OverlayDataPlane>);
 
+#[cfg(not(windows))]
 impl Transport for OverlayNatTransport {
     fn name(&self) -> &str {
         "overlay-nat"
@@ -279,7 +313,9 @@ impl Transport for OverlayNatTransport {
     }
 }
 
+#[cfg(not(windows))]
 struct OverlayNatDatagram(BoxDatagram);
+#[cfg(not(windows))]
 impl Datagram for OverlayNatDatagram {
     fn send_to<'a>(
         &'a mut self,
@@ -369,6 +405,7 @@ async fn dry_run(
 }
 
 /// 真实模式：打开 utun、下发路由 / DNS、跑数据面；退出前逆序回滚。
+#[cfg(not(windows))]
 async fn real_mode(
     config: ZnetConfig,
     transport: Arc<dyn Transport>,
@@ -443,6 +480,7 @@ async fn real_mode(
     restore.map(|_| ())
 }
 
+#[cfg(not(windows))]
 async fn data_loop(
     config: &ZnetConfig,
     transport: Arc<dyn Transport>,

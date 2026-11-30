@@ -228,7 +228,7 @@ class _DashboardState extends State<Dashboard> {
   }
 
   String get _phase => switch (_status['phase']) {
-    'running' => '已接管',
+    'running' => '已接管 · Wintun / utun',
     'degraded' => '仅控制面（空跑）',
     'starting' => '正在连接',
     'stopping' => '正在停止',
@@ -535,7 +535,7 @@ class _DashboardState extends State<Dashboard> {
                         size: 9,
                         color: latencyColor(
                           context,
-                          _phase == '已接管' ? 20 : 180,
+                          _status['phase'] == 'running' ? 20 : 180,
                         ),
                       ),
                       const SizedBox(width: 7),
@@ -642,14 +642,14 @@ class _DashboardState extends State<Dashboard> {
                 Icons.circle,
                 size: 11,
                 color: _status['phase'] == 'running'
-                    ? theme.colorScheme.primary
+                    ? Colors.green
                     : latencyColor(context, 180),
               ),
               const SizedBox(width: 10),
               _pill(
                 _phase,
                 _status['phase'] == 'running'
-                    ? theme.colorScheme.primary
+                    ? Colors.green
                     : latencyColor(context, 180),
               ),
               const SizedBox(width: 10),

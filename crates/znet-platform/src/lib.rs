@@ -34,32 +34,26 @@ mod route;
 mod tun;
 pub mod windows;
 
-pub use dns::{
-    flush_cache_pairs, parse_networksetup_dnsservers, DnsPlan, DEFAULT_SERVICE,
-};
+pub use dns::{flush_cache_pairs, parse_networksetup_dnsservers, DnsPlan, DEFAULT_SERVICE};
 pub use error::PlatformError;
-pub use netmon::{
-    kind_for_port_label, parse_default_route_interface, parse_hardware_ports,
-    parse_ifconfig_inet, InterfaceKind, MacNetworkMonitor, MockNetworkMonitor, MonitorHandle,
-    NetworkEvent, NetworkEventSink, NetworkMonitor, PhysicalInterface, RecoveryLog,
-    RecoverySink, RecoverySnapshot, RecoverySupervisor, DEFAULT_POLL_INTERVAL,
-};
-pub use process::{
-    app_bundle_of, parse_lsof_path, parse_lsof_sockets, CommandExecutor, LsofSocket,
-    MacProcessResolver, MockProcessResolver, ProcessMatch, ProcessResolver, SocketKey,
-    SocketProto, SystemExecutor,
-};
 pub use frame::{
-    decode_frame, encode_frame, FrameError, IpFamily, FRAME_HEADER_LEN, HEADER_IPV4,
-    HEADER_IPV6, MAX_PACKET_LEN,
+    decode_frame, encode_frame, FrameError, IpFamily, FRAME_HEADER_LEN, HEADER_IPV4, HEADER_IPV6,
+    MAX_PACKET_LEN,
+};
+pub use netmon::{
+    kind_for_port_label, parse_default_route_interface, parse_hardware_ports, parse_ifconfig_inet,
+    InterfaceKind, MacNetworkMonitor, MockNetworkMonitor, MonitorHandle, NetworkEvent,
+    NetworkEventSink, NetworkMonitor, PhysicalInterface, RecoveryLog, RecoverySink,
+    RecoverySnapshot, RecoverySupervisor, DEFAULT_POLL_INTERVAL,
 };
 pub use plan::TakeoverPlan;
-pub use restore::{
-    CommandPair, CommandRunner, DryRun, SystemCommand, SystemRunner, Takeover,
+pub use process::{
+    app_bundle_of, parse_lsof_path, parse_lsof_sockets, CommandExecutor, LsofSocket,
+    MacProcessResolver, MockProcessResolver, ProcessMatch, ProcessResolver, SocketKey, SocketProto,
+    SystemExecutor,
 };
-pub use route::{
-    RouteKind, RoutePlan, RouteSpec, CAPTURE_ROUTE_A, CAPTURE_ROUTE_B,
-};
+pub use restore::{CommandPair, CommandRunner, DryRun, SystemCommand, SystemRunner, Takeover};
+pub use route::{RouteKind, RoutePlan, RouteSpec, CAPTURE_ROUTE_A, CAPTURE_ROUTE_B};
 pub use tun::TunDevice;
 
 /// 本 crate 当前实现的平台形态。
@@ -67,8 +61,9 @@ pub const PLATFORM_IMPL: &str = "macos-utun";
 
 /// 传输层是否已能在本平台创建真实 TUN。
 ///
-/// macOS 可直接创建 utun；Windows 的 Wintun session 由特权服务提供，
-/// 因此在服务接入前这里仍返回 false。iOS 的 packetFlow 由扩展提供。
+/// macOS 可创建 utun；Windows 可动态加载 Wintun。iOS 的 packetFlow 由扩展提供。
 pub const fn tun_available() -> bool {
-    cfg!(target_os = "macos")
+    cfg!(any(target_os = "macos", target_os = "windows"))
 }
+#[cfg(windows)]
+pub use windows::{WintunAdapter, WintunDevice, WintunSession};

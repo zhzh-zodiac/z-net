@@ -9,7 +9,7 @@
 //!
 //! TUN 接管全局流量后，若本机出站 socket 仍由内核选路，流量可能被自己的 TUN
 //! 再抓回来。因此这里支持把 socket 绑定到物理接口：macOS 用 `IP_BOUND_IF`
-//! （socket2 的 `bind_device_by_index_v4/v6`），Linux 用 `SO_BINDTOIFINDEX`。
+//! （socket2 的 `bind_device_by_index_v4/v6`），Linux 用 `SO_BINDTOIFINDEX`，Windows 用 `IP_UNICAST_IF` / `IPV6_UNICAST_IF`。
 //! 绑定对回环地址自动跳过——回环流量本就不会进 TUN。
 //!
 //! 接口既可以用**索引**指定（零解析成本），也可以用**名字**（经 `nix::if_nametoindex`
@@ -54,12 +54,10 @@ impl InterfaceBinding {
 
 #[cfg(unix)]
 fn resolve_interface_name(name: &str) -> NetResult<NonZeroU32> {
-    let index = nix::net::if_::if_nametoindex(name).map_err(|err| {
-        NetError::InvalidEndpoint(format!("unknown interface {name:?}: {err}"))
-    })?;
-    NonZeroU32::new(index).ok_or_else(|| {
-        NetError::InvalidEndpoint(format!("interface {name:?} resolved to index 0"))
-    })
+    let index = nix::net::if_::if_nametoindex(name)
+        .map_err(|err| NetError::InvalidEndpoint(format!("unknown interface {name:?}: {err}")))?;
+    NonZeroU32::new(index)
+        .ok_or_else(|| NetError::InvalidEndpoint(format!("interface {name:?} resolved to index 0")))
 }
 
 #[cfg(not(unix))]
@@ -89,7 +87,7 @@ where
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn apply_binding<S>(_sock: &S, index: Option<NonZeroU32>, _ipv4: bool) -> io::Result<()> {
     match index {
         Some(_) => Err(io::Error::new(
@@ -97,6 +95,41 @@ fn apply_binding<S>(_sock: &S, index: Option<NonZeroU32>, _ipv4: bool) -> io::Re
             "interface binding is not implemented on this platform",
         )),
         None => Ok(()),
+    }
+}
+
+/// Winsock requires the interface index as a network-order DWORD for both families.
+#[cfg(windows)]
+fn apply_binding<S>(sock: &S, index: Option<NonZeroU32>, ipv4: bool) -> io::Result<()>
+where
+    S: std::os::windows::io::AsSocket,
+{
+    use std::os::windows::io::AsRawSocket;
+    #[link(name = "ws2_32")]
+    unsafe extern "system" {
+        fn setsockopt(socket: usize, level: i32, name: i32, value: *const i8, len: i32) -> i32;
+        fn WSAGetLastError() -> i32;
+    }
+    let Some(index) = index else {
+        return Ok(());
+    };
+    let value = index.get().to_be_bytes();
+    let level = if ipv4 { 0 } else { 41 }; // IPPROTO_IP / IPPROTO_IPV6
+                                           // SAFETY: `sock` is live and `value` points to four bytes for the duration of setsockopt.
+    let rc = unsafe {
+        setsockopt(
+            sock.as_socket().as_raw_socket() as usize,
+            level,
+            31,
+            value.as_ptr().cast(),
+            4,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        // SAFETY: WSAGetLastError reads this thread's most recent Winsock error.
+        Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }))
     }
 }
 
@@ -194,9 +227,7 @@ impl OsTransport {
 
 fn require_direct(endpoint: Endpoint) -> NetResult<SocketAddr> {
     endpoint.as_socket_addr().ok_or_else(|| {
-        NetError::Unsupported(format!(
-            "OsTransport 只能承载 Direct 端点，收到 {endpoint}"
-        ))
+        NetError::Unsupported(format!("OsTransport 只能承载 Direct 端点，收到 {endpoint}"))
     })
 }
 
@@ -253,10 +284,7 @@ impl StreamConn for TcpConn {
 
     fn split_conn(self: Box<Self>) -> Option<(BoxStreamConn, BoxStreamConn)> {
         let (read, write) = self.stream.into_split();
-        Some((
-            Box::new(ReadHalfConn(read)),
-            Box::new(WriteHalfConn(write)),
-        ))
+        Some((Box::new(ReadHalfConn(read)), Box::new(WriteHalfConn(write))))
     }
 }
 
@@ -288,11 +316,7 @@ struct OsDatagram {
 }
 
 impl Datagram for OsDatagram {
-    fn send_to<'a>(
-        &'a mut self,
-        buf: &'a [u8],
-        dst: Endpoint,
-    ) -> BoxFuture<'a, io::Result<usize>> {
+    fn send_to<'a>(&'a mut self, buf: &'a [u8], dst: Endpoint) -> BoxFuture<'a, io::Result<usize>> {
         let addr = match dst {
             Endpoint::Direct { addr } => Ok(addr),
             Endpoint::Overlay { .. } => Err(io::Error::new(

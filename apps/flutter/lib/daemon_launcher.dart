@@ -68,29 +68,69 @@ default_exit = "direct"
     if (executable == null) return;
 
     final configPath = await _ensureConfigFile();
+    final realMode =
+        Platform.isWindows &&
+        Platform.environment['ZNET_DRY_RUN'] != '1' &&
+        File(
+          '${File(executable).parent.path}${Platform.pathSeparator}wintun.dll',
+        ).existsSync();
+    if (realMode) {
+      final started = await _startAndWait(
+        client,
+        executable,
+        configPath,
+        dryRun: false,
+      );
+      if (started) return;
+    }
+    await _startAndWait(client, executable, configPath, dryRun: true);
+  }
+
+  Future<bool> _startAndWait(
+    DaemonClient client,
+    String executable,
+    String configPath, {
+    required bool dryRun,
+  }) async {
     final args = <String>[
       '--config',
       configPath,
-      '--dry-run',
+      if (dryRun) '--dry-run',
       '--socket',
       endpoint,
     ];
-
-    _ownedProcess = await Process.start(
+    final process = await Process.start(
       executable,
       args,
       runInShell: false,
       mode: ProcessStartMode.normal,
     );
-    // Drain stdout/stderr so the child process never blocks on full pipes.
-    unawaited(_ownedProcess!.stdout.drain<void>());
-    unawaited(_ownedProcess!.stderr.drain<void>());
+    _ownedProcess = process;
+    unawaited(process.stdout.drain<void>());
+    unawaited(process.stderr.drain<void>());
 
+    int? exitCode;
+    final exited = process.exitCode.then((code) {
+      exitCode = code;
+    });
     final deadline = DateTime.now().add(const Duration(seconds: 4));
     while (DateTime.now().isBefore(deadline)) {
-      if (await _isAlive(client)) return;
-      await Future<void>.delayed(const Duration(milliseconds: 120));
+      if (exitCode != null) {
+        _ownedProcess = null;
+        return false;
+      }
+      if (await _isAlive(client)) return true;
+      await Future.any<void>([
+        Future<void>.delayed(const Duration(milliseconds: 120)),
+        exited,
+      ]);
     }
+    if (exitCode == null) {
+      process.kill();
+      await exited;
+    }
+    _ownedProcess = null;
+    return false;
   }
 
   /// Stops the daemon process only if it was spawned by this app instance.

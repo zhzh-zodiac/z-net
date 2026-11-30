@@ -8,6 +8,8 @@ mod network;
 mod plan;
 mod process;
 mod route;
+#[cfg(windows)]
+mod wintun;
 
 pub use device::{decode_packet, MemoryWintun, PacketIo, WintunDevice};
 pub use dns::{AdapterDnsSnapshot, WindowsDnsPlan};
@@ -22,10 +24,10 @@ pub use process::{
 pub use route::WindowsRoutePlan;
 
 #[cfg(target_os = "windows")]
-pub use device::WindowsWintunSession;
-#[cfg(target_os = "windows")]
 pub use network::bind_unicast_if;
 #[cfg(target_os = "windows")]
 pub use network::SystemInterfaceSource;
 #[cfg(target_os = "windows")]
 pub use process::SystemIpHelper;
+#[cfg(target_os = "windows")]
+pub use wintun::{WintunAdapter, WintunSession};

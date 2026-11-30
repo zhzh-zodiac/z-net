@@ -947,6 +947,7 @@ version = "0.1.0"
 dependencies = [
  "ipnet",
  "libc",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
