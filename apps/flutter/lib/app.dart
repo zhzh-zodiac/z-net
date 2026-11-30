@@ -112,7 +112,7 @@ class _DashboardState extends State<Dashboard> {
     super.initState();
     _refresh();
     _poll = Timer.periodic(const Duration(seconds: 5), (_) {
-      if (!_busy) _refresh(silent: true);
+      if (!_busy && !_loading) _refresh(silent: true);
     });
   }
 

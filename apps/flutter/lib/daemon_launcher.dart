@@ -17,7 +17,6 @@ instance_name = "znet-desktop"
 network_name = "znet-home"
 network_secret = "change-me"
 virtual_ipv4 = "10.144.0.3/24"
-no_tun = true
 peers = []
 
 [dns]
