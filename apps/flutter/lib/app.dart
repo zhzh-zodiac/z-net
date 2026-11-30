@@ -8,9 +8,17 @@ import 'daemon_client.dart';
 import 'theme.dart';
 
 class ZnetApp extends StatefulWidget {
-  const ZnetApp({super.key, required this.client, this.demoClient});
+  const ZnetApp({
+    super.key,
+    required this.client,
+    this.demoClient,
+    this.onEnsureDaemon,
+    this.onDisposeDaemon,
+  });
   final DaemonClient client;
   final DaemonClient? demoClient;
+  final Future<void> Function()? onEnsureDaemon;
+  final VoidCallback? onDisposeDaemon;
 
   @override
   State<ZnetApp> createState() => _ZnetAppState();
@@ -18,6 +26,12 @@ class ZnetApp extends StatefulWidget {
 
 class _ZnetAppState extends State<ZnetApp> {
   ThemeMode mode = ThemeMode.system;
+
+  @override
+  void dispose() {
+    widget.onDisposeDaemon?.call();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) => MaterialApp(
@@ -29,6 +43,7 @@ class _ZnetAppState extends State<ZnetApp> {
     home: Dashboard(
       client: widget.client,
       demoClient: widget.demoClient,
+      onEnsureDaemon: widget.onEnsureDaemon,
       themeMode: mode,
       onThemeChanged: (next) => setState(() => mode = next),
     ),
@@ -40,11 +55,13 @@ class Dashboard extends StatefulWidget {
     super.key,
     required this.client,
     this.demoClient,
+    this.onEnsureDaemon,
     this.themeMode = ThemeMode.system,
     this.onThemeChanged,
   });
   final DaemonClient client;
   final DaemonClient? demoClient;
+  final Future<void> Function()? onEnsureDaemon;
   final ThemeMode themeMode;
   final ValueChanged<ThemeMode>? onThemeChanged;
 
@@ -122,6 +139,11 @@ class _DashboardState extends State<Dashboard> {
   Future<void> _refresh({bool silent = false}) async {
     final version = ++_version;
     if (!silent && mounted) setState(() => _loading = true);
+    if (!silent && !_demo && _status.isEmpty && widget.onEnsureDaemon != null) {
+      try {
+        await widget.onEnsureDaemon!();
+      } catch (_) {}
+    }
     try {
       final result = await Future.wait<Object>([
         _client.status(),
