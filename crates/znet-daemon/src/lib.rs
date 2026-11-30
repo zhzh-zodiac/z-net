@@ -124,8 +124,15 @@ mod tests {
     fn socket_path_defaults_to_temp_dir() {
         // 注意：不读取/写入真实环境变量，避免测试之间互相影响。
         let path = default_socket_path();
-        assert!(path.is_absolute() || path.ends_with("znet-daemon.sock"));
-        assert!(path.to_string_lossy().contains("znet"));
+        #[cfg(unix)]
+        {
+            assert!(path.is_absolute() || path.ends_with("znet-daemon.sock"));
+            assert!(path.to_string_lossy().contains("znet"));
+        }
+        #[cfg(not(unix))]
+        {
+            assert_eq!(path.to_string_lossy(), DEFAULT_TCP_CONTROL_ADDR);
+        }
     }
 
     #[test]
