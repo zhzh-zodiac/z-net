@@ -135,9 +135,15 @@ async fn os_transport_unknown_interface_name_is_reported() {
     let transport = OsTransport::with_interface_name("znet-no-such-interface");
     let bind = "0.0.0.0:0".parse::<SocketAddr>().unwrap();
     let err = expect_err(transport.listen(Endpoint::direct(bind)).await);
+    #[cfg(unix)]
     assert!(
         matches!(err, NetError::InvalidEndpoint(_)),
         "expected InvalidEndpoint, got {err:?}"
+    );
+    #[cfg(not(unix))]
+    assert!(
+        matches!(err, NetError::Unsupported(_)),
+        "expected Unsupported, got {err:?}"
     );
 }
 
