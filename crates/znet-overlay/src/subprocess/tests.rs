@@ -6,12 +6,18 @@
 //! - 用 [`MockCli`] 注入真实抓取的 `easytier-cli` JSON；
 //! - 用一个内存 SOCKS5 服务端冒充 EasyTier 内置门户，端到端验证 TCP/UDP 拨号。
 
+#[cfg(unix)]
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr, TcpListener};
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
+#[cfg(unix)]
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 use ipnet::IpNet;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -21,6 +27,7 @@ use znet_core::{Endpoint, NetError};
 use znet_transport::{Datagram, StreamConn};
 
 use super::*;
+#[cfg(unix)]
 use crate::provider::PeerCost;
 use crate::socks5::{SocksAddr, CMD_CONNECT, CMD_UDP_ASSOCIATE};
 
@@ -29,6 +36,7 @@ use crate::socks5::{SocksAddr, CMD_CONNECT, CMD_UDP_ASSOCIATE};
 // ---------------------------------------------------------------------------
 
 /// 真实 `easytier-cli peer -o json`（2.7.1，三节点，含本机行）。
+#[cfg(unix)]
 const PEER_JSON: &str = r#"[
   {"cidr":"10.144.0.3/24","ipv4":"10.144.0.3","hostname":"mac-a","cost":"Local",
    "lat_ms":"-","loss_rate":"-","rx_bytes":"-","tx_bytes":"-","tunnel_proto":"-",
@@ -44,6 +52,7 @@ const PEER_JSON: &str = r#"[
 ]"#;
 
 /// 真实 `easytier-cli route -o json`（同一组网；`nas` 发布 `0.0.0.0/0`）。
+#[cfg(unix)]
 const ROUTE_JSON: &str = r#"[
   {"ipv4":"10.144.0.3","hostname":"mac-a","proxy_cidrs":"","next_hop_ipv4":"-",
    "next_hop_hostname":"Local","next_hop_lat":0.0,"path_len":0,"path_latency":0,
@@ -61,11 +70,13 @@ const ROUTE_JSON: &str = r#"[
    "path_latency_lat_first":23,"version":"2.7.1-0d9c52b"}
 ]"#;
 
+#[cfg(unix)]
 struct MockCli {
     peer: String,
     route: String,
 }
 
+#[cfg(unix)]
 impl MockCli {
     fn new(peer: &str, route: &str) -> Arc<Self> {
         Arc::new(Self {
@@ -79,6 +90,7 @@ impl MockCli {
     }
 }
 
+#[cfg(unix)]
 impl EasyTierCli for MockCli {
     fn peer_json(&self, _rpc_portal: &SocketAddr) -> NetResult<String> {
         Ok(self.peer.clone())
@@ -109,6 +121,7 @@ fn free_port() -> u16 {
 }
 
 /// 写一个可执行的 shell 脚本。
+#[cfg(unix)]
 fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
 
@@ -121,8 +134,10 @@ fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
 }
 
 /// 一个临时目录，`Drop` 时清理。
+#[cfg(unix)]
 struct TempDir(PathBuf);
 
+#[cfg(unix)]
 impl TempDir {
     fn new(tag: &str) -> Self {
         let base = std::env::temp_dir().join(format!(
@@ -143,6 +158,7 @@ impl TempDir {
     }
 }
 
+#[cfg(unix)]
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -150,6 +166,7 @@ impl Drop for TempDir {
 }
 
 /// 真实进程是否还活着（子进程已被 `wait` 回收时 `ps` 会失败）。
+#[cfg(unix)]
 fn process_alive(pid: u32) -> bool {
     Command::new("ps")
         .args(["-p", &pid.to_string()])
@@ -160,6 +177,7 @@ fn process_alive(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(unix)]
 fn read_to_string(path: &Path) -> String {
     let mut out = String::new();
     std::fs::File::open(path)
@@ -169,6 +187,7 @@ fn read_to_string(path: &Path) -> String {
     out
 }
 
+#[cfg(unix)]
 fn wait_for(path: &Path, timeout: Duration) -> String {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -187,6 +206,7 @@ fn wait_for(path: &Path, timeout: Duration) -> String {
 ///
 /// 刻意**不**写成 `free_port()` + `hold_port(port)`：那中间有一段端口未被占用的窗口，
 /// 并发跑测试时会被别的用例抢走，表现为随机失败。
+#[cfg(unix)]
 fn hold_listener() -> (u16, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -243,6 +263,7 @@ fn core_args_omit_optional_flags_by_default() {
 // 生命周期
 // ---------------------------------------------------------------------------
 
+#[cfg(unix)]
 #[test]
 fn start_spawns_child_with_expected_argv_and_stops_cleanly() {
     let dir = TempDir::new("lifecycle");
@@ -293,6 +314,7 @@ fn start_spawns_child_with_expected_argv_and_stops_cleanly() {
     provider.stop().unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn start_reports_child_stderr_when_it_dies_immediately() {
     let dir = TempDir::new("crash");
@@ -313,6 +335,7 @@ fn start_reports_child_stderr_when_it_dies_immediately() {
     assert!(!provider.is_running());
 }
 
+#[cfg(unix)]
 #[test]
 fn start_times_out_and_kills_child_when_port_never_opens() {
     let dir = TempDir::new("timeout");
@@ -336,6 +359,7 @@ fn start_times_out_and_kills_child_when_port_never_opens() {
     assert_eq!(provider.pid(), None);
 }
 
+#[cfg(unix)]
 #[test]
 fn start_twice_is_rejected_instead_of_leaking_a_process() {
     let dir = TempDir::new("double-start");
@@ -354,6 +378,7 @@ fn start_twice_is_rejected_instead_of_leaking_a_process() {
     provider.stop().unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn drop_kills_the_child_process() {
     let dir = TempDir::new("drop");
@@ -381,6 +406,7 @@ fn drop_kills_the_child_process() {
 // 对端 / 路由 / 状态
 // ---------------------------------------------------------------------------
 
+#[cfg(unix)]
 fn started_provider(tag: &str) -> (TempDir, SubprocessEasyTierProvider) {
     let dir = TempDir::new(tag);
     let (port, held) = hold_listener();
@@ -399,6 +425,7 @@ fn started_provider(tag: &str) -> (TempDir, SubprocessEasyTierProvider) {
     (dir, provider)
 }
 
+#[cfg(unix)]
 #[test]
 fn peers_merge_route_subnets_and_exit_node() {
     let (_dir, provider) = started_provider("peers");
@@ -438,18 +465,19 @@ fn peers_and_data_plane_require_a_running_instance() {
     assert_eq!(provider.pid(), None);
 }
 
+#[cfg(unix)]
 #[test]
 fn socks5_host_must_be_loopback_and_port_nonzero() {
     let dir = TempDir::new("socks5-guard");
     let core = write_script(dir.path(), "easytier-core", "#!/bin/sh\nexit 0\n");
 
-    let provider = SubprocessEasyTierProvider::new(&core)
-        .with_socks5("192.0.2.7:1080".parse().unwrap());
+    let provider =
+        SubprocessEasyTierProvider::new(&core).with_socks5("192.0.2.7:1080".parse().unwrap());
     let err = provider.start(&config(free_port())).unwrap_err();
     assert!(err.to_string().contains("loopback"), "got {err}");
 
-    let provider = SubprocessEasyTierProvider::new(&core)
-        .with_socks5("127.0.0.1:0".parse().unwrap());
+    let provider =
+        SubprocessEasyTierProvider::new(&core).with_socks5("127.0.0.1:0".parse().unwrap());
     let err = provider.start(&config(free_port())).unwrap_err();
     assert!(err.to_string().contains("non-zero"), "got {err}");
 }
@@ -549,7 +577,14 @@ async fn handle_socks5_conn(mut stream: TcpStream) {
             };
             let relay_addr = relay.local_addr().unwrap();
             let mut reply = vec![5, 0, 0, 1];
-            reply.extend_from_slice(&relay_addr.ip().to_string().parse::<std::net::Ipv4Addr>().unwrap().octets());
+            reply.extend_from_slice(
+                &relay_addr
+                    .ip()
+                    .to_string()
+                    .parse::<std::net::Ipv4Addr>()
+                    .unwrap()
+                    .octets(),
+            );
             reply.extend_from_slice(&relay_addr.port().to_be_bytes());
             if stream.write_all(&reply).await.is_err() {
                 return;
@@ -637,7 +672,11 @@ async fn spawn_udp_echo() -> SocketAddr {
 }
 
 /// 起一个「子进程 + mock SOCKS5 门户」的完整 provider。
-fn provider_over_mock_portal(tag: &str, portal: SocketAddr) -> (TempDir, SubprocessEasyTierProvider) {
+#[cfg(unix)]
+fn provider_over_mock_portal(
+    tag: &str,
+    portal: SocketAddr,
+) -> (TempDir, SubprocessEasyTierProvider) {
     let dir = TempDir::new(tag);
     let core = write_script(
         dir.path(),
@@ -650,6 +689,7 @@ fn provider_over_mock_portal(tag: &str, portal: SocketAddr) -> (TempDir, Subproc
     (dir, provider)
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn e2e_tcp_dial_flows_through_socks5_portal() {
     let portal = spawn_mock_socks5(AsyncTcpListener::bind("127.0.0.1:0").await.unwrap()).await;
@@ -658,7 +698,9 @@ async fn e2e_tcp_dial_flows_through_socks5_portal() {
     let (_dir, provider) = provider_over_mock_portal("e2e-tcp", portal);
     provider.start(&config(free_port())).unwrap();
 
-    let plane = provider.data_plane().expect("running provider must expose plane");
+    let plane = provider
+        .data_plane()
+        .expect("running provider must expose plane");
     let mut conn = plane
         .connect_tcp(echo)
         .await
@@ -724,7 +766,10 @@ async fn e2e_udp_datagrams_flow_through_socks5_portal() {
 async fn e2e_udp_requires_resolved_endpoint() {
     let portal = spawn_mock_socks5(AsyncTcpListener::bind("127.0.0.1:0").await.unwrap()).await;
     let plane = SubprocessDataPlane::new(portal, Duration::from_secs(5));
-    let mut datagram = plane.bind_udp("10.144.0.3:5002".parse().unwrap()).await.unwrap();
+    let mut datagram = plane
+        .bind_udp("10.144.0.3:5002".parse().unwrap())
+        .await
+        .unwrap();
     // 端口 0 无法编码成有意义的覆盖网目标。
     let err = datagram
         .send_to(b"x", Endpoint::overlay("10.144.0.9".parse().unwrap(), 0))

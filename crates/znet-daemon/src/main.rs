@@ -45,7 +45,7 @@ znetd - z-net 常驻守护进程
 选项:
   --config <path>   配置文件名（TOML）
   --dry-run         只做配置校验与运行期装配，不需要 root，不改系统路由 / DNS
-  --socket <path>   覆盖控制 UDS 路径
+  --socket <path>   覆盖本地控制地址（Unix socket 或 tcp://127.0.0.1:port）
   -h, --help        显示本帮助
 ";
 

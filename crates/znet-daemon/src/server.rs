@@ -1,7 +1,7 @@
-//! 本地控制 API 的 UDS 服务端。
+//! 本地控制 API 服务端。
 //!
-//! 走 Unix Domain Socket 而不是 TCP：控制面能改出口、切场景、触发退出，
-//! 绝不能暴露到网络上（`ARCHITECTURE.md` §4 桌面端 UDS / NamedPipe）。
+//! Unix 使用 Unix Domain Socket；Windows 使用回环 TCP。TCP 地址只允许回环接口，
+//! 避免控制命令暴露到网络上。
 //!
 //! 协议是一问一答的 JSON Lines：客户端写一行请求、服务端回一行响应，
 //! 同一连接可连续发多条（`znet-cli bench` 就靠这个测 RTT）。
@@ -9,34 +9,58 @@
 //! 连接处理**逐条容错**：单条畸形请求只回一个 `ok=false`，不影响后续请求，
 //! 也不会让 daemon 退出——控制面可用性优先于严格性。
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+#[cfg(test)]
+use tokio::net::TcpStream;
+#[cfg(unix)]
+use tokio::net::UnixListener;
 
 use crate::api::{self, Response};
 use crate::state::DaemonState;
 
-/// 控制服务端。
+/// Parse a control endpoint. TCP is restricted to local loopback.
+pub fn tcp_endpoint(path: &Path) -> std::io::Result<Option<SocketAddr>> {
+    let Some(text) = path.to_str() else {
+        return Ok(None);
+    };
+    let Some(addr) = text.strip_prefix("tcp://") else {
+        return Ok(None);
+    };
+    let addr: SocketAddr = addr.parse().map_err(|err| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid TCP control address: {err}"),
+        )
+    })?;
+    if !addr.ip().is_loopback() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "TCP control address must be loopback",
+        ));
+    }
+    Ok(Some(addr))
+}
+
 #[derive(Debug, Clone)]
 pub struct ControlServer {
     path: PathBuf,
 }
 
 impl ControlServer {
-    /// 绑定到指定 socket 路径。
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
     }
-
-    /// socket 路径。
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// 绑定监听器；自动清掉崩溃残留的旧 socket 文件。
-    fn bind(&self) -> std::io::Result<UnixListener> {
+    #[cfg(unix)]
+    fn bind_unix(&self) -> std::io::Result<UnixListener> {
         if let Some(parent) = self.path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
@@ -45,38 +69,71 @@ impl ControlServer {
         match std::fs::remove_file(&self.path) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            // 文件存在但删不掉（权限 / 不是 socket）：宁可报错也不要 bind 到错误位置。
             Err(err) => return Err(err),
         }
         UnixListener::bind(&self.path)
     }
 
-    /// 只服务一个连接（测试与一次性脚本用）。
     pub async fn run_once(&self, state: Arc<DaemonState>) -> std::io::Result<()> {
-        let listener = self.bind()?;
-        let (stream, _) = listener.accept().await?;
-        serve_connection(stream, state).await
+        if let Some(addr) = tcp_endpoint(&self.path)? {
+            let listener = TcpListener::bind(addr).await?;
+            let (stream, _) = listener.accept().await?;
+            return serve_connection(stream, state).await;
+        }
+        #[cfg(unix)]
+        {
+            let listener = self.bind_unix()?;
+            let (stream, _) = listener.accept().await?;
+            serve_connection(stream, state).await
+        }
+        #[cfg(not(unix))]
+        {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "use tcp://127.0.0.1:port for the control address",
+            ))
+        }
     }
 
-    /// 常驻服务：每个连接一个 task。
     pub async fn serve(self, state: Arc<DaemonState>) -> std::io::Result<()> {
-        let listener = self.bind()?;
-        loop {
-            let (stream, _) = listener.accept().await?;
-            let state = Arc::clone(&state);
-            tokio::spawn(async move {
-                // 连接级错误不应影响其它客户端。
-                let _ = serve_connection(stream, state).await;
-            });
+        if let Some(addr) = tcp_endpoint(&self.path)? {
+            let listener = TcpListener::bind(addr).await?;
+            loop {
+                let (stream, _) = listener.accept().await?;
+                let state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let _ = serve_connection(stream, state).await;
+                });
+            }
+        }
+        #[cfg(unix)]
+        {
+            let listener = self.bind_unix()?;
+            loop {
+                let (stream, _) = listener.accept().await?;
+                let state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let _ = serve_connection(stream, state).await;
+                });
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "use tcp://127.0.0.1:port for the control address",
+            ))
         }
     }
 }
 
-/// 处理一条连接上的全部请求，直到客户端关闭。
-pub async fn serve_connection(stream: UnixStream, state: Arc<DaemonState>) -> std::io::Result<()> {
-    let (reader, mut writer) = stream.into_split();
+/// Serve JSON Lines on either local transport.
+pub async fn serve_connection<S>(stream: S, state: Arc<DaemonState>) -> std::io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (reader, mut writer) = tokio::io::split(stream);
     let mut lines = BufReader::new(reader).lines();
-
     while let Some(line) = lines.next_line().await? {
         if line.trim().is_empty() {
             continue;
@@ -92,9 +149,10 @@ pub async fn serve_connection(stream: UnixStream, state: Arc<DaemonState>) -> st
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use tokio::net::UnixStream;
 
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -265,5 +323,46 @@ mod tests {
         let (served, ()) = tokio::join!(server_task, client_task);
         served.unwrap();
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod tcp_tests {
+    use super::*;
+    use crate::api::Request;
+
+    #[test]
+    fn rejects_non_loopback_tcp() {
+        let err = tcp_endpoint(Path::new("tcp://0.0.0.0:17890")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[tokio::test]
+    async fn serves_tcp_on_loopback() {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+        let server = ControlServer::new(format!("tcp://{addr}"));
+        let state = Arc::new(DaemonState::new());
+        let task = tokio::spawn(async move { server.run_once(state).await });
+        let mut stream = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                match TcpStream::connect(addr).await {
+                    Ok(stream) => return stream,
+                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(5)).await,
+                }
+            }
+        })
+        .await
+        .expect("TCP control server did not bind");
+        stream
+            .write_all(api::encode_request(&Request::Ping).unwrap().as_bytes())
+            .await
+            .unwrap();
+        let mut lines = BufReader::new(stream).lines();
+        let line = lines.next_line().await.unwrap().unwrap();
+        assert!(api::decode_response(&line).unwrap().is_ok());
+        drop(lines);
+        task.await.unwrap().unwrap();
     }
 }

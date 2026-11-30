@@ -1,6 +1,6 @@
-//! 控制面客户端（同步 UDS）。
+//! 控制面客户端（同步 Unix socket 或回环 TCP）。
 //!
-//! 刻意用 **同步** `std::os::unix::net::UnixStream` 而不是 tokio：
+//! 刻意使用同步 socket 而不是 tokio：
 //! CLI 是「发一条、读一条、退出」的短命进程，为它拉一个运行时没有意义。
 //!
 //! 读超时是必须的：daemon 卡死时 CLI 必须自己报错退出，而不是挂在终端上。
@@ -11,6 +11,30 @@ use std::time::{Duration, Instant};
 
 use znet_core::{NetError, NetResult};
 use znet_daemon::api::{self, Request, Response};
+
+trait ControlStream: std::io::Read + std::io::Write {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()>;
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()>;
+}
+
+impl ControlStream for std::net::TcpStream {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.set_read_timeout(timeout)
+    }
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.set_write_timeout(timeout)
+    }
+}
+
+#[cfg(unix)]
+impl ControlStream for std::os::unix::net::UnixStream {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.set_read_timeout(timeout)
+    }
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.set_write_timeout(timeout)
+    }
+}
 
 /// 单次请求的默认读超时。
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -23,7 +47,7 @@ pub struct Client {
 }
 
 impl Client {
-    /// 连接到指定 socket 路径。
+    /// 连接到指定 Unix socket 路径或 `tcp://127.0.0.1:port`。
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
@@ -31,7 +55,7 @@ impl Client {
         }
     }
 
-    /// 使用默认 socket 路径。
+    /// 使用平台默认控制地址。
     pub fn with_default_path() -> Self {
         Self::new(znet_daemon::default_socket_path())
     }
@@ -42,7 +66,7 @@ impl Client {
         self
     }
 
-    /// socket 路径。
+    /// 控制地址。
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -59,12 +83,36 @@ impl Client {
 
     /// 发一条原始 JSON Lines 请求，返回原始响应行。
     pub fn exchange(&self, request_line: &str) -> NetResult<String> {
-        let mut stream = std::os::unix::net::UnixStream::connect(&self.path).map_err(|err| {
-            NetError::Other(format!(
-                "cannot reach z-net daemon at {}: {err} (is `znet-daemon` running?)",
-                self.path.display()
-            ))
-        })?;
+        let endpoint = znet_daemon::server::tcp_endpoint(&self.path).map_err(NetError::Io)?;
+        let mut stream: Box<dyn ControlStream> = if let Some(addr) = endpoint {
+            Box::new(
+                std::net::TcpStream::connect_timeout(&addr, self.timeout).map_err(|err| {
+                    NetError::Other(format!(
+                        "cannot reach z-net daemon at {}: {err} (is `znet-daemon` running?)",
+                        self.path.display()
+                    ))
+                })?,
+            )
+        } else {
+            #[cfg(unix)]
+            {
+                Box::new(
+                    std::os::unix::net::UnixStream::connect(&self.path).map_err(|err| {
+                        NetError::Other(format!(
+                            "cannot reach z-net daemon at {}: {err} (is `znet-daemon` running?)",
+                            self.path.display()
+                        ))
+                    })?,
+                )
+            }
+            #[cfg(not(unix))]
+            {
+                return Err(NetError::Other(
+                    "use tcp://127.0.0.1:port for the control address".into(),
+                ));
+            }
+        };
+
         stream
             .set_read_timeout(Some(self.timeout))
             .map_err(|err| NetError::Io(err))?;
@@ -146,7 +194,7 @@ impl BenchReport {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
@@ -296,5 +344,30 @@ mod tests {
     fn default_path_matches_daemon() {
         let client = Client::with_default_path();
         assert_eq!(client.path(), znet_daemon::default_socket_path());
+    }
+}
+
+#[cfg(test)]
+mod tcp_tests {
+    use super::*;
+
+    #[test]
+    fn client_calls_loopback_tcp() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut request)
+                .unwrap();
+            assert!(request.contains("ping"));
+            stream.write_all(b"{\"ok\":true,\"data\":null}\n").unwrap();
+        });
+        let response = Client::new(format!("tcp://{addr}"))
+            .call(&Request::Ping)
+            .unwrap();
+        assert!(response.is_ok());
+        worker.join().unwrap();
     }
 }

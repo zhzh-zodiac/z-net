@@ -60,7 +60,7 @@ pub use sharing::{
 };
 pub use state::{DaemonState, Phase, RouteEntry, SceneToggleOutcome, StatusReport};
 
-/// 环境变量：覆盖控制 socket 路径。
+/// 环境变量：覆盖本地控制地址。
 pub const SOCKET_ENV: &str = "ZNET_SOCKET";
 
 /// 上游 EasyTier 是否已**进程内**接入。
@@ -70,9 +70,10 @@ pub const SOCKET_ENV: &str = "ZNET_SOCKET";
 /// 不假装已经可用。
 pub const OVERLAY_NATIVE_WIRED: bool = false;
 
-/// 默认控制 socket 路径。
+/// 默认本地控制地址。
 ///
-/// 优先读 [`SOCKET_ENV`]；否则落在临时目录，保证 CLI 与 daemon 两个进程
+/// 优先读 [`SOCKET_ENV`]；Unix 默认使用临时目录中的 UDS，Windows 默认使用
+/// `tcp://127.0.0.1:17890`，保证 CLI 与 daemon 两个进程
 /// 用同一条规则能算出同一路径。
 ///
 /// 发布形态应由特权 helper 把路径固定到 `/var/run/znet/daemon.sock`，
@@ -83,7 +84,14 @@ pub fn default_socket_path() -> PathBuf {
             return PathBuf::from(path);
         }
     }
-    std::env::temp_dir().join("znet-daemon.sock")
+    #[cfg(windows)]
+    {
+        PathBuf::from("tcp://127.0.0.1:17890")
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::temp_dir().join("znet-daemon.sock")
+    }
 }
 
 /// 本 crate 的能力声明，供 `znet-cli status` 如实展示。

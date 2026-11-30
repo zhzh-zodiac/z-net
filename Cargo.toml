@@ -17,7 +17,6 @@ znet-platform = { path = "crates/znet-platform" }
 znet-stack = { path = "crates/znet-stack" }
 znet-proxy = { path = "crates/znet-proxy" }
 znet-daemon = { path = "crates/znet-daemon" }
-znet-cli = { path = "crates/znet-cli" }
 
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"

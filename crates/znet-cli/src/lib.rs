@@ -13,7 +13,7 @@
 //! | `scene toggle` | 一键开关场景（切换时 daemon 主动断开受影响的存量连接） |
 //! | `conns` | 活跃连接与命中场景 / 线路 |
 //! | `exit set` | 设置默认出口 |
-//! | `bench` | 控制面往返压测（明确只测 UDS RTT，不冒充吞吐测试） |
+//! | `bench` | 控制面往返压测（明确只测控制连接 RTT，不冒充吞吐测试） |
 //!
 //! 三个模块刻意分离：`args` 只做语法、`client` 只做传输、`render` 只做展示。
 //! 这样加一个子命令不需要碰协议，改输出格式也不会影响参数解析。
@@ -175,7 +175,7 @@ pub fn run(parsed: &Parsed) -> NetResult<Outcome> {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
