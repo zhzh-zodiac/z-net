@@ -81,6 +81,37 @@ void main() {
   });
 
   test(
+    'TCP loopback client sends one line and rejects non-loopback hosts',
+    () async {
+      expect(() => TcpDaemonClient('192.168.1.10', 17890), throwsArgumentError);
+      final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final lines = <Map<String, dynamic>>[];
+      final serving = server.first.then((socket) async {
+        final line = await socket
+            .cast<List<int>>()
+            .transform(utf8.decoder)
+            .transform(const LineSplitter())
+            .first;
+        lines.add(jsonDecode(line) as Map<String, dynamic>);
+        socket.write(
+          '{"ok":true,"data":{"phase":"running","virtual_ipv4":"10.144.0.3/24"}}\n',
+        );
+        await socket.flush();
+        socket.destroy();
+      });
+      try {
+        final client = createDaemonClient('tcp://127.0.0.1:${server.port}');
+        final status = await client.status();
+        await serving;
+        expect(lines.single, {'cmd': 'status'});
+        expect(status['phase'], 'running');
+      } finally {
+        await server.close();
+      }
+    },
+  );
+
+  test(
     'mock has realistic topology and scene switch converges connections',
     () async {
       final client = MockDaemonClient();

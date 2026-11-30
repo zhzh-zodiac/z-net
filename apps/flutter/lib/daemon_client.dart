@@ -50,23 +50,18 @@ abstract class DaemonClient {
   Future<Map<String, dynamic>> reload(String config);
 }
 
-/// One JSON request and one JSON response per Unix socket connection.
-/// The server also permits persistent connections; independent calls avoid
-/// interleaving responses when several views refresh concurrently.
-class UdsDaemonClient implements DaemonClient {
-  UdsDaemonClient(this.path, {this.timeout = const Duration(seconds: 5)});
-  final String path;
+/// Base JSON-Lines socket client shared by UDS (macOS/Linux) and loopback TCP (Windows).
+abstract class _SocketDaemonClient implements DaemonClient {
+  _SocketDaemonClient({this.timeout = const Duration(seconds: 5)});
   final Duration timeout;
+
+  Future<Socket> connectSocket();
 
   Future<Object?> request(
     String command, [
     Map<String, Object?> fields = const {},
   ]) async {
-    final socket = await Socket.connect(
-      InternetAddress(path, type: InternetAddressType.unix),
-      0,
-      timeout: timeout,
-    );
+    final socket = await connectSocket();
     try {
       final reply = socket
           .cast<List<int>>()
@@ -114,4 +109,60 @@ class UdsDaemonClient implements DaemonClient {
   @override
   Future<Map<String, dynamic>> reload(String config) async =>
       DaemonProtocol.object(await request('reload', {'config': config}));
+}
+
+/// One JSON request and one JSON response per Unix socket connection.
+class UdsDaemonClient extends _SocketDaemonClient {
+  UdsDaemonClient(this.path, {super.timeout});
+  final String path;
+
+  @override
+  Future<Socket> connectSocket() => Socket.connect(
+    InternetAddress(path, type: InternetAddressType.unix),
+    0,
+    timeout: timeout,
+  );
+}
+
+/// Loopback TCP JSON-Lines client used on Windows (or tcp:// endpoints on any OS).
+class TcpDaemonClient extends _SocketDaemonClient {
+  TcpDaemonClient(this.host, this.port, {super.timeout}) {
+    final parsed = InternetAddress.tryParse(host);
+    final isLoopback = host == 'localhost' || (parsed?.isLoopback ?? false);
+    if (!isLoopback) {
+      throw ArgumentError('TCP daemon endpoint must be loopback: $host');
+    }
+    if (port <= 0 || port > 65535) {
+      throw ArgumentError('Invalid TCP daemon port: $port');
+    }
+  }
+
+  factory TcpDaemonClient.fromUri(
+    String endpoint, {
+    Duration timeout = const Duration(seconds: 5),
+  }) {
+    final uri = Uri.parse(endpoint);
+    if (uri.scheme != 'tcp' || uri.host.isEmpty || !uri.hasPort) {
+      throw FormatException('Invalid tcp:// daemon endpoint: $endpoint');
+    }
+    return TcpDaemonClient(uri.host, uri.port, timeout: timeout);
+  }
+
+  final String host;
+  final int port;
+
+  @override
+  Future<Socket> connectSocket() =>
+      Socket.connect(host, port, timeout: timeout);
+}
+
+/// Creates either a [TcpDaemonClient] (for `tcp://...`) or [UdsDaemonClient].
+DaemonClient createDaemonClient(
+  String endpoint, {
+  Duration timeout = const Duration(seconds: 5),
+}) {
+  if (endpoint.startsWith('tcp://')) {
+    return TcpDaemonClient.fromUri(endpoint, timeout: timeout);
+  }
+  return UdsDaemonClient(endpoint, timeout: timeout);
 }
