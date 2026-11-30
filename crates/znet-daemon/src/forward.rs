@@ -23,7 +23,9 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use smoltcp::iface::SocketHandle;
 use tokio::sync::mpsc;
@@ -664,6 +666,8 @@ pub struct TcpRelay {
     scene_router: Option<Arc<crate::pipeline::SceneRouter>>,
     sessions: HashMap<SocketHandle, Session>,
     stats: TcpRelayStats,
+    established: Arc<AtomicU64>,
+    dial_failures: Arc<AtomicU64>,
 }
 
 impl TcpRelay {
@@ -678,6 +682,8 @@ impl TcpRelay {
             scene_router: None,
             sessions: HashMap::new(),
             stats: TcpRelayStats::default(),
+            established: Arc::new(AtomicU64::new(0)),
+            dial_failures: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -710,7 +716,11 @@ impl TcpRelay {
 
     /// 计数快照。
     pub fn stats(&self) -> TcpRelayStats {
-        self.stats
+        TcpRelayStats {
+            established: self.established.load(Ordering::Relaxed),
+            dial_failures: self.dial_failures.load(Ordering::Relaxed),
+            ..self.stats
+        }
     }
 
     /// 当前活跃连接数。
@@ -743,7 +753,7 @@ impl TcpRelay {
         for event in events {
             match event {
                 TcpEvent::Established { handle, tuple } => {
-                    self.establish(handle, tuple).await;
+                    self.establish(handle, tuple);
                 }
                 TcpEvent::Data { handle, data } => {
                     if let Some(session) = self.sessions.get(&handle) {
@@ -763,8 +773,8 @@ impl TcpRelay {
         Ok(self.terminator.take_outgoing())
     }
 
-    /// 建立连接：拨号 + 拆双半 + 起两个转发 task。
-    async fn establish(&mut self, handle: SocketHandle, tuple: znet_stack::FourTuple) {
+    /// 登记连接并异步拨号，避免阻塞 TUN 报文循环。
+    fn establish(&mut self, handle: SocketHandle, tuple: znet_stack::FourTuple) {
         let remote = Target::Ip(tuple.server);
         let mut target = remote.clone();
         let mut scene = self.scene.clone();
@@ -798,47 +808,58 @@ impl TcpRelay {
             }
         }
 
+        let outbound = line
+            .clone()
+            .or_else(|| self.router.requested_name(None).ok());
         let record = {
             let mut record = ConnectionRecord::new(target.to_string());
             if let Some(scene) = &scene {
                 record = record.with_scene(scene.clone());
             }
+            if let Some(outbound) = outbound {
+                record = record.with_outbound(outbound);
+            }
             record
         };
+        let (upstream_tx, upstream_rx) = mpsc::channel::<Vec<u8>>(64);
+        let (inbound_tx, inbound_rx) = mpsc::channel::<Vec<u8>>(64);
+        let (id, cancellation) = self.registry.register(record);
+        self.sessions.insert(
+            handle,
+            Session {
+                id,
+                cancellation: Arc::clone(&cancellation),
+                upstream_tx,
+                inbound_rx,
+            },
+        );
 
-        match self.router.dial(line.as_deref(), &target).await {
-            Ok((line_name, conn)) => {
-                let Some((read_half, write_half)) = split(conn) else {
-                    self.stats.dial_failures += 1;
-                    self.terminator.close(handle);
+        let router = Arc::clone(&self.router);
+        let established = Arc::clone(&self.established);
+        let dial_failures = Arc::clone(&self.dial_failures);
+        tokio::spawn(async move {
+            let dial = tokio::time::timeout(
+                Duration::from_secs(10),
+                router.dial(line.as_deref(), &target),
+            );
+            let result = tokio::select! {
+                _ = cancellation.cancelled() => return,
+                result = dial => result,
+            };
+            if let Ok(Ok((_line_name, conn))) = result {
+                if let Some((read_half, write_half)) = split(conn) {
+                    if cancellation.is_cancelled() {
+                        return;
+                    }
+                    spawn_writer(write_half, upstream_rx, Arc::clone(&cancellation));
+                    spawn_reader(read_half, inbound_tx, cancellation);
+                    established.fetch_add(1, Ordering::Relaxed);
                     return;
-                };
-                let (id, cancellation) = self
-                    .registry
-                    .register(record.clone().with_outbound(line_name.clone()));
-                let (upstream_tx, upstream_rx) = mpsc::channel::<Vec<u8>>(64);
-                let (inbound_tx, inbound_rx) = mpsc::channel::<Vec<u8>>(64);
-
-                spawn_writer(write_half, upstream_rx, Arc::clone(&cancellation));
-                spawn_reader(read_half, inbound_tx, Arc::clone(&cancellation));
-
-                self.stats.established += 1;
-                self.sessions.insert(
-                    handle,
-                    Session {
-                        id,
-                        cancellation,
-                        upstream_tx,
-                        inbound_rx,
-                    },
-                );
+                }
             }
-            Err(_) => {
-                // 拨号失败：给客户端一个正常的关闭而不是让 SYN 悬着。
-                self.stats.dial_failures += 1;
-                self.terminator.close(handle);
-            }
-        }
+            // Dropping both channel ends makes drain_inbound close and unregister the session.
+            dial_failures.fetch_add(1, Ordering::Relaxed);
+        });
     }
 
     /// 回收一条连接。
@@ -1014,13 +1035,44 @@ mod tests {
     };
     use znet_proxy::Socks5Server;
     use znet_stack::{build_udp, parse_udp};
-    use znet_transport::{MockTransport, StreamAcceptor};
+    use znet_transport::{BoxStreamAcceptor, MockTransport, StreamAcceptor};
 
     use crate::conns::RecordingDnsPurge;
 
     const CLIENT: (u8, u8, u8, u8) = (10, 0, 0, 2);
     const SERVER: (u8, u8, u8, u8) = (1, 2, 3, 4);
     const SERVER_PORT: u16 = 443;
+
+    struct HangingDialTransport {
+        inner: MockTransport,
+        slow: SocketAddr,
+        entered: Arc<tokio::sync::Notify>,
+    }
+
+    impl Transport for HangingDialTransport {
+        fn name(&self) -> &str {
+            "hanging-dial"
+        }
+
+        fn dial(&self, dst: Endpoint) -> BoxFuture<'_, NetResult<BoxStreamConn>> {
+            Box::pin(async move {
+                if dst.as_socket_addr() == Some(self.slow) {
+                    self.entered.notify_one();
+                    std::future::pending().await
+                } else {
+                    self.inner.dial(dst).await
+                }
+            })
+        }
+
+        fn listen(&self, local: Endpoint) -> BoxFuture<'_, NetResult<BoxStreamAcceptor>> {
+            self.inner.listen(local)
+        }
+
+        fn bind_udp(&self, local: Endpoint) -> BoxFuture<'_, NetResult<Box<dyn Datagram>>> {
+            self.inner.bind_udp(local)
+        }
+    }
 
     #[test]
     fn builds_rfc1035_a_query() {
@@ -1283,6 +1335,13 @@ mod tests {
         );
         relay.on_packet(ack, 2).await.unwrap();
         assert_eq!(relay.active(), 1);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while relay.stats().established == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("SOCKS5 dial completes");
         assert_eq!(relay.stats().established, 1);
         assert_eq!(registry.len(), 1, "连接必须登记进注册表");
 
@@ -1359,15 +1418,110 @@ mod tests {
             TcpControl::None,
             &[],
         );
-        let outgoing = relay.on_packet(ack, 2).await.unwrap();
+        let mut outgoing = relay.on_packet(ack, 2).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while relay.stats().dial_failures == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("failed dial completes");
+        outgoing.extend(relay.pump(3).await.unwrap());
         assert_eq!(relay.stats().dial_failures, 1);
         assert!(registry.is_empty());
         assert_eq!(relay.active(), 0);
         // 拨号失败要产生关闭帧（FIN/RST）：再推进一次时间后必须能看到下行报文，
         // 不能静默丢包让客户端一直等。
-        let mut outgoing = outgoing;
-        outgoing.extend(relay.pump(3).await.unwrap());
+        outgoing.extend(relay.pump(4).await.unwrap());
         assert!(!outgoing.is_empty());
+    }
+
+    #[tokio::test]
+    async fn hanging_dial_does_not_block_another_tcp_connection() {
+        let slow: SocketAddr = "1.2.3.4:443".parse().unwrap();
+        let fast: SocketAddr = "1.2.3.5:443".parse().unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let transport: Arc<dyn Transport> = Arc::new(HangingDialTransport {
+            inner: MockTransport::new(),
+            slow,
+            entered: Arc::clone(&entered),
+        });
+        spawn_echo(&transport, fast).await;
+        let mut router = LineRouter::new();
+        router.insert("direct", Line::direct(transport));
+        router.set_default("direct");
+        let (registry, _) = registry();
+        let mut relay = TcpRelay::new(Arc::new(router), registry);
+
+        let slow_syn = build_tcp(
+            CLIENT,
+            SERVER,
+            43_000,
+            SERVER_PORT,
+            1000,
+            None,
+            TcpControl::Syn,
+            &[],
+        );
+        let outgoing = relay.on_packet(slow_syn, 1).await.unwrap();
+        let (_, slow_seq) = syn_ack_of(&outgoing[0]);
+        let slow_ack = build_tcp(
+            CLIENT,
+            SERVER,
+            43_000,
+            SERVER_PORT,
+            1001,
+            Some(slow_seq.wrapping_add(1)),
+            TcpControl::None,
+            &[],
+        );
+        tokio::time::timeout(Duration::from_secs(1), relay.on_packet(slow_ack, 2))
+            .await
+            .expect("slow connection must not block on_packet")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), entered.notified())
+            .await
+            .expect("slow dial entered");
+
+        let fast_server = (1, 2, 3, 5);
+        let fast_syn = build_tcp(
+            CLIENT,
+            fast_server,
+            43_001,
+            SERVER_PORT,
+            2000,
+            None,
+            TcpControl::Syn,
+            &[],
+        );
+        let outgoing = tokio::time::timeout(Duration::from_secs(1), relay.on_packet(fast_syn, 3))
+            .await
+            .expect("second SYN must not block")
+            .unwrap();
+        let (_, fast_seq) = syn_ack_of(&outgoing[0]);
+        let fast_ack = build_tcp(
+            CLIENT,
+            fast_server,
+            43_001,
+            SERVER_PORT,
+            2001,
+            Some(fast_seq.wrapping_add(1)),
+            TcpControl::None,
+            &[],
+        );
+        tokio::time::timeout(Duration::from_secs(1), relay.on_packet(fast_ack, 4))
+            .await
+            .expect("second ACK must not block")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while relay.stats().established == 0 {
+                relay.pump(5).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("fast connection establishes while slow dial hangs");
+        assert_eq!(relay.active(), 2);
     }
 
     #[tokio::test]

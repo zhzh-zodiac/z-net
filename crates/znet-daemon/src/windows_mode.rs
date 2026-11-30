@@ -235,7 +235,7 @@ async fn data_loop(
             }
         }
     });
-    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    let mut tick = tokio::time::interval(Duration::from_millis(10));
     loop {
         tokio::select! {
             _ = shutdown_signal() => return Ok(()),
