@@ -16,7 +16,9 @@ use serde_json::{json, Value};
 use znet_core::{NetError, NetResult};
 use znet_overlay::{EasyTierConfig, PeerUri};
 
+use crate::config::OutboundConfig;
 use crate::state::DaemonState;
+use znet_core::SceneRuleGroup as SceneConfig;
 
 /// `bench` 的默认轮数。
 pub const DEFAULT_BENCH_ROUNDS: u32 = 10;
@@ -35,6 +37,19 @@ pub enum Request {
     NetRoutes,
     /// 场景规则组清单（含开关状态与目标线路）。
     SceneList,
+    OutboundList,
+    UpsertOutbound {
+        outbound: OutboundConfig,
+    },
+    DeleteOutbound {
+        name: String,
+    },
+    UpsertScene {
+        scene: SceneConfig,
+    },
+    DeleteScene {
+        id: String,
+    },
     /// 活跃连接清单（含命中场景 / 线路）。
     Conns,
     /// 加入组网（写配置；生效需要重启实例）。
@@ -46,7 +61,9 @@ pub enum Request {
         peers: Vec<String>,
     },
     /// 设置默认出口。
-    ExitSet { outbound: String },
+    ExitSet {
+        outbound: String,
+    },
     /// 场景开关；`enabled` 缺省表示翻转。
     ///
     /// `id` 同时接受场景 ID 与展示名（线上格式也接受 `name` 字段）。
@@ -130,8 +147,92 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
         Request::Status => to_response(serde_json::to_value(state.status())),
         Request::NetRoutes => to_response(serde_json::to_value(state.route_entries())),
         Request::SceneList => to_response(serde_json::to_value(state.scenes())),
+        Request::OutboundList => match state.runtime() {
+            Some(runtime) => Response::ok(Value::Array(
+                runtime
+                    .config()
+                    .outbounds
+                    .iter()
+                    .map(outbound_view)
+                    .collect(),
+            )),
+            None => Response::err("outbound list requires a runtime"),
+        },
+        Request::UpsertOutbound { outbound } => {
+            mutation_response(state.update_config(None, |config| {
+                if let Some(existing) = config
+                    .outbounds
+                    .iter_mut()
+                    .find(|item| item.name() == outbound.name())
+                {
+                    *existing = outbound.clone();
+                } else {
+                    config.outbounds.push(outbound.clone());
+                }
+                Ok(())
+            }))
+        }
+        Request::DeleteOutbound { name } => {
+            mutation_response(state.update_config(None, |config| {
+                let index = config
+                    .outbounds
+                    .iter()
+                    .position(|item| item.name() == name)
+                    .ok_or_else(|| NetError::Config(format!("unknown outbound {name:?}")))?;
+                if matches!(config.outbounds[index], OutboundConfig::Direct { .. }) {
+                    return Err(NetError::Config(format!(
+                        "cannot delete direct outbound {name:?}"
+                    )));
+                }
+                if config.default_exit().as_deref() == Some(name) {
+                    return Err(NetError::Config(format!(
+                        "outbound {name:?} is referenced by default_exit"
+                    )));
+                }
+                if let Some(scene) = config.scenes.iter().find(|scene| scene.outbound == *name) {
+                    return Err(NetError::Config(format!(
+                        "outbound {name:?} is referenced by scene {:?}",
+                        scene.id
+                    )));
+                }
+                if let Some(group) = config
+                    .urltest
+                    .iter()
+                    .find(|group| group.nodes.iter().any(|node| node == name))
+                {
+                    return Err(NetError::Config(format!(
+                        "outbound {name:?} is referenced by urltest {:?}",
+                        group.name
+                    )));
+                }
+                config.outbounds.remove(index);
+                Ok(())
+            }))
+        }
+        Request::UpsertScene { scene } => {
+            // A newly enabled rule can redirect connections that previously had no scene.
+            let existing = state.scenes().iter().any(|item| item.id == scene.id);
+            let scope = existing.then_some(scene.id.as_str());
+            mutation_response(state.update_config(scope, |config| {
+                if let Some(existing) = config.scenes.iter_mut().find(|item| item.id == scene.id) {
+                    *existing = scene.clone();
+                } else {
+                    config.scenes.push(scene.clone());
+                }
+                Ok(())
+            }))
+        }
+        Request::DeleteScene { id } => mutation_response(state.update_config(Some(id), |config| {
+            let index = config
+                .scenes
+                .iter()
+                .position(|scene| scene.id == *id)
+                .ok_or_else(|| NetError::Config(format!("unknown scene {id:?}")))?;
+            config.scenes.remove(index);
+            Ok(())
+        })),
         Request::Conns => to_response(serde_json::to_value(state.connections_snapshot())),
-        Request::ExitSet { outbound } => match state.set_exit(outbound) {
+        Request::ExitSet { outbound } => match state.set_exit_persisted(outbound) {
             Ok(()) => Response::ok(json!({
                 "exit": outbound,
                 "epoch": state.epoch(),
@@ -139,7 +240,7 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
             })),
             Err(err) => Response::err(err.to_string()),
         },
-        Request::SceneToggle { id, enabled } => match state.toggle_scene(id, *enabled) {
+        Request::SceneToggle { id, enabled } => match state.toggle_scene_persisted(id, *enabled) {
             Ok(outcome) => to_response(serde_json::to_value(outcome)),
             Err(err) => Response::err(err.to_string()),
         },
@@ -210,10 +311,12 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
                 } else {
                     crate::snapshot::ImportMode::Merge
                 };
-                match snapshot
-                    .apply(runtime.config(), mode)
-                    .and_then(|config| state.reload_config(&config))
-                {
+                match snapshot.apply(runtime.config(), mode).and_then(|config| {
+                    state.update_config(None, |current| {
+                        *current = config;
+                        Ok(())
+                    })
+                }) {
                     Ok(outcome) => to_response(serde_json::to_value(outcome)),
                     Err(err) => Response::err(err.to_string()),
                 }
@@ -224,6 +327,61 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
         Request::Shutdown => {
             state.set_phase(crate::state::Phase::Stopping);
             Response::ok(json!({ "shutdown": true }))
+        }
+    }
+}
+
+fn mutation_response(result: NetResult<crate::state::ReloadOutcome>) -> Response {
+    match result {
+        Ok(outcome) => to_response(serde_json::to_value(outcome)),
+        Err(err) => Response::err(err.to_string()),
+    }
+}
+
+fn outbound_view(outbound: &OutboundConfig) -> Value {
+    match outbound {
+        OutboundConfig::Direct { name, .. } => {
+            json!({"name": name, "type": "direct", "server": null, "peer": null, "port": null, "sni": null, "skip_cert_verify": false, "has_auth": false})
+        }
+        OutboundConfig::Socks5 {
+            name,
+            server,
+            username,
+            password,
+            ..
+        }
+        | OutboundConfig::Http {
+            name,
+            server,
+            username,
+            password,
+            ..
+        } => {
+            let port = server
+                .rsplit_once(':')
+                .and_then(|(_, port)| port.parse::<u16>().ok());
+            json!({"name": name, "type": outbound.kind(), "server": server, "peer": null, "port": port, "sni": null, "skip_cert_verify": false, "has_auth": username.is_some() || password.is_some()})
+        }
+        OutboundConfig::AnyTls {
+            name,
+            server,
+            sni,
+            skip_cert_verify,
+            ..
+        } => {
+            let port = server
+                .rsplit_once(':')
+                .and_then(|(_, port)| port.parse::<u16>().ok());
+            json!({"name": name, "type": outbound.kind(), "server": server, "peer": null, "port": port, "sni": sni, "skip_cert_verify": skip_cert_verify, "has_auth": true})
+        }
+        OutboundConfig::PeerExit {
+            name,
+            peer,
+            port,
+            username,
+            password,
+        } => {
+            json!({"name": name, "type": outbound.kind(), "server": null, "peer": peer, "port": port, "sni": null, "skip_cert_verify": false, "has_auth": username.is_some() || password.is_some()})
         }
     }
 }
@@ -327,6 +485,10 @@ pub fn decode_response(line: &str) -> NetResult<Response> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ZnetConfig;
+    use crate::runtime::Runtime;
+    use std::sync::Arc;
+    use znet_transport::MockTransport;
 
     use znet_core::{DirectOutbound, Endpoint, Outbound, SceneRuleGroup, Socks5Outbound};
 
@@ -399,12 +561,272 @@ mod tests {
             ])
     }
 
+    fn configured_state(path: std::path::PathBuf) -> DaemonState {
+        let config = ZnetConfig::parse(
+            r#"
+[network]
+instance_name = "test"
+network_name = "net"
+virtual_ipv4 = "10.144.0.3/24"
+[daemon]
+default_exit = "direct"
+[[outbounds]]
+name = "direct"
+type = "direct"
+[[outbounds]]
+name = "proxy"
+type = "socks5"
+server = "127.0.0.1:1080"
+password = "secret-value"
+[[urltest]]
+name = "auto"
+nodes = ["direct", "proxy"]
+[[scenes]]
+id = "work"
+name = "Work"
+enabled = true
+outbound = "proxy"
+rules = ["DOMAIN-SUFFIX,corp.example"]
+"#,
+        )
+        .unwrap();
+        config.save_atomic(&path).unwrap();
+        let runtime =
+            Arc::new(Runtime::build(config.clone(), Arc::new(MockTransport::new())).unwrap());
+        DaemonState::new()
+            .with_runtime(runtime)
+            .with_config_path(path)
+            .with_outbounds(config.outbounds().unwrap())
+            .with_scenes(config.scenes())
+    }
+
+    #[test]
+    fn outbound_and_scene_commands_persist_and_protect_references() {
+        let path = std::env::temp_dir().join(format!(
+            "znet-api-{}-{}.toml",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        let state = configured_state(path.clone());
+        let list = handle(&state, &Request::OutboundList).data.unwrap();
+        assert_eq!(list.as_array().unwrap().len(), 2);
+        assert_eq!(list[1]["has_auth"], true);
+        assert!(!list.to_string().contains("secret-value"));
+        assert!(!list.to_string().contains("password"));
+
+        let extra = OutboundConfig::Socks5 {
+            name: "extra".into(),
+            server: "127.0.0.1:2080".into(),
+            transport: Default::default(),
+            username: None,
+            password: Some("extra-secret".into()),
+            udp_associate: true,
+        };
+        assert!(handle(
+            &state,
+            &Request::UpsertOutbound {
+                outbound: extra.clone()
+            }
+        )
+        .is_ok());
+        assert_eq!(
+            ZnetConfig::load_validated(&path).unwrap().outbounds.len(),
+            3
+        );
+        let changed = OutboundConfig::Socks5 {
+            name: "extra".into(),
+            server: "127.0.0.1:3080".into(),
+            transport: Default::default(),
+            username: None,
+            password: Some("extra-secret".into()),
+            udp_associate: true,
+        };
+        assert!(handle(&state, &Request::UpsertOutbound { outbound: changed }).is_ok());
+        assert_eq!(
+            ZnetConfig::load_validated(&path).unwrap().outbounds.len(),
+            3
+        );
+
+        let scene = SceneConfig::enabled("extra-scene", "Extra", "extra")
+            .with_rules(["DOMAIN,extra.example"]);
+        assert!(handle(
+            &state,
+            &Request::UpsertScene {
+                scene: scene.clone()
+            }
+        )
+        .is_ok());
+        assert_eq!(ZnetConfig::load_validated(&path).unwrap().scenes.len(), 2);
+        let mut changed_scene = scene;
+        changed_scene.name = "Updated".into();
+        assert!(handle(
+            &state,
+            &Request::UpsertScene {
+                scene: changed_scene
+            }
+        )
+        .is_ok());
+        assert_eq!(ZnetConfig::load_validated(&path).unwrap().scenes.len(), 2);
+
+        for (name, reason) in [("direct", "direct"), ("proxy", "scene"), ("extra", "scene")] {
+            let error = handle(&state, &Request::DeleteOutbound { name: name.into() })
+                .error
+                .unwrap();
+            assert!(error.contains(reason), "{error}");
+        }
+        assert!(handle(
+            &state,
+            &Request::DeleteScene {
+                id: "extra-scene".into()
+            }
+        )
+        .is_ok());
+        assert!(handle(
+            &state,
+            &Request::DeleteOutbound {
+                name: "extra".into()
+            }
+        )
+        .is_ok());
+        assert_eq!(
+            ZnetConfig::load_validated(&path).unwrap(),
+            *state.runtime().unwrap().config()
+        );
+        assert_eq!(
+            ZnetConfig::load_validated(&path).unwrap().outbounds.len(),
+            2
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn reference_errors_and_failed_changes_keep_disk_and_runtime_consistent() {
+        let path = std::env::temp_dir().join(format!("znet-api-refs-{}.toml", std::process::id()));
+        let state = configured_state(path.clone());
+        let before = ZnetConfig::load_validated(&path).unwrap();
+        let invalid = SceneConfig::enabled("broken", "Broken", "missing");
+        assert!(!handle(&state, &Request::UpsertScene { scene: invalid }).is_ok());
+        assert_eq!(ZnetConfig::load_validated(&path).unwrap(), before);
+        assert!(!handle(
+            &state,
+            &Request::DeleteScene {
+                id: "missing".into()
+            }
+        )
+        .is_ok());
+
+        assert!(handle(&state, &Request::DeleteScene { id: "work".into() }).is_ok());
+        let error = handle(
+            &state,
+            &Request::DeleteOutbound {
+                name: "proxy".into(),
+            },
+        )
+        .error
+        .unwrap();
+        assert!(error.contains("urltest"), "{error}");
+        assert!(handle(
+            &state,
+            &Request::ExitSet {
+                outbound: "proxy".into()
+            }
+        )
+        .is_ok());
+        assert_eq!(
+            ZnetConfig::load_validated(&path)
+                .unwrap()
+                .daemon
+                .default_exit
+                .as_deref(),
+            Some("proxy")
+        );
+        let error = handle(
+            &state,
+            &Request::DeleteOutbound {
+                name: "proxy".into(),
+            },
+        )
+        .error
+        .unwrap();
+        assert!(error.contains("default_exit"), "{error}");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn scene_mutations_converge_matching_connections_and_toggle_is_saved() {
+        use crate::conns::ConnectionRecord;
+        let path = std::env::temp_dir().join(format!("znet-api-scene-{}.toml", std::process::id()));
+        let state = configured_state(path.clone());
+        state.register_connection(ConnectionRecord::new("a:443").with_scene("work"));
+        state.register_connection(ConnectionRecord::new("b:443").with_scene("other"));
+        let mut scene = state.scenes().remove(0);
+        scene.name = "Updated work".into();
+        let response = handle(&state, &Request::UpsertScene { scene });
+        assert!(response.is_ok());
+        assert_eq!(response.data.unwrap()["connections_cancelled"], 1);
+        assert_eq!(state.connections(), 1);
+        let response = handle(
+            &state,
+            &Request::SceneToggle {
+                id: "work".into(),
+                enabled: Some(false),
+            },
+        );
+        assert!(response.is_ok());
+        assert!(!ZnetConfig::load_validated(&path).unwrap().scenes[0].enabled);
+        state.register_connection(ConnectionRecord::new("c:443").with_scene("work"));
+        let response = handle(&state, &Request::DeleteScene { id: "work".into() });
+        assert_eq!(response.data.unwrap()["connections_cancelled"], 1);
+        assert_eq!(state.connections(), 1);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn snapshot_import_writes_the_active_config() {
+        let path =
+            std::env::temp_dir().join(format!("znet-api-import-{}.toml", std::process::id()));
+        let state = configured_state(path.clone());
+        let mut snapshot =
+            crate::snapshot::ConfigSnapshot::export(state.runtime().unwrap().config());
+        snapshot.fake_ip_filter.push("imported.example".into());
+        let response = handle(
+            &state,
+            &Request::ImportSnapshot {
+                snapshot,
+                replace: false,
+            },
+        );
+        assert!(response.is_ok(), "{:?}", response.error);
+        let loaded = ZnetConfig::load_validated(&path).unwrap();
+        assert!(loaded
+            .dns
+            .fake_ip_filter
+            .contains(&"imported.example".to_owned()));
+        assert_eq!(loaded, *state.runtime().unwrap().config());
+        let _ = std::fs::remove_file(path);
+    }
+
     #[test]
     fn request_roundtrips_as_json_line() {
         let cases = vec![
             Request::Status,
             Request::NetRoutes,
             Request::SceneList,
+            Request::OutboundList,
+            Request::UpsertOutbound {
+                outbound: OutboundConfig::Direct {
+                    name: "another".into(),
+                    bind_interface: None,
+                    no_resolve: false,
+                },
+            },
+            Request::DeleteOutbound {
+                name: "another".into(),
+            },
+            Request::UpsertScene {
+                scene: SceneConfig::new("new", "New", "direct"),
+            },
+            Request::DeleteScene { id: "new".into() },
             Request::Conns,
             Request::ExitSet {
                 outbound: "atrust".into(),
@@ -483,7 +905,16 @@ mod tests {
         assert_eq!(data["phase"], "running");
         assert_eq!(data["tun"], "utun7");
         assert_eq!(data["overlay_wired"], false);
-        assert_eq!(data["platform"], znet_platform::PLATFORM_IMPL);
+        assert_eq!(
+            data["platform"],
+            if cfg!(windows) {
+                "windows-wintun"
+            } else if cfg!(target_os = "macos") {
+                "macos-utun"
+            } else {
+                "generic"
+            }
+        );
         assert_eq!(data["scenes"].as_array().unwrap().len(), 2);
     }
 

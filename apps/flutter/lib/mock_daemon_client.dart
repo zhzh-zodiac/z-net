@@ -2,6 +2,17 @@ import 'daemon_client.dart';
 
 /// Local demo with the same response shapes as api.rs and state.rs.
 class MockDaemonClient implements DaemonClient {
+  final List<Map<String, dynamic>> _outbounds = [
+    {'type': 'direct', 'name': 'Direct', 'no_resolve': false},
+    {'type': 'socks5', 'name': 'docker-atrust', 'server': '127.0.0.1:1080'},
+    {'type': 'http', 'name': 'OpenClash-ET', 'server': '10.144.0.2:7890'},
+    {
+      'type': 'anytls',
+      'name': 'AnyTLS · 新加坡',
+      'server': 'sg.example:443',
+      'password': 'demo',
+    },
+  ];
   final List<Map<String, dynamic>> _scenes = [
     {
       'id': 'company-vpn',
@@ -117,6 +128,104 @@ class MockDaemonClient implements DaemonClient {
       _scenes.map((s) => Map<String, dynamic>.from(s)).toList();
 
   @override
+  Future<List<Map<String, dynamic>>> outboundList() async =>
+      _outbounds.map((o) {
+        final server = o['server'];
+        return <String, dynamic>{
+          'name': o['name'],
+          'type': o['type'],
+          'server': server,
+          'peer': o['peer'],
+          'port':
+              o['port'] ??
+              (server is String ? int.tryParse(server.split(':').last) : null),
+          'sni': o['sni'],
+          'skip_cert_verify': o['skip_cert_verify'] ?? false,
+          'has_auth':
+              o['type'] == 'anytls' ||
+              o['username'] != null ||
+              o['password'] != null,
+        };
+      }).toList();
+
+  @override
+  Future<Map<String, dynamic>> upsertOutbound(
+    Map<String, dynamic> outbound,
+  ) async {
+    final type = outbound['type'];
+    final name = outbound['name'];
+    if (!['direct', 'socks5', 'http', 'anytls', 'peer-exit'].contains(type) ||
+        name is! String ||
+        name.trim().isEmpty) {
+      throw DaemonException('invalid outbound');
+    }
+    final index = _outbounds.indexWhere((o) => o['name'] == name);
+    if (index < 0) {
+      _outbounds.add(Map<String, dynamic>.from(outbound));
+    } else {
+      _outbounds[index] = Map<String, dynamic>.from(outbound);
+    }
+    _epoch++;
+    return {'name': name, 'epoch': _epoch, 'runtime_rebuilt': true};
+  }
+
+  @override
+  Future<Map<String, dynamic>> deleteOutbound(String name) async {
+    if (_outbounds.any((o) => o['name'] == name && o['type'] == 'direct')) {
+      throw DaemonException('cannot delete direct outbound $name');
+    }
+    if (_scenes.any((s) => s['outbound'] == name)) {
+      throw DaemonException('outbound $name is referenced by a scene');
+    }
+    if (name == 'AnyTLS · 新加坡' || name == 'OpenClash-ET') {
+      throw DaemonException(
+        'outbound $name is referenced by urltest AnyTLS-URLTest',
+      );
+    }
+    if (_exit == name) {
+      throw DaemonException('outbound $name is the default exit');
+    }
+    if (!_outbounds.any((o) => o['name'] == name)) {
+      throw DaemonException('unknown outbound: $name');
+    }
+    _outbounds.removeWhere((o) => o['name'] == name);
+    _epoch++;
+    return {'name': name, 'epoch': _epoch, 'runtime_rebuilt': true};
+  }
+
+  @override
+  Future<Map<String, dynamic>> upsertScene(Map<String, dynamic> scene) async {
+    final id = scene['id'];
+    final target = scene['outbound'];
+    if (id is! String ||
+        id.trim().isEmpty ||
+        scene['name'] is! String ||
+        !(_outbounds.any((o) => o['name'] == target) ||
+            target == 'AnyTLS-URLTest')) {
+      throw DaemonException('invalid scene or unknown outbound: $target');
+    }
+    final index = _scenes.indexWhere((s) => s['id'] == id);
+    if (index < 0) {
+      _scenes.add(Map<String, dynamic>.from(scene));
+    } else {
+      _scenes[index] = Map<String, dynamic>.from(scene);
+    }
+    _epoch++;
+    return {'id': id, 'epoch': _epoch, 'runtime_rebuilt': true};
+  }
+
+  @override
+  Future<Map<String, dynamic>> deleteScene(String id) async {
+    if (!_scenes.any((s) => s['id'] == id)) {
+      throw DaemonException('unknown scene: $id');
+    }
+    _scenes.removeWhere((s) => s['id'] == id);
+    _connections.removeWhere((c) => c['scene'] == id);
+    _epoch++;
+    return {'id': id, 'epoch': _epoch, 'runtime_rebuilt': true};
+  }
+
+  @override
   Future<Map<String, dynamic>> sceneToggle(String id, {bool? enabled}) async {
     final index = _scenes.indexWhere((s) => s['id'] == id || s['name'] == id);
     if (index < 0) throw DaemonException('unknown scene: $id');
@@ -149,12 +258,8 @@ class MockDaemonClient implements DaemonClient {
 
   @override
   Future<Map<String, dynamic>> exitSet(String outbound) async {
-    if (![
-      'Direct',
-      'docker-atrust',
-      'OpenClash-ET',
-      'AnyTLS-URLTest',
-    ].contains(outbound)) {
+    if (!(_outbounds.any((o) => o['name'] == outbound) ||
+        outbound == 'AnyTLS-URLTest')) {
       throw DaemonException('unknown outbound: $outbound');
     }
     _exit = outbound;
@@ -208,16 +313,13 @@ class MockDaemonClient implements DaemonClient {
   @override
   Future<Map<String, dynamic>> exportSnapshot() async => {
     'version': 1,
-    'outbounds': [
-      for (final name in [
-        'Direct',
-        'docker-atrust',
-        'OpenClash-ET',
-        'AnyTLS-URLTest',
-      ])
-        {'type': 'direct', 'name': name, 'no_resolve': false},
+    'outbounds': _outbounds.map((o) => Map<String, dynamic>.from(o)).toList(),
+    'urltest': [
+      {
+        'name': 'AnyTLS-URLTest',
+        'nodes': ['AnyTLS · 新加坡', 'OpenClash-ET'],
+      },
     ],
-    'urltest': <Map<String, dynamic>>[],
     'scenes': _scenes.map((s) => Map<String, dynamic>.from(s)).toList(),
     'fake_ip_filter': <String>[],
     'bypass': {

@@ -56,7 +56,7 @@ void main() {
       expect(find.byType(NavigationBar), findsOneWidget);
       expect(find.text('主控台'), findsWidgets);
       await tester.tap(find.byKey(const Key('scene-company-vpn')));
-    await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump(const Duration(milliseconds: 100));
       expect((await client.sceneList()).first['enabled'], false);
       expect(find.textContaining('断开 1 条旧连接'), findsOneWidget);
       await tester.ensureVisible(find.byKey(const Key('urltest-button')));
@@ -126,8 +126,108 @@ void main() {
     );
     await tester.tap(find.byKey(const Key('confirm-import')));
     await tester.pumpAndSettle();
-    expect((await client.sceneList()).first['rules'],
-        contains('DOMAIN-SUFFIX,new.example'));
+    expect(
+      (await client.sceneList()).first['rules'],
+      contains('DOMAIN-SUFFIX,new.example'),
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('create, edit and delete a scene through drawer', (tester) async {
+    size(tester, 920, 720);
+    final client = MockDaemonClient();
+    await tester.pumpWidget(ZnetApp(client: client));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('add-scene')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const Key('scene-id')), 'custom');
+    await tester.enterText(find.byKey(const Key('scene-name')), '自定义场景');
+    await tester.enterText(
+      find.byKey(const Key('new-rule')),
+      'DOMAIN-SUFFIX,example.net',
+    );
+    await tester.tap(find.byKey(const Key('add-rule')));
+    await tester.tap(find.byKey(const Key('save-scene')));
+    await tester.pumpAndSettle();
+    expect((await client.sceneList()).last['rules'], [
+      'DOMAIN-SUFFIX,example.net',
+    ]);
+    await tester.ensureVisible(find.byKey(const Key('edit-custom')));
+    await tester.tap(find.byKey(const Key('edit-custom')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const Key('scene-name')), '更新场景');
+    await tester.tap(find.byKey(const Key('save-scene')));
+    await tester.pumpAndSettle();
+    expect((await client.sceneList()).last['name'], '更新场景');
+    await tester.ensureVisible(find.byKey(const Key('edit-custom')));
+    await tester.tap(find.byKey(const Key('edit-custom')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('delete-scene')));
+    await tester.pumpAndSettle();
+    expect(
+      (await client.sceneList()).any((scene) => scene['id'] == 'custom'),
+      false,
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('create and delete SOCKS5 and AnyTLS outbounds', (tester) async {
+    size(tester, 920, 900);
+    final client = MockDaemonClient();
+    await tester.pumpWidget(ZnetApp(client: client));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('add-outbound')));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const Key('outbound-name')),
+      'custom-socks',
+    );
+    await tester.enterText(find.byKey(const Key('outbound-host')), '127.0.0.1');
+    await tester.enterText(find.byKey(const Key('outbound-port')), '1081');
+    await tester.tap(find.byKey(const Key('save-outbound')));
+    await tester.pumpAndSettle();
+    expect(
+      (await client.outboundList()).last,
+      containsPair('server', '127.0.0.1:1081'),
+    );
+    await tester.tap(find.byKey(const Key('add-outbound')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('outbound-type')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('AnyTLS').last);
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const Key('outbound-name')),
+      'custom-tls',
+    );
+    await tester.enterText(
+      find.byKey(const Key('outbound-host')),
+      'tls.example',
+    );
+    await tester.enterText(find.byKey(const Key('outbound-port')), '443');
+    await tester.enterText(
+      find.byKey(const Key('outbound-password')),
+      'secret',
+    );
+    await tester.tap(find.byKey(const Key('save-outbound')));
+    await tester.pumpAndSettle();
+    expect((await client.outboundList()).last, containsPair('type', 'anytls'));
+    await tester.ensureVisible(
+      find.byKey(const Key('delete-outbound-custom-socks')),
+    );
+    await tester.tap(find.byKey(const Key('delete-outbound-custom-socks')));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(
+      find.byKey(const Key('delete-outbound-custom-tls')),
+    );
+    await tester.tap(find.byKey(const Key('delete-outbound-custom-tls')));
+    await tester.pumpAndSettle();
+    expect(
+      (await client.outboundList()).any(
+        (line) => '${line['name']}'.startsWith('custom-'),
+      ),
+      false,
+    );
     expect(tester.takeException(), isNull);
   });
 }

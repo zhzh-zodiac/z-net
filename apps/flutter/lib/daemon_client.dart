@@ -42,6 +42,11 @@ class DaemonProtocol {
 abstract class DaemonClient {
   Future<Map<String, dynamic>> status();
   Future<List<Map<String, dynamic>>> sceneList();
+  Future<List<Map<String, dynamic>>> outboundList();
+  Future<Map<String, dynamic>> upsertOutbound(Map<String, dynamic> outbound);
+  Future<Map<String, dynamic>> deleteOutbound(String name);
+  Future<Map<String, dynamic>> upsertScene(Map<String, dynamic> scene);
+  Future<Map<String, dynamic>> deleteScene(String id);
   Future<Map<String, dynamic>> sceneToggle(String id, {bool? enabled});
   Future<List<Map<String, dynamic>>> conns();
   Future<List<Map<String, dynamic>>> netRoutes();
@@ -88,6 +93,24 @@ abstract class _SocketDaemonClient implements DaemonClient {
   @override
   Future<List<Map<String, dynamic>>> sceneList() async =>
       DaemonProtocol.objects(await request('scene-list'));
+  @override
+  Future<List<Map<String, dynamic>>> outboundList() async =>
+      DaemonProtocol.objects(await request('outbound-list'));
+  @override
+  Future<Map<String, dynamic>> upsertOutbound(
+    Map<String, dynamic> outbound,
+  ) async => DaemonProtocol.object(
+    await request('upsert-outbound', {'outbound': outbound}),
+  );
+  @override
+  Future<Map<String, dynamic>> deleteOutbound(String name) async =>
+      DaemonProtocol.object(await request('delete-outbound', {'name': name}));
+  @override
+  Future<Map<String, dynamic>> upsertScene(Map<String, dynamic> scene) async =>
+      DaemonProtocol.object(await request('upsert-scene', {'scene': scene}));
+  @override
+  Future<Map<String, dynamic>> deleteScene(String id) async =>
+      DaemonProtocol.object(await request('delete-scene', {'id': id}));
   @override
   Future<Map<String, dynamic>> sceneToggle(String id, {bool? enabled}) async {
     final fields = <String, Object?>{'id': id};

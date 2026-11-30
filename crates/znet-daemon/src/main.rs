@@ -194,6 +194,7 @@ async fn run(args: Args) -> Result<(), String> {
         .outbounds()
         .map_err(|err| format!("outbounds: {err}"))?;
     let state = DaemonState::new()
+        .with_config_path(args.config.clone())
         .with_runtime(Arc::clone(&runtime))
         .with_registry(registry)
         .with_outbounds(outbounds)

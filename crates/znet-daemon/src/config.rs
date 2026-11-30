@@ -93,6 +93,77 @@ pub struct ZnetConfig {
 }
 
 impl ZnetConfig {
+    /// Write a complete configuration through a temporary file in the same directory.
+    pub fn save_atomic(&self, path: impl AsRef<Path>) -> NetResult<()> {
+        use std::io::Write;
+        let path = path.as_ref();
+        let text = toml::to_string_pretty(self)
+            .map_err(|err| NetError::Config(format!("cannot serialize config: {err}")))?;
+        let directory = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let filename = path
+            .file_name()
+            .ok_or_else(|| NetError::Config("config path has no filename".into()))?;
+        for nonce in 0..100 {
+            let temporary = directory.join(format!(
+                ".{}.{}.{}.tmp",
+                filename.to_string_lossy(),
+                std::process::id(),
+                nonce
+            ));
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary);
+            let mut file = match file {
+                Ok(file) => file,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(NetError::Config(format!(
+                        "cannot create temporary config: {err}"
+                    )))
+                }
+            };
+            let permissions = std::fs::metadata(path)
+                .ok()
+                .map(|metadata| metadata.permissions());
+            #[cfg(unix)]
+            let permissions = permissions.or_else(|| {
+                use std::os::unix::fs::PermissionsExt;
+                Some(std::fs::Permissions::from_mode(0o600))
+            });
+            if let Some(permissions) = permissions {
+                if let Err(err) = file.set_permissions(permissions) {
+                    let _ = std::fs::remove_file(&temporary);
+                    return Err(NetError::Config(format!(
+                        "cannot preserve config permissions: {err}"
+                    )));
+                }
+            }
+            let result = (|| -> std::io::Result<()> {
+                file.write_all(text.as_bytes())?;
+                file.sync_all()?;
+                std::fs::rename(&temporary, path)?;
+                if let Ok(directory_file) = std::fs::File::open(directory) {
+                    let _ = directory_file.sync_all();
+                }
+                Ok(())
+            })();
+            if let Err(err) = result {
+                let _ = std::fs::remove_file(&temporary);
+                return Err(NetError::Config(format!(
+                    "cannot write config {}: {err}",
+                    path.display()
+                )));
+            }
+            return Ok(());
+        }
+        Err(NetError::Config(
+            "cannot allocate temporary config filename".into(),
+        ))
+    }
     /// 从文件读取并解析（不做校验）。
     pub fn load(path: impl AsRef<Path>) -> NetResult<Self> {
         let path = path.as_ref();

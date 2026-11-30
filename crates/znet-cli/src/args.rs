@@ -38,6 +38,19 @@ pub enum Command {
     NetRoutes,
     /// 场景规则组清单（开关状态 + 目标线路）。
     SceneList,
+    OutboundList,
+    UpsertOutbound {
+        file: PathBuf,
+    },
+    DeleteOutbound {
+        name: String,
+    },
+    UpsertScene {
+        file: PathBuf,
+    },
+    DeleteScene {
+        id: String,
+    },
     /// 场景开关；`enabled` 为 `None` 表示翻转。
     SceneToggle {
         /// 场景 ID 或展示名（`company-vpn` / `公司内网`）。
@@ -129,6 +142,11 @@ znet-cli - z-net 控制与压测工具
                                         加入组网（生效需重启实例）
   znet-cli net routes                   列出覆盖网路由
   znet-cli scene list                   列出场景规则组与开关状态
+  znet-cli scene upsert --file <JSON>   新增或更新场景
+  znet-cli scene delete <ID>            删除场景
+  znet-cli outbound list                列出脱敏线路
+  znet-cli outbound upsert --file <JSON> 新增或更新线路
+  znet-cli outbound delete <名称>       删除线路
   znet-cli scene toggle <名称> [--on|--off]
                                         一键开关场景（缺省为翻转）
   znet-cli conns                        查看活跃连接与命中场景/线路
@@ -207,6 +225,7 @@ fn parse_command(positional: &[String]) -> Result<Command, UsageError> {
         }
         "net" => parse_net(&positional[1..]),
         "scene" => parse_scene(&positional[1..]),
+        "outbound" => parse_outbound(&positional[1..]),
         "conns" => {
             ensure_only(positional, 1, "conns takes no arguments")?;
             Ok(Command::Conns)
@@ -305,6 +324,23 @@ fn parse_scene(rest: &[String]) -> Result<Command, UsageError> {
             ensure_only(rest, 1, "scene list takes no arguments")?;
             Ok(Command::SceneList)
         }
+        Some("upsert") => {
+            let flags = Flags::parse(&rest[1..], &["--file"])?;
+            let file = flags
+                .single("--file")?
+                .ok_or_else(|| UsageError::new("scene upsert requires --file <JSON>"))?;
+            Ok(Command::UpsertScene {
+                file: PathBuf::from(file),
+            })
+        }
+        Some("delete") => {
+            if rest.len() != 2 {
+                return Err(UsageError::new("scene delete requires one ID"));
+            }
+            Ok(Command::DeleteScene {
+                id: rest[1].clone(),
+            })
+        }
         Some("toggle") => {
             let mut name: Option<String> = None;
             let mut enabled: Option<bool> = None;
@@ -347,6 +383,33 @@ fn parse_scene(rest: &[String]) -> Result<Command, UsageError> {
         None => Err(UsageError::new(
             "scene requires a subcommand (list / toggle)",
         )),
+    }
+}
+
+fn parse_outbound(rest: &[String]) -> Result<Command, UsageError> {
+    match rest.first().map(String::as_str) {
+        Some("list") => {
+            ensure_only(rest, 1, "outbound list takes no arguments")?;
+            Ok(Command::OutboundList)
+        }
+        Some("upsert") => {
+            let flags = Flags::parse(&rest[1..], &["--file"])?;
+            let file = flags
+                .single("--file")?
+                .ok_or_else(|| UsageError::new("outbound upsert requires --file <JSON>"))?;
+            Ok(Command::UpsertOutbound {
+                file: PathBuf::from(file),
+            })
+        }
+        Some("delete") => {
+            if rest.len() != 2 {
+                return Err(UsageError::new("outbound delete requires one name"));
+            }
+            Ok(Command::DeleteOutbound {
+                name: rest[1].clone(),
+            })
+        }
+        _ => Err(UsageError::new("outbound requires list, upsert or delete")),
     }
 }
 
@@ -446,6 +509,42 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Parsed, UsageError> {
         parse_args(args.iter().copied())
+    }
+
+    #[test]
+    fn parses_outbound_and_scene_mutations() {
+        assert_eq!(
+            parse(&["outbound", "list"]).unwrap().command,
+            Command::OutboundList
+        );
+        assert_eq!(
+            parse(&["outbound", "upsert", "--file", "line.json"])
+                .unwrap()
+                .command,
+            Command::UpsertOutbound {
+                file: PathBuf::from("line.json")
+            }
+        );
+        assert_eq!(
+            parse(&["outbound", "delete", "proxy"]).unwrap().command,
+            Command::DeleteOutbound {
+                name: "proxy".into()
+            }
+        );
+        assert_eq!(
+            parse(&["scene", "upsert", "--file", "scene.json"])
+                .unwrap()
+                .command,
+            Command::UpsertScene {
+                file: PathBuf::from("scene.json")
+            }
+        );
+        assert_eq!(
+            parse(&["scene", "delete", "work"]).unwrap().command,
+            Command::DeleteScene { id: "work".into() }
+        );
+        assert!(parse(&["outbound", "upsert"]).is_err());
+        assert!(parse(&["scene", "delete"]).is_err());
     }
 
     #[test]

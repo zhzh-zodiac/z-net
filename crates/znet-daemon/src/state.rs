@@ -13,6 +13,7 @@
 //!   由控制 API 原样转成错误响应，不静默接受。
 
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use ipnet::IpNet;
@@ -144,6 +145,8 @@ pub struct DaemonState {
     registry: Arc<ConnectionRegistry>,
     /// 运行期装配（规则引擎 / 线路 / URLTest / 共享）；`--dry-run` 也会挂一个。
     runtime: Mutex<Option<Arc<crate::runtime::Runtime>>>,
+    config_path: Option<PathBuf>,
+    mutation: Mutex<()>,
 }
 
 impl Default for DaemonState {
@@ -170,7 +173,14 @@ impl DaemonState {
             }),
             registry: Arc::new(ConnectionRegistry::new()),
             runtime: Mutex::new(None),
+            config_path: None,
+            mutation: Mutex::new(()),
         }
+    }
+
+    pub fn with_config_path(mut self, path: PathBuf) -> Self {
+        self.config_path = Some(path);
+        self
     }
 
     /// 挂上运行期装配。
@@ -188,6 +198,16 @@ impl DaemonState {
     ///
     /// 重建失败时**旧运行期保持不变**（与 `RuleEngine::reload` 同一语义）。
     pub fn reload_config(&self, config: &crate::config::ZnetConfig) -> NetResult<ReloadOutcome> {
+        let _guard = self.mutation.lock().unwrap();
+        self.apply_config(config, false, None)
+    }
+
+    fn apply_config(
+        &self,
+        config: &crate::config::ZnetConfig,
+        persist: bool,
+        scene: Option<&str>,
+    ) -> NetResult<ReloadOutcome> {
         config.validate()?;
         let outbounds = config.outbounds()?;
         let scenes = config.scenes();
@@ -207,10 +227,17 @@ impl DaemonState {
             None => None,
         };
 
+        if persist {
+            self.persist(config)?;
+        }
+
         if let Some(runtime) = &current {
             runtime.dns().clear();
         }
-        let cancelled = self.registry.converge_all();
+        let cancelled = match scene {
+            Some(id) => self.registry.converge_scene(id),
+            None => self.registry.converge_all(),
+        };
         let names: Vec<String> = outbounds.iter().map(|o| o.name().to_owned()).collect();
         let scene_count = scenes.len();
         {
@@ -233,6 +260,26 @@ impl DaemonState {
             dns_cleared: current.is_some(),
             runtime_rebuilt: current.is_some(),
         })
+    }
+
+    fn persist(&self, config: &crate::config::ZnetConfig) -> NetResult<()> {
+        if let Some(path) = &self.config_path {
+            config.save_atomic(path)?;
+        }
+        Ok(())
+    }
+
+    pub fn update_config<F>(&self, scene: Option<&str>, edit: F) -> NetResult<ReloadOutcome>
+    where
+        F: FnOnce(&mut crate::config::ZnetConfig) -> NetResult<()>,
+    {
+        let _guard = self.mutation.lock().unwrap();
+        let runtime = self
+            .runtime()
+            .ok_or_else(|| NetError::Config("configuration changes require a runtime".into()))?;
+        let mut config = runtime.config().clone();
+        edit(&mut config)?;
+        self.apply_config(&config, true, scene)
     }
 
     /// 注入连接注册表（共享给数据面）。
@@ -343,6 +390,27 @@ impl DaemonState {
         Ok(())
     }
 
+    pub fn set_exit_persisted(&self, name: &str) -> NetResult<()> {
+        if self.runtime().is_none() {
+            return self.set_exit(name);
+        }
+        if self.exit().as_deref() == Some(name) {
+            return Ok(());
+        }
+        self.update_config(None, |config| {
+            if !config
+                .outbounds
+                .iter()
+                .any(|outbound| outbound.name() == name)
+            {
+                return Err(NetError::Config(format!("unknown outbound {name:?}")));
+            }
+            config.daemon.default_exit = Some(name.to_owned());
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     /// 当前默认出口名。
     pub fn exit(&self) -> Option<String> {
         self.inner.lock().unwrap().exit.clone()
@@ -388,6 +456,47 @@ impl DaemonState {
             changed,
             epoch,
             connections_cancelled,
+        })
+    }
+
+    pub fn toggle_scene_persisted(
+        &self,
+        id: &str,
+        enabled: Option<bool>,
+    ) -> NetResult<SceneToggleOutcome> {
+        if self.runtime().is_none() {
+            return self.toggle_scene(id, enabled);
+        }
+        let scene = self
+            .scenes()
+            .into_iter()
+            .find(|scene| scene.id == id || scene.name == id)
+            .ok_or_else(|| NetError::Config(format!("unknown scene {id:?}")))?;
+        let next = enabled.unwrap_or(!scene.enabled);
+        if next == scene.enabled {
+            return Ok(SceneToggleOutcome {
+                id_hash: hash_id(&scene.id),
+                enabled: next,
+                changed: false,
+                epoch: self.epoch(),
+                connections_cancelled: 0,
+            });
+        }
+        let outcome = self.update_config(Some(&scene.id), |config| {
+            let target = config
+                .scenes
+                .iter_mut()
+                .find(|item| item.id == scene.id)
+                .ok_or_else(|| NetError::Config(format!("unknown scene {id:?}")))?;
+            target.enabled = next;
+            Ok(())
+        })?;
+        Ok(SceneToggleOutcome {
+            id_hash: hash_id(&scene.id),
+            enabled: next,
+            changed: true,
+            epoch: outcome.epoch,
+            connections_cancelled: outcome.connections_cancelled,
         })
     }
 
@@ -454,7 +563,14 @@ impl DaemonState {
             tun: inner.tun.clone(),
             virtual_ipv4: inner.virtual_ipv4.map(|net| net.to_string()),
             overlay_wired: crate::OVERLAY_NATIVE_WIRED,
-            platform: znet_platform::PLATFORM_IMPL.to_owned(),
+            platform: if cfg!(windows) {
+                "windows-wintun"
+            } else if cfg!(target_os = "macos") {
+                "macos-utun"
+            } else {
+                "generic"
+            }
+            .to_owned(),
             tun_available: inner.tun_available,
             exit: inner.exit.clone(),
             peers: inner.peers.clone(),
@@ -525,7 +641,16 @@ mod tests {
         assert!(status.routes.is_empty());
         assert_eq!(status.connections, 0);
         assert_eq!(status.epoch, 0);
-        assert_eq!(status.platform, znet_platform::PLATFORM_IMPL);
+        assert_eq!(
+            status.platform,
+            if cfg!(windows) {
+                "windows-wintun"
+            } else if cfg!(target_os = "macos") {
+                "macos-utun"
+            } else {
+                "generic"
+            }
+        );
         assert_eq!(status.tun_available, znet_platform::tun_available());
     }
 

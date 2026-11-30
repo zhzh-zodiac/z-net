@@ -24,6 +24,52 @@ void main() {
       '{"cmd":"exit-set","outbound":"Direct"}\n',
     );
     expect(DaemonProtocol.encode('url-test'), '{"cmd":"url-test"}\n');
+    expect(jsonDecode(DaemonProtocol.encode('outbound-list')), {
+      'cmd': 'outbound-list',
+    });
+    expect(
+      jsonDecode(
+        DaemonProtocol.encode('upsert-outbound', {
+          'outbound': {
+            'type': 'peer-exit',
+            'name': 'peer',
+            'peer': '10.144.0.2',
+            'port': 1080,
+          },
+        }),
+      ),
+      {
+        'cmd': 'upsert-outbound',
+        'outbound': {
+          'type': 'peer-exit',
+          'name': 'peer',
+          'peer': '10.144.0.2',
+          'port': 1080,
+        },
+      },
+    );
+    expect(
+      jsonDecode(DaemonProtocol.encode('delete-outbound', {'name': 'peer'})),
+      {'cmd': 'delete-outbound', 'name': 'peer'},
+    );
+    expect(
+      jsonDecode(
+        DaemonProtocol.encode('upsert-scene', {
+          'scene': {
+            'id': 'new',
+            'name': 'New',
+            'outbound': 'peer',
+            'enabled': false,
+            'rules': <String>[],
+          },
+        }),
+      )['cmd'],
+      'upsert-scene',
+    );
+    expect(jsonDecode(DaemonProtocol.encode('delete-scene', {'id': 'new'})), {
+      'cmd': 'delete-scene',
+      'id': 'new',
+    });
     expect(
       DaemonProtocol.encode('export-snapshot'),
       '{"cmd":"export-snapshot"}\n',
@@ -175,6 +221,112 @@ void main() {
       throwsA(isA<DaemonException>()),
     );
     await expectLater(client.reload(''), throwsA(isA<DaemonException>()));
+  });
+
+  test(
+    'mock creates and deletes outbounds and scenes with reference checks',
+    () async {
+      final client = MockDaemonClient();
+      final socks = {
+        'type': 'socks5',
+        'name': 'test-socks',
+        'server': '127.0.0.1:1080',
+      };
+      final anytls = {
+        'type': 'anytls',
+        'name': 'test-tls',
+        'server': 'example.org:443',
+        'password': 'secret',
+        'skip_cert_verify': false,
+      };
+      await client.upsertOutbound(socks);
+      await client.upsertOutbound(anytls);
+      expect(
+        (await client.outboundList()).map((line) => line['name']),
+        containsAll(['test-socks', 'test-tls']),
+      );
+      expect((await client.outboundList()).last.containsKey('password'), false);
+      final scene = {
+        'id': 'test-scene',
+        'name': '测试',
+        'outbound': 'test-socks',
+        'enabled': false,
+        'rules': ['DOMAIN-SUFFIX,example.org'],
+      };
+      await client.upsertScene(scene);
+      await client.upsertScene({
+        ...scene,
+        'rules': ['DOMAIN,example.org'],
+      });
+      expect((await client.sceneList()).last['rules'], ['DOMAIN,example.org']);
+      await expectLater(
+        client.deleteOutbound('test-socks'),
+        throwsA(isA<DaemonException>()),
+      );
+      await client.deleteScene('test-scene');
+      await client.deleteOutbound('test-socks');
+      await client.deleteOutbound('test-tls');
+      expect(
+        (await client.outboundList()).map((line) => line['name']),
+        isNot(contains('test-socks')),
+      );
+    },
+  );
+
+  test('socket client sends new command payloads exactly', () async {
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final requests = <Map<String, dynamic>>[];
+    final subscription = server.listen((socket) async {
+      final line = await socket
+          .cast<List<int>>()
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .first;
+      final request = jsonDecode(line) as Map<String, dynamic>;
+      requests.add(request);
+      socket.write(
+        jsonEncode({
+          'ok': true,
+          'data': request['cmd'] == 'outbound-list'
+              ? <Map<String, dynamic>>[]
+              : <String, dynamic>{},
+        }),
+      );
+      socket.write('\n');
+      await socket.flush();
+      socket.destroy();
+    });
+    try {
+      final client = TcpDaemonClient('127.0.0.1', server.port);
+      final outbound = {
+        'type': 'anytls',
+        'name': 'tls',
+        'server': 'example.org:443',
+        'password': 'secret',
+      };
+      final scene = {
+        'id': 's',
+        'name': 'S',
+        'outbound': 'tls',
+        'enabled': true,
+        'rules': ['IP-CIDR,10.0.0.0/8'],
+      };
+      await client.outboundList();
+      await client.upsertOutbound(outbound);
+      await client.deleteOutbound('tls');
+      await client.upsertScene(scene);
+      await client.deleteScene('s');
+      expect(requests, [
+        {'cmd': 'outbound-list'},
+        {'cmd': 'upsert-outbound', 'outbound': outbound},
+        {'cmd': 'delete-outbound', 'name': 'tls'},
+        {'cmd': 'upsert-scene', 'scene': scene},
+        {'cmd': 'delete-scene', 'id': 's'},
+      ]);
+    } finally {
+      await subscription.cancel();
+      await server.close();
+    }
   });
 
   test(

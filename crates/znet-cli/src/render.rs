@@ -25,6 +25,11 @@ pub fn render(command: &Command, response: &Response) -> String {
         Command::Status => render_status(&data),
         Command::NetRoutes => render_routes(&data),
         Command::SceneList => render_scene_list(&data),
+        Command::OutboundList => serde_json::to_string_pretty(&data).unwrap_or_default(),
+        Command::UpsertOutbound { .. }
+        | Command::DeleteOutbound { .. }
+        | Command::UpsertScene { .. }
+        | Command::DeleteScene { .. } => render_reload(response),
         Command::SceneToggle { name, enabled } => render_scene_toggle(&data, name, *enabled),
         Command::Conns => render_conns(&data),
         Command::NetJoin { .. } => render_join(&data),

@@ -56,6 +56,10 @@ pub fn request_for(command: &Command) -> Option<Request> {
         Command::Status => Some(Request::Status),
         Command::NetRoutes => Some(Request::NetRoutes),
         Command::SceneList => Some(Request::SceneList),
+        Command::OutboundList => Some(Request::OutboundList),
+        Command::DeleteOutbound { name } => Some(Request::DeleteOutbound { name: name.clone() }),
+        Command::DeleteScene { id } => Some(Request::DeleteScene { id: id.clone() }),
+        Command::UpsertOutbound { .. } | Command::UpsertScene { .. } => None,
         Command::SceneToggle { name, enabled } => Some(Request::SceneToggle {
             id: name.clone(),
             enabled: *enabled,
@@ -136,6 +140,30 @@ pub fn run(parsed: &Parsed) -> NetResult<Outcome> {
             snapshot,
             replace: *replace,
         })?;
+        return Ok(Outcome {
+            text: render_reload(&response),
+            success: response.is_ok(),
+        });
+    }
+    if let Command::UpsertOutbound { file } = &parsed.command {
+        let text = std::fs::read_to_string(file).map_err(|e| {
+            znet_core::NetError::Config(format!("cannot read outbound {}: {e}", file.display()))
+        })?;
+        let outbound = serde_json::from_str(&text)
+            .map_err(|e| znet_core::NetError::Config(format!("invalid outbound JSON: {e}")))?;
+        let response = client.call(&Request::UpsertOutbound { outbound })?;
+        return Ok(Outcome {
+            text: render_reload(&response),
+            success: response.is_ok(),
+        });
+    }
+    if let Command::UpsertScene { file } = &parsed.command {
+        let text = std::fs::read_to_string(file).map_err(|e| {
+            znet_core::NetError::Config(format!("cannot read scene {}: {e}", file.display()))
+        })?;
+        let scene = serde_json::from_str(&text)
+            .map_err(|e| znet_core::NetError::Config(format!("invalid scene JSON: {e}")))?;
+        let response = client.call(&Request::UpsertScene { scene })?;
         return Ok(Outcome {
             text: render_reload(&response),
             success: response.is_ok(),

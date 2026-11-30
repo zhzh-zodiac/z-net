@@ -66,12 +66,17 @@ class _DashboardState extends State<Dashboard> {
   String _filter = 'all';
   Map<String, dynamic> _status = {};
   List<Map<String, dynamic>> _scenes = [];
+  List<Map<String, dynamic>> _lines = [];
   List<Map<String, dynamic>> _routes = [];
   List<Map<String, dynamic>> _conns = [];
   List<Map<String, dynamic>> _groups = [];
   Map<String, dynamic>? _snapshot;
   Map<String, dynamic>? _editing;
+  String _draftId = '';
+  String _draftName = '';
+  bool _draftEnabled = false;
   String _draftOutbound = '';
+  String _draftRuleType = 'DOMAIN-SUFFIX';
   List<String> _draftRules = [];
   final _ruleInput = TextEditingController();
   Timer? _poll;
@@ -121,6 +126,7 @@ class _DashboardState extends State<Dashboard> {
       final result = await Future.wait<Object>([
         _client.status(),
         _client.sceneList(),
+        _client.outboundList(),
         _client.netRoutes(),
         _client.conns(),
       ]);
@@ -128,8 +134,9 @@ class _DashboardState extends State<Dashboard> {
       setState(() {
         _status = result[0] as Map<String, dynamic>;
         _scenes = result[1] as List<Map<String, dynamic>>;
-        _routes = result[2] as List<Map<String, dynamic>>;
-        _conns = result[3] as List<Map<String, dynamic>>;
+        _lines = result[2] as List<Map<String, dynamic>>;
+        _routes = result[3] as List<Map<String, dynamic>>;
+        _conns = result[4] as List<Map<String, dynamic>>;
         _loadError = null;
         _loading = false;
       });
@@ -209,26 +216,164 @@ class _DashboardState extends State<Dashboard> {
   List<String> get _outbounds {
     final names = <String>{
       if (_status['exit'] is String) _status['exit'] as String,
+      ..._lines.map((line) => '${line['name']}'),
       ..._scenes.map((scene) => '${scene['outbound']}'),
     };
-    final snapshot = _snapshot;
-    if (snapshot != null) {
-      for (final outbound in DaemonProtocol.objects(
-        snapshot['outbounds'] ?? [],
-      )) {
-        names.add('${outbound['name']}');
-      }
-      for (final group in DaemonProtocol.objects(snapshot['urltest'] ?? [])) {
-        names.add('${group['name']}');
-      }
-      for (final line in DaemonProtocol.objects(
-        snapshot['shared_lines'] ?? [],
-      )) {
-        names.add('${line['name']}');
-      }
-    }
     names.remove('null');
     return names.toList();
+  }
+
+  bool _isBuiltinLine(Map<String, dynamic> line) => line['type'] == 'direct';
+
+  String _lineSummary(Map<String, dynamic> line) {
+    final type = '${line['type'] ?? 'unknown'}';
+    final destination = type == 'peer-exit'
+        ? '${line['peer'] ?? ''}:${line['port'] ?? ''}'
+        : '${line['server'] ?? ''}';
+    return destination.isEmpty ? type : '$type · $destination';
+  }
+
+  Future<void> _openOutboundDialog() async {
+    var type = 'socks5';
+    var name = '';
+    var host = '';
+    var port = '';
+    var username = '';
+    var password = '';
+    var sni = '';
+    var skipVerify = false;
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, update) => AlertDialog(
+          title: const Text('新增线路'),
+          content: SizedBox(
+            width: 400,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  DropdownButtonFormField<String>(
+                    key: const Key('outbound-type'),
+                    initialValue: type,
+                    decoration: const InputDecoration(labelText: '线路类型'),
+                    items: const [
+                      DropdownMenuItem(value: 'socks5', child: Text('SOCKS5')),
+                      DropdownMenuItem(value: 'http', child: Text('HTTP')),
+                      DropdownMenuItem(
+                        value: 'peer-exit',
+                        child: Text('组网对端出口 PeerExit'),
+                      ),
+                      DropdownMenuItem(value: 'anytls', child: Text('AnyTLS')),
+                    ],
+                    onChanged: (value) => update(() => type = value ?? type),
+                  ),
+                  TextField(
+                    key: const Key('outbound-name'),
+                    decoration: const InputDecoration(labelText: '名称'),
+                    onChanged: (value) => name = value,
+                  ),
+                  TextField(
+                    key: const Key('outbound-host'),
+                    decoration: InputDecoration(
+                      labelText: type == 'peer-exit' ? '对端 VIP' : '地址',
+                    ),
+                    onChanged: (value) => host = value,
+                  ),
+                  TextField(
+                    key: const Key('outbound-port'),
+                    keyboardType: TextInputType.number,
+                    decoration: const InputDecoration(labelText: '端口'),
+                    onChanged: (value) => port = value,
+                  ),
+                  if (type == 'socks5' ||
+                      type == 'http' ||
+                      type == 'peer-exit') ...[
+                    TextField(
+                      key: const Key('outbound-username'),
+                      decoration: const InputDecoration(labelText: '用户名（可选）'),
+                      onChanged: (value) => username = value,
+                    ),
+                    TextField(
+                      key: const Key('outbound-password'),
+                      decoration: const InputDecoration(labelText: '密码（可选）'),
+                      obscureText: true,
+                      onChanged: (value) => password = value,
+                    ),
+                  ],
+                  if (type == 'anytls') ...[
+                    TextField(
+                      key: const Key('outbound-sni'),
+                      decoration: const InputDecoration(labelText: 'SNI（可选）'),
+                      onChanged: (value) => sni = value,
+                    ),
+                    TextField(
+                      key: const Key('outbound-password'),
+                      decoration: const InputDecoration(labelText: '密码'),
+                      obscureText: true,
+                      onChanged: (value) => password = value,
+                    ),
+                    SwitchListTile(
+                      key: const Key('outbound-skip-cert'),
+                      title: const Text('跳过证书校验'),
+                      value: skipVerify,
+                      onChanged: (value) => update(() => skipVerify = value),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              key: const Key('save-outbound'),
+              onPressed: () async {
+                final parsedPort = int.tryParse(port.trim());
+                if (name.trim().isEmpty ||
+                    host.trim().isEmpty ||
+                    parsedPort == null ||
+                    parsedPort < 1 ||
+                    parsedPort > 65535 ||
+                    (type == 'anytls' && password.isEmpty)) {
+                  _toast('请填写有效的名称、地址、端口及必需密码');
+                  return;
+                }
+                final outbound = <String, dynamic>{
+                  'type': type,
+                  'name': name.trim(),
+                };
+                if (type == 'peer-exit') {
+                  outbound['peer'] = host.trim();
+                  outbound['port'] = parsedPort;
+                } else {
+                  outbound['server'] = '${host.trim()}:$parsedPort';
+                }
+                if (type == 'anytls') {
+                  outbound['password'] = password;
+                  if (sni.trim().isNotEmpty) outbound['sni'] = sni.trim();
+                  outbound['skip_cert_verify'] = skipVerify;
+                } else {
+                  if (username.trim().isNotEmpty) {
+                    outbound['username'] = username.trim();
+                  }
+                  if (password.isNotEmpty) outbound['password'] = password;
+                }
+                Navigator.pop(dialogContext);
+                await _action(
+                  () => _client.upsertOutbound(outbound),
+                  (_) => '已新增线路「${name.trim()}」',
+                );
+              },
+              child: const Text('保存并热生效'),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   @override
@@ -517,6 +662,12 @@ class _DashboardState extends State<Dashboard> {
               );
             },
           ),
+          action: TextButton.icon(
+            key: const Key('add-scene'),
+            onPressed: _busy ? null : () => _openEditor(null),
+            icon: const Icon(Icons.add, size: 18),
+            label: const Text('新增场景'),
+          ),
         ),
         _section(
           '默认出口与测速',
@@ -545,6 +696,30 @@ class _DashboardState extends State<Dashboard> {
                           ),
                         )
                         .toList(),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                ..._lines.map(
+                  (line) => ListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    title: Text('${line['name']}'),
+                    subtitle: Text(_lineSummary(line)),
+                    trailing: _isBuiltinLine(line)
+                        ? null
+                        : IconButton(
+                            key: Key('delete-outbound-${line['name']}'),
+                            tooltip: '删除线路',
+                            onPressed: _busy
+                                ? null
+                                : () => _action(
+                                    () => _client.deleteOutbound(
+                                      '${line['name']}',
+                                    ),
+                                    (_) => '已删除线路「${line['name']}」',
+                                  ),
+                            icon: const Icon(Icons.delete_outline),
+                          ),
                   ),
                 ),
                 const SizedBox(height: 12),
@@ -625,6 +800,12 @@ class _DashboardState extends State<Dashboard> {
                 ),
               ],
             ),
+          ),
+          action: TextButton.icon(
+            key: const Key('add-outbound'),
+            onPressed: _busy ? null : _openOutboundDialog,
+            icon: const Icon(Icons.add, size: 18),
+            label: const Text('新增线路'),
           ),
         ),
       ],
@@ -714,23 +895,20 @@ class _DashboardState extends State<Dashboard> {
     );
   }
 
-  Future<void> _openEditor(Map<String, dynamic> scene) async {
-    try {
-      final snapshot = await _client.exportSnapshot();
-      if (!mounted) return;
-      setState(() {
-        _snapshot = snapshot;
-        _editing = scene;
-        _draftOutbound = '${scene['outbound']}';
-        _draftRules = List<String>.from(scene['rules'] ?? []);
-        _ruleInput.clear();
-      });
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _scaffold.currentState?.openEndDrawer();
-      });
-    } catch (error) {
-      _toast('无法打开编辑：$error');
-    }
+  void _openEditor(Map<String, dynamic>? scene) {
+    setState(() {
+      _editing = scene ?? <String, dynamic>{};
+      _draftId = '${scene?['id'] ?? ''}';
+      _draftName = '${scene?['name'] ?? ''}';
+      _draftEnabled = scene?['enabled'] == true;
+      _draftOutbound =
+          '${scene?['outbound'] ?? (_outbounds.isEmpty ? '' : _outbounds.first)}';
+      _draftRules = List<String>.from(scene?['rules'] ?? []);
+      _ruleInput.clear();
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _scaffold.currentState?.openEndDrawer();
+    });
   }
 
   Widget _editDrawer() {
@@ -748,7 +926,7 @@ class _DashboardState extends State<Dashboard> {
                 children: [
                   Expanded(
                     child: Text(
-                      '编辑「${scene['name']}」',
+                      scene.isEmpty ? '新增场景' : '编辑「${scene['name']}」',
                       style: const TextStyle(
                         fontSize: 19,
                         fontWeight: FontWeight.w700,
@@ -762,6 +940,24 @@ class _DashboardState extends State<Dashboard> {
                 ],
               ),
               const SizedBox(height: 20),
+              TextFormField(
+                key: const Key('scene-id'),
+                initialValue: _draftId,
+                enabled: scene.isEmpty,
+                decoration: const InputDecoration(labelText: '场景 ID'),
+                onChanged: (value) => _draftId = value,
+              ),
+              TextFormField(
+                key: const Key('scene-name'),
+                initialValue: _draftName,
+                decoration: const InputDecoration(labelText: '场景名称'),
+                onChanged: (value) => _draftName = value,
+              ),
+              SwitchListTile(
+                title: const Text('启用场景'),
+                value: _draftEnabled,
+                onChanged: (value) => setState(() => _draftEnabled = value),
+              ),
               const Text('目标线路'),
               const SizedBox(height: 8),
               DropdownButtonFormField<String>(
@@ -804,12 +1000,44 @@ class _DashboardState extends State<Dashboard> {
               ),
               Row(
                 children: [
+                  SizedBox(
+                    width: 138,
+                    child: DropdownButtonFormField<String>(
+                      key: const Key('rule-type'),
+                      isExpanded: true,
+                      initialValue: _draftRuleType,
+                      items:
+                          const [
+                                'DOMAIN-SUFFIX',
+                                'DOMAIN',
+                                'IP-CIDR',
+                                'PROCESS-PATH',
+                                'PROCESS-NAME',
+                                'GEOIP',
+                              ]
+                              .map(
+                                (type) => DropdownMenuItem(
+                                  value: type,
+                                  child: Text(
+                                    type,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(fontSize: 11),
+                                  ),
+                                ),
+                              )
+                              .toList(),
+                      onChanged: (value) => setState(
+                        () => _draftRuleType = value ?? _draftRuleType,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
                   Expanded(
                     child: TextField(
                       key: const Key('new-rule'),
                       controller: _ruleInput,
                       decoration: const InputDecoration(
-                        hintText: 'DOMAIN-SUFFIX,example.com',
+                        hintText: 'example.com',
                       ),
                     ),
                   ),
@@ -819,7 +1047,11 @@ class _DashboardState extends State<Dashboard> {
                       final value = _ruleInput.text.trim();
                       if (value.isEmpty) return;
                       setState(() {
-                        _draftRules.add(value);
+                        _draftRules.add(
+                          value.contains(',')
+                              ? value
+                              : '$_draftRuleType,$value',
+                        );
                         _ruleInput.clear();
                       });
                     },
@@ -836,6 +1068,23 @@ class _DashboardState extends State<Dashboard> {
                   child: const Text('保存并热生效'),
                 ),
               ),
+              if (scene.isNotEmpty)
+                TextButton.icon(
+                  key: const Key('delete-scene'),
+                  onPressed: _busy
+                      ? null
+                      : () async {
+                          final id = '${scene['id']}';
+                          Navigator.pop(context);
+                          setState(() => _editing = null);
+                          await _action(
+                            () => _client.deleteScene(id),
+                            (_) => '已删除场景「${scene['name']}」',
+                          );
+                        },
+                  icon: const Icon(Icons.delete_outline),
+                  label: const Text('删除场景'),
+                ),
             ],
           ),
         ),
@@ -844,27 +1093,27 @@ class _DashboardState extends State<Dashboard> {
   }
 
   Future<void> _saveScene() async {
-    final snapshot = _snapshot;
     final editing = _editing;
-    if (snapshot == null || editing == null) return;
-    final copy = jsonDecode(jsonEncode(snapshot)) as Map<String, dynamic>;
-    final scenes = DaemonProtocol.objects(copy['scenes']);
-    final index = scenes.indexWhere((scene) => scene['id'] == editing['id']);
-    if (index < 0) {
-      _toast('快照中找不到该场景');
+    if (editing == null) return;
+    if (_draftId.trim().isEmpty ||
+        _draftName.trim().isEmpty ||
+        _draftOutbound.isEmpty) {
+      _toast('请填写场景 ID、名称并选择目标线路');
       return;
     }
-    scenes[index] = {
-      ...scenes[index],
+    final scene = <String, dynamic>{
+      'id': _draftId.trim(),
+      'name': _draftName.trim(),
+      'enabled': _draftEnabled,
       'outbound': _draftOutbound,
       'rules': List<String>.from(_draftRules),
+      'fake_ip_filter': List<String>.from(editing['fake_ip_filter'] ?? []),
     };
-    copy['scenes'] = scenes;
     Navigator.pop(context);
     setState(() => _editing = null);
     await _action(
-      () => _client.importSnapshot(copy),
-      (_) => '「${editing['name']}」已保存并热生效',
+      () => _client.upsertScene(scene),
+      (_) => '「${scene['name']}」已保存并热生效',
     );
   }
 
