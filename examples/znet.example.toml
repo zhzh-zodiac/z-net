@@ -1,0 +1,210 @@
+# ============================================================================
+# z-net 单机配置示例（脱敏）
+# ----------------------------------------------------------------------------
+# 场景：一台 macOS 笔记本通过 EasyTier 加入家庭组网，同时挂载四条并行线路：
+#
+#   1. 本机 docker-atrust  (127.0.0.1:1080, SOCKS5)  -> 公司内网
+#   2. 旁路由 OpenClash    (10.144.0.1:7893, HTTP)   -> AI 专线 / 常规出海
+#   3. AnyTLS 外部节点     (203.0.113.10:8443)        -> 备用出海 + URLTest 选优
+#   4. 家庭 NAS 子网       (192.168.1.0/24 via 旁路由) -> 家庭网段直通
+#
+# 所有主机名 / 密码 / 公网 IP 均为占位示例，替换后再使用。
+# 校验：znet-cli validate --config z-net/examples/znet.example.toml
+# 空跑：znetd --config z-net/examples/znet.example.toml --dry-run
+# ============================================================================
+
+# ---------------------------------------------------------------------------
+# EasyTier 组网（`no_tun` 恒为 true，由 z-net 统一管理唯一 TUN）
+# ---------------------------------------------------------------------------
+[network]
+instance_name = "macbook-pro"
+network_name = "rea-home"
+network_secret = "REPLACE-WITH-YOUR-NETWORK-SECRET"
+virtual_ipv4 = "10.144.0.3/24"
+# 静态对端：家庭旁路由（已运行 EasyTier）。
+peers = ["tcp://router.lan:11010"]
+# 允许本机把所在物理子网共享给组网内其它设备（旁路由能力）。
+proxy_network = false
+enable_exit_node = false
+# 由旁路由发布的家庭子网（NAS 所在网段）。
+subnets = ["192.168.1.0/24"]
+mtu = 1380
+
+# ---------------------------------------------------------------------------
+# 命名线路（Outbound）
+# `transport = "overlay"` 表示经 EasyTier 虚拟 Socket；缺省是 direct。
+# ---------------------------------------------------------------------------
+[[outbounds]]
+name = "direct"
+type = "direct"
+# 单 TUN 接管全局时必须绑定物理接口，避免回环把隧道流量再送回 TUN。
+bind_interface = "en0"
+
+[[outbounds]]
+name = "atrust"
+type = "socks5"
+# 本机 docker-atrust 暴露的 SOCKS5 端口（danted）。
+server = "127.0.0.1:1080"
+udp_associate = true
+
+[[outbounds]]
+name = "openclash"
+type = "http"
+# 旁路由的 OpenClash HTTP 端口，经 EasyTier 虚拟网访问。
+server = "10.144.0.1:7893"
+transport = "overlay"
+
+[[outbounds]]
+name = "anytls-hk"
+type = "any-tls"
+server = "203.0.113.10:8443"
+# SNI 与证书；内网自签节点可置 skip_cert_verify = true。
+sni = "hk.example.net"
+password = "REPLACE-WITH-ANYTLS-PASSWORD"
+skip_cert_verify = false
+
+[[outbounds]]
+name = "nas-peer"
+type = "peer-exit"
+# 组网内另一台常开机器（例如家里的小主机）共享出来的 SOCKS5 端口。
+peer = "10.144.0.8"
+port = 1080
+
+# ---------------------------------------------------------------------------
+# URLTest 节点组：规则可以直接引用组名 `auto-oversea`，运行期选最快节点。
+# 至少两个节点；`url` 只用于日志，实际测速是「拨号建连 RTT」。
+# ---------------------------------------------------------------------------
+[[urltest]]
+name = "auto-oversea"
+nodes = ["anytls-hk", "openclash", "nas-peer"]
+url = "https://www.gstatic.com/generate_204"
+interval_secs = 300
+timeout_millis = 5000
+max_failures = 3
+
+# ---------------------------------------------------------------------------
+# 场景规则组（每个组一个一键开关）
+# ---------------------------------------------------------------------------
+[[scenes]]
+id = "company-vpn"
+name = "公司内网"
+enabled = true
+outbound = "atrust"
+rules = [
+  # 内网域名走 ATYP=3 透传，由 docker-atrust 远端解析。
+  "DOMAIN-SUFFIX,corp.example.com",
+  "DOMAIN-SUFFIX,atrust.example.com",
+  # 公司内网地址段不做 DNS 解析。
+  "IP-CIDR,10.10.0.0/16,no-resolve",
+  "IP-CIDR,172.20.0.0/16,no-resolve",
+  # aTrust 客户端进程整体走公司内网。
+  "PROCESS-NAME,aTrust",
+]
+fake_ip_filter = ["*.corp.example.com", "*.atrust.example.com"]
+
+[[scenes]]
+id = "ai-direct"
+name = "AI 专线"
+enabled = true
+outbound = "openclash"
+rules = [
+  "DOMAIN-SUFFIX,openai.com",
+  "DOMAIN-SUFFIX,anthropic.com",
+  "DOMAIN-KEYWORD,gemini",
+  # 指定 App 单独走旁路由（进程路径匹配）。
+  "PROCESS-NAME,ChatGPT",
+  "PROCESS-PATH-REGEX,.*/ChatGPT\\.app/.*",
+  "PROCESS-PATH-REGEX,.*/Gemini\\.app/.*",
+]
+
+[[scenes]]
+id = "home-lan"
+name = "家庭网段"
+enabled = true
+outbound = "direct"
+rules = [
+  "IP-CIDR,192.168.1.0/24,no-resolve",
+]
+
+[[scenes]]
+id = "global-proxy"
+name = "常规出海"
+enabled = false
+outbound = "auto-oversea"
+rules = [
+  "DOMAIN-SUFFIX,google.com",
+  "DOMAIN-SUFFIX,youtube.com",
+  "DOMAIN-SUFFIX,github.com",
+]
+
+# ---------------------------------------------------------------------------
+# 内置 fake-ip DNS
+# 53 端口由 TUN 数据面截获；本机监听用非特权端口 1053。
+# ---------------------------------------------------------------------------
+[dns]
+enabled = true
+listen = "127.0.0.1:1053"
+# 1~5 秒短 TTL：切线路后旧假 IP 很快过期。
+ttl_secs = 3
+capacity = 8192
+fake_ip_range = "198.18.0.0/15"
+upstreams = ["223.5.5.5:53", "1.1.1.1:53"]
+upstream_timeout_millis = 3000
+# 直接返回真实 IP 的白名单（除内置默认项外追加）。
+fake_ip_filter = [
+  "*.local",
+  "*.lan",
+  "*.home.arpa",
+  "*.ntp.org",
+  "*.stun.example.com",
+]
+
+# ---------------------------------------------------------------------------
+# 旁路清单：这些网段永远 DIRECT + no-resolve，防止隧道自身流量回灌。
+# ---------------------------------------------------------------------------
+[bypass]
+include_defaults = true
+no_resolve = true
+cidrs = [
+  "192.168.0.0/16",
+  "10.0.0.0/8",
+  "172.16.0.0/12",
+]
+
+# ---------------------------------------------------------------------------
+# 单机多端口共享：把本机默认出站与 docker-atrust 同时共享给组网内设备。
+# `upstream_outbound` 引用上面已配置的线路名。
+# ---------------------------------------------------------------------------
+[sharing]
+enabled = true
+vip = "10.144.0.3"
+[[sharing.lines]]
+name = "default"
+port = 1080
+protocol = "socks5"
+[[sharing.lines]]
+name = "atrust"
+port = 1081
+protocol = "socks5"
+upstream_outbound = "atrust"
+
+[sharing.acl]
+# 只允许组网内网段与家庭网段使用，且必须带凭据。
+allow_any = false
+allow_loopback = true
+peers = ["10.144.0.0/24", "192.168.1.0/24"]
+username = "znet-share"
+password = "REPLACE-WITH-SHARE-PASSWORD"
+
+# ---------------------------------------------------------------------------
+# 运行时参数
+# ---------------------------------------------------------------------------
+[daemon]
+default_exit = "openclash"
+capture_internet = true
+process_matching = true
+recovery_poll_millis = 2000
+mtu = 1380
+# macOS networksetup 的网络服务名（`Wi-Fi` / `Ethernet`）。
+dns_service = "Wi-Fi"
+# socket = "/var/run/znet/daemon.sock"

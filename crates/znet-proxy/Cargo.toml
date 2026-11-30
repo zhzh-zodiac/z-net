@@ -1,0 +1,38 @@
+[package]
+name = "znet-proxy"
+description = "z-net 出站/出口协议：SOCKS5（CONNECT + UDP ASSOCIATE）、HTTP CONNECT 与出口多端口分发"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+znet-core.workspace = true
+znet-transport.workspace = true
+tokio = { workspace = true, features = ["net", "sync", "time", "rt"] }
+
+# AnyTLS：TLS 承载 + 首包 sha256(密码) 认证。
+rustls = { version = "0.23", default-features = false, features = [
+    "ring",
+    "std",
+    "tls12",
+    "logging",
+] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+# 非 skip-cert-verify 节点使用系统根证书。
+rustls-native-certs = "0.8"
+sha2 = "0.10"
+
+# 规则引擎的 PROCESS-PATH-REGEX。
+regex = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
+# 跨 crate 场景测试：fake-ip DNS → 反查 → 规则分流。
+znet-stack.workspace = true
+# 任何 TLS 服务端都需要一张证书，测试用自签名。
+rcgen = "0.13"
+
+[lints]
+workspace = true

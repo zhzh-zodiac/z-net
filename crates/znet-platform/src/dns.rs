@@ -1,0 +1,246 @@
+//! DNS 接管与还原。
+//!
+//! 客户端必须接管 DNS 才能做 `fake-ip` + 域名透传（`ARCHITECTURE.md` §2.3），
+//! 而一旦接管，**退出时是否还原**就直接决定用户退出后还能不能上网。
+//!
+//! macOS 走 `networksetup -setdnsservers <service> ...`，因此还原的前提是
+//! **先快照原来的 DNS**。快照文本解析是纯函数
+//! （[`parse_networksetup_dnsservers`]），可用真实 `networksetup` 输出单测。
+
+use std::net::IpAddr;
+
+use crate::error::PlatformError;
+use crate::restore::{CommandPair, SystemCommand};
+
+/// 本机 DNS 服务名（`networksetup -listallnetworkservices` 里的名字）。
+pub const DEFAULT_SERVICE: &str = "Wi-Fi";
+
+/// DNS 接管计划。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsPlan {
+    /// 网络服务名（`Wi-Fi` / `Ethernet`）。
+    service: String,
+    /// 接管后指向的 DNS（通常是本机内置 DNS 的 `127.0.0.1`）。
+    servers: Vec<IpAddr>,
+    /// 接管前的 DNS 快照；空表示原本没有显式配置。
+    previous: Vec<IpAddr>,
+}
+
+impl DnsPlan {
+    /// 构造接管计划；服务器列表不能为空（空列表等于放弃接管）。
+    pub fn new(service: impl Into<String>, servers: Vec<IpAddr>) -> Result<Self, PlatformError> {
+        if servers.is_empty() {
+            return Err(PlatformError::Plan(
+                "dns plan requires at least one server".into(),
+            ));
+        }
+        let service = service.into();
+        if service.trim().is_empty() {
+            return Err(PlatformError::Plan("dns service must not be empty".into()));
+        }
+        Ok(Self {
+            service,
+            servers,
+            previous: Vec::new(),
+        })
+    }
+
+    /// 记录接管前的 DNS 快照（用于还原）。
+    pub fn with_previous(mut self, previous: Vec<IpAddr>) -> Self {
+        self.previous = previous;
+        self
+    }
+
+    /// 网络服务名。
+    pub fn service(&self) -> &str {
+        &self.service
+    }
+
+    /// 接管后使用的 DNS。
+    pub fn servers(&self) -> &[IpAddr] {
+        &self.servers
+    }
+
+    /// 接管前的 DNS 快照。
+    pub fn previous(&self) -> &[IpAddr] {
+        &self.previous
+    }
+
+    /// 真正接管后系统还应指向本机回环（内置 DNS）。
+    pub fn points_to_loopback(&self) -> bool {
+        self.servers.iter().all(IpAddr::is_loopback)
+    }
+
+    /// 接管命令对：设置 DNS + 刷缓存。
+    ///
+    /// 还原时「恢复快照」与「刷缓存」同样成对：只改回配置不刷缓存，
+    /// 系统可能还在用接管期间的负缓存。
+    pub fn pairs(&self) -> Vec<CommandPair> {
+        let mut pairs = vec![CommandPair::new(
+            set_dns_command(&self.service, &self.servers),
+            restore_dns_command(&self.service, &self.previous),
+        )];
+        for pair in flush_cache_pairs() {
+            pairs.push(pair);
+        }
+        pairs
+    }
+}
+
+/// `networksetup -setdnsservers <service> <server...>`。
+fn set_dns_command(service: &str, servers: &[IpAddr]) -> SystemCommand {
+    let mut args = vec!["-setdnsservers".to_owned(), service.to_owned()];
+    args.extend(servers.iter().map(IpAddr::to_string));
+    SystemCommand::new("networksetup", args)
+}
+
+/// 还原命令：有快照就写回快照，没有就写 `Empty`（清空）。
+fn restore_dns_command(service: &str, previous: &[IpAddr]) -> SystemCommand {
+    let mut args = vec!["-setdnsservers".to_owned(), service.to_owned()];
+    if previous.is_empty() {
+        args.push("Empty".to_owned());
+    } else {
+        args.extend(previous.iter().map(IpAddr::to_string));
+    }
+    SystemCommand::new("networksetup", args)
+}
+
+/// 刷新 DNS 缓存（幂等，无需还原）。
+pub fn flush_cache_pairs() -> Vec<CommandPair> {
+    vec![
+        CommandPair::one_shot(SystemCommand::new("dscacheutil", ["-flushcache"])),
+        CommandPair::one_shot(SystemCommand::new("killall", ["-HUP", "mDNSResponder"])),
+    ]
+}
+
+/// 解析 `networksetup -getdnsservers <service>` 的输出。
+///
+/// 三种真实形态：
+///
+/// ```text
+/// There aren't any DNS Servers set on Wi-Fi.     -> []
+/// 8.8.8.8                                        -> [8.8.8.8]
+/// 192.168.1.1\n1.1.1.1                           -> [192.168.1.1, 1.1.1.1]
+/// ```
+///
+/// 无法解析的行会被忽略而不是整体失败：快照解析失败只影响「锦上添花」的还原精度，
+/// 不应因此拒绝启动。
+pub fn parse_networksetup_dnsservers(output: &str) -> Vec<IpAddr> {
+    let mut servers = Vec::new();
+    for line in output.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.contains("aren't any DNS Servers") {
+            continue;
+        }
+        if let Ok(ip) = line.parse::<IpAddr>() {
+            if !servers.contains(&ip) {
+                servers.push(ip);
+            }
+        }
+    }
+    servers
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn parse_empty_output() {
+        assert!(parse_networksetup_dnsservers(
+            "There aren't any DNS Servers set on Wi-Fi."
+        )
+        .is_empty());
+        assert!(parse_networksetup_dnsservers("").is_empty());
+    }
+
+    #[test]
+    fn parse_single_and_multiple_servers() {
+        assert_eq!(
+            parse_networksetup_dnsservers("8.8.8.8\n"),
+            vec![ip("8.8.8.8")]
+        );
+        assert_eq!(
+            parse_networksetup_dnsservers("192.168.1.1\n1.1.1.1\n2001:db8::1\n"),
+            vec![ip("192.168.1.1"), ip("1.1.1.1"), ip("2001:db8::1")]
+        );
+    }
+
+    #[test]
+    fn parse_ignores_junk_and_dedupes() {
+        assert_eq!(
+            parse_networksetup_dnsservers("8.8.8.8\nnot-an-ip\n8.8.8.8\n  \n"),
+            vec![ip("8.8.8.8")]
+        );
+    }
+
+    #[test]
+    fn plan_requires_servers() {
+        let err = DnsPlan::new(DEFAULT_SERVICE, Vec::new()).unwrap_err();
+        assert!(err.to_string().contains("at least one server"));
+        assert!(DnsPlan::new("  ", vec![ip("127.0.0.1")]).is_err());
+    }
+
+    #[test]
+    fn takeover_points_at_loopback_and_restores_snapshot() {
+        let plan = DnsPlan::new(DEFAULT_SERVICE, vec![ip("127.0.0.1")])
+            .unwrap()
+            .with_previous(vec![ip("192.168.1.1"), ip("1.1.1.1")]);
+        assert!(plan.points_to_loopback());
+
+        let pairs = plan.pairs();
+        assert_eq!(pairs.len(), 3, "set + two cache flushes");
+        assert_eq!(
+            pairs[0].apply.display_line(),
+            "networksetup -setdnsservers Wi-Fi 127.0.0.1"
+        );
+        assert_eq!(
+            pairs[0].restore.as_ref().unwrap().display_line(),
+            "networksetup -setdnsservers Wi-Fi 192.168.1.1 1.1.1.1"
+        );
+        // 刷缓存是一次性动作，不进还原清单
+        assert!(pairs[1].restore.is_none());
+    }
+
+    #[test]
+    fn restore_without_snapshot_clears_dns() {
+        let plan = DnsPlan::new(DEFAULT_SERVICE, vec![ip("127.0.0.1")]).unwrap();
+        let restore = plan.pairs()[0].restore.clone().unwrap();
+        assert_eq!(
+            restore.display_line(),
+            "networksetup -setdnsservers Wi-Fi Empty"
+        );
+    }
+
+    #[test]
+    fn restore_mirrors_takeover_shape() {
+        // 接管前没有 DNS -> 还原为 Empty；接管前有 DNS -> 还原为原值。
+        // 两种情况下程序与参数个数一致，便于逐项 diff。
+        let with_prev = DnsPlan::new(DEFAULT_SERVICE, vec![ip("127.0.0.1")])
+            .unwrap()
+            .with_previous(vec![ip("8.8.8.8")]);
+        let without_prev = DnsPlan::new(DEFAULT_SERVICE, vec![ip("127.0.0.1")]).unwrap();
+        for plan in [with_prev, without_prev] {
+            let pair = &plan.pairs()[0];
+            let restore = pair.restore.as_ref().unwrap();
+            assert_eq!(restore.program, pair.apply.program);
+            assert_eq!(restore.args[0..2], pair.apply.args[0..2]);
+        }
+    }
+
+    #[test]
+    fn flush_pairs_are_stateless() {
+        let pairs = flush_cache_pairs();
+        assert_eq!(pairs.len(), 2);
+        assert!(pairs.iter().all(|p| p.restore.is_none()));
+        assert_eq!(pairs[0].apply.display_line(), "dscacheutil -flushcache");
+        assert_eq!(
+            pairs[1].apply.display_line(),
+            "killall -HUP mDNSResponder"
+        );
+    }
+}

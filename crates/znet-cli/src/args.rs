@@ -1,0 +1,664 @@
+//! 命令行参数解析。
+//!
+//! 手写解析而不是引入 `clap`：Wave 1 只有五个子命令，手写的错误信息更贴近
+//! z-net 自己的语义（例如「`net join` 必须给 `--ip`」），也少一个依赖。
+//!
+//! 语法：
+//!
+//! ```text
+//! znet-cli status
+//! znet-cli net join --network <name> --ip <vip/cidr> [--peer <uri>]...
+//! znet-cli net routes
+//! znet-cli scene list
+//! znet-cli scene toggle <name> [--on|--off]
+//! znet-cli conns
+//! znet-cli exit set --name <outbound>
+//! znet-cli bench [--rounds <n>]
+//! znet-cli help | --help | -h
+//! ```
+//!
+//! `--socket <path>` 可出现在任意位置，覆盖默认控制 socket 路径。
+
+use std::ffi::OsString;
+use std::fmt;
+use std::path::PathBuf;
+
+/// CLI 子命令。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// 状态总览。
+    Status,
+    /// 加入组网。
+    NetJoin {
+        network_name: String,
+        virtual_ipv4: String,
+        peers: Vec<String>,
+    },
+    /// 覆盖网路由清单。
+    NetRoutes,
+    /// 场景规则组清单（开关状态 + 目标线路）。
+    SceneList,
+    /// 场景开关；`enabled` 为 `None` 表示翻转。
+    SceneToggle {
+        /// 场景 ID 或展示名（`company-vpn` / `公司内网`）。
+        name: String,
+        enabled: Option<bool>,
+    },
+    /// 活跃连接清单（命中场景 / 线路）。
+    Conns,
+    /// 设置默认出口。
+    ExitSet {
+        outbound: String,
+    },
+    /// 控制面往返压测。
+    Bench {
+        rounds: u32,
+    },
+    /// 本地校验配置文件（不需要 daemon）。
+    Validate {
+        config: PathBuf,
+    },
+    /// 触发 / 查看 URLTest 结果。
+    UrlTest {
+        group: Option<String>,
+    },
+    /// 热重载配置文件（读取文件后发给 daemon）。
+    Reload {
+        config: PathBuf,
+    },
+    SnapshotExport {
+        out: Option<PathBuf>,
+    },
+    SnapshotImport {
+        file: PathBuf,
+        replace: bool,
+    },
+    /// 帮助。
+    Help,
+}
+
+/// 解析结果：子命令 + 可选的 socket 覆盖。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Parsed {
+    pub command: Command,
+    pub socket: Option<PathBuf>,
+}
+
+/// 参数错误。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageError {
+    pub message: String,
+    /// 调用方是否只是要帮助（不打错误前缀）。
+    pub wants_help: bool,
+}
+
+impl UsageError {
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            wants_help: false,
+        }
+    }
+
+    fn help() -> Self {
+        Self {
+            message: String::new(),
+            wants_help: true,
+        }
+    }
+}
+
+impl fmt::Display for UsageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.wants_help {
+            return f.write_str(USAGE);
+        }
+        write!(f, "{}\n\n{}", self.message, USAGE)
+    }
+}
+
+impl std::error::Error for UsageError {}
+
+/// 帮助文本。
+pub const USAGE: &str = "\
+znet-cli - z-net 控制与压测工具
+
+用法:
+  znet-cli status                       查看守护进程状态
+  znet-cli net join --network <名称> --ip <虚拟IP/CIDR> [--peer <uri>]...
+                                        加入组网（生效需重启实例）
+  znet-cli net routes                   列出覆盖网路由
+  znet-cli scene list                   列出场景规则组与开关状态
+  znet-cli scene toggle <名称> [--on|--off]
+                                        一键开关场景（缺省为翻转）
+  znet-cli conns                        查看活跃连接与命中场景/线路
+  znet-cli exit set --name <线路名>      设置默认出口
+  znet-cli bench [--rounds <次数>]       控制面往返压测（默认 10 次）
+  znet-cli validate --config <路径>      本地校验 znet.toml（不需要 daemon）
+  znet-cli urltest [--name <组名>]       触发并查看 URLTest 测速结果
+  znet-cli reload --config <路径>        热重载配置（校验后发给 daemon）
+  znet-cli snapshot export [--out <文件>] 导出脱敏配置快照
+  znet-cli snapshot import --file <文件> [--replace]
+                                        导入并热更新配置快照
+  znet-cli help                         显示本帮助
+
+全局选项:
+  --socket <路径>   覆盖控制 socket（默认取 ZNET_SOCKET 或临时目录）
+";
+
+/// 解析 `std::env::args()`（跳过程序名）。
+pub fn parse_env() -> Result<Parsed, UsageError> {
+    parse_args(std::env::args_os().skip(1))
+}
+
+/// 解析参数序列（不含程序名）。
+pub fn parse_args<I, S>(args: I) -> Result<Parsed, UsageError>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<OsString>,
+{
+    let args: Vec<String> = args
+        .into_iter()
+        .map(|arg| arg.into().to_string_lossy().into_owned())
+        .collect();
+
+    if args.is_empty() {
+        return Err(UsageError::help());
+    }
+
+    let mut socket = None;
+    let mut positional: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--socket" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| UsageError::new("--socket requires a path"))?;
+                socket = Some(PathBuf::from(value));
+                index += 2;
+            }
+            "--help" | "-h" | "help" => {
+                return Ok(Parsed {
+                    command: Command::Help,
+                    socket,
+                })
+            }
+            other => {
+                positional.push(other.to_owned());
+                index += 1;
+            }
+        }
+    }
+
+    let command = parse_command(&positional)?;
+    Ok(Parsed { command, socket })
+}
+
+fn parse_command(positional: &[String]) -> Result<Command, UsageError> {
+    let Some(head) = positional.first() else {
+        return Err(UsageError::help());
+    };
+
+    match head.as_str() {
+        "status" => {
+            ensure_only(positional, 1, "status takes no arguments")?;
+            Ok(Command::Status)
+        }
+        "net" => parse_net(&positional[1..]),
+        "scene" => parse_scene(&positional[1..]),
+        "conns" => {
+            ensure_only(positional, 1, "conns takes no arguments")?;
+            Ok(Command::Conns)
+        }
+        "exit" => parse_exit(&positional[1..]),
+        "bench" => parse_bench(&positional[1..]),
+        "validate" => {
+            let flags = Flags::parse(&positional[1..], &["--config"])?;
+            let config = flags
+                .single("--config")?
+                .ok_or_else(|| UsageError::new("validate requires --config <路径>"))?;
+            Ok(Command::Validate {
+                config: PathBuf::from(config),
+            })
+        }
+        "urltest" => {
+            let flags = Flags::parse(&positional[1..], &["--name"])?;
+            Ok(Command::UrlTest {
+                group: flags.single("--name")?,
+            })
+        }
+        "reload" => {
+            let flags = Flags::parse(&positional[1..], &["--config"])?;
+            let config = flags
+                .single("--config")?
+                .ok_or_else(|| UsageError::new("reload requires --config <路径>"))?;
+            Ok(Command::Reload {
+                config: PathBuf::from(config),
+            })
+        }
+        "snapshot" => match positional.get(1).map(String::as_str) {
+            Some("export") => {
+                let flags = Flags::parse(&positional[2..], &["--out"])?;
+                Ok(Command::SnapshotExport {
+                    out: flags.single("--out")?.map(PathBuf::from),
+                })
+            }
+            Some("import") => {
+                let replace = positional[2..]
+                    .iter()
+                    .filter(|s| s.as_str() == "--replace")
+                    .count();
+                if replace > 1 {
+                    return Err(UsageError::new("--replace may only be given once"));
+                }
+                let rest: Vec<_> = positional[2..]
+                    .iter()
+                    .filter(|s| s.as_str() != "--replace")
+                    .cloned()
+                    .collect();
+                let flags = Flags::parse(&rest, &["--file"])?;
+                let file = flags
+                    .single("--file")?
+                    .ok_or_else(|| UsageError::new("snapshot import requires --file <路径>"))?;
+                Ok(Command::SnapshotImport {
+                    file: PathBuf::from(file),
+                    replace: replace == 1,
+                })
+            }
+            _ => Err(UsageError::new("snapshot requires export or import")),
+        },
+        other => Err(UsageError::new(format!("unknown command {other:?}"))),
+    }
+}
+
+fn parse_net(rest: &[String]) -> Result<Command, UsageError> {
+    match rest.first().map(String::as_str) {
+        Some("join") => {
+            let flags = Flags::parse(&rest[1..], &["--network", "--ip", "--peer"])?;
+            let network_name = flags
+                .single("--network")?
+                .ok_or_else(|| UsageError::new("net join requires --network <名称>"))?;
+            let virtual_ipv4 = flags
+                .single("--ip")?
+                .ok_or_else(|| UsageError::new("net join requires --ip <虚拟IP/CIDR>"))?;
+            Ok(Command::NetJoin {
+                network_name,
+                virtual_ipv4,
+                peers: flags.multi("--peer"),
+            })
+        }
+        Some("routes") => {
+            ensure_only(rest, 1, "net routes takes no arguments")?;
+            Ok(Command::NetRoutes)
+        }
+        Some(other) => Err(UsageError::new(format!(
+            "unknown net subcommand {other:?} (expected join / routes)"
+        ))),
+        None => Err(UsageError::new("net requires a subcommand (join / routes)")),
+    }
+}
+
+fn parse_scene(rest: &[String]) -> Result<Command, UsageError> {
+    match rest.first().map(String::as_str) {
+        Some("list") => {
+            ensure_only(rest, 1, "scene list takes no arguments")?;
+            Ok(Command::SceneList)
+        }
+        Some("toggle") => {
+            let mut name: Option<String> = None;
+            let mut enabled: Option<bool> = None;
+            let mut index = 1;
+            while index < rest.len() {
+                match rest[index].as_str() {
+                    "--on" | "--off" => {
+                        if enabled.is_some() {
+                            return Err(UsageError::new(
+                                "scene toggle accepts at most one of --on / --off",
+                            ));
+                        }
+                        enabled = Some(rest[index] == "--on");
+                        index += 1;
+                    }
+                    other if other.starts_with("--") => {
+                        return Err(UsageError::new(format!(
+                            "unknown option {other:?} (allowed: --on / --off)"
+                        )));
+                    }
+                    other => {
+                        if name.is_some() {
+                            return Err(UsageError::new(
+                                "scene toggle takes exactly one scene name",
+                            ));
+                        }
+                        name = Some(other.to_owned());
+                        index += 1;
+                    }
+                }
+            }
+            let name = name.ok_or_else(|| {
+                UsageError::new("scene toggle requires a scene name (ID 或展示名)")
+            })?;
+            Ok(Command::SceneToggle { name, enabled })
+        }
+        Some(other) => Err(UsageError::new(format!(
+            "unknown scene subcommand {other:?} (expected list / toggle)"
+        ))),
+        None => Err(UsageError::new(
+            "scene requires a subcommand (list / toggle)",
+        )),
+    }
+}
+
+fn parse_exit(rest: &[String]) -> Result<Command, UsageError> {
+    match rest.first().map(String::as_str) {
+        Some("set") => {
+            let flags = Flags::parse(&rest[1..], &["--name"])?;
+            let outbound = flags
+                .single("--name")?
+                .ok_or_else(|| UsageError::new("exit set requires --name <线路名>"))?;
+            Ok(Command::ExitSet { outbound })
+        }
+        Some(other) => Err(UsageError::new(format!(
+            "unknown exit subcommand {other:?} (expected set)"
+        ))),
+        None => Err(UsageError::new("exit requires a subcommand (set)")),
+    }
+}
+
+fn parse_bench(rest: &[String]) -> Result<Command, UsageError> {
+    let flags = Flags::parse(rest, &["--rounds"])?;
+    let rounds = match flags.single("--rounds")? {
+        Some(value) => value
+            .parse::<u32>()
+            .map_err(|_| UsageError::new(format!("bad --rounds value {value:?}")))?,
+        None => znet_daemon::api::DEFAULT_BENCH_ROUNDS,
+    };
+    if rounds == 0 {
+        return Err(UsageError::new("--rounds must be greater than 0"));
+    }
+    if rounds > 10_000 {
+        return Err(UsageError::new("--rounds is capped at 10000"));
+    }
+    Ok(Command::Bench { rounds })
+}
+
+fn ensure_only(positional: &[String], expected: usize, message: &str) -> Result<(), UsageError> {
+    if positional.len() > expected {
+        return Err(UsageError::new(message));
+    }
+    Ok(())
+}
+
+/// 简单的 `--flag value` 收集器。
+struct Flags {
+    values: Vec<(String, String)>,
+}
+
+impl Flags {
+    fn parse(args: &[String], allowed: &[&str]) -> Result<Self, UsageError> {
+        let mut values = Vec::new();
+        let mut index = 0;
+        while index < args.len() {
+            let flag = args[index].as_str();
+            if !allowed.contains(&flag) {
+                return Err(UsageError::new(format!(
+                    "unknown option {flag:?} (allowed: {allowed:?})"
+                )));
+            }
+            let value = args
+                .get(index + 1)
+                .ok_or_else(|| UsageError::new(format!("{flag} requires a value")))?;
+            if value.starts_with("--") {
+                return Err(UsageError::new(format!("{flag} requires a value")));
+            }
+            values.push((flag.to_owned(), value.clone()));
+            index += 2;
+        }
+        Ok(Self { values })
+    }
+
+    fn single(&self, flag: &str) -> Result<Option<String>, UsageError> {
+        let mut matched = self
+            .values
+            .iter()
+            .filter(|(name, _)| name == flag)
+            .map(|(_, value)| value.clone());
+        let first = matched.next();
+        if matched.next().is_some() {
+            return Err(UsageError::new(format!("{flag} may only be given once")));
+        }
+        Ok(first)
+    }
+
+    fn multi(&self, flag: &str) -> Vec<String> {
+        self.values
+            .iter()
+            .filter(|(name, _)| name == flag)
+            .map(|(_, value)| value.clone())
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Parsed, UsageError> {
+        parse_args(args.iter().copied())
+    }
+
+    #[test]
+    fn snapshot_commands_parse_and_reject_missing_file() {
+        assert_eq!(
+            parse(&["snapshot", "export", "--out", "/tmp/snap.json"])
+                .unwrap()
+                .command,
+            Command::SnapshotExport {
+                out: Some(PathBuf::from("/tmp/snap.json"))
+            }
+        );
+        assert_eq!(
+            parse(&[
+                "snapshot",
+                "import",
+                "--replace",
+                "--file",
+                "/tmp/snap.json"
+            ])
+            .unwrap()
+            .command,
+            Command::SnapshotImport {
+                file: PathBuf::from("/tmp/snap.json"),
+                replace: true
+            }
+        );
+        assert!(parse(&["snapshot", "import"]).is_err());
+    }
+
+    #[test]
+    fn parses_scene_list_toggle_and_conns() {
+        assert_eq!(
+            parse(&["scene", "list"]).unwrap().command,
+            Command::SceneList
+        );
+        assert_eq!(
+            parse(&["scene", "toggle", "公司内网"]).unwrap().command,
+            Command::SceneToggle {
+                name: "公司内网".into(),
+                enabled: None,
+            }
+        );
+        assert_eq!(
+            parse(&["scene", "toggle", "company-vpn", "--off"])
+                .unwrap()
+                .command,
+            Command::SceneToggle {
+                name: "company-vpn".into(),
+                enabled: Some(false),
+            }
+        );
+        assert_eq!(
+            parse(&["scene", "toggle", "ai-direct", "--on"])
+                .unwrap()
+                .command,
+            Command::SceneToggle {
+                name: "ai-direct".into(),
+                enabled: Some(true),
+            }
+        );
+        assert_eq!(parse(&["conns"]).unwrap().command, Command::Conns);
+    }
+
+    #[test]
+    fn rejects_bad_scene_commands() {
+        assert!(parse(&["scene"]).is_err());
+        assert!(parse(&["scene", "nope"]).is_err());
+        assert!(parse(&["scene", "toggle"]).is_err());
+        assert!(parse(&["scene", "toggle", "a", "b"]).is_err());
+        assert!(parse(&["scene", "toggle", "a", "--on", "--off"]).is_err());
+        assert!(parse(&["scene", "toggle", "a", "--bogus"]).is_err());
+        assert!(parse(&["scene", "list", "extra"]).is_err());
+        assert!(parse(&["conns", "extra"]).is_err());
+    }
+
+    #[test]
+    fn parses_status() {
+        assert_eq!(
+            parse(&["status"]).unwrap(),
+            Parsed {
+                command: Command::Status,
+                socket: None
+            }
+        );
+    }
+
+    #[test]
+    fn parses_net_join_with_peers() {
+        let parsed = parse(&[
+            "net",
+            "join",
+            "--network",
+            "rea-home",
+            "--ip",
+            "10.144.0.3/24",
+            "--peer",
+            "tcp://router.lan:11010",
+            "--peer",
+            "udp://10.0.0.9:11010",
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed.command,
+            Command::NetJoin {
+                network_name: "rea-home".into(),
+                virtual_ipv4: "10.144.0.3/24".into(),
+                peers: vec![
+                    "tcp://router.lan:11010".into(),
+                    "udp://10.0.0.9:11010".into()
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn parses_net_routes_and_exit_set() {
+        assert_eq!(
+            parse(&["net", "routes"]).unwrap().command,
+            Command::NetRoutes
+        );
+        assert_eq!(
+            parse(&["exit", "set", "--name", "atrust"]).unwrap().command,
+            Command::ExitSet {
+                outbound: "atrust".into()
+            }
+        );
+    }
+
+    #[test]
+    fn parses_bench_with_default_and_explicit_rounds() {
+        assert_eq!(
+            parse(&["bench"]).unwrap().command,
+            Command::Bench {
+                rounds: znet_daemon::api::DEFAULT_BENCH_ROUNDS
+            }
+        );
+        assert_eq!(
+            parse(&["bench", "--rounds", "25"]).unwrap().command,
+            Command::Bench { rounds: 25 }
+        );
+    }
+
+    #[test]
+    fn socket_flag_can_appear_anywhere() {
+        let a = parse(&["--socket", "/tmp/a.sock", "status"]).unwrap();
+        let b = parse(&["status", "--socket", "/tmp/a.sock"]).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.socket, Some(PathBuf::from("/tmp/a.sock")));
+    }
+
+    #[test]
+    fn help_requests() {
+        // 无参数：用法错误但带 `wants_help`（入口据此打印 usage 并正常退出）。
+        let empty = parse(&[]).unwrap_err();
+        assert!(empty.wants_help);
+
+        for args in [vec!["help"], vec!["--help"], vec!["-h"]] {
+            let parsed = parse(&args).unwrap();
+            assert_eq!(parsed.command, Command::Help);
+        }
+    }
+
+    #[test]
+    fn rejects_bad_input() {
+        let cases: Vec<Vec<&str>> = vec![
+            vec!["nope"],
+            vec!["status", "extra"],
+            vec!["net"],
+            vec!["net", "nope"],
+            vec!["net", "join"],
+            vec!["net", "join", "--network", "n"],
+            vec!["net", "join", "--ip", "10.0.0.1/24"],
+            vec!["net", "join", "--network"],
+            vec!["exit"],
+            vec!["exit", "set"],
+            vec!["exit", "set", "--name"],
+            vec!["exit", "set", "--name", "--socket"],
+            vec!["bench", "--rounds", "0"],
+            vec!["bench", "--rounds", "abc"],
+            vec!["bench", "--rounds", "99999"],
+            vec!["bench", "--nope", "1"],
+            vec!["--socket"],
+        ];
+        for args in cases {
+            assert!(parse(&args).is_err(), "should reject {args:?}");
+        }
+    }
+
+    #[test]
+    fn duplicate_single_flag_is_rejected() {
+        let err = parse(&[
+            "net",
+            "join",
+            "--network",
+            "a",
+            "--network",
+            "b",
+            "--ip",
+            "10.0.0.1/24",
+        ])
+        .unwrap_err();
+        assert!(err.message.contains("only be given once"), "{err}");
+    }
+
+    #[test]
+    fn usage_error_renders_usage() {
+        let err = parse(&["nope"]).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("unknown command"));
+        assert!(text.contains("znet-cli status"));
+
+        let help = UsageError::help().to_string();
+        assert!(help.starts_with("znet-cli"), "{help}");
+    }
+}

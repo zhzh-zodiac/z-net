@@ -1,0 +1,26 @@
+[package]
+name = "znet-transport"
+description = "z-net 唯一传输接缝：StreamConn / StreamAcceptor / Datagram / Transport（含 OsTransport / MockTransport）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+znet-core.workspace = true
+tokio = { workspace = true, features = ["net", "sync", "time"] }
+# `bind_device_by_index_*`（macOS 的 IP_BOUND_IF / Linux 的 SO_BINDTOIFINDEX）
+# 由 socket2 的安全封装提供，因此本 crate 无需 unsafe。
+socket2 = { version = "0.6", features = ["all"] }
+
+# 仅用于把网卡名解析成索引（macOS 的 IP_BOUND_IF 只接受索引）。
+# `nix` 提供的是安全封装，避免在 workspace 的 `unsafe_code = "forbid"` 下打洞。
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.31", default-features = false, features = ["net"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
+
+[lints]
+workspace = true

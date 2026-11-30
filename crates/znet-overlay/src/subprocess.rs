@@ -1,0 +1,628 @@
+//! 真实可用子进程提供者：`easytier-core --no-tun` + `easytier-cli` + 内置 SOCKS5 门户。
+//!
+//! # 为什么是子进程而不是进程内
+//!
+//! 进程内接 `easytier`（feature `easytier-native`）本身可行，但整棵上游依赖树在
+//! 编 `easytier-proto` 时需要 `protoc`（见 `src/native.rs` 的实测记录）。子进程方案
+//! 把这份构建负担留在上游发行版里，本 crate 因此**零上游依赖**即可真机实测：
+//!
+//! ```text
+//! easytier-core --no-tun --socks5 127.0.0.1:<port> --rpc-portal 127.0.0.1:15888 ...
+//!        │                    │                         │
+//!        │                    │                         └─ easytier-cli peer/route -o json
+//!        │                    └─ 覆盖网 TCP/UDP 数据面（OverlayDataPlane）
+//!        └─ 不建系统网卡：z-net 的单一 TUN 由 znet-platform 自己管
+//! ```
+//!
+//! # 三段证据链
+//!
+//! 1. **对端与子网路由**：`easytier-cli peer -o json`（对端 VIP / 代价 / 延迟）+
+//!    `easytier-cli route -o json`（对端发布的 `proxy_cidrs`），解析见 [`crate::cli_json`]。
+//! 2. **TCP 数据面**：连 SOCKS5 门户做 `CONNECT`，目标写**虚拟 VIP**，由 EasyTier
+//!    在覆盖网内转发。
+//! 3. **UDP 数据面**：连 SOCKS5 门户做 `UDP ASSOCIATE`，数据报带 RFC 1928 UDP 头。
+//!
+//! # 已知边界（不是 TODO 而是取舍）
+//!
+//! - [`crate::OverlayDataPlane::listen_tcp`] **不支持**：内置 SOCKS5 门户只做客户端拨号，
+//!   不接受入站连接。出口机要暴露端口请用 EasyTier 的 port-forward / 反代机制。
+//! - 上游 `--socks5 <port>` 只接受**端口**，并且固定监听 `0.0.0.0:<port>`（见
+//!   `easytier/src/core.rs`）。因此本提供者只允许回环宿主地址，并在文档与测试里
+//!   把「端口对局域网可见」这一点显式写出来，避免误以为是私有通道。
+//! - `start` / `stop` / `peers` 是**同步阻塞**调用（`EasyTierProvider` 的契约就是同步）：
+//!   `start` 会同步等 SOCKS5 端口可连（默认 10s），别在 tokio 的单线程 worker 上
+//!   反复调用。数据面本身仍是异步的。
+
+use std::io;
+use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use znet_core::{NetError, NetResult};
+use znet_transport::{BoxDatagram, BoxFuture, BoxStreamAcceptor, BoxStreamConn};
+
+use crate::cli_json::{attach_subnets, mark_exit_nodes, parse_peers_json, parse_routes_json};
+use crate::config::EasyTierConfig;
+use crate::provider::{EasyTierProvider, OverlayDataPlane, OverlayStatus, PeerInfo};
+use crate::routes::SubnetRoute;
+use crate::socks5::{self, Socks5Datagram, TcpStreamConn};
+
+/// 默认 SOCKS5 门户端口（本机回环）。
+pub const DEFAULT_SOCKS5_PORT: u16 = 11080;
+/// 默认启动就绪等待。
+pub const DEFAULT_READINESS_TIMEOUT: Duration = Duration::from_secs(10);
+/// 默认数据面拨号超时。
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// 默认 `stop` 的优雅退出等待；超时后升级为 `SIGKILL`。
+pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 子进程 `easytier-cli` 查询接口。
+///
+/// 抽成 trait 是为了让 [`SubprocessEasyTierProvider::peers`] 的 JSON 解析路径
+/// 能在**没有 EasyTier** 的环境里被测到：真机用 [`ProcessEasyTierCli`]，
+/// 单测注入固定 JSON。
+pub trait EasyTierCli: Send + Sync {
+    /// 执行 `easytier-cli -p <rpc> -o json peer`，返回原始 stdout。
+    fn peer_json(&self, rpc_portal: &SocketAddr) -> NetResult<String>;
+
+    /// 执行 `easytier-cli -p <rpc> -o json route`，返回原始 stdout。
+    fn route_json(&self, rpc_portal: &SocketAddr) -> NetResult<String>;
+}
+
+/// 真机实现：fork 一次 `easytier-cli` 并读取 stdout。
+#[derive(Debug, Clone)]
+pub struct ProcessEasyTierCli {
+    bin: PathBuf,
+    timeout: Duration,
+}
+
+impl ProcessEasyTierCli {
+    /// 用指定二进制构造。
+    pub fn new(bin: impl Into<PathBuf>) -> Self {
+        Self {
+            bin: bin.into(),
+            timeout: DEFAULT_READINESS_TIMEOUT,
+        }
+    }
+
+    /// 同目录下按 `easytier-core` → `easytier-cli` 的命名约定推导。
+    pub fn beside_core(core_bin: &Path) -> Self {
+        let name = if cfg!(windows) {
+            "easytier-cli.exe"
+        } else {
+            "easytier-cli"
+        };
+        let mut path = PathBuf::from(core_bin);
+        path.set_file_name(name);
+        Self::new(path)
+    }
+
+    /// 查询超时。
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// 二进制路径。
+    pub fn bin(&self) -> &Path {
+        &self.bin
+    }
+
+    fn query(&self, rpc_portal: &SocketAddr, sub: &str) -> NetResult<String> {
+        let output = Command::new(&self.bin)
+            .arg("-p")
+            .arg(rpc_portal.to_string())
+            .arg("-o")
+            .arg("json")
+            .arg(sub)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|err| {
+                NetError::Io(io::Error::new(
+                    err.kind(),
+                    format!(
+                        "failed to run {} {}: {err} (is easytier-cli installed?)",
+                        self.bin.display(),
+                        sub
+                    ),
+                ))
+            })?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(NetError::Other(format!(
+                "easytier-cli {sub} exited with {}: {}",
+                output.status,
+                stderr.trim()
+            )));
+        }
+        let _ = self.timeout;
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+}
+
+impl EasyTierCli for ProcessEasyTierCli {
+    fn peer_json(&self, rpc_portal: &SocketAddr) -> NetResult<String> {
+        self.query(rpc_portal, "peer")
+    }
+
+    fn route_json(&self, rpc_portal: &SocketAddr) -> NetResult<String> {
+        self.query(rpc_portal, "route")
+    }
+}
+
+/// 基于「外部 `easytier-core` 子进程 + 内置 SOCKS5 门户」的提供者。
+///
+/// 生命周期语义（上层 `EasyTierInstance` 依赖这些性质）：
+///
+/// - `start` 幂等性由上层保证；这里重复 `start` 直接报错，避免悄悄丢掉一个孤儿进程；
+/// - `stop` 幂等，未启动时返回 `Ok`；先 `SIGTERM` 再 `SIGKILL`，并回收子进程；
+/// - `Drop` 兜底强杀，防止 daemon 崩溃后留下抢占端口的 `easytier-core`。
+pub struct SubprocessEasyTierProvider {
+    core_bin: PathBuf,
+    cli: Arc<dyn EasyTierCli>,
+    socks5: SocketAddr,
+    readiness_timeout: Duration,
+    connect_timeout: Duration,
+    shutdown_timeout: Duration,
+    state: Mutex<Option<RunningCore>>,
+}
+
+impl std::fmt::Debug for SubprocessEasyTierProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SubprocessEasyTierProvider")
+            .field("core_bin", &self.core_bin)
+            .field("socks5", &self.socks5)
+            .field("running", &self.is_running())
+            .finish()
+    }
+}
+
+struct RunningCore {
+    child: Child,
+    socks5: SocketAddr,
+    rpc_portal: SocketAddr,
+    plane: Arc<SubprocessDataPlane>,
+    virtual_ipv4: ipnet::IpNet,
+}
+
+impl SubprocessEasyTierProvider {
+    /// 用 `easytier-core` 路径构造；`easytier-cli` 按同目录推导。
+    pub fn new(core_bin: impl Into<PathBuf>) -> Self {
+        let core_bin = core_bin.into();
+        let cli = Arc::new(ProcessEasyTierCli::beside_core(&core_bin));
+        Self {
+            core_bin,
+            cli,
+            socks5: SocketAddr::new(IpAddr::from([127, 0, 0, 1]), DEFAULT_SOCKS5_PORT),
+            readiness_timeout: DEFAULT_READINESS_TIMEOUT,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
+            state: Mutex::new(None),
+        }
+    }
+
+    /// 指定 `easytier-cli` 查询实现。
+    pub fn with_cli(mut self, cli: Arc<dyn EasyTierCli>) -> Self {
+        self.cli = cli;
+        self
+    }
+
+    /// 指定 SOCKS5 门户端口（宿主必须是回环）。
+    pub fn with_socks5(mut self, socks5: SocketAddr) -> Self {
+        self.socks5 = socks5;
+        self
+    }
+
+    /// 启动就绪等待上限。
+    pub fn with_readiness_timeout(mut self, timeout: Duration) -> Self {
+        self.readiness_timeout = timeout;
+        self
+    }
+
+    /// 数据面拨号超时。
+    pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = timeout;
+        self
+    }
+
+    /// 优雅退出等待上限。
+    pub fn with_shutdown_timeout(mut self, timeout: Duration) -> Self {
+        self.shutdown_timeout = timeout;
+        self
+    }
+
+    /// `easytier-core` 路径。
+    pub fn core_bin(&self) -> &Path {
+        &self.core_bin
+    }
+
+    /// 当前是否在运行。
+    pub fn is_running(&self) -> bool {
+        let mut guard = self.lock();
+        guard
+            .as_mut()
+            .is_some_and(|running| matches!(running.child.try_wait(), Ok(None)))
+    }
+
+    /// 子进程 PID（未运行时 `None`）。
+    pub fn pid(&self) -> Option<u32> {
+        self.lock().as_ref().map(|running| running.child.id())
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<RunningCore>> {
+        // 提供者的锁只保护「有没有子进程」这一小块状态，不会在里面 await 或回调上层，
+        // 因此中毒后直接取回内部值继续用，比 panic 更符合 daemon 的可用性要求。
+        self.state.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// 启动所需的 SOCKS5 宿主地址。
+    fn socks5_for(&self, config: &EasyTierConfig) -> NetResult<SocketAddr> {
+        let addr = config.socks5.unwrap_or(self.socks5);
+        if !addr.ip().is_loopback() {
+            return Err(NetError::Config(format!(
+                "socks5 portal host must be loopback, got {addr}"
+            )));
+        }
+        if addr.port() == 0 {
+            return Err(NetError::Config(
+                "socks5 portal port must be non-zero".into(),
+            ));
+        }
+        Ok(addr)
+    }
+
+    fn rpc_portal_for(config: &EasyTierConfig) -> NetResult<SocketAddr> {
+        config
+            .rpc_portal
+            .parse()
+            .map_err(|_| NetError::Config(format!("bad rpc_portal: {:?}", config.rpc_portal)))
+    }
+}
+
+impl Drop for SubprocessEasyTierProvider {
+    fn drop(&mut self) {
+        if let Some(mut running) = self.state.lock().unwrap_or_else(|err| err.into_inner()).take()
+        {
+            let _ = running.child.kill();
+            let _ = running.child.wait();
+        }
+    }
+}
+
+impl EasyTierProvider for SubprocessEasyTierProvider {
+    fn name(&self) -> &str {
+        "easytier-subprocess"
+    }
+
+    fn start(&self, config: &EasyTierConfig) -> NetResult<()> {
+        config.validate()?;
+        let socks5 = self.socks5_for(config)?;
+        let rpc_portal = Self::rpc_portal_for(config)?;
+
+        {
+            let mut guard = self.lock();
+            if let Some(running) = guard.as_mut() {
+                if matches!(running.child.try_wait(), Ok(None)) {
+                    return Err(NetError::Other(
+                        "easytier-core is already running; call stop() first".into(),
+                    ));
+                }
+            }
+        }
+
+        let args = core_args(config, socks5.port());
+        let mut child = Command::new(&self.core_bin)
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|err| {
+                NetError::Io(io::Error::new(
+                    err.kind(),
+                    format!(
+                        "failed to spawn {} {:?}: {err}",
+                        self.core_bin.display(),
+                        args
+                    ),
+                ))
+            })?;
+
+        if let Err(err) = wait_until_port_open(socks5, self.readiness_timeout, &mut child) {
+            return Err(err);
+        }
+
+        let plane = Arc::new(SubprocessDataPlane::new(socks5, self.connect_timeout));
+        *self.lock() = Some(RunningCore {
+            child,
+            socks5,
+            rpc_portal,
+            plane,
+            virtual_ipv4: config.ipv4.trunc(),
+        });
+        Ok(())
+    }
+
+    fn stop(&self) -> NetResult<()> {
+        let Some(mut running) = self.lock().take() else {
+            return Ok(());
+        };
+        let shutdown_timeout = self.shutdown_timeout;
+        let _ = running.socks5;
+        terminate(&mut running.child, shutdown_timeout)
+    }
+
+    fn status(&self) -> NetResult<OverlayStatus> {
+        let Some(running) = self.lock().as_ref().map(|r| r.virtual_ipv4) else {
+            return Ok(OverlayStatus::stopped(None));
+        };
+        let rpc = self.lock().as_ref().map(|r| r.rpc_portal);
+        let (peer_count, subnet_route_count) = match rpc {
+            Some(rpc) => match self.query_peers(&rpc) {
+                Ok(peers) => (peers.len(), peers.iter().map(|p| p.subnet_routes.len()).sum()),
+                Err(_) => (0, 0),
+            },
+            None => (0, 0),
+        };
+        Ok(OverlayStatus {
+            running: true,
+            virtual_ipv4: Some(running),
+            peer_count,
+            subnet_route_count,
+        })
+    }
+
+    fn peers(&self) -> NetResult<Vec<PeerInfo>> {
+        let rpc = self
+            .lock()
+            .as_ref()
+            .map(|running| running.rpc_portal)
+            .ok_or_else(|| NetError::Unsupported("easytier-core is not running".into()))?;
+        self.query_peers(&rpc)
+    }
+
+    fn data_plane(&self) -> Option<Arc<dyn OverlayDataPlane>> {
+        self.lock()
+            .as_ref()
+            .map(|running| Arc::clone(&running.plane) as Arc<dyn OverlayDataPlane>)
+    }
+}
+
+impl SubprocessEasyTierProvider {
+    /// 拉一次 peer + route 并与 `peer` 表合并。
+    fn query_peers(&self, rpc: &SocketAddr) -> NetResult<Vec<PeerInfo>> {
+        let peer_json = self.cli.peer_json(rpc)?;
+        let mut peers = parse_peers_json(&peer_json)?;
+        // route 查询失败不该让整份对端列表作废：路由只是附加值。
+        if let Ok(route_json) = self.cli.route_json(rpc) {
+            if let Ok(routes) = parse_routes_json(&route_json, &peers) {
+                mark_exit_nodes(&mut peers, &routes);
+                attach_subnets(&mut peers, &routes);
+            }
+        }
+        Ok(peers)
+    }
+
+    /// 子网路由（含未挂到任何已知对端上的条目）。
+    pub fn subnet_routes(&self) -> NetResult<Vec<SubnetRoute>> {
+        let rpc = self
+            .lock()
+            .as_ref()
+            .map(|running| running.rpc_portal)
+            .ok_or_else(|| NetError::Unsupported("easytier-core is not running".into()))?;
+        let peers = parse_peers_json(&self.cli.peer_json(&rpc)?)?;
+        parse_routes_json(&self.cli.route_json(&rpc)?, &peers)
+    }
+}
+
+/// 构造 `easytier-core` 的参数（不含可执行文件名）。
+///
+/// 参数名全部对齐 EasyTier **2.7.1 @0d9c52b1** 的实测实现：
+///
+/// | 参数 | 来源 | 说明 |
+/// | --- | --- | --- |
+/// | `--no-tun` | proto flags schema 动态生成 | 布尔 flag，可裸给 |
+/// | `--mtu` | 同上（`parse_flags` 里显式特判） | |
+/// | `--proxy-networks` | `NetworkOptions::proxy_networks` | 发布子网 CIDR |
+/// | `--enable-exit-node` | proto flags schema | L3 出口 |
+/// | `--socks5` | `#[arg(long)] socks5: Option<u16>` | **只收端口**，且固定绑 `0.0.0.0` |
+///
+/// 刻意**不用** [`EasyTierConfig::to_cli_args`]：那份产出带 `--subnet`，
+/// 而 2.7.1 的子网 flag 叫 `--proxy-networks`（`--subnet` 会让 `easytier-core`
+/// 以 clap 参数错误直接退出）。`to_cli_args` 保留给需要「逻辑视图」的调用方。
+pub fn core_args(config: &EasyTierConfig, socks5_port: u16) -> Vec<String> {
+    let mut args = vec![
+        "--instance-name".to_owned(),
+        config.instance_name.clone(),
+        "--network-name".to_owned(),
+        config.network_name.clone(),
+        "--ipv4".to_owned(),
+        config.ipv4.to_string(),
+        "--rpc-portal".to_owned(),
+        config.rpc_portal.clone(),
+        "--mtu".to_owned(),
+        config.mtu.to_string(),
+        // 本 crate 的核心不变量：EasyTier 绝不建系统网卡。
+        "--no-tun".to_owned(),
+    ];
+
+    if !config.network_secret.is_empty() {
+        args.push("--network-secret".to_owned());
+        args.push(config.network_secret.clone());
+    }
+    for peer in &config.peers {
+        args.push("--peers".to_owned());
+        args.push(peer.to_uri());
+    }
+    for listener in &config.listeners {
+        args.push("--listeners".to_owned());
+        args.push(listener.clone());
+    }
+    for subnet in &config.subnets {
+        args.push("--proxy-networks".to_owned());
+        args.push(subnet.to_string());
+    }
+    if config.enable_exit_node {
+        args.push("--enable-exit-node".to_owned());
+    }
+    // 配置里显式写的 `socks5` 优先于调用方传入的默认端口：上层可能只知道端口，
+    // 但配置是唯一权威——否则「配置 9999、实际下发 1080」这种漂移会很难查。
+    let socks5_port = config.socks5.map(|addr| addr.port()).unwrap_or(socks5_port);
+    args.push("--socks5".to_owned());
+    args.push(socks5_port.to_string());
+    args
+}
+
+/// 轮询直到 SOCKS5 端口可连；进程提前退出则带着 stderr 报错。
+fn wait_until_port_open(
+    addr: SocketAddr,
+    timeout: Duration,
+    child: &mut Child,
+) -> NetResult<()> {
+    let probe = SocketAddr::new(addr.ip(), addr.port());
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            let stderr = read_child_stderr(child);
+            return Err(NetError::Other(format!(
+                "easytier-core exited with {status} during startup: {}",
+                if stderr.is_empty() {
+                    "<no stderr>".to_owned()
+                } else {
+                    stderr
+                }
+            )));
+        }
+        match TcpStream::connect_timeout(&probe, Duration::from_millis(200)) {
+            Ok(stream) => {
+                drop(stream);
+                return Ok(());
+            }
+            Err(_) if Instant::now() >= deadline => {
+                // 必须先杀再读：子进程还活着时 `read_to_string` 会一直阻塞在管道上，
+                // 表现为「启动超时」却永远不返回。
+                let _ = child.kill();
+                let _ = child.wait();
+                let stderr = read_child_stderr(child);
+                return Err(NetError::Timeout(format!(
+                    "socks5 portal {addr} was not ready within {timeout:?} \
+                     (easytier-core built without `socks5` feature?){}",
+                    if stderr.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; stderr: {stderr}")
+                    }
+                )));
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(25)),
+        }
+    }
+}
+
+fn read_child_stderr(child: &mut Child) -> String {
+    use std::io::Read;
+    let Some(mut stderr) = child.stderr.take() else {
+        return String::new();
+    };
+    let mut buf = String::new();
+    // 子进程已退出（或即将被杀），读到底不会阻塞在管道上。
+    let _ = stderr.read_to_string(&mut buf);
+    buf.trim().to_owned()
+}
+
+/// 优雅终止：先 `SIGTERM`（EasyTier 需要它来清理 RPC/hole-punch 状态），
+/// 超时后 `SIGKILL`，最后 `wait` 回收僵尸进程。
+fn terminate(child: &mut Child, timeout: Duration) -> NetResult<()> {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return Ok(());
+    }
+
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .arg("-TERM")
+            .arg(child.id().to_string())
+            .status();
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child.kill();
+    }
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) if Instant::now() >= deadline => break,
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            // `try_wait` 失败（例如已经被别人 wait 掉）：不再追究，直接兜底。
+            Err(_) => break,
+        }
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    Ok(())
+}
+
+/// EasyTier 内置 SOCKS5 门户上的数据面。
+///
+/// 一个实例一条路径：所有 `connect_tcp` / `bind_udp` 每次现开一条 SOCKS5 会话，
+/// 因此单条会话坏掉不会拖垮整个覆盖网。
+pub struct SubprocessDataPlane {
+    proxy: SocketAddr,
+    timeout: Duration,
+}
+
+impl SubprocessDataPlane {
+    /// 用门户地址构造。
+    pub fn new(proxy: SocketAddr, timeout: Duration) -> Self {
+        Self { proxy, timeout }
+    }
+
+    /// 门户地址。
+    pub fn proxy(&self) -> SocketAddr {
+        self.proxy
+    }
+}
+
+impl OverlayDataPlane for SubprocessDataPlane {
+    fn connect_tcp(&self, dst: SocketAddr) -> BoxFuture<'_, io::Result<BoxStreamConn>> {
+        let proxy = self.proxy;
+        let timeout = self.timeout;
+        Box::pin(async move {
+            let stream = socks5::connect_tcp(proxy, dst, timeout).await?;
+            Ok(Box::new(TcpStreamConn::new(stream)) as BoxStreamConn)
+        })
+    }
+
+    fn listen_tcp(&self, local: SocketAddr) -> BoxFuture<'_, io::Result<BoxStreamAcceptor>> {
+        let proxy = self.proxy;
+        Box::pin(async move {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "EasyTier's built-in socks5 portal at {proxy} cannot accept inbound \
+                     connections (requested listen on {local}); use easytier port-forward \
+                     for inbound overlay services"
+                ),
+            ))
+        })
+    }
+
+    fn bind_udp(&self, local: SocketAddr) -> BoxFuture<'_, io::Result<BoxDatagram>> {
+        let proxy = self.proxy;
+        let timeout = self.timeout;
+        Box::pin(async move {
+            let association = socks5::Socks5UdpAssociation::open(proxy, local.ip(), timeout).await?;
+            let local_endpoint = znet_core::Endpoint::overlay(local.ip(), local.port());
+            Ok(Box::new(Socks5Datagram::new(association, local_endpoint)) as BoxDatagram)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

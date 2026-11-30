@@ -1,0 +1,409 @@
+//! # znet-cli
+//!
+//! 命令行控制与压测工具（Wave 1 / 任务 A3），M1~M2 阶段的主操作界面。
+//!
+//! 子命令：
+//!
+//! | 命令 | 说明 |
+//! | --- | --- |
+//! | `status` | 守护进程状态（阶段 / TUN / 组网对端 / 路由数 / 场景开关） |
+//! | `net join` | 加入组网（校验并接受配置，生效需重启实例） |
+//! | `net routes` | 覆盖网路由清单 |
+//! | `scene list` | 场景规则组与开关状态 |
+//! | `scene toggle` | 一键开关场景（切换时 daemon 主动断开受影响的存量连接） |
+//! | `conns` | 活跃连接与命中场景 / 线路 |
+//! | `exit set` | 设置默认出口 |
+//! | `bench` | 控制面往返压测（明确只测 UDS RTT，不冒充吞吐测试） |
+//!
+//! 三个模块刻意分离：`args` 只做语法、`client` 只做传输、`render` 只做展示。
+//! 这样加一个子命令不需要碰协议，改输出格式也不会影响参数解析。
+
+pub mod args;
+pub mod client;
+pub mod render;
+
+use znet_core::NetResult;
+use znet_daemon::api::Request;
+
+pub use args::{parse_args, parse_env, Command, Parsed, UsageError, USAGE};
+pub use client::{BenchReport, Client};
+pub use render::{
+    render, render_bench, render_conns, render_exit, render_join, render_reload, render_routes,
+    render_scene_list, render_scene_toggle, render_status, render_urltest,
+};
+
+/// 一次 CLI 执行的产物。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outcome {
+    /// 要打印到 stdout 的文本。
+    pub text: String,
+    /// daemon 是否接受了请求（决定进程退出码）。
+    pub success: bool,
+}
+
+impl Outcome {
+    fn ok(text: String) -> Self {
+        Self {
+            text,
+            success: true,
+        }
+    }
+}
+
+/// 把子命令映射成控制请求；`Help` 不产生请求。
+pub fn request_for(command: &Command) -> Option<Request> {
+    match command {
+        Command::Status => Some(Request::Status),
+        Command::NetRoutes => Some(Request::NetRoutes),
+        Command::SceneList => Some(Request::SceneList),
+        Command::SceneToggle { name, enabled } => Some(Request::SceneToggle {
+            id: name.clone(),
+            enabled: *enabled,
+        }),
+        Command::Conns => Some(Request::Conns),
+        Command::ExitSet { outbound } => Some(Request::ExitSet {
+            outbound: outbound.clone(),
+        }),
+        Command::NetJoin {
+            network_name,
+            virtual_ipv4,
+            peers,
+        } => Some(Request::NetJoin {
+            network_name: network_name.clone(),
+            virtual_ipv4: virtual_ipv4.clone(),
+            peers: peers.clone(),
+        }),
+        Command::Bench { rounds } => Some(Request::Bench { rounds: *rounds }),
+        Command::UrlTest { group } => Some(Request::UrlTest {
+            group: group.clone(),
+        }),
+        Command::Reload { .. } => Some(Request::Reload { config: None }),
+        Command::SnapshotExport { .. } => Some(Request::ExportSnapshot),
+        Command::SnapshotImport { .. } => None,
+        Command::Validate { .. } => None,
+        Command::Help => None,
+    }
+}
+
+/// 执行一条已解析的命令。
+///
+/// 连接 / 协议失败返回 `Err`（进程退出码 1）；daemon 语义失败（`ok=false`）
+/// 返回 `Ok(Outcome { success: false })`，文本里带 daemon 的原始错误。
+pub fn run(parsed: &Parsed) -> NetResult<Outcome> {
+    if parsed.command == Command::Help {
+        return Ok(Outcome::ok(USAGE.to_owned()));
+    }
+
+    // `validate` 完全是本地行为：不需要 daemon，也不碰系统状态。
+    if let Command::Validate { config } = &parsed.command {
+        let loaded = znet_daemon::config::ZnetConfig::load_validated(config)?;
+        let mut text = format!("config {} OK\n", config.display());
+        text.push_str(&serde_json::to_string_pretty(&loaded.summary()).unwrap_or_default());
+        return Ok(Outcome::ok(text));
+    }
+
+    let socket = parsed
+        .socket
+        .clone()
+        .unwrap_or_else(znet_daemon::default_socket_path);
+    let client = Client::new(socket);
+
+    if let Command::Bench { rounds } = parsed.command {
+        let report = client.bench(rounds)?;
+        return Ok(Outcome::ok(render_bench(&report)));
+    }
+
+    // `reload` 把配置文本一起发给 daemon，由 daemon 做最终校验与热替换。
+    if let Command::Reload { config } = &parsed.command {
+        let text = std::fs::read_to_string(config).map_err(|err| {
+            znet_core::NetError::Config(format!("cannot read config {}: {err}", config.display()))
+        })?;
+        let response = client.call(&Request::Reload { config: Some(text) })?;
+        let success = response.is_ok();
+        return Ok(Outcome {
+            text: render_reload(&response),
+            success,
+        });
+    }
+
+    if let Command::SnapshotImport { file, replace } = &parsed.command {
+        let text = std::fs::read_to_string(file).map_err(|e| {
+            znet_core::NetError::Config(format!("cannot read snapshot {}: {e}", file.display()))
+        })?;
+        let snapshot = serde_json::from_str(&text)
+            .map_err(|e| znet_core::NetError::Config(format!("invalid snapshot: {e}")))?;
+        let response = client.call(&Request::ImportSnapshot {
+            snapshot,
+            replace: *replace,
+        })?;
+        return Ok(Outcome {
+            text: render_reload(&response),
+            success: response.is_ok(),
+        });
+    }
+    if let Command::SnapshotExport { out } = &parsed.command {
+        let response = client.call(&Request::ExportSnapshot)?;
+        if !response.is_ok() {
+            return Ok(Outcome {
+                text: response.error.unwrap_or_default(),
+                success: false,
+            });
+        }
+        let text = serde_json::to_string_pretty(&response.data)
+            .map_err(|e| znet_core::NetError::Config(e.to_string()))?;
+        if let Some(path) = out {
+            std::fs::write(path, format!("{text}\n")).map_err(|e| {
+                znet_core::NetError::Config(format!(
+                    "cannot write snapshot {}: {e}",
+                    path.display()
+                ))
+            })?;
+            return Ok(Outcome::ok(format!(
+                "snapshot written to {}",
+                path.display()
+            )));
+        }
+        return Ok(Outcome::ok(text));
+    }
+
+    let request = request_for(&parsed.command).expect("non-help commands always map to a request");
+    let response = client.call(&request)?;
+    let success = response.is_ok();
+    Ok(Outcome {
+        text: render(&parsed.command, &response),
+        success,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::io::{BufRead, BufReader, Write};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use znet_daemon::{api, DaemonState, Phase, Response};
+
+    fn parsed(command: Command) -> Parsed {
+        Parsed {
+            command,
+            socket: None,
+        }
+    }
+
+    fn socket_path(tag: &str) -> PathBuf {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "znet-cli-lib-{}-{}-{}.sock",
+            std::process::id(),
+            tag,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        path
+    }
+
+    fn state() -> Arc<DaemonState> {
+        let state = DaemonState::new()
+            .with_outbounds([znet_core::Outbound::Direct(znet_core::DirectOutbound::new(
+                "direct",
+            ))])
+            .with_scenes([znet_core::SceneRuleGroup::enabled(
+                "ai-direct",
+                "AI 专线",
+                "direct",
+            )]);
+        state.set_phase(Phase::Running);
+        state.set_tun("utun7");
+        Arc::new(state)
+    }
+
+    /// 先在测试线程 bind，避免客户端抢在后台线程之前连接（竞态）。
+    fn bind_daemon(path: &Path) -> std::os::unix::net::UnixListener {
+        let _ = std::fs::remove_file(path);
+        std::os::unix::net::UnixListener::bind(path).unwrap()
+    }
+
+    fn spawn_fake_daemon(
+        listener: std::os::unix::net::UnixListener,
+        state: Arc<DaemonState>,
+        requests: usize,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let mut handled = 0;
+            while handled < requests {
+                let Ok((stream, _)) = listener.accept() else {
+                    return;
+                };
+                let reader = BufReader::new(stream.try_clone().unwrap());
+                let mut writer = stream;
+                for line in reader.lines() {
+                    let Ok(line) = line else { return };
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let response = match api::decode_request(&line) {
+                        Ok(request) => api::handle(&state, &request),
+                        Err(err) => Response::err(err.to_string()),
+                    };
+                    writer
+                        .write_all(api::encode_response(&response).unwrap().as_bytes())
+                        .unwrap();
+                    writer.flush().unwrap();
+                    handled += 1;
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn every_command_maps_to_a_request() {
+        assert_eq!(request_for(&Command::Status), Some(Request::Status));
+        assert_eq!(request_for(&Command::NetRoutes), Some(Request::NetRoutes));
+        assert_eq!(request_for(&Command::SceneList), Some(Request::SceneList));
+        assert_eq!(request_for(&Command::Conns), Some(Request::Conns));
+        assert_eq!(
+            request_for(&Command::SceneToggle {
+                name: "公司内网".into(),
+                enabled: Some(false),
+            }),
+            Some(Request::SceneToggle {
+                id: "公司内网".into(),
+                enabled: Some(false),
+            })
+        );
+        assert_eq!(
+            request_for(&Command::ExitSet {
+                outbound: "direct".into()
+            }),
+            Some(Request::ExitSet {
+                outbound: "direct".into()
+            })
+        );
+        assert_eq!(
+            request_for(&Command::NetJoin {
+                network_name: "rea-home".into(),
+                virtual_ipv4: "10.144.0.3/24".into(),
+                peers: vec!["tcp://a:1".into()],
+            }),
+            Some(Request::NetJoin {
+                network_name: "rea-home".into(),
+                virtual_ipv4: "10.144.0.3/24".into(),
+                peers: vec!["tcp://a:1".into()],
+            })
+        );
+        assert_eq!(
+            request_for(&Command::Bench { rounds: 3 }),
+            Some(Request::Bench { rounds: 3 })
+        );
+        assert_eq!(request_for(&Command::Help), None);
+    }
+
+    #[test]
+    fn help_needs_no_daemon() {
+        let outcome = run(&parsed(Command::Help)).unwrap();
+        assert!(outcome.success);
+        assert!(outcome.text.contains("znet-cli status"));
+    }
+
+    #[test]
+    fn status_end_to_end_against_daemon_protocol() {
+        let path = socket_path("status");
+        let listener = bind_daemon(&path);
+        let handle = spawn_fake_daemon(listener, state(), 1);
+
+        let outcome = run(&Parsed {
+            command: Command::Status,
+            socket: Some(path.clone()),
+        })
+        .unwrap();
+        assert!(outcome.success);
+        assert!(outcome.text.contains("phase        running"));
+        assert!(outcome.text.contains("tun          utun7"));
+        assert!(outcome.text.contains("[on ] AI 专线 -> direct"));
+
+        handle.join().unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn semantic_failure_is_not_a_transport_error() {
+        let path = socket_path("bad-exit");
+        let listener = bind_daemon(&path);
+        let handle = spawn_fake_daemon(listener, state(), 1);
+
+        let outcome = run(&Parsed {
+            command: Command::ExitSet {
+                outbound: "ghost".into(),
+            },
+            socket: Some(path),
+        })
+        .unwrap();
+        assert!(!outcome.success);
+        // daemon 的错误带 NetError::Config 前缀，CLI 只负责原样前置 "error: "
+        assert!(outcome.text.starts_with("error: "), "{}", outcome.text);
+        assert!(
+            outcome.text.contains("unknown outbound"),
+            "{}",
+            outcome.text
+        );
+
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn net_join_end_to_end() {
+        let path = socket_path("join");
+        let listener = bind_daemon(&path);
+        let handle = spawn_fake_daemon(listener, state(), 1);
+
+        let outcome = run(&Parsed {
+            command: Command::NetJoin {
+                network_name: "rea-home".into(),
+                virtual_ipv4: "10.144.0.3/24".into(),
+                peers: vec!["router.lan:11010".into()],
+            },
+            socket: Some(path.clone()),
+        })
+        .unwrap();
+        assert!(outcome.success);
+        assert!(outcome
+            .text
+            .contains("accepted network rea-home with 1 peer(s)"));
+        assert!(outcome.text.contains("restart required"));
+
+        handle.join().unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn bench_end_to_end() {
+        let path = socket_path("bench");
+        let listener = bind_daemon(&path);
+        let handle = spawn_fake_daemon(listener, state(), 3);
+
+        let outcome = run(&Parsed {
+            command: Command::Bench { rounds: 3 },
+            socket: Some(path.clone()),
+        })
+        .unwrap();
+        assert!(outcome.success);
+        assert!(outcome.text.contains("control-plane RTT over 3 round(s)"));
+
+        handle.join().unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn missing_daemon_is_a_transport_error() {
+        let err = run(&Parsed {
+            command: Command::Status,
+            socket: Some(socket_path("absent")),
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("cannot reach z-net daemon"));
+    }
+}

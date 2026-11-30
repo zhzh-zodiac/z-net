@@ -1,0 +1,27 @@
+[package]
+name = "znet-stack"
+description = "z-net 四元组 smoltcp TCP 终结 + UDP NAT + fake-ip DNS（Wave 1 / 任务 C2）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+znet-core.workspace = true
+znet-transport.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "sync", "time"] }
+smoltcp = { version = "0.14", default-features = false, features = [
+    "std",
+    "medium-ip",
+    "proto-ipv4",
+    "proto-ipv6",
+    "socket-tcp",
+] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
+
+[lints]
+workspace = true

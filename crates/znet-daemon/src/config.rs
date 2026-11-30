@@ -1,0 +1,1254 @@
+//! 单一 `znet.toml` 配置加载器（Wave 2.5 / 分组 A）。
+//!
+//! 一个文件描述整台设备的运行形态，不再拆成 Clash 档案 + EasyTier 命令行 +
+//! 手写脚本三份配置（见 `ARCHITECTURE.md` §2.1）：
+//!
+//! ```toml
+//! [network]              # EasyTier 组网（恒 no-tun）
+//! [[outbounds]]          # 多条命名线路：Direct / Socks5 / Http / AnyTls / PeerExit
+//! [[urltest]]            # URLTest 节点组（自动测速选优）
+//! [[scenes]]             # 场景规则组（域名 / IP / 进程 + enabled 开关）
+//! [dns]                  # fake-ip + fake-ip-filter 白名单
+//! [bypass]               # 旁路清单（docker vpnkit / aTrust 网关）
+//! [sharing]              # 单机多端口共享 + ExitAcl 白名单
+//! [daemon]               # 进程 / 恢复 / socket 等运行参数
+//! ```
+//!
+//! ## 校验优先于启动
+//!
+//! [`ZnetConfig::validate`] 是**纯函数**，不碰 I/O，覆盖四类容易配错的地方：
+//!
+//! 1. 线路名重复，或场景 / URLTest 引用了不存在的线路；
+//! 2. EasyTier 配置违反 `no-tun` 与回环 RPC 两条硬底线；
+//! 3. 共享端口冲突，或桥接线路用了非 SOCKS5 协议；
+//! 4. `fake-ip-filter` 模式非法、旁路 CIDR 写错。
+//!
+//! `znetd --dry-run` 正是只跑这一层：无 root 也能确认「配置能不能起来」。
+//!
+//! ## 与其他 crate 的关系
+//!
+//! 本模块只做**模型与转换**，不持有运行时对象：转出来的 [`Outbound`] /
+//! [`SceneRuleGroup`] / [`EasyTierConfig`] 都是 `znet-core` 与 `znet-overlay`
+//! 的既有类型，运行时装配由 [`crate::runtime`] 负责。
+
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+
+use ipnet::IpNet;
+use serde::{Deserialize, Serialize};
+use znet_core::{
+    AnyTlsOutbound, DirectOutbound, Endpoint, HttpOutbound, NetError, NetResult, Outbound,
+    PeerExitOutbound, SceneRuleGroup, Socks5Outbound,
+};
+use znet_overlay::{EasyTierConfig, PeerUri};
+
+/// 默认配置文件名。
+pub const DEFAULT_CONFIG_FILE: &str = "znet.toml";
+
+/// 默认内置 DNS 监听地址（53 端口由 TUN 侧截获，无需 root 绑定特权端口）。
+pub const DEFAULT_DNS_LISTEN: &str = "127.0.0.1:1053";
+
+/// 默认 fake-ip 网段（RFC 2544 基准测试网段，未被公网使用）。
+pub const DEFAULT_FAKE_IP_RANGE: &str = "198.18.0.0/15";
+
+/// 默认共享虚拟端口（默认出站）。
+pub const DEFAULT_SHARING_PORT: u16 = 1080;
+
+/// 默认的组网内 DNS 上游超时（毫秒）。
+pub const DEFAULT_DNS_UPSTREAM_TIMEOUT_MILLIS: u64 = 3_000;
+
+/// 默认恢复监听轮询间隔（毫秒）。
+pub const DEFAULT_RECOVERY_POLL_MILLIS: u64 = 2_000;
+
+/// 一份完整的 `znet.toml`。
+///
+/// `deny_unknown_fields` 是刻意的：把 `[outbunds]` 这类拼写错误变成启动期错误，
+/// 而不是让用户以为线路已生效、实际一路回落到默认出口。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ZnetConfig {
+    /// EasyTier 组网配置（必填）。
+    pub network: NetworkConfig,
+    /// 命名线路表；名字在文件内唯一。
+    #[serde(default)]
+    pub outbounds: Vec<OutboundConfig>,
+    /// URLTest 节点组。
+    #[serde(default)]
+    pub urltest: Vec<UrlTestGroupConfig>,
+    /// 场景规则组（含 `enabled` 开关）。
+    #[serde(default)]
+    pub scenes: Vec<SceneRuleGroup>,
+    /// 内置 fake-ip DNS。
+    #[serde(default)]
+    pub dns: DnsConfig,
+    /// 旁路清单。
+    #[serde(default)]
+    pub bypass: BypassConfig,
+    /// 单机多端口共享。
+    #[serde(default)]
+    pub sharing: SharingConfig,
+    /// 运行时参数。
+    #[serde(default)]
+    pub daemon: DaemonConfig,
+}
+
+impl ZnetConfig {
+    /// 从文件读取并解析（不做校验）。
+    pub fn load(path: impl AsRef<Path>) -> NetResult<Self> {
+        let path = path.as_ref();
+        let text = std::fs::read_to_string(path).map_err(|err| {
+            NetError::Config(format!("cannot read config {}: {err}", path.display()))
+        })?;
+        Self::parse(&text)
+            .map_err(|err| NetError::Config(format!("invalid config {}: {err}", path.display())))
+    }
+
+    /// 解析 TOML 文本（不做校验）。
+    pub fn parse(text: &str) -> NetResult<Self> {
+        toml::from_str(text).map_err(|err| NetError::Config(format!("toml parse error: {err}")))
+    }
+
+    /// 从文件读取、解析并校验。
+    pub fn load_validated(path: impl AsRef<Path>) -> NetResult<Self> {
+        let config = Self::load(path)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// 全量校验。任何一条不合格都返回 `NetError::Config`。
+    pub fn validate(&self) -> NetResult<()> {
+        self.network.validate()?;
+
+        // 1) 线路名唯一且非空。
+        let mut names: Vec<&str> = Vec::with_capacity(self.outbounds.len());
+        for outbound in &self.outbounds {
+            let name = outbound.name().trim();
+            if name.is_empty() {
+                return Err(NetError::Config("outbound name must not be empty".into()));
+            }
+            if names.contains(&name) {
+                return Err(NetError::Config(format!(
+                    "duplicate outbound name {name:?}"
+                )));
+            }
+            names.push(name);
+        }
+        if names.is_empty() {
+            return Err(NetError::Config(
+                "at least one [[outbounds]] entry is required".into(),
+            ));
+        }
+
+        // 2) 场景规则组必须引用已存在的线路。
+        let mut scene_ids: Vec<&str> = Vec::with_capacity(self.scenes.len());
+        for scene in &self.scenes {
+            if scene.id.trim().is_empty() {
+                return Err(NetError::Config("scene id must not be empty".into()));
+            }
+            if scene_ids.contains(&scene.id.as_str()) {
+                return Err(NetError::Config(format!(
+                    "duplicate scene id {:?}",
+                    scene.id
+                )));
+            }
+            scene_ids.push(&scene.id);
+            // 目标线路的合法性在 URLTest 组名收集完成后统一校验：场景可以指向
+            // 普通线路，也可以指向 URLTest 节点组。
+        }
+
+        // 3) URLTest 节点组：至少两个节点，且全部是已配置线路。
+        let mut group_names: Vec<&str> = Vec::with_capacity(self.urltest.len());
+        for group in &self.urltest {
+            if group.name.trim().is_empty() {
+                return Err(NetError::Config(
+                    "urltest group name must not be empty".into(),
+                ));
+            }
+            if group_names.contains(&group.name.as_str()) {
+                return Err(NetError::Config(format!(
+                    "duplicate urltest group name {:?}",
+                    group.name
+                )));
+            }
+            group_names.push(&group.name);
+            if group.nodes.len() < 2 {
+                return Err(NetError::Config(format!(
+                    "urltest group {:?} needs at least 2 nodes, got {}",
+                    group.name,
+                    group.nodes.len()
+                )));
+            }
+            for node in &group.nodes {
+                if !names.contains(&node.as_str()) {
+                    return Err(NetError::Config(format!(
+                        "urltest group {:?} references unknown outbound {node:?}",
+                        group.name
+                    )));
+                }
+            }
+            group.validate()?;
+        }
+
+        // URLTest 组名不能与线路名冲突：两者共用同一份「线路」寻址空间。
+        for group in &self.urltest {
+            if names.contains(&group.name.as_str()) {
+                return Err(NetError::Config(format!(
+                    "urltest group {:?} collides with an outbound of the same name",
+                    group.name
+                )));
+            }
+        }
+
+        // 4) 场景若指向 URLTest 组，组必须存在（否则 runtime 找不到可拨号的线路）。
+        for scene in &self.scenes {
+            let target = scene.outbound.as_str();
+            if !names.contains(&target) && !group_names.contains(&target) {
+                return Err(NetError::Config(format!(
+                    "scene {:?} references unknown outbound/urltest group {target:?}",
+                    scene.id
+                )));
+            }
+        }
+        // 上面的「必须存在」放宽后，逐个场景再确认一次不落到空引用。
+        for scene in &self.scenes {
+            let target = scene.outbound.as_str();
+            if !names.contains(&target) && !group_names.contains(&target) {
+                return Err(NetError::Config(format!(
+                    "scene {:?} target {target:?} is neither an outbound nor a urltest group",
+                    scene.id
+                )));
+            }
+        }
+
+        self.dns.validate()?;
+        self.bypass.validate()?;
+        self.sharing.validate(&names)?;
+        self.daemon.validate()?;
+        Ok(())
+    }
+
+    /// 转成 `znet-core` 的线路表。
+    pub fn outbounds(&self) -> NetResult<Vec<Outbound>> {
+        self.outbounds
+            .iter()
+            .map(OutboundConfig::to_outbound)
+            .collect()
+    }
+
+    /// 场景规则组（与文件顺序一致）。
+    pub fn scenes(&self) -> Vec<SceneRuleGroup> {
+        self.scenes.clone()
+    }
+
+    /// 默认出口名：优先 `[daemon].default_exit`，否则取第一条非 URLTest 线路。
+    pub fn default_exit(&self) -> Option<String> {
+        if let Some(name) = &self.daemon.default_exit {
+            return Some(name.clone());
+        }
+        self.outbounds
+            .first()
+            .map(|outbound| outbound.name().to_owned())
+    }
+
+    /// 需要参与规则匹配的全部节点名（线路 + URLTest 组）。
+    pub fn all_node_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .outbounds
+            .iter()
+            .map(|outbound| outbound.name().to_owned())
+            .collect();
+        names.extend(self.urltest.iter().map(|group| group.name.clone()));
+        names
+    }
+
+    /// 供 `validate` 子命令展示的摘要（脱敏：不输出任何密码）。
+    pub fn summary(&self) -> serde_json::Value {
+        serde_json::json!({
+            "network": {
+                "network_name": self.network.network_name,
+                "instance_name": self.network.instance_name,
+                "virtual_ipv4": self.network.virtual_ipv4.to_string(),
+                "no_tun": true,
+                "peers": self.network.peers.len(),
+            },
+            "outbounds": self.outbounds.iter().map(|outbound| serde_json::json!({
+                "name": outbound.name(),
+                "type": outbound.kind(),
+            })).collect::<Vec<_>>(),
+            "urltest": self.urltest.iter().map(|group| serde_json::json!({
+                "name": group.name,
+                "nodes": group.nodes,
+                "url": group.url,
+                "interval_secs": group.interval().as_secs(),
+            })).collect::<Vec<_>>(),
+            "scenes": self.scenes.iter().map(|scene| serde_json::json!({
+                "id": scene.id,
+                "name": scene.name,
+                "enabled": scene.enabled,
+                "outbound": scene.outbound,
+                "rules": scene.rules.len(),
+            })).collect::<Vec<_>>(),
+            "dns": {
+                "enabled": self.dns.enabled,
+                "listen": self.dns.listen,
+                "fake_ip_range": self.dns.fake_ip_range.to_string(),
+                "ttl_secs": self.dns.ttl_secs,
+                "fake_ip_filter": self.dns.fake_ip_filter.len(),
+            },
+            "bypass": {
+                "cidrs": self.bypass.cidrs,
+                "no_resolve": self.bypass.no_resolve,
+            },
+            "sharing": {
+                "enabled": self.sharing.enabled,
+                "vip": self.sharing.vip.map(|ip| ip.to_string()),
+                "ports": self.sharing.lines.iter().map(|line| line.port).collect::<Vec<_>>(),
+                "acl_peers": self.sharing.acl.peers,
+            },
+        })
+    }
+}
+
+/// EasyTier 组网配置。
+///
+/// 字段与 [`EasyTierConfig`] 一一对应，但全部用「人写 TOML 友好」的字符串，
+/// 转换时再解析；`no_tun` 不接受配置，恒为 `true`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkConfig {
+    /// 本机实例名。
+    pub instance_name: String,
+    /// 网络名（组网的「房间号」）。
+    pub network_name: String,
+    /// 网络密钥；空串表示开放网络。
+    #[serde(default)]
+    pub network_secret: String,
+    /// 本机虚拟 IP / 前缀（`10.144.0.10/24`）。
+    pub virtual_ipv4: IpNet,
+    /// 静态对端（`tcp://router.lan:11010`）。
+    #[serde(default)]
+    pub peers: Vec<String>,
+    /// 本机监听地址。
+    #[serde(default)]
+    pub listeners: Vec<String>,
+    /// RPC 监听地址，必须是回环。
+    #[serde(default = "default_rpc_portal")]
+    pub rpc_portal: String,
+    /// 允许其它节点经本机访问本机物理子网。
+    #[serde(default)]
+    pub proxy_network: bool,
+    /// 本机作为 L3 出口节点。
+    #[serde(default)]
+    pub enable_exit_node: bool,
+    /// 向组网内发布的子网。
+    #[serde(default)]
+    pub subnets: Vec<IpNet>,
+    /// 虚拟网 MTU。
+    #[serde(default = "default_mtu")]
+    pub mtu: u16,
+}
+
+impl Default for NetworkConfig {
+    fn default() -> Self {
+        Self {
+            instance_name: "znet-node".into(),
+            network_name: "znet".into(),
+            network_secret: String::new(),
+            virtual_ipv4: "10.144.0.10/24".parse().expect("static cidr is valid"),
+            peers: Vec::new(),
+            listeners: Vec::new(),
+            rpc_portal: default_rpc_portal(),
+            proxy_network: false,
+            enable_exit_node: false,
+            subnets: Vec::new(),
+            mtu: default_mtu(),
+        }
+    }
+}
+
+impl NetworkConfig {
+    /// 校验并转成 EasyTier 配置。
+    pub fn to_easytier(&self) -> NetResult<EasyTierConfig> {
+        self.validate()?;
+        let mut peers = Vec::with_capacity(self.peers.len());
+        for peer in &self.peers {
+            peers.push(PeerUri::parse(peer)?);
+        }
+        Ok(EasyTierConfig {
+            instance_name: self.instance_name.clone(),
+            network_name: self.network_name.clone(),
+            network_secret: self.network_secret.clone(),
+            ipv4: self.virtual_ipv4,
+            peers,
+            listeners: self.listeners.clone(),
+            rpc_portal: self.rpc_portal.clone(),
+            no_tun: true,
+            proxy_network: self.proxy_network,
+            enable_exit_node: self.enable_exit_node,
+            subnets: self.subnets.clone(),
+            mtu: self.mtu,
+            socks5: None,
+        })
+    }
+
+    /// 字段校验；最终仍由 [`EasyTierConfig::validate`] 兜底。
+    pub fn validate(&self) -> NetResult<()> {
+        if self.instance_name.trim().is_empty() {
+            return Err(NetError::Config(
+                "network.instance_name must not be empty".into(),
+            ));
+        }
+        if self.virtual_ipv4.prefix_len() == 0 {
+            return Err(NetError::Config(
+                "network.virtual_ipv4 must carry the virtual network prefix (e.g. 10.144.0.10/24)"
+                    .into(),
+            ));
+        }
+        if self.mtu < 576 {
+            return Err(NetError::Config(format!(
+                "network.mtu too small: {}",
+                self.mtu
+            )));
+        }
+        let rpc = self
+            .rpc_portal
+            .parse::<SocketAddr>()
+            .map_err(|_| NetError::Config(format!("bad rpc_portal: {:?}", self.rpc_portal)))?;
+        if !rpc.ip().is_loopback() {
+            return Err(NetError::Config(format!(
+                "rpc_portal must be loopback, got {rpc}"
+            )));
+        }
+        for peer in &self.peers {
+            PeerUri::parse(peer)?;
+        }
+        for listener in &self.listeners {
+            PeerUri::parse(listener)?;
+        }
+        self.to_easytier_unchecked().validate()
+    }
+
+    /// 不递归的自检路径：只做 EasyTier 侧的校验。
+    fn to_easytier_unchecked(&self) -> EasyTierConfig {
+        EasyTierConfig {
+            instance_name: self.instance_name.clone(),
+            network_name: self.network_name.clone(),
+            network_secret: self.network_secret.clone(),
+            ipv4: self.virtual_ipv4,
+            peers: Vec::new(),
+            listeners: Vec::new(),
+            rpc_portal: self.rpc_portal.clone(),
+            no_tun: true,
+            proxy_network: self.proxy_network,
+            enable_exit_node: self.enable_exit_node,
+            subnets: Vec::new(),
+            mtu: self.mtu,
+            socks5: None,
+        }
+    }
+}
+
+/// 线路承载方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TransportKind {
+    /// 物理网卡 / 回环。
+    #[default]
+    Direct,
+    /// EasyTier 虚拟 Socket。
+    Overlay,
+}
+
+/// 一条命名线路的配置。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum OutboundConfig {
+    /// 直连（可绑定物理接口 + `no-resolve`）。
+    Direct {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bind_interface: Option<String>,
+        #[serde(default)]
+        no_resolve: bool,
+    },
+    /// SOCKS5 出口（本机 `docker-atrust` / 对端共享端口）。
+    Socks5 {
+        name: String,
+        /// `host:port`。
+        server: String,
+        #[serde(default)]
+        transport: TransportKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        username: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password: Option<String>,
+        #[serde(default = "default_true")]
+        udp_associate: bool,
+    },
+    /// HTTP CONNECT 出口（旁路由 OpenClash）。
+    Http {
+        name: String,
+        server: String,
+        #[serde(default)]
+        transport: TransportKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        username: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password: Option<String>,
+        #[serde(default)]
+        tls: bool,
+    },
+    /// AnyTLS 出口（TCP + UoT UDP）。
+    AnyTls {
+        name: String,
+        server: String,
+        #[serde(default)]
+        transport: TransportKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sni: Option<String>,
+        password: String,
+        #[serde(default)]
+        skip_cert_verify: bool,
+    },
+    /// 组网内对端出口（经 EasyTier 到对端映射端口）。
+    PeerExit {
+        name: String,
+        /// 出口机 VIP。
+        peer: IpAddr,
+        port: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        username: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password: Option<String>,
+    },
+}
+
+impl OutboundConfig {
+    /// 线路名。
+    pub fn name(&self) -> &str {
+        match self {
+            OutboundConfig::Direct { name, .. }
+            | OutboundConfig::Socks5 { name, .. }
+            | OutboundConfig::Http { name, .. }
+            | OutboundConfig::AnyTls { name, .. }
+            | OutboundConfig::PeerExit { name, .. } => name,
+        }
+    }
+
+    /// 线路类型标签。
+    pub fn kind(&self) -> &'static str {
+        match self {
+            OutboundConfig::Direct { .. } => "direct",
+            OutboundConfig::Socks5 { .. } => "socks5",
+            OutboundConfig::Http { .. } => "http",
+            OutboundConfig::AnyTls { .. } => "anytls",
+            OutboundConfig::PeerExit { .. } => "peer-exit",
+        }
+    }
+
+    /// 是否经 EasyTier。
+    pub fn is_overlay(&self) -> bool {
+        match self {
+            OutboundConfig::Direct { .. } => false,
+            OutboundConfig::Socks5 { transport, .. }
+            | OutboundConfig::Http { transport, .. }
+            | OutboundConfig::AnyTls { transport, .. } => *transport == TransportKind::Overlay,
+            OutboundConfig::PeerExit { .. } => true,
+        }
+    }
+
+    /// 转成 `znet-core` 的线路类型。
+    pub fn to_outbound(&self) -> NetResult<Outbound> {
+        let name = self.name().trim();
+        if name.is_empty() {
+            return Err(NetError::Config("outbound name must not be empty".into()));
+        }
+        Ok(match self {
+            OutboundConfig::Direct {
+                name,
+                bind_interface,
+                no_resolve,
+            } => Outbound::Direct(DirectOutbound {
+                name: name.clone(),
+                bind_interface: bind_interface.clone(),
+                no_resolve: *no_resolve,
+            }),
+            OutboundConfig::Socks5 {
+                name,
+                server,
+                transport,
+                username,
+                password,
+                udp_associate,
+            } => Outbound::Socks5(Socks5Outbound {
+                name: name.clone(),
+                server: endpoint_of(*transport, server)?,
+                username: username.clone(),
+                password: password.clone(),
+                udp_associate: *udp_associate,
+            }),
+            OutboundConfig::Http {
+                name,
+                server,
+                transport,
+                username,
+                password,
+                tls,
+            } => Outbound::Http(HttpOutbound {
+                name: name.clone(),
+                server: endpoint_of(*transport, server)?,
+                username: username.clone(),
+                password: password.clone(),
+                tls: *tls,
+            }),
+            OutboundConfig::AnyTls {
+                name,
+                server,
+                transport,
+                sni,
+                password,
+                skip_cert_verify,
+            } => {
+                if password.is_empty() {
+                    return Err(NetError::Config(format!(
+                        "anytls outbound {name:?} requires a password"
+                    )));
+                }
+                Outbound::AnyTls(AnyTlsOutbound {
+                    name: name.clone(),
+                    server: endpoint_of(*transport, server)?,
+                    sni: sni.clone(),
+                    password: password.clone(),
+                    skip_cert_verify: *skip_cert_verify,
+                })
+            }
+            OutboundConfig::PeerExit {
+                name,
+                peer,
+                port,
+                username,
+                password,
+            } => {
+                if *port == 0 {
+                    return Err(NetError::Config(format!(
+                        "peer-exit outbound {name:?} has port 0"
+                    )));
+                }
+                Outbound::PeerExit(PeerExitOutbound {
+                    name: name.clone(),
+                    peer: *peer,
+                    port: *port,
+                    username: username.clone(),
+                    password: password.clone(),
+                })
+            }
+        })
+    }
+}
+
+/// URLTest 节点组。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UrlTestGroupConfig {
+    /// 组名；场景可以直接指向它。
+    pub name: String,
+    /// 参与测速的线路名（至少两个）。
+    pub nodes: Vec<String>,
+    /// 探测 URL；仅用于日志与诊断（`TransportProber` 测的是建连 RTT）。
+    #[serde(default = "default_urltest_url")]
+    pub url: String,
+    /// 两轮探测间隔。
+    #[serde(default = "default_urltest_interval")]
+    pub interval_secs: u64,
+    /// 单节点超时。
+    #[serde(default = "default_urltest_timeout")]
+    pub timeout_millis: u64,
+    /// 连续失败剔除阈值。
+    #[serde(default = "default_urltest_max_failures")]
+    pub max_failures: u32,
+}
+
+impl UrlTestGroupConfig {
+    /// 探测间隔。
+    pub fn interval(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.interval_secs.max(1))
+    }
+
+    /// 单节点超时。
+    pub fn timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.timeout_millis.max(1))
+    }
+
+    /// 字段校验。
+    pub fn validate(&self) -> NetResult<()> {
+        if !self.url.starts_with("http://") && !self.url.starts_with("https://") {
+            return Err(NetError::Config(format!(
+                "urltest group {:?} url must be http(s), got {:?}",
+                self.name, self.url
+            )));
+        }
+        if self.timeout_millis == 0 {
+            return Err(NetError::Config(format!(
+                "urltest group {:?} timeout_millis must be > 0",
+                self.name
+            )));
+        }
+        if self.max_failures == 0 {
+            return Err(NetError::Config(format!(
+                "urltest group {:?} max_failures must be > 0",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// 内置 fake-ip DNS 配置。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsConfig {
+    /// 是否启用内置 DNS。
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// 本机监听地址（TUN 侧把 53 端口流量重定向到这里）。
+    #[serde(default = "default_dns_listen")]
+    pub listen: String,
+    /// fake-ip 网段。
+    #[serde(default = "default_fake_ip_range")]
+    pub fake_ip_range: IpNet,
+    /// 短 TTL（秒），会被收敛到 1~5。
+    #[serde(default = "default_ttl")]
+    pub ttl_secs: u8,
+    /// `fake-ip-filter` 白名单（域名后缀 / 关键字 / 正则前缀）。
+    ///
+    /// 命中即返回真实 IP，不分配假 IP——避免假 IP 误伤 EasyTier 中继、
+    /// aTrust 登录认证、`.local`、NTP/STUN 等必须拿到真实地址的域名。
+    #[serde(default = "default_fake_ip_filter")]
+    pub fake_ip_filter: Vec<String>,
+    /// 上游 DNS（`Bypass` 的查询转发目标）。
+    #[serde(default = "default_dns_upstreams")]
+    pub upstreams: Vec<String>,
+    /// 上游查询超时。
+    #[serde(default = "default_dns_upstream_timeout")]
+    pub upstream_timeout_millis: u64,
+    /// 缓存上限（LRU）。
+    #[serde(default = "default_dns_capacity")]
+    pub capacity: usize,
+}
+
+impl Default for DnsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            listen: default_dns_listen(),
+            fake_ip_range: default_fake_ip_range(),
+            ttl_secs: default_ttl(),
+            fake_ip_filter: default_fake_ip_filter(),
+            upstreams: default_dns_upstreams(),
+            upstream_timeout_millis: default_dns_upstream_timeout(),
+            capacity: default_dns_capacity(),
+        }
+    }
+}
+
+impl DnsConfig {
+    /// 监听地址。
+    pub fn listen_addr(&self) -> NetResult<SocketAddr> {
+        self.listen
+            .parse()
+            .map_err(|_| NetError::Config(format!("bad dns.listen {:?}", self.listen)))
+    }
+
+    /// 解析后的上游地址。
+    pub fn upstream_addrs(&self) -> NetResult<Vec<SocketAddr>> {
+        let mut out = Vec::with_capacity(self.upstreams.len());
+        for upstream in &self.upstreams {
+            let addr: SocketAddr = upstream
+                .parse()
+                .map_err(|_| NetError::Config(format!("bad dns.upstreams entry {upstream:?}")))?;
+            out.push(addr);
+        }
+        if out.is_empty() {
+            return Err(NetError::Config(
+                "dns.upstreams must not be empty when dns.enabled = true".into(),
+            ));
+        }
+        Ok(out)
+    }
+
+    /// 字段校验。
+    pub fn validate(&self) -> NetResult<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        self.listen_addr()?;
+        self.upstream_addrs()?;
+        if !self.fake_ip_range.contains(&IpAddr::from([198, 18, 0, 1]))
+            && self.fake_ip_range.prefix_len() > 15
+        {
+            return Err(NetError::Config(format!(
+                "dns.fake_ip_range {} leaves no room for fake IPs",
+                self.fake_ip_range
+            )));
+        }
+        if self.capacity == 0 {
+            return Err(NetError::Config("dns.capacity must be > 0".into()));
+        }
+        if self.upstream_timeout_millis == 0 {
+            return Err(NetError::Config(
+                "dns.upstream_timeout_millis must be > 0".into(),
+            ));
+        }
+        // 白名单模式交给 FakeIpFilter 编译，非法模式在启动期就暴露。
+        let mut filter = znet_stack::dns::FakeIpFilter::defaults();
+        filter.extend(self.fake_ip_filter.iter().map(String::as_str));
+        Ok(())
+    }
+}
+
+/// 旁路清单配置。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BypassConfig {
+    /// 额外旁路 CIDR（在默认 docker `vpnkit` / aTrust 网关之外追加）。
+    #[serde(default)]
+    pub cidrs: Vec<IpNet>,
+    /// 是否包含默认旁路（`192.168.65.0/24`、`100.64.0.0/10` 等）。
+    #[serde(default = "default_true")]
+    pub include_defaults: bool,
+    /// 是否对这些地址 `no-resolve`（不发 DNS，直接用 IP）。
+    #[serde(default = "default_true")]
+    pub no_resolve: bool,
+}
+
+impl Default for BypassConfig {
+    fn default() -> Self {
+        Self {
+            cidrs: Vec::new(),
+            include_defaults: true,
+            no_resolve: true,
+        }
+    }
+}
+
+impl BypassConfig {
+    /// 校验。
+    pub fn validate(&self) -> NetResult<()> {
+        Ok(())
+    }
+
+    /// CIDR 列表（含默认项，去重且保持稳定顺序）。
+    pub fn effective_cidrs(&self) -> Vec<IpNet> {
+        let mut out: Vec<IpNet> = Vec::new();
+        if self.include_defaults {
+            out.extend(znet_core_bypass_defaults());
+        }
+        for cidr in &self.cidrs {
+            if !out.contains(cidr) {
+                out.push(*cidr);
+            }
+        }
+        out
+    }
+}
+
+/// 默认旁路网段（与 [`crate::bypass`] 的默认清单保持一致）。
+fn znet_core_bypass_defaults() -> Vec<IpNet> {
+    [
+        "192.168.65.0/24", // docker vpnkit
+        "100.64.0.0/10",   // aTrust 容器隧道网关
+        "127.0.0.0/8",
+        "10.144.0.0/24",  // 虚拟网自身
+        "169.254.0.0/16", // 链路本地
+        "224.0.0.0/4",    // 组播
+        "255.255.255.255/32",
+    ]
+    .iter()
+    .filter_map(|cidr| cidr.parse().ok())
+    .collect()
+}
+
+/// 单机多端口共享配置。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharingConfig {
+    /// 是否共享本机线路。
+    #[serde(default)]
+    pub enabled: bool,
+    /// 本机 EasyTier VIP；启用共享时必填。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vip: Option<IpAddr>,
+    /// 每条可共享线路映射到的虚拟端口。
+    #[serde(default)]
+    pub lines: Vec<SharedLineConfig>,
+    /// 准入控制（对端白名单 + 凭据）。
+    #[serde(default)]
+    pub acl: ExitAclConfig,
+}
+
+impl Default for SharingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            vip: None,
+            lines: Vec::new(),
+            acl: ExitAclConfig::default(),
+        }
+    }
+}
+
+impl SharingConfig {
+    /// 校验；`known` 是已配置线路名，用于校验桥接上游引用。
+    pub fn validate(&self, known: &[&str]) -> NetResult<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.vip.is_none() {
+            return Err(NetError::Config(
+                "sharing.enabled = true requires sharing.vip".into(),
+            ));
+        }
+        if self.lines.is_empty() {
+            return Err(NetError::Config(
+                "sharing.enabled = true requires at least one [[sharing.lines]]".into(),
+            ));
+        }
+        let mut ports: Vec<u16> = Vec::with_capacity(self.lines.len());
+        for line in &self.lines {
+            line.validate()?;
+            if ports.contains(&line.port) {
+                return Err(NetError::Config(format!(
+                    "shared port {} is used by more than one line",
+                    line.port
+                )));
+            }
+            ports.push(line.port);
+            if let Some(upstream) = &line.upstream_outbound {
+                if !known.contains(&upstream.as_str()) {
+                    return Err(NetError::Config(format!(
+                        "shared line {:?} bridges unknown outbound {upstream:?}",
+                        line.name
+                    )));
+                }
+            }
+        }
+        self.acl.validate()
+    }
+}
+
+/// 一条共享线路。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharedLineConfig {
+    /// 线路名（客户端的 `peer-exit` 线路引用它）。
+    pub name: String,
+    /// 虚拟端口（`vip:<port>`）。
+    pub port: u16,
+    /// 对端使用的协议。
+    #[serde(default)]
+    pub protocol: SharedProtocol,
+    /// 桥接本机的某条已配置线路（例如 `atrust`）。
+    ///
+    /// 为空表示这条共享线路直接按目标出网。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_outbound: Option<String>,
+}
+
+impl SharedLineConfig {
+    /// 校验。
+    pub fn validate(&self) -> NetResult<()> {
+        if self.name.trim().is_empty() {
+            return Err(NetError::Config(
+                "shared line name must not be empty".into(),
+            ));
+        }
+        if self.port == 0 {
+            return Err(NetError::Config(format!(
+                "shared line {:?} has port 0",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// 共享线路对外协议。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SharedProtocol {
+    /// 标准 SOCKS5。
+    #[default]
+    Socks5,
+    /// HTTP CONNECT。
+    HttpConnect,
+}
+
+/// 出口准入控制。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExitAclConfig {
+    /// 允许任意对端（仅限完全可信的私有网络）。
+    #[serde(default)]
+    pub allow_any: bool,
+    /// 允许本机回环（默认开，便于本机调试）。
+    #[serde(default = "default_true")]
+    pub allow_loopback: bool,
+    /// 对端虚拟 IP / CIDR 白名单。
+    #[serde(default)]
+    pub peers: Vec<String>,
+    /// 组网内共享用的隐藏凭据。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+}
+
+impl Default for ExitAclConfig {
+    fn default() -> Self {
+        Self {
+            allow_any: false,
+            allow_loopback: true,
+            peers: Vec::new(),
+            username: None,
+            password: None,
+        }
+    }
+}
+
+impl ExitAclConfig {
+    /// 校验。
+    pub fn validate(&self) -> NetResult<()> {
+        for peer in &self.peers {
+            if peer.trim().is_empty() {
+                return Err(NetError::Config(
+                    "sharing.acl.peers has an empty entry".into(),
+                ));
+            }
+            if peer.contains('/') {
+                IpNet::from_str_strict(peer)?;
+            } else {
+                peer.parse::<IpAddr>().map_err(|_| {
+                    NetError::Config(format!("invalid sharing.acl.peers entry {peer:?}"))
+                })?;
+            }
+        }
+        match (&self.username, &self.password) {
+            (Some(user), Some(pass)) => {
+                if user.trim().is_empty() || pass.is_empty() {
+                    return Err(NetError::Config(
+                        "sharing.acl username/password must not be empty".into(),
+                    ));
+                }
+            }
+            (None, None) => {}
+            _ => {
+                return Err(NetError::Config(
+                    "sharing.acl requires both username and password".into(),
+                ))
+            }
+        }
+        Ok(())
+    }
+
+    /// 转成 `znet-proxy` 的 ACL。
+    pub fn to_exit_acl(&self) -> NetResult<znet_proxy::exit::ExitAcl> {
+        self.validate()?;
+        let mut acl = if self.allow_any {
+            znet_proxy::exit::ExitAcl::allow_any()
+        } else if self.allow_loopback {
+            znet_proxy::exit::ExitAcl::loopback_only()
+        } else {
+            znet_proxy::exit::ExitAcl::deny_all()
+        };
+        for peer in &self.peers {
+            acl.push_peer(peer)?;
+        }
+        if let (Some(user), Some(pass)) = (&self.username, &self.password) {
+            acl = acl.with_credential(user.clone(), pass.clone());
+        }
+        Ok(acl)
+    }
+}
+
+/// 运行时参数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonConfig {
+    /// EasyTier core executable; defaults to `easytier-core` on PATH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub easytier_bin: Option<PathBuf>,
+    /// Local SOCKS5 portal exposed by EasyTier core.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub easytier_socks5_port: Option<u16>,
+    /// 控制 socket 路径；`None` 取默认临时目录。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<PathBuf>,
+    /// 默认出口名；`None` 取第一条线路。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_exit: Option<String>,
+    /// 是否接管互联网（`0.0.0.0/1` + `128.0.0.0/1`）。
+    #[serde(default = "default_true")]
+    pub capture_internet: bool,
+    /// 是否启用进程路径识别（macOS `lsof`）。
+    #[serde(default = "default_true")]
+    pub process_matching: bool,
+    /// 切网 / 唤醒监听的轮询间隔。
+    #[serde(default = "default_recovery_poll")]
+    pub recovery_poll_millis: u64,
+    /// TUN MTU。
+    #[serde(default = "default_mtu")]
+    pub mtu: u16,
+    /// macOS DNS 服务名（`Wi-Fi` / `Ethernet`）。
+    #[serde(default = "default_dns_service")]
+    pub dns_service: String,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            easytier_bin: None,
+            easytier_socks5_port: None,
+            socket: None,
+            default_exit: None,
+            capture_internet: true,
+            process_matching: true,
+            recovery_poll_millis: default_recovery_poll(),
+            mtu: default_mtu(),
+            dns_service: default_dns_service(),
+        }
+    }
+}
+
+impl DaemonConfig {
+    /// 校验。
+    pub fn validate(&self) -> NetResult<()> {
+        if self
+            .easytier_bin
+            .as_ref()
+            .is_some_and(|path| path.as_os_str().is_empty())
+        {
+            return Err(NetError::Config(
+                "daemon.easytier_bin must not be empty".into(),
+            ));
+        }
+        if self.easytier_socks5_port == Some(0) {
+            return Err(NetError::Config(
+                "daemon.easytier_socks5_port must be nonzero".into(),
+            ));
+        }
+        if self.recovery_poll_millis == 0 {
+            return Err(NetError::Config(
+                "daemon.recovery_poll_millis must be > 0".into(),
+            ));
+        }
+        if self.mtu < 576 {
+            return Err(NetError::Config(format!(
+                "daemon.mtu too small: {}",
+                self.mtu
+            )));
+        }
+        if self.dns_service.trim().is_empty() {
+            return Err(NetError::Config(
+                "daemon.dns_service must not be empty".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// 恢复轮询间隔。
+    pub fn recovery_poll(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.recovery_poll_millis.max(1))
+    }
+}
+
+fn endpoint_of(kind: TransportKind, addr: &str) -> NetResult<Endpoint> {
+    let addr: SocketAddr = addr
+        .trim()
+        .parse()
+        .map_err(|_| NetError::Config(format!("bad endpoint {addr:?} (expected host:port)")))?;
+    Ok(match kind {
+        TransportKind::Direct => Endpoint::direct(addr),
+        TransportKind::Overlay => Endpoint::overlay(addr.ip(), addr.port()),
+    })
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_mtu() -> u16 {
+    znet_overlay::DEFAULT_MTU
+}
+
+fn default_rpc_portal() -> String {
+    znet_overlay::DEFAULT_RPC_PORTAL.to_owned()
+}
+
+fn default_ttl() -> u8 {
+    3
+}
+
+fn default_dns_listen() -> String {
+    DEFAULT_DNS_LISTEN.to_owned()
+}
+
+fn default_fake_ip_range() -> IpNet {
+    DEFAULT_FAKE_IP_RANGE
+        .parse()
+        .expect("static fake-ip range is valid")
+}
+
+fn default_fake_ip_filter() -> Vec<String> {
+    znet_stack::dns::filter::DEFAULT_PATTERNS
+        .iter()
+        .map(|pattern| (*pattern).to_owned())
+        .collect()
+}
+
+fn default_dns_upstreams() -> Vec<String> {
+    vec!["223.5.5.5:53".to_owned(), "1.1.1.1:53".to_owned()]
+}
+
+fn default_dns_upstream_timeout() -> u64 {
+    DEFAULT_DNS_UPSTREAM_TIMEOUT_MILLIS
+}
+
+fn default_dns_capacity() -> usize {
+    znet_stack::dns::pool::DEFAULT_MAX_ENTRIES
+}
+
+fn default_urltest_url() -> String {
+    "https://www.gstatic.com/generate_204".to_owned()
+}
+
+fn default_urltest_interval() -> u64 {
+    300
+}
+
+fn default_urltest_timeout() -> u64 {
+    5_000
+}
+
+fn default_urltest_max_failures() -> u32 {
+    3
+}
+
+fn default_recovery_poll() -> u64 {
+    DEFAULT_RECOVERY_POLL_MILLIS
+}
+
+fn default_dns_service() -> String {
+    znet_platform::DEFAULT_SERVICE.to_owned()
+}
+
+trait IpNetParseExt {
+    fn from_str_strict(raw: &str) -> NetResult<IpNet>;
+}
+
+impl IpNetParseExt for IpNet {
+    fn from_str_strict(raw: &str) -> NetResult<IpNet> {
+        raw.trim()
+            .parse()
+            .map_err(|_| NetError::Config(format!("invalid cidr {raw:?}")))
+    }
+}

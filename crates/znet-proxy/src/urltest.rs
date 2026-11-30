@@ -1,0 +1,575 @@
+//! URLTest 自动测速选优。
+//!
+//! 语义对齐 Clash / Mihomo 的 `url-test` 组：
+//!
+//! - **并发探测**所有节点，取最快者；
+//! - **缓存**最近一次结果，读侧（UI / 分流决策）不必每次重新探测；
+//! - **失败自动剔除**：连续失败达到阈值后从「可用集合」移除，
+//!   下一次探测成功则自动恢复。
+//!
+//! 探测行为由 [`Prober`] 注入，因此本模块完全可测：
+//! 测试里用固定延迟的假探测器，生产环境用 [`TransportProber`]
+//! （经 [`Transport`] 拨号测 RTT，不关心具体协议）。
+
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use znet_core::{Endpoint, NetError, NetResult, Outbound};
+use znet_transport::{BoxFuture, Transport};
+
+/// 探测接口。
+pub trait Prober: Send + Sync {
+    /// 探测单个节点，返回往返延迟。
+    fn probe<'a>(&'a self, node: &'a str) -> BoxFuture<'a, NetResult<Duration>>;
+}
+
+/// 默认探测间隔。
+pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(300);
+/// 默认单次探测超时。
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+/// 默认连续失败阈值。
+pub const DEFAULT_MAX_FAILURES: u32 = 3;
+
+/// URLTest 配置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UrlTestConfig {
+    /// 两轮探测之间的间隔（调用方据此调度 [`UrlTest::run_once`]）。
+    pub interval: Duration,
+    /// 单节点探测超时。
+    pub timeout: Duration,
+    /// 连续失败多少次后剔除。
+    pub max_failures: u32,
+}
+
+impl Default for UrlTestConfig {
+    fn default() -> Self {
+        Self {
+            interval: DEFAULT_INTERVAL,
+            timeout: DEFAULT_TIMEOUT,
+            max_failures: DEFAULT_MAX_FAILURES,
+        }
+    }
+}
+
+/// 单个节点的状态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeState {
+    pub name: String,
+    /// 最近一次成功探测的延迟；失败时为 `None`。
+    pub latency: Option<Duration>,
+    /// 连续失败次数。
+    pub failures: u32,
+    /// 当前是否可用（有延迟且失败次数未达阈值）。
+    pub available: bool,
+    /// 最近一次错误（诊断用）。
+    pub last_error: Option<String>,
+}
+
+impl NodeState {
+    fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            latency: None,
+            failures: 0,
+            available: false,
+            last_error: None,
+        }
+    }
+}
+
+/// 一轮探测后的快照。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UrlTestSnapshot {
+    /// 按配置顺序排列的节点状态（不是延迟顺序）。
+    pub nodes: Vec<NodeState>,
+    /// 当前最快可用节点。
+    pub fastest: Option<String>,
+    /// 本轮完成时间（Unix 毫秒）。
+    pub tested_at_millis: Option<i64>,
+}
+
+impl UrlTestSnapshot {
+    pub fn node(&self, name: &str) -> Option<&NodeState> {
+        self.nodes.iter().find(|node| node.name == name)
+    }
+
+    /// 可用节点名。
+    pub fn available(&self) -> Vec<String> {
+        self.nodes
+            .iter()
+            .filter(|node| node.available)
+            .map(|node| node.name.clone())
+            .collect()
+    }
+}
+
+/// URLTest 组。
+pub struct UrlTest {
+    config: UrlTestConfig,
+    nodes: Vec<String>,
+    prober: Arc<dyn Prober>,
+    state: RwLock<UrlTestSnapshot>,
+}
+
+impl UrlTest {
+    /// 按给定节点顺序建立测速组。
+    pub fn new(nodes: Vec<String>, prober: Arc<dyn Prober>, config: UrlTestConfig) -> Self {
+        let initial = UrlTestSnapshot {
+            nodes: nodes.iter().map(NodeState::new).collect(),
+            fastest: None,
+            tested_at_millis: None,
+        };
+        Self {
+            config,
+            nodes,
+            prober,
+            state: RwLock::new(initial),
+        }
+    }
+
+    pub fn config(&self) -> &UrlTestConfig {
+        &self.config
+    }
+
+    pub fn nodes(&self) -> &[String] {
+        &self.nodes
+    }
+
+    /// 当前缓存快照。
+    pub fn snapshot(&self) -> UrlTestSnapshot {
+        self.state.read().expect("urltest lock poisoned").clone()
+    }
+
+    /// 缓存里的最快可用节点（不触发探测）。
+    pub fn fastest(&self) -> Option<String> {
+        self.state
+            .read()
+            .expect("urltest lock poisoned")
+            .fastest
+            .clone()
+    }
+
+    pub fn is_available(&self, node: &str) -> bool {
+        self.snapshot()
+            .node(node)
+            .map(|node| node.available)
+            .unwrap_or(false)
+    }
+
+    /// 并发探测所有节点并更新缓存。
+    ///
+    /// 每个探测都有独立超时；任何一个失败只影响它自己。
+    pub async fn run_once(&self) -> UrlTestSnapshot {
+        let mut set = tokio::task::JoinSet::new();
+        for node in &self.nodes {
+            let prober = Arc::clone(&self.prober);
+            let name = node.clone();
+            let timeout = self.config.timeout;
+            set.spawn(async move {
+                let result = tokio::time::timeout(timeout, prober.probe(&name)).await;
+                let outcome = match result {
+                    Ok(result) => result,
+                    Err(_) => Err(NetError::Timeout(format!(
+                        "urltest probe for {name} timed out"
+                    ))),
+                };
+                (name, outcome)
+            });
+        }
+
+        let mut results: HashMap<String, NetResult<Duration>> = HashMap::new();
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok((name, outcome)) => {
+                    results.insert(name, outcome);
+                }
+                Err(err) => {
+                    // 任务 panic：把它记到所有还未返回的节点上，避免静默丢结果。
+                    for node in &self.nodes {
+                        if !results.contains_key(node) {
+                            results.insert(
+                                node.clone(),
+                                Err(NetError::Other(format!("urltest task failed: {err}"))),
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut guard = self.state.write().expect("urltest lock poisoned");
+        for name in &self.nodes {
+            if !guard.nodes.iter().any(|node| &node.name == name) {
+                guard.nodes.push(NodeState::new(name));
+            }
+            let Some(state) = guard.nodes.iter_mut().find(|node| &node.name == name) else {
+                continue;
+            };
+            match results.remove(name) {
+                Some(Ok(latency)) => {
+                    state.latency = Some(latency);
+                    state.failures = 0;
+                    state.last_error = None;
+                }
+                Some(Err(err)) => {
+                    state.latency = None;
+                    state.failures = state.failures.saturating_add(1);
+                    state.last_error = Some(err.to_string());
+                }
+                None => {
+                    state.latency = None;
+                    state.failures = state.failures.saturating_add(1);
+                    state.last_error = Some("probe produced no result".into());
+                }
+            }
+            state.available = state.latency.is_some() && state.failures < self.config.max_failures;
+        }
+        // 节点顺序以配置为准，避免 HashMap 迭代顺序泄漏到 UI。
+        guard.nodes.sort_by_key(|node| {
+            self.nodes
+                .iter()
+                .position(|name| name == &node.name)
+                .unwrap_or(usize::MAX)
+        });
+        guard.fastest = pick_fastest(&guard.nodes);
+        guard.tested_at_millis = Some(now_millis());
+        guard.clone()
+    }
+
+    /// 外部上报一次失败（例如转发中建连失败），立刻参与剔除判定。
+    pub fn report_failure(&self, node: &str) -> bool {
+        let mut guard = self.state.write().expect("urltest lock poisoned");
+        let available = {
+            let Some(state) = guard.nodes.iter_mut().find(|entry| entry.name == node) else {
+                return false;
+            };
+            state.failures = state.failures.saturating_add(1);
+            state.available = state.latency.is_some() && state.failures < self.config.max_failures;
+            if !state.available {
+                state.latency = None;
+            }
+            state.available
+        };
+        let table = &mut *guard;
+        table.fastest = pick_fastest(&table.nodes);
+        available
+    }
+
+    /// 外部上报一次成功，重置失败计数并刷新最快节点。
+    pub fn report_success(&self, node: &str, latency: Duration) -> bool {
+        let mut guard = self.state.write().expect("urltest lock poisoned");
+        {
+            let Some(state) = guard.nodes.iter_mut().find(|entry| entry.name == node) else {
+                return false;
+            };
+            state.failures = 0;
+            state.latency = Some(latency);
+            state.available = true;
+            state.last_error = None;
+        }
+        let table = &mut *guard;
+        table.fastest = pick_fastest(&table.nodes);
+        true
+    }
+
+    /// 清空探测结果，回到「全部未知」。
+    pub fn reset(&self) {
+        let mut guard = self.state.write().expect("urltest lock poisoned");
+        guard.nodes = self.nodes.iter().map(NodeState::new).collect();
+        guard.fastest = None;
+        guard.tested_at_millis = None;
+    }
+}
+
+fn pick_fastest(nodes: &[NodeState]) -> Option<String> {
+    nodes
+        .iter()
+        .filter(|node| node.available)
+        .filter_map(|node| node.latency.map(|latency| (node, latency)))
+        .min_by_key(|(_, latency)| *latency)
+        .map(|(node, _)| node.name.clone())
+}
+
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// 基于 [`Transport`] 的探测器：拨号到出站服务器，测 TCP 建连 RTT。
+///
+/// 说明：这是「可达性 + 握手延迟」的测量，不是完整 HTTP 下载测速。
+/// 上层若需要端到端 URL 测速，可自行实现 [`Prober`]（例如经
+/// `Socks5Client` / `AnyTlsClient` 连到测速 URL），本组只负责调度与选优。
+pub struct TransportProber {
+    transport: Arc<dyn Transport>,
+    outbounds: HashMap<String, Outbound>,
+    /// `Direct` 线路没有服务器端点，用它作为直连探测目标。
+    direct_probe: std::net::SocketAddr,
+}
+
+impl TransportProber {
+    pub fn new(
+        transport: Arc<dyn Transport>,
+        outbounds: Vec<Outbound>,
+        direct_probe: std::net::SocketAddr,
+    ) -> Self {
+        Self {
+            transport,
+            outbounds: outbounds
+                .into_iter()
+                .map(|outbound| (outbound.name().to_string(), outbound))
+                .collect(),
+            direct_probe,
+        }
+    }
+}
+
+impl Prober for TransportProber {
+    fn probe<'a>(&'a self, node: &'a str) -> BoxFuture<'a, NetResult<Duration>> {
+        Box::pin(async move {
+            let Some(outbound) = self.outbounds.get(node) else {
+                return Err(NetError::Config(format!(
+                    "urltest references unknown outbound {node:?}"
+                )));
+            };
+            let endpoint = match outbound.server() {
+                Some(endpoint) => endpoint,
+                None => Endpoint::direct(self.direct_probe),
+            };
+            let start = Instant::now();
+            // 建连即测速；连接随作用域结束关闭。
+            let conn = self.transport.dial(endpoint).await?;
+            drop(conn);
+            Ok(start.elapsed())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 固定延迟 / 失败的探测器。
+    struct FakeProber {
+        delays: HashMap<String, Option<Duration>>,
+        calls: RwLock<Vec<String>>,
+    }
+
+    impl FakeProber {
+        fn new(pairs: &[(&str, Option<u64>)]) -> Arc<Self> {
+            Arc::new(Self {
+                delays: pairs
+                    .iter()
+                    .map(|(name, millis)| {
+                        (
+                            (*name).to_string(),
+                            millis.map(Duration::from_millis),
+                        )
+                    })
+                    .collect(),
+                calls: RwLock::new(Vec::new()),
+            })
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.read().unwrap().clone()
+        }
+    }
+
+    impl Prober for FakeProber {
+        fn probe<'a>(&'a self, node: &'a str) -> BoxFuture<'a, NetResult<Duration>> {
+            Box::pin(async move {
+                self.calls.write().unwrap().push(node.to_string());
+                match self.delays.get(node) {
+                    Some(Some(delay)) => Ok(*delay),
+                    Some(None) => Err(NetError::Other("unreachable".into())),
+                    None => Err(NetError::Config(format!("unknown node {node}"))),
+                }
+            })
+        }
+    }
+
+    fn nodes(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn fastest_node_is_the_lowest_latency_success() {
+        let prober = FakeProber::new(&[("a", Some(120)), ("b", Some(30)), ("c", Some(80))]);
+        let test = UrlTest::new(
+            nodes(&["a", "b", "c"]),
+            prober,
+            UrlTestConfig::default(),
+        );
+        let snapshot = test.run_once().await;
+        assert_eq!(snapshot.fastest.as_deref(), Some("b"));
+        assert_eq!(snapshot.available().len(), 3);
+        assert!(snapshot.tested_at_millis.is_some());
+    }
+
+    #[tokio::test]
+    async fn probes_run_concurrently() {
+        let prober = FakeProber::new(&[
+            ("a", Some(150)),
+            ("b", Some(150)),
+            ("c", Some(150)),
+        ]);
+        let test = UrlTest::new(nodes(&["a", "b", "c"]), prober, UrlTestConfig::default());
+        let started = Instant::now();
+        test.run_once().await;
+        let elapsed = started.elapsed();
+        // 串行需要 ≥450ms；并发应远低于此（留足 CI 抖动余量）。
+        assert!(elapsed < Duration::from_millis(400), "探测没有并发: {elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn failing_node_is_excluded_from_fastest() {
+        let prober = FakeProber::new(&[("a", None), ("b", Some(50))]);
+        let test = UrlTest::new(nodes(&["a", "b"]), prober, UrlTestConfig::default());
+        let snapshot = test.run_once().await;
+        assert_eq!(snapshot.fastest.as_deref(), Some("b"));
+        let a = snapshot.node("a").unwrap();
+        assert_eq!(a.failures, 1);
+        assert!(!a.available);
+        assert!(a.last_error.is_some());
+    }
+
+    #[tokio::test]
+    async fn node_is_evicted_after_max_failures_and_recovers() {
+        let prober = FakeProber::new(&[("a", None), ("b", Some(20))]);
+        let config = UrlTestConfig {
+            max_failures: 2,
+            ..UrlTestConfig::default()
+        };
+        let test = UrlTest::new(nodes(&["a", "b"]), Arc::clone(&prober) as Arc<dyn Prober>, config);
+
+        test.run_once().await;
+        assert!(test.snapshot().node("a").unwrap().failures == 1);
+        test.run_once().await;
+        let a = test.snapshot().node("a").unwrap().clone();
+        assert_eq!(a.failures, 2);
+        assert!(!a.available);
+
+        // 恢复：换一个会成功的探测器不现实（组持有 Arc），改用外部上报。
+        assert!(test.report_success("a", Duration::from_millis(10)));
+        assert!(test.is_available("a"));
+        assert_eq!(test.fastest().as_deref(), Some("a"));
+    }
+
+    #[tokio::test]
+    async fn snapshot_is_cached_without_reprobing() {
+        let prober = FakeProber::new(&[("a", Some(10)), ("b", Some(20))]);
+        let test = UrlTest::new(nodes(&["a", "b"]), Arc::clone(&prober) as Arc<dyn Prober>, UrlTestConfig::default());
+        test.run_once().await;
+        assert_eq!(prober.calls().len(), 2);
+
+        assert_eq!(test.fastest().as_deref(), Some("a"));
+        assert!(test.is_available("b"));
+        // 读取缓存不应再触发探测。
+        assert_eq!(prober.calls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn all_failures_leave_no_fastest() {
+        let prober = FakeProber::new(&[("a", None), ("b", None)]);
+        let test = UrlTest::new(nodes(&["a", "b"]), prober, UrlTestConfig::default());
+        let snapshot = test.run_once().await;
+        assert!(snapshot.fastest.is_none());
+        assert!(snapshot.available().is_empty());
+    }
+
+    #[test]
+    fn external_failure_reporting_can_evict_immediately() {
+        let prober = FakeProber::new(&[("a", Some(10)), ("b", Some(20))]);
+        let config = UrlTestConfig {
+            max_failures: 1,
+            ..UrlTestConfig::default()
+        };
+        let test = UrlTest::new(nodes(&["a", "b"]), prober, config);
+        // 先手工写入成功状态。
+        assert!(test.report_success("a", Duration::from_millis(10)));
+        assert!(test.report_success("b", Duration::from_millis(20)));
+        assert_eq!(test.fastest().as_deref(), Some("a"));
+
+        assert!(!test.report_failure("a"));
+        assert_eq!(test.fastest().as_deref(), Some("b"));
+        assert!(!test.report_failure("unknown"));
+    }
+
+    #[tokio::test]
+    async fn reset_clears_results_and_fastest() {
+        let prober = FakeProber::new(&[("a", Some(10))]);
+        let test = UrlTest::new(nodes(&["a"]), prober, UrlTestConfig::default());
+        test.run_once().await;
+        assert!(test.fastest().is_some());
+        test.reset();
+        assert!(test.fastest().is_none());
+        assert!(!test.is_available("a"));
+        assert!(test.snapshot().tested_at_millis.is_none());
+    }
+
+    #[tokio::test]
+    async fn timeout_is_reported_as_failure() {
+        struct Slow;
+        impl Prober for Slow {
+            fn probe<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, NetResult<Duration>> {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    Ok(Duration::from_millis(1))
+                })
+            }
+        }
+        let config = UrlTestConfig {
+            timeout: Duration::from_millis(10),
+            ..UrlTestConfig::default()
+        };
+        let test = UrlTest::new(nodes(&["slow"]), Arc::new(Slow), config);
+        let snapshot = test.run_once().await;
+        let node = snapshot.node("slow").unwrap();
+        assert!(!node.available);
+        assert!(node.last_error.as_deref().unwrap().contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn unknown_node_is_a_config_error() {
+        let prober = FakeProber::new(&[]);
+        let test = UrlTest::new(nodes(&["ghost"]), prober, UrlTestConfig::default());
+        let snapshot = test.run_once().await;
+        let node = snapshot.node("ghost").unwrap();
+        assert!(!node.available);
+        assert!(node.last_error.as_deref().unwrap().contains("unknown node"));
+    }
+
+    #[tokio::test]
+    async fn transport_prober_measures_loopback_dial() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = listener.accept().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+
+        let transport: Arc<dyn Transport> = Arc::new(znet_transport::OsTransport::new());
+        let outbound = Outbound::Direct(znet_core::DirectOutbound::new("direct"));
+        let prober = TransportProber::new(transport, vec![outbound], addr);
+        let latency = prober.probe("direct").await.unwrap();
+        assert!(latency > Duration::ZERO);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn transport_prober_rejects_unknown_outbound() {
+        let transport: Arc<dyn Transport> = Arc::new(znet_transport::OsTransport::new());
+        let prober = TransportProber::new(
+            transport,
+            Vec::new(),
+            "127.0.0.1:9".parse().unwrap(),
+        );
+        let err = prober.probe("ghost").await.unwrap_err();
+        assert!(matches!(err, NetError::Config(_)));
+    }
+}

@@ -1,0 +1,851 @@
+//! 休眠唤醒与切网恢复监听。
+//!
+//! 合盖唤醒、Wi-Fi ↔ 5G、有线 ↔ 无线之后，`OsTransport` 绑定的物理接口索引会失效，
+//! EasyTier 的 UDP 会话与虚拟 socket 也需要重探（`ARCHITECTURE.md` §2.3）。
+//! 本模块把这件事拆成三个可测的部分：
+//!
+//! | 部分 | 职责 |
+//! | --- | --- |
+//! | [`NetworkMonitor`] | 探测当前物理接口 + 订阅变更事件 |
+//! | [`MacNetworkMonitor`] | macOS 默认实现：`route` / `ifconfig` / `networksetup` 探测 |
+//! | [`RecoverySupervisor`] | 收到事件后刷新接口索引并触发重探回调（带去抖 / 去重） |
+//!
+//! ## 为什么默认实现是轮询而不是 `NWPathMonitor`
+//!
+//! `NWPathMonitor` 是 Objective-C / Swift API，从纯 Rust 调它需要引入
+//! `objc2` / `block2` 与一个常驻 dispatch queue，链接面显著变大。切网恢复对
+//! 时延并不敏感（秒级即可），因此先用「定期重新探测 + 事件去重」实现，
+//! [`NetworkMonitor`] trait 保持不变，后续换成 `NWPathMonitor` 时上层零改动。
+//!
+//! 探测命令全部通过 [`CommandExecutor`] 注入，解析函数是纯函数，
+//! 因此 `route` / `ifconfig` / `networksetup` 的真实输出样本都能直接单测。
+
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::error::PlatformError;
+use crate::process::CommandExecutor;
+
+/// 默认轮询间隔。
+pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// 物理接口类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InterfaceKind {
+    /// Wi-Fi（`en0` + `Hardware Port: Wi-Fi`）。
+    Wifi,
+    /// 蜂窝（iPhone USB 共享 / 5G 模块）。
+    Cellular,
+    /// 有线（Ethernet / Thunderbolt / USB LAN）。
+    Wired,
+    /// 其它（`utun`、bridge 等，通常不是我们要绑定的物理出口）。
+    Other,
+}
+
+impl InterfaceKind {
+    /// 稳定标签（日志 / `status` 用）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            InterfaceKind::Wifi => "wifi",
+            InterfaceKind::Cellular => "cellular",
+            InterfaceKind::Wired => "wired",
+            InterfaceKind::Other => "other",
+        }
+    }
+
+    /// 是否是需要绑定 / 重绑的物理出口。
+    pub fn is_physical(self) -> bool {
+        !matches!(self, InterfaceKind::Other)
+    }
+}
+
+/// 当前默认路由所在的物理接口。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhysicalInterface {
+    /// 接口名（macOS `en0`）。
+    pub name: String,
+    /// 接口索引（`IP_BOUND_IF` / `IP_UNICAST_IF` 用）。
+    pub index: u32,
+    pub kind: InterfaceKind,
+    /// 接口上的 IPv4 地址（没有则为 `None`）。
+    pub address: Option<IpAddr>,
+}
+
+impl PhysicalInterface {
+    /// 构造。
+    pub fn new(
+        name: impl Into<String>,
+        index: u32,
+        kind: InterfaceKind,
+        address: Option<IpAddr>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            index,
+            kind,
+            address,
+        }
+    }
+
+    /// 展示名（`en0 (wifi 192.168.1.5)`）。
+    pub fn display(&self) -> String {
+        match self.address {
+            Some(address) => format!("{} ({} {address})", self.name, self.kind.as_str()),
+            None => format!("{} ({})", self.name, self.kind.as_str()),
+        }
+    }
+}
+
+/// 系统网络事件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetworkEvent {
+    /// 合盖唤醒 / 睡眠恢复：无论接口是否变化都要重探。
+    Wake,
+    /// 默认路由所在接口发生变化（含「没有默认路由了」）。
+    InterfaceChanged {
+        previous: Option<PhysicalInterface>,
+        current: Option<PhysicalInterface>,
+    },
+}
+
+impl NetworkEvent {
+    /// 触发原因（传给重探回调）。
+    pub fn reason(&self) -> &'static str {
+        match self {
+            NetworkEvent::Wake => "wake",
+            NetworkEvent::InterfaceChanged { .. } => "interface-changed",
+        }
+    }
+}
+
+/// 事件接收方。
+pub trait NetworkEventSink: Send + Sync {
+    /// 收到一条系统网络事件。
+    fn on_event(&self, event: NetworkEvent);
+}
+
+/// 网络监听器。
+pub trait NetworkMonitor: Send + Sync {
+    /// 探测当前默认路由所在的物理接口。
+    fn probe(&self) -> Result<Option<PhysicalInterface>, PlatformError>;
+
+    /// 订阅变更事件；返回的句柄 drop 后停止订阅。
+    fn watch(
+        &self,
+        sink: Arc<dyn NetworkEventSink>,
+        interval: Duration,
+    ) -> Result<MonitorHandle, PlatformError>;
+}
+
+/// 订阅句柄；drop 时通知监听线程退出。
+pub struct MonitorHandle {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MonitorHandle {
+    /// 空句柄（模拟监听器用）。
+    pub fn inert() -> Self {
+        Self {
+            stop: Arc::new(AtomicBool::new(false)),
+            thread: None,
+        }
+    }
+
+    /// 由后台线程构造。
+    pub(crate) fn with_thread(stop: Arc<AtomicBool>, thread: std::thread::JoinHandle<()>) -> Self {
+        Self {
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    /// 是否已请求停止。
+    pub fn is_stopped(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
+    /// 主动停止。
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for MonitorHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // 不 join：监听线程的轮询间隔是有界的，阻塞 Drop 会把退出流程拖慢。
+        // 线程醒来看到 stop 标志后自行退出。
+        self.thread.take();
+    }
+}
+
+/// 轮询式监听：定期 `probe` 并与上一次结果比较，变化才发事件。
+fn spawn_polling(
+    monitor: Arc<dyn NetworkMonitor>,
+    sink: Arc<dyn NetworkEventSink>,
+    interval: Duration,
+) -> Result<MonitorHandle, PlatformError> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_for_thread = Arc::clone(&stop);
+    let thread = std::thread::Builder::new()
+        .name("znet-netmon".to_owned())
+        .spawn(move || {
+            let mut previous = monitor.probe().ok().flatten();
+            while !stop_for_thread.load(Ordering::SeqCst) {
+                std::thread::sleep(interval);
+                if stop_for_thread.load(Ordering::SeqCst) {
+                    break;
+                }
+                match monitor.probe() {
+                    Ok(current) => {
+                        if current != previous {
+                            sink.on_event(NetworkEvent::InterfaceChanged {
+                                previous: previous.clone(),
+                                current: current.clone(),
+                            });
+                            previous = current;
+                        }
+                    }
+                    // 探测失败不改判定：偶发失败不能当成「断网」去触发重连风暴。
+                    Err(_) => continue,
+                }
+            }
+        })
+        .map_err(|err| PlatformError::Unsupported(format!("spawn netmon thread: {err}")))?;
+    Ok(MonitorHandle::with_thread(stop, thread))
+}
+
+/// macOS 默认监听器：命令探测 + 轮询订阅。
+pub struct MacNetworkMonitor {
+    exec: Arc<dyn CommandExecutor>,
+}
+
+impl MacNetworkMonitor {
+    /// 用真实系统命令。
+    pub fn new() -> Self {
+        Self::with_executor(Arc::new(crate::process::SystemExecutor))
+    }
+
+    /// 注入执行器（测试用）。
+    pub fn with_executor(exec: Arc<dyn CommandExecutor>) -> Self {
+        Self { exec }
+    }
+
+    fn run(&self, program: &str, args: &[&str]) -> Result<String, PlatformError> {
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        self.exec.run(program, &args)
+    }
+}
+
+impl Default for MacNetworkMonitor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NetworkMonitor for MacNetworkMonitor {
+    fn probe(&self) -> Result<Option<PhysicalInterface>, PlatformError> {
+        let route = self.run("route", &["-n", "get", "default"])?;
+        let Some(name) = parse_default_route_interface(&route) else {
+            return Ok(None);
+        };
+
+        let ifconfig = self.run("ifconfig", &[name.as_str()]).unwrap_or_default();
+        let address = parse_ifconfig_inet(&ifconfig);
+
+        // 探测不到硬件端口表时按接口名退化判断（`en0` 在笔记本上基本都是 Wi-Fi）。
+        let kind = self
+            .run("networksetup", &["-listallhardwareports"])
+            .map(|output| hardware_port_kind(&output, &name))
+            .unwrap_or_else(|_| kind_from_interface_name(&name));
+
+        Ok(Some(PhysicalInterface::new(
+            name.clone(),
+            interface_index(&name),
+            kind,
+            address,
+        )))
+    }
+
+    fn watch(
+        &self,
+        sink: Arc<dyn NetworkEventSink>,
+        interval: Duration,
+    ) -> Result<MonitorHandle, PlatformError> {
+        // 先做一次探测，避免第一次比较时把「正常接口」误报成变化。
+        let _ = self.probe();
+        spawn_polling(
+            Arc::new(Self::with_executor(Arc::clone(&self.exec))),
+            sink,
+            interval,
+        )
+    }
+}
+
+/// 解析 `route -n get default` 的 `interface:` 行。
+///
+/// ```text
+///    route to: default
+/// destination: default
+///        mask: default
+///     gateway: 192.168.1.1
+///   interface: en0
+///       flags: <UP,GATEWAY,DONE,STATIC,PRCLONING,GLOBAL>
+/// ```
+pub fn parse_default_route_interface(output: &str) -> Option<String> {
+    output
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("interface:"))
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+}
+
+/// 解析 `ifconfig <if>` 输出里的 IPv4 地址。
+///
+/// ```text
+/// en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+/// 	inet 192.168.1.5 netmask 0xffffff00 broadcast 192.168.1.255
+/// ```
+pub fn parse_ifconfig_inet(output: &str) -> Option<IpAddr> {
+    output.lines().find_map(|line| {
+        let line = line.trim();
+        let rest = line.strip_prefix("inet ")?;
+        rest.split_whitespace().next()?.parse::<IpAddr>().ok()
+    })
+}
+
+/// 解析 `networksetup -listallhardwareports`，返回 `(Hardware Port, Device)` 对。
+///
+/// ```text
+/// Hardware Port: Wi-Fi
+/// Device: en0
+/// Ethernet Address: aa:bb:cc:dd:ee:ff
+///
+/// Hardware Port: Ethernet
+/// Device: en5
+/// ```
+pub fn parse_hardware_ports(output: &str) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    let mut pending_port: Option<String> = None;
+    for line in output.lines() {
+        let line = line.trim();
+        if let Some(port) = line.strip_prefix("Hardware Port:") {
+            pending_port = Some(port.trim().to_owned());
+            continue;
+        }
+        if let Some(device) = line.strip_prefix("Device:") {
+            if let Some(port) = pending_port.take() {
+                pairs.push((port, device.trim().to_owned()));
+            }
+        }
+    }
+    pairs
+}
+
+/// 由硬件端口标签推断接口类型。
+pub fn kind_for_port_label(label: &str) -> InterfaceKind {
+    let label = label.to_ascii_lowercase();
+    if label.contains("wi-fi") || label.contains("wifi") || label.contains("airport") {
+        InterfaceKind::Wifi
+    } else if label.contains("iphone")
+        || label.contains("ipad")
+        || label.contains("cellular")
+        || label.contains("modem")
+        || label.contains("wwan")
+    {
+        InterfaceKind::Cellular
+    } else if label.contains("ethernet")
+        || label.contains("lan")
+        || label.contains("thunderbolt")
+        || label.contains("usb")
+    {
+        InterfaceKind::Wired
+    } else {
+        InterfaceKind::Other
+    }
+}
+
+/// 硬件端口表里查某个 device 的类型。
+pub fn hardware_port_kind(output: &str, device: &str) -> InterfaceKind {
+    parse_hardware_ports(output)
+        .into_iter()
+        .find(|(_, dev)| dev == device)
+        .map(|(label, _)| kind_for_port_label(&label))
+        .unwrap_or(InterfaceKind::Other)
+}
+
+/// 无硬件端口表时按接口名猜：`en0` 在 Mac 笔记本上默认是 Wi-Fi。
+fn kind_from_interface_name(name: &str) -> InterfaceKind {
+    match name {
+        "en0" => InterfaceKind::Wifi,
+        other if other.starts_with("en") => InterfaceKind::Wired,
+        other if other.starts_with("pdp") || other.starts_with("wwan") => {
+            InterfaceKind::Cellular
+        }
+        _ => InterfaceKind::Other,
+    }
+}
+
+/// 接口名 → 接口索引。
+///
+/// 这是本 crate 除 `tun.rs` 之外**唯一**的 FFI 点（`if_nametoindex` 没有纯 Rust
+/// 等价物）；失败时返回 0，调用方据此退化为「由系统选路」而不是绑错接口。
+fn interface_index(name: &str) -> u32 {
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(c_name) = std::ffi::CString::new(name) else {
+            return 0;
+        };
+        // SAFETY: `if_nametoindex` 只读取以 NUL 结尾的接口名，不保留指针；
+        // `c_name` 在整个调用期间存活。
+        unsafe { libc::if_nametoindex(c_name.as_ptr()) }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = name;
+        0
+    }
+}
+
+/// 重探回调。
+pub trait RecoverySink: Send + Sync {
+    /// 物理接口（或索引）已变化，需要重绑 `OsTransport` / EasyTier。
+    fn on_interface_refresh(&self, interface: Option<&PhysicalInterface>);
+
+    /// 需要重探对端 / 重建会话。`reason` 是 `wake` / `interface-changed`。
+    fn on_reprobe(&self, reason: &str);
+}
+
+/// 当前恢复状态快照（诊断 / `status` 用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoverySnapshot {
+    pub interface: Option<PhysicalInterface>,
+    /// 每次有效变化 +1。
+    pub epoch: u64,
+    /// 触发接口刷新的次数。
+    pub refreshes: u64,
+    /// 触发重探的次数。
+    pub reprobes: u64,
+}
+
+struct RecoveryState {
+    interface: Option<PhysicalInterface>,
+    epoch: u64,
+    refreshes: u64,
+    reprobes: u64,
+}
+
+/// 切网 / 唤醒恢复协调器。
+///
+/// 所有入口都收敛到 [`Self::handle_event`]：重复事件被去重，
+/// 只有真正变化（或 `Wake`）才回调，避免轮询抖动导致反复重连。
+pub struct RecoverySupervisor {
+    monitor: Arc<dyn NetworkMonitor>,
+    sink: Arc<dyn RecoverySink>,
+    state: Mutex<RecoveryState>,
+}
+
+impl RecoverySupervisor {
+    /// 构造并做一次初始探测。
+    pub fn new(monitor: Arc<dyn NetworkMonitor>, sink: Arc<dyn RecoverySink>) -> Self {
+        let interface = monitor.probe().ok().flatten();
+        Self {
+            monitor,
+            sink,
+            state: Mutex::new(RecoveryState {
+                interface,
+                epoch: 0,
+                refreshes: 0,
+                reprobes: 0,
+            }),
+        }
+    }
+
+    /// 当前状态。
+    pub fn snapshot(&self) -> RecoverySnapshot {
+        let state = self.state.lock().unwrap();
+        RecoverySnapshot {
+            interface: state.interface.clone(),
+            epoch: state.epoch,
+            refreshes: state.refreshes,
+            reprobes: state.reprobes,
+        }
+    }
+
+    /// 主动重新探测（CLI / 定时任务也可以直接调）。
+    ///
+    /// 接口变化时回调刷新 + 重探，返回 `true`。
+    pub fn refresh(&self) -> Result<bool, PlatformError> {
+        let current = self.monitor.probe()?;
+        Ok(self.apply(NetworkEvent::InterfaceChanged {
+            previous: self.snapshot().interface,
+            current,
+        }))
+    }
+
+    /// 处理一条系统事件，返回是否触发了回调。
+    ///
+    /// - `Wake`：无论接口是否变化都刷新 + 重探（睡眠期间接口可能悄悄换过）；
+    /// - `InterfaceChanged`：以事件携带的 `current` 为准，重复事件被忽略。
+    pub fn handle_event(&self, event: NetworkEvent) -> bool {
+        self.apply(event)
+    }
+
+    /// 订阅系统事件：监听线程把事件转给本协调器。
+    pub fn start(
+        self: &Arc<Self>,
+        interval: Duration,
+    ) -> Result<MonitorHandle, PlatformError> {
+        let sink: Arc<dyn NetworkEventSink> = Arc::new(SupervisorSink {
+            supervisor: Arc::clone(self),
+        });
+        self.monitor.watch(sink, interval)
+    }
+
+    fn apply(&self, event: NetworkEvent) -> bool {
+        let mut state = self.state.lock().unwrap();
+        match event {
+            NetworkEvent::Wake => {
+                state.reprobes += 1;
+                state.refreshes += 1;
+                state.epoch += 1;
+                let interface = state.interface.clone();
+                drop(state);
+                self.sink.on_interface_refresh(interface.as_ref());
+                self.sink.on_reprobe("wake");
+                true
+            }
+            NetworkEvent::InterfaceChanged { previous, current } => {
+                let previous = previous.or_else(|| state.interface.clone());
+                if previous == current {
+                    return false;
+                }
+                state.interface = current.clone();
+                state.refreshes += 1;
+                state.reprobes += 1;
+                state.epoch += 1;
+                drop(state);
+                self.sink.on_interface_refresh(current.as_ref());
+                self.sink.on_reprobe("interface-changed");
+                true
+            }
+        }
+    }
+}
+
+struct SupervisorSink {
+    supervisor: Arc<RecoverySupervisor>,
+}
+
+impl NetworkEventSink for SupervisorSink {
+    fn on_event(&self, event: NetworkEvent) {
+        self.supervisor.handle_event(event);
+    }
+}
+
+/// 记录型回调，便于单测与诊断。
+#[derive(Debug, Default)]
+pub struct RecoveryLog {
+    refreshes: Mutex<Vec<Option<PhysicalInterface>>>,
+    reprobes: Mutex<Vec<String>>,
+}
+
+impl RecoveryLog {
+    /// 空日志。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 已记录的刷新事件。
+    pub fn refreshes(&self) -> Vec<Option<PhysicalInterface>> {
+        self.refreshes.lock().unwrap().clone()
+    }
+
+    /// 已记录的重探原因。
+    pub fn reprobes(&self) -> Vec<String> {
+        self.reprobes.lock().unwrap().clone()
+    }
+}
+
+impl RecoverySink for RecoveryLog {
+    fn on_interface_refresh(&self, interface: Option<&PhysicalInterface>) {
+        self.refreshes.lock().unwrap().push(interface.cloned());
+    }
+
+    fn on_reprobe(&self, reason: &str) {
+        self.reprobes.lock().unwrap().push(reason.to_owned());
+    }
+}
+
+/// 可编排的模拟监听器：单测里模拟 Wi-Fi ↔ 5G 与唤醒。
+#[derive(Default)]
+pub struct MockNetworkMonitor {
+    current: Mutex<Option<PhysicalInterface>>,
+    sinks: Mutex<Vec<Arc<dyn NetworkEventSink>>>,
+    probes: AtomicU64,
+}
+
+impl MockNetworkMonitor {
+    /// 从指定接口开始。
+    pub fn new(interface: Option<PhysicalInterface>) -> Self {
+        Self {
+            current: Mutex::new(interface),
+            sinks: Mutex::new(Vec::new()),
+            probes: AtomicU64::new(0),
+        }
+    }
+
+    /// 设置当前接口（模拟物理切网）。
+    pub fn set_current(&self, interface: Option<PhysicalInterface>) {
+        *self.current.lock().unwrap() = interface;
+    }
+
+    /// 主动广播一条事件给所有订阅者。
+    pub fn emit(&self, event: NetworkEvent) -> usize {
+        let sinks = self.sinks.lock().unwrap().clone();
+        for sink in &sinks {
+            sink.on_event(event.clone());
+        }
+        sinks.len()
+    }
+
+    /// 探测次数（断言「唤醒即使接口不变也会重探」）。
+    pub fn probe_count(&self) -> u64 {
+        self.probes.load(Ordering::SeqCst)
+    }
+
+    /// 订阅者数量。
+    pub fn subscribers(&self) -> usize {
+        self.sinks.lock().unwrap().len()
+    }
+}
+
+impl NetworkMonitor for MockNetworkMonitor {
+    fn probe(&self) -> Result<Option<PhysicalInterface>, PlatformError> {
+        self.probes.fetch_add(1, Ordering::SeqCst);
+        Ok(self.current.lock().unwrap().clone())
+    }
+
+    fn watch(
+        &self,
+        sink: Arc<dyn NetworkEventSink>,
+        _interval: Duration,
+    ) -> Result<MonitorHandle, PlatformError> {
+        self.sinks.lock().unwrap().push(sink);
+        Ok(MonitorHandle::inert())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROUTE_DEFAULT: &str = "   route to: default\n\
+                                 destination: default\n\
+                                        mask: default\n\
+                                     gateway: 192.168.1.1\n\
+                                   interface: en0\n\
+                                       flags: <UP,GATEWAY,DONE,STATIC>\n";
+
+    const ROUTE_CELLULAR: &str = "   route to: default\n\
+                                      gateway: 10.64.64.64\n\
+                                   interface: pdp_ip0\n";
+
+    const IFCONFIG_EN0: &str = "en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\
+                                \tether aa:bb:cc:dd:ee:ff\n\
+                                \tinet 192.168.1.5 netmask 0xffffff00 broadcast 192.168.1.255\n\
+                                \tinet6 fe80::1%en0 prefixlen 64 secured scopeid 0x4\n";
+
+    const HARDWARE_PORTS: &str = "Hardware Port: Wi-Fi\n\
+                                  Device: en0\n\
+                                  Ethernet Address: aa:bb:cc:dd:ee:ff\n\
+                                  \n\
+                                  Hardware Port: Ethernet\n\
+                                  Device: en5\n\
+                                  Ethernet Address: 11:22:33:44:55:66\n";
+
+    fn wifi() -> PhysicalInterface {
+        PhysicalInterface::new("en0", 4, InterfaceKind::Wifi, Some("192.168.1.5".parse().unwrap()))
+    }
+
+    fn cellular() -> PhysicalInterface {
+        PhysicalInterface::new("pdp_ip0", 9, InterfaceKind::Cellular, Some("10.64.64.10".parse().unwrap()))
+    }
+
+    #[test]
+    fn parses_default_route_interface() {
+        assert_eq!(parse_default_route_interface(ROUTE_DEFAULT).as_deref(), Some("en0"));
+        assert_eq!(
+            parse_default_route_interface(ROUTE_CELLULAR).as_deref(),
+            Some("pdp_ip0")
+        );
+        assert_eq!(parse_default_route_interface("no route"), None);
+        assert_eq!(parse_default_route_interface("  interface:   \n"), None);
+    }
+
+    #[test]
+    fn parses_ifconfig_ipv4_only() {
+        assert_eq!(parse_ifconfig_inet(IFCONFIG_EN0), Some("192.168.1.5".parse().unwrap()));
+        assert_eq!(parse_ifconfig_inet("en0: flags=1\n\tinet6 fe80::1%en0\n"), None);
+    }
+
+    #[test]
+    fn parses_hardware_ports_and_kind() {
+        let pairs = parse_hardware_ports(HARDWARE_PORTS);
+        assert_eq!(
+            pairs,
+            vec![
+                ("Wi-Fi".to_owned(), "en0".to_owned()),
+                ("Ethernet".to_owned(), "en5".to_owned())
+            ]
+        );
+        assert_eq!(hardware_port_kind(HARDWARE_PORTS, "en0"), InterfaceKind::Wifi);
+        assert_eq!(hardware_port_kind(HARDWARE_PORTS, "en5"), InterfaceKind::Wired);
+        assert_eq!(hardware_port_kind(HARDWARE_PORTS, "en9"), InterfaceKind::Other);
+    }
+
+    #[test]
+    fn port_labels_map_to_kinds() {
+        assert_eq!(kind_for_port_label("Wi-Fi"), InterfaceKind::Wifi);
+        assert_eq!(kind_for_port_label("iPhone USB"), InterfaceKind::Cellular);
+        assert_eq!(kind_for_port_label("Thunderbolt Ethernet"), InterfaceKind::Wired);
+        assert_eq!(kind_for_port_label("Bridge"), InterfaceKind::Other);
+        assert!(InterfaceKind::Wifi.is_physical());
+        assert!(!InterfaceKind::Other.is_physical());
+    }
+
+    #[test]
+    fn probe_uses_route_and_ifconfig_output() {
+        let exec = Arc::new(ScriptedExecutor::new(vec![
+            Ok(ROUTE_DEFAULT.to_owned()),
+            Ok(IFCONFIG_EN0.to_owned()),
+            Ok(HARDWARE_PORTS.to_owned()),
+        ]));
+        let monitor = MacNetworkMonitor::with_executor(exec);
+        let interface = monitor.probe().unwrap().unwrap();
+        assert_eq!(interface.name, "en0");
+        assert_eq!(interface.kind, InterfaceKind::Wifi);
+        assert_eq!(interface.address, Some("192.168.1.5".parse().unwrap()));
+        assert_eq!(interface.display(), "en0 (wifi 192.168.1.5)");
+        if cfg!(target_os = "macos") {
+            // 真实 if_nametoindex(en0) 在无 en0 的机器上也可能为 0，这里只要求不 panic。
+            let _ = interface.index;
+        }
+    }
+
+    #[test]
+    fn probe_reports_no_interface_without_default_route() {
+        let exec = Arc::new(ScriptedExecutor::new(vec![Ok("no route\n".to_owned())]));
+        let monitor = MacNetworkMonitor::with_executor(exec);
+        assert_eq!(monitor.probe().unwrap(), None);
+    }
+
+    #[test]
+    fn wifi_to_cellular_refreshes_index_and_reprobes() {
+        let monitor = Arc::new(MockNetworkMonitor::new(Some(wifi())));
+        let log = Arc::new(RecoveryLog::new());
+        let supervisor = RecoverySupervisor::new(monitor.clone(), log.clone());
+        assert_eq!(supervisor.snapshot().interface, Some(wifi()));
+
+        // 物理切网：探测结果变成 5G，事件由监听线程送达。
+        monitor.set_current(Some(cellular()));
+        assert!(supervisor.refresh().unwrap());
+        let snapshot = supervisor.snapshot();
+        assert_eq!(snapshot.interface, Some(cellular()));
+        assert_eq!(snapshot.epoch, 1);
+        assert_eq!(snapshot.refreshes, 1);
+        assert_eq!(snapshot.reprobes, 1);
+        assert_eq!(log.refreshes(), vec![Some(cellular())]);
+        assert_eq!(log.reprobes(), vec!["interface-changed".to_owned()]);
+
+        // 重复事件不重复回调，避免抖动引发重连风暴。
+        assert!(!supervisor.refresh().unwrap());
+        assert_eq!(supervisor.snapshot().epoch, 1);
+    }
+
+    #[test]
+    fn wake_forces_refresh_even_when_interface_is_unchanged() {
+        let monitor = Arc::new(MockNetworkMonitor::new(Some(wifi())));
+        let log = Arc::new(RecoveryLog::new());
+        let supervisor = RecoverySupervisor::new(monitor, log.clone());
+
+        let probes_before = supervisor.snapshot().epoch;
+        assert!(supervisor.handle_event(NetworkEvent::Wake));
+        assert_eq!(supervisor.snapshot().epoch, probes_before + 1);
+        assert_eq!(log.refreshes(), vec![Some(wifi())]);
+        assert_eq!(log.reprobes(), vec!["wake".to_owned()]);
+    }
+
+    #[test]
+    fn watch_delivers_events_to_supervisor() {
+        let monitor = Arc::new(MockNetworkMonitor::new(Some(wifi())));
+        let log = Arc::new(RecoveryLog::new());
+        let supervisor = Arc::new(RecoverySupervisor::new(monitor.clone(), log.clone()));
+        let handle = supervisor.start(Duration::from_millis(10)).unwrap();
+        assert_eq!(monitor.subscribers(), 1);
+
+        monitor.set_current(Some(cellular()));
+        monitor.emit(NetworkEvent::InterfaceChanged {
+            previous: Some(wifi()),
+            current: Some(cellular()),
+        });
+        assert_eq!(supervisor.snapshot().interface, Some(cellular()));
+
+        monitor.emit(NetworkEvent::Wake);
+        assert_eq!(
+            log.reprobes(),
+            vec!["interface-changed".to_owned(), "wake".to_owned()]
+        );
+
+        handle.stop();
+        assert!(handle.is_stopped());
+        drop(handle);
+    }
+
+    #[test]
+    fn event_reasons_are_stable() {
+        assert_eq!(NetworkEvent::Wake.reason(), "wake");
+        assert_eq!(
+            NetworkEvent::InterfaceChanged {
+                previous: None,
+                current: None
+            }
+            .reason(),
+            "interface-changed"
+        );
+        assert_eq!(InterfaceKind::Wifi.as_str(), "wifi");
+    }
+
+    /// 按顺序返回预设 stdout 的执行器。
+    struct ScriptedExecutor {
+        results: Mutex<Vec<Result<String, PlatformError>>>,
+        calls: Mutex<Vec<(String, Vec<String>)>>,
+    }
+
+    impl ScriptedExecutor {
+        fn new(results: Vec<Result<String, PlatformError>>) -> Self {
+            Self {
+                results: Mutex::new(results),
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl CommandExecutor for ScriptedExecutor {
+        fn run(&self, program: &str, args: &[String]) -> Result<String, PlatformError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((program.to_owned(), args.to_vec()));
+            let mut results = self.results.lock().unwrap();
+            if results.is_empty() {
+                return Err(PlatformError::Unsupported("no scripted result".into()));
+            }
+            results.remove(0)
+        }
+    }
+}

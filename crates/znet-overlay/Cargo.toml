@@ -1,0 +1,36 @@
+[package]
+name = "znet-overlay"
+description = "z-net EasyTier 覆盖网适配层（Wave 1 / 任务 A1）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# 预留开关：接入 easytier-core 的真实 `data_plane_*` 虚拟 Socket 时启用。
+#
+# 实测结论（2026-11，见 src/native.rs 的完整报告）：EasyTier `v2.7.1`
+# （commit 0d9c52b169dc2112687ddefcf571cd01d383193c）在本机 rustc 1.97.1 下用
+# `--no-default-features --features "smoltcp,management,ring-crypto"` **可以编过**，
+# 但构建期要求 `PATH` 上有 `protoc`，且纯 Rust 数据面 API 需要先装配
+# `InstanceManager`。因此本 crate 当前的真机可用路径是
+# `SubprocessEasyTierProvider`（外部进程 + 内置 SOCKS5），该 feature 仍是占位。
+easytier-native = []
+
+[dependencies]
+znet-core.workspace = true
+znet-transport.workspace = true
+ipnet = { version = "2", features = ["serde"] }
+serde.workspace = true
+# 子进程模式需要解析 `easytier-cli` 的 JSON 输出（真实 `peer -v` / `node -o json`）。
+serde_json = "1"
+# `net` 用于经 EasyTier 内置 SOCKS5 端口拨号；`time` 用于启动就绪轮询与超时。
+tokio = { version = "1", default-features = false, features = ["io-util", "sync", "net", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "io-util", "net", "time"] }
+
+[lints]
+workspace = true

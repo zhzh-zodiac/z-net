@@ -1,0 +1,319 @@
+//! 基于操作系统 socket 的传输实现。
+//!
+//! 承载 [`Endpoint::Direct`]：本机回环（`docker-atrust`、旁路由）与物理网卡直连。
+//! [`Endpoint::Overlay`] 属于 EasyTier 虚拟 Socket，由 `znet-overlay` 的
+//! `OverlayTransport` 负责，这里显式报 `Unsupported` 而不是悄悄走内核路由——
+//! 虚拟 IP 一旦被内核处理就等于回灌隧道。
+//!
+//! # 物理接口绑定（防环路）
+//!
+//! TUN 接管全局流量后，若本机出站 socket 仍由内核选路，流量可能被自己的 TUN
+//! 再抓回来。因此这里支持把 socket 绑定到物理接口：macOS 用 `IP_BOUND_IF`
+//! （socket2 的 `bind_device_by_index_v4/v6`），Linux 用 `SO_BINDTOIFINDEX`。
+//! 绑定对回环地址自动跳过——回环流量本就不会进 TUN。
+//!
+//! 接口既可以用**索引**指定（零解析成本），也可以用**名字**（经 `nix::if_nametoindex`
+//! 解析，安全封装，不引入 unsafe）。
+
+use std::io;
+use std::net::SocketAddr;
+use std::num::NonZeroU32;
+
+use socket2::{Domain, Protocol, Socket, Type};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
+use znet_core::{Endpoint, NetError, NetResult, Target};
+
+use crate::datagram::Datagram;
+use crate::stream::{
+    BoxStreamAcceptor, BoxStreamConn, ReadHalfConn, StreamAcceptor, StreamConn, WriteHalfConn,
+};
+use crate::BoxFuture;
+
+/// 监听 backlog。出口机可能同时被大量设备连接，给足队列。
+pub const DEFAULT_LISTEN_BACKLOG: u32 = 1024;
+
+/// 物理接口绑定方式。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InterfaceBinding {
+    /// 接口名，例如 `en0`。构造后首次使用时解析为索引。
+    Name(String),
+    /// 已解析的接口索引（`if_nametoindex` 的结果）。
+    Index(NonZeroU32),
+}
+
+impl InterfaceBinding {
+    /// 解析成接口索引。
+    fn resolve(&self) -> NetResult<NonZeroU32> {
+        match self {
+            InterfaceBinding::Index(index) => Ok(*index),
+            InterfaceBinding::Name(name) => resolve_interface_name(name),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn resolve_interface_name(name: &str) -> NetResult<NonZeroU32> {
+    let index = nix::net::if_::if_nametoindex(name).map_err(|err| {
+        NetError::InvalidEndpoint(format!("unknown interface {name:?}: {err}"))
+    })?;
+    NonZeroU32::new(index).ok_or_else(|| {
+        NetError::InvalidEndpoint(format!("interface {name:?} resolved to index 0"))
+    })
+}
+
+#[cfg(not(unix))]
+fn resolve_interface_name(name: &str) -> NetResult<NonZeroU32> {
+    Err(NetError::Unsupported(format!(
+        "interface binding by name is not implemented on this platform: {name:?}"
+    )))
+}
+
+/// 把 socket 绑定到物理接口。
+///
+/// 以 `AsFd` 泛型实现，因此 `tokio::net::TcpSocket` 与 `socket2::Socket`
+/// 可以共用同一段代码。索引为 `None` 时不做任何事。
+#[cfg(unix)]
+fn apply_binding<S>(sock: &S, index: Option<NonZeroU32>, ipv4: bool) -> io::Result<()>
+where
+    S: std::os::fd::AsFd,
+{
+    let Some(index) = index else {
+        return Ok(());
+    };
+    let sock = socket2::SockRef::from(sock);
+    if ipv4 {
+        sock.bind_device_by_index_v4(Some(index))
+    } else {
+        sock.bind_device_by_index_v6(Some(index))
+    }
+}
+
+#[cfg(not(unix))]
+fn apply_binding<S>(_sock: &S, index: Option<NonZeroU32>, _ipv4: bool) -> io::Result<()> {
+    match index {
+        Some(_) => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "interface binding is not implemented on this platform",
+        )),
+        None => Ok(()),
+    }
+}
+
+/// 基于系统 socket 的 [`Transport`](crate::Transport) 实现。
+#[derive(Debug, Default, Clone)]
+pub struct OsTransport {
+    interface: Option<InterfaceBinding>,
+}
+
+impl OsTransport {
+    /// 不绑定任何接口（回环与本机默认路由）。
+    pub fn new() -> Self {
+        Self { interface: None }
+    }
+
+    /// 绑定到指定接口名（macOS 的 `en0`、`utun3` 等）。
+    pub fn with_interface_name(name: impl Into<String>) -> Self {
+        Self {
+            interface: Some(InterfaceBinding::Name(name.into())),
+        }
+    }
+
+    /// 绑定到已解析的接口索引。
+    pub fn with_interface_index(index: NonZeroU32) -> Self {
+        Self {
+            interface: Some(InterfaceBinding::Index(index)),
+        }
+    }
+
+    /// 设置接口绑定，用于切网后热更新。
+    pub fn set_interface(&mut self, interface: Option<InterfaceBinding>) {
+        self.interface = interface;
+    }
+
+    /// 当前接口绑定。
+    pub fn interface(&self) -> Option<&InterfaceBinding> {
+        self.interface.as_ref()
+    }
+
+    /// 计算某个目的地应使用的接口索引。
+    ///
+    /// 回环地址直接返回 `None`：回环不进 TUN，绑定物理接口反而会让
+    /// `docker-atrust` 这类本机服务连不上。
+    fn index_for(&self, addr: SocketAddr) -> NetResult<Option<NonZeroU32>> {
+        match (&self.interface, addr.ip().is_loopback()) {
+            (_, true) | (None, false) => Ok(None),
+            (Some(binding), false) => binding.resolve().map(Some),
+        }
+    }
+
+    async fn dial_direct(&self, addr: SocketAddr) -> NetResult<BoxStreamConn> {
+        let index = self.index_for(addr)?;
+        let sock = if addr.is_ipv4() {
+            TcpSocket::new_v4()?
+        } else {
+            TcpSocket::new_v6()?
+        };
+        apply_binding(&sock, index, addr.is_ipv4())?;
+        let stream = sock.connect(addr).await?;
+        // 代理隧道里小包多，Nagle 会放大延迟；失败不影响功能。
+        let _ = stream.set_nodelay(true);
+        Ok(Box::new(TcpConn { stream }))
+    }
+
+    async fn listen_direct(&self, addr: SocketAddr) -> NetResult<BoxStreamAcceptor> {
+        let index = self.index_for(addr)?;
+        let sock = if addr.is_ipv4() {
+            TcpSocket::new_v4()?
+        } else {
+            TcpSocket::new_v6()?
+        };
+        apply_binding(&sock, index, addr.is_ipv4())?;
+        sock.set_reuseaddr(true)?;
+        sock.bind(addr)?;
+        let listener = sock.listen(DEFAULT_LISTEN_BACKLOG)?;
+        Ok(Box::new(TcpAcceptor { listener }))
+    }
+
+    async fn bind_udp_direct(&self, addr: SocketAddr) -> NetResult<Box<dyn Datagram>> {
+        let index = self.index_for(addr)?;
+        let domain = if addr.is_ipv4() {
+            Domain::IPV4
+        } else {
+            Domain::IPV6
+        };
+        let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+        apply_binding(&sock, index, addr.is_ipv4())?;
+        sock.bind(&addr.into())?;
+        sock.set_nonblocking(true)?;
+        let std_sock: std::net::UdpSocket = sock.into();
+        let udp = UdpSocket::from_std(std_sock)?;
+        Ok(Box::new(OsDatagram { udp }))
+    }
+}
+
+fn require_direct(endpoint: Endpoint) -> NetResult<SocketAddr> {
+    endpoint.as_socket_addr().ok_or_else(|| {
+        NetError::Unsupported(format!(
+            "OsTransport 只能承载 Direct 端点，收到 {endpoint}"
+        ))
+    })
+}
+
+impl crate::Transport for OsTransport {
+    fn name(&self) -> &str {
+        "os"
+    }
+
+    fn dial(&self, dst: Endpoint) -> BoxFuture<'_, NetResult<BoxStreamConn>> {
+        let addr = require_direct(dst);
+        Box::pin(async move { self.dial_direct(addr?).await })
+    }
+
+    fn listen(&self, local: Endpoint) -> BoxFuture<'_, NetResult<BoxStreamAcceptor>> {
+        let addr = require_direct(local);
+        Box::pin(async move { self.listen_direct(addr?).await })
+    }
+
+    fn bind_udp(&self, local: Endpoint) -> BoxFuture<'_, NetResult<Box<dyn Datagram>>> {
+        let addr = require_direct(local);
+        Box::pin(async move { self.bind_udp_direct(addr?).await })
+    }
+}
+
+/// 系统 TCP 连接。
+struct TcpConn {
+    stream: TcpStream,
+}
+
+impl StreamConn for TcpConn {
+    fn read<'a>(&'a mut self, buf: &'a mut [u8]) -> BoxFuture<'a, io::Result<usize>> {
+        Box::pin(self.stream.read(buf))
+    }
+
+    fn write_all<'a>(&'a mut self, buf: &'a [u8]) -> BoxFuture<'a, io::Result<()>> {
+        Box::pin(self.stream.write_all(buf))
+    }
+
+    fn shutdown(&mut self) -> BoxFuture<'_, io::Result<()>> {
+        Box::pin(async move { self.stream.shutdown().await })
+    }
+
+    fn into_split(
+        self: Box<Self>,
+    ) -> Option<(
+        Box<dyn AsyncRead + Send + Unpin>,
+        Box<dyn AsyncWrite + Send + Unpin>,
+    )> {
+        // `TcpStream::into_split` 得到的是 `OwnedReadHalf`/`OwnedWriteHalf`，
+        // 生命周期独立，适合双向并发转发。
+        let (read, write) = self.stream.into_split();
+        Some((Box::new(read), Box::new(write)))
+    }
+
+    fn split_conn(self: Box<Self>) -> Option<(BoxStreamConn, BoxStreamConn)> {
+        let (read, write) = self.stream.into_split();
+        Some((
+            Box::new(ReadHalfConn(read)),
+            Box::new(WriteHalfConn(write)),
+        ))
+    }
+}
+
+/// 系统 TCP 监听器。
+struct TcpAcceptor {
+    listener: TcpListener,
+}
+
+impl StreamAcceptor for TcpAcceptor {
+    fn accept(&mut self) -> BoxFuture<'_, io::Result<(BoxStreamConn, Target)>> {
+        Box::pin(async move {
+            let (stream, peer) = self.listener.accept().await?;
+            let _ = stream.set_nodelay(true);
+            Ok((
+                Box::new(TcpConn { stream }) as BoxStreamConn,
+                Target::Ip(peer),
+            ))
+        })
+    }
+
+    fn local_endpoint(&self) -> Option<Endpoint> {
+        self.listener.local_addr().ok().map(Endpoint::direct)
+    }
+}
+
+/// 系统 UDP 通道。
+struct OsDatagram {
+    udp: UdpSocket,
+}
+
+impl Datagram for OsDatagram {
+    fn send_to<'a>(
+        &'a mut self,
+        buf: &'a [u8],
+        dst: Endpoint,
+    ) -> BoxFuture<'a, io::Result<usize>> {
+        let addr = match dst {
+            Endpoint::Direct { addr } => Ok(addr),
+            Endpoint::Overlay { .. } => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "OsTransport 不能发送到 Overlay 端点",
+            )),
+        };
+        Box::pin(async move { self.udp.send_to(buf, addr?).await })
+    }
+
+    fn recv_from<'a>(
+        &'a mut self,
+        buf: &'a mut [u8],
+    ) -> BoxFuture<'a, io::Result<(usize, Endpoint)>> {
+        Box::pin(async move {
+            let (n, from) = self.udp.recv_from(buf).await?;
+            Ok((n, Endpoint::direct(from)))
+        })
+    }
+
+    fn local_endpoint(&self) -> Option<Endpoint> {
+        self.udp.local_addr().ok().map(Endpoint::direct)
+    }
+}

@@ -1,0 +1,38 @@
+# Rust
+/target
+**/*.rs.bk
+*.pdb
+
+# Local runtime & private configs (keep examples/*.example.toml)
+znet.toml
+*.local.toml
+*.sock
+.env
+.env.*
+
+# Flutter / Dart
+apps/flutter/.dart_tool/
+apps/flutter/.packages
+apps/flutter/.pub-cache/
+apps/flutter/.pub/
+apps/flutter/build/
+apps/flutter/.flutter-plugins
+apps/flutter/.flutter-plugins-dependencies
+**/Flutter/ephemeral/
+**/Generated.xcconfig
+**/flutter_export_environment.sh
+**/.symlinks/
+**/Pods/
+**/Runner.xcworkspace/xcuserdata/
+**/Runner.xcodeproj/xcuserdata/
+**/Runner.xcodeproj/project.xcworkspace/xcuserdata/
+
+# OS & Editors / Agent state
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+.atomcode/
+.workbuddy/

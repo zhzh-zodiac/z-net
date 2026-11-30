@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "UNLICENSED"
+publish = false
+
+[workspace.dependencies]
+znet-core = { path = "crates/znet-core" }
+znet-transport = { path = "crates/znet-transport" }
+znet-overlay = { path = "crates/znet-overlay" }
+znet-platform = { path = "crates/znet-platform" }
+znet-stack = { path = "crates/znet-stack" }
+znet-proxy = { path = "crates/znet-proxy" }
+znet-daemon = { path = "crates/znet-daemon" }
+znet-cli = { path = "crates/znet-cli" }
+
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tokio = { version = "1", default-features = false, features = ["io-util"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

@@ -1,0 +1,36 @@
+[package]
+name = "znet-daemon"
+description = "z-net 常驻后台服务：TUN/EasyTier 生命周期、连接注册表、本地控制 API（Wave 1 / 任务 A3）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "znetd"
+path = "src/main.rs"
+
+[dependencies]
+znet-core.workspace = true
+znet-transport.workspace = true
+znet-overlay.workspace = true
+znet-platform.workspace = true
+znet-stack.workspace = true
+znet-proxy.workspace = true
+ipnet = "2"
+serde.workspace = true
+serde_json = "1"
+# Wave 2.5：单一 `znet.toml` 配置加载器。
+toml = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "macros", "time", "signal"] }
+smoltcp = { version = "0.14", default-features = false, features = [
+    "std",
+    "medium-ip",
+    "proto-ipv4",
+    "proto-ipv6",
+    "socket-tcp",
+] }
+
+[lints]
+workspace = true

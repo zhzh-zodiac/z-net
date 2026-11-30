@@ -1,0 +1,131 @@
+//! # znet-daemon
+//!
+//! 常驻后台服务（Wave 1 / 任务 A3）。
+//!
+//! Wave 1 交付的是**可运行、可测试的编排骨架**：
+//!
+//! | 模块 | 职责 |
+//! | --- | --- |
+//! | [`state`] | 守护进程状态：阶段、TUN、对端/路由、出口、场景、连接计数与配置世代 |
+//! | [`dispatch`] | 目的地址分流：旁路 -> 虚拟网 -> 家庭子网 -> 出口接管 -> 栈 |
+//! | [`packet`] | 从裸 IP 报文取目的地址（分流第一跳） |
+//! | [`dataplane`] | 单 TUN 编排：读帧 -> 判定 -> 投递到 Overlay / Stack |
+//! | [`api`] | 控制面协议：`status` / `net routes` / `exit set` / `scene toggle` / `bench` |
+//! | [`server`] | UDS 服务端（JSON Lines，连接级容错） |
+//!
+//! ## 与 `znet-stack` / `znet-proxy` 的接缝
+//!
+//! 编排层只认 [`znet_transport::Transport`] 与 [`dataplane::PacketSink`]，
+//! 因此 Wave 1 就能在没有协议栈的情况下编译、单测；联调时把真实
+//! `znet-stack` / `znet-proxy` 装进 [`dataplane::TransportSet`] 即可，无需改动编排逻辑。
+//!
+//! ## 尚未实现（如实标注）
+//!
+//! - `serve` 常驻循环的进程入口 / 信号处理（需要真实 TUN 与特权 helper 联调）；
+//! - 系统事件监听（切网 / 休眠唤醒）；
+//! - 配置落盘与跨设备快照同步（Wave 3）。
+//!
+//! 这些都不影响编译与现有单测，也不假装已可用。
+
+pub mod api;
+pub mod bypass;
+pub mod config;
+pub mod conns;
+pub mod dataplane;
+pub mod dispatch;
+pub mod forward;
+pub mod packet;
+pub mod pipeline;
+pub mod runtime;
+pub mod server;
+pub mod sharing;
+pub mod snapshot;
+pub mod state;
+
+use std::path::PathBuf;
+
+pub use api::{handle, Request, Response};
+pub use bypass::{default_vpn_bypass, BypassList, BypassOrigin, BypassRule};
+pub use conns::{
+    Cancellation, ConnectionId, ConnectionRecord, ConnectionRegistry, ConnectionSnapshot, Converge,
+    DnsCachePurge, NoopDnsPurge, RecordingDnsPurge,
+};
+pub use dataplane::{DataPlane, DataPlaneStats, FrameSource, PacketSink, TransportSet};
+pub use dispatch::{Dispatcher, Egress, DEFAULT_BYPASS};
+pub use forward::{Line, LineRouter, TcpRelay, TcpRelayStats, UdpRelay};
+pub use server::ControlServer;
+pub use sharing::{
+    SharedLine, SharingPlan, Socks5UpstreamTransport, ATRUST_DEFAULT_LISTEN, ATRUST_SHARE_PORT,
+    DEFAULT_SHARE_PORT,
+};
+pub use state::{DaemonState, Phase, RouteEntry, SceneToggleOutcome, StatusReport};
+
+/// 环境变量：覆盖控制 socket 路径。
+pub const SOCKET_ENV: &str = "ZNET_SOCKET";
+
+/// 上游 EasyTier 是否已**进程内**接入。
+///
+/// 当前 `znet-overlay` 走的是独立进程 + SOCKS5 数据面适配（`SubprocessEasyTierProvider`），
+/// 进程内 `data_plane_*` 虚拟 Socket 仍未接入，因此这里是 `false`——如实报告，
+/// 不假装已经可用。
+pub const OVERLAY_NATIVE_WIRED: bool = false;
+
+/// 默认控制 socket 路径。
+///
+/// 优先读 [`SOCKET_ENV`]；否则落在临时目录，保证 CLI 与 daemon 两个进程
+/// 用同一条规则能算出同一路径。
+///
+/// 发布形态应由特权 helper 把路径固定到 `/var/run/znet/daemon.sock`，
+/// 这里不写死系统目录是为了让 Wave 1 的非特权联调直接可用。
+pub fn default_socket_path() -> PathBuf {
+    if let Ok(path) = std::env::var(SOCKET_ENV) {
+        if !path.trim().is_empty() {
+            return PathBuf::from(path);
+        }
+    }
+    std::env::temp_dir().join("znet-daemon.sock")
+}
+
+/// 本 crate 的能力声明，供 `znet-cli status` 如实展示。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Capabilities {
+    /// 控制面 API 是否可用（Wave 1：是）。
+    pub control_api: bool,
+    /// 真实 TUN 是否可用（取决于平台实现）。
+    pub tun: bool,
+    /// EasyTier 真实数据面是否接入（Wave 1：否）。
+    pub overlay_native: bool,
+}
+
+impl Capabilities {
+    /// 当前编译产物的能力。
+    pub fn current() -> Self {
+        Self {
+            control_api: true,
+            tun: znet_platform::tun_available(),
+            overlay_native: crate::OVERLAY_NATIVE_WIRED,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn socket_path_defaults_to_temp_dir() {
+        // 注意：不读取/写入真实环境变量，避免测试之间互相影响。
+        let path = default_socket_path();
+        assert!(path.is_absolute() || path.ends_with("znet-daemon.sock"));
+        assert!(path.to_string_lossy().contains("znet"));
+    }
+
+    #[test]
+    fn capabilities_are_honest() {
+        let caps = Capabilities::current();
+        assert!(caps.control_api);
+        // Wave 1 未接入上游数据面
+        assert!(!caps.overlay_native);
+        assert_eq!(caps.tun, znet_platform::tun_available());
+    }
+}

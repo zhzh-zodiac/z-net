@@ -1,0 +1,530 @@
+//! 活跃连接注册表 + 变更收敛。
+//!
+//! 架构要求「场景/规则组一键开关与连接收敛」（`ARCHITECTURE.md` §2.3）：
+//! 点开关时热更新内存规则表，**不断开 EasyTier、不重启 TUN**，但要主动中断
+//! 受该规则组影响的存量长连接（HTTP/2、WebSocket、QUIC），并刷新本地 DNS 缓存，
+//! 避免旧连接残留或公网 `NXDOMAIN` 负缓存导致切换后短时不可用。
+//!
+//! 本模块提供三件事：
+//!
+//! - [`ConnectionRegistry`]：登记每条连接的 `ID / 目标 / 命中场景 / 线路 / 取消句柄`；
+//! - [`Cancellation`]：daemon 的数据面 task 持有的取消信号（可 `await`，也可轮询）；
+//! - [`Converge`]：收敛范围——`scene toggle` 只断该组的连接，`exit set` 断全部。
+//!
+//! 收敛后统一调用 [`DnsCachePurge`]，把「断连接」和「清 DNS 缓存」绑在一个动作里，
+//! 调用方不会漏掉其中一半。
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
+
+/// 连接 ID（单调递增，进程内唯一）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ConnectionId(pub u64);
+
+impl std::fmt::Display for ConnectionId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "#{}", self.0)
+    }
+}
+
+/// 单条连接的取消信号。
+///
+/// 数据面 task 通过 [`Self::cancelled`] 与转发循环 `select!`，
+/// 收敛时 registry 调 [`Self::cancel`] 即可让长连接立刻结束。
+#[derive(Debug, Default)]
+pub struct Cancellation {
+    cancelled: AtomicBool,
+    notify: Notify,
+}
+
+impl Cancellation {
+    /// 新建一个未取消的信号。
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// 触发取消（幂等）。
+    pub fn cancel(&self) {
+        if !self.cancelled.swap(true, Ordering::SeqCst) {
+            self.notify.notify_waiters();
+        }
+    }
+
+    /// 是否已取消。
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// 等待取消发生；已取消时立即返回。
+    pub async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        // 先登记 waiter 再复查标志，避免 `cancel()` 落在两次检查之间而永久挂起。
+        let notified = self.notify.notified();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+}
+
+/// 连接登记信息（写入时提供）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionRecord {
+    /// 目标（`example.com:443` / `1.2.3.4:80`）。
+    pub target: String,
+    /// 命中的场景规则组 ID；`None` 表示走默认出口。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene: Option<String>,
+    /// 实际使用的线路名。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound: Option<String>,
+}
+
+impl ConnectionRecord {
+    /// 构造。
+    pub fn new(target: impl Into<String>) -> Self {
+        Self {
+            target: target.into(),
+            scene: None,
+            outbound: None,
+        }
+    }
+
+    /// 命中场景。
+    pub fn with_scene(mut self, scene: impl Into<String>) -> Self {
+        self.scene = Some(scene.into());
+        self
+    }
+
+    /// 使用线路。
+    pub fn with_outbound(mut self, outbound: impl Into<String>) -> Self {
+        self.outbound = Some(outbound.into());
+        self
+    }
+}
+
+/// `conns` 命令返回的一条快照。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionSnapshot {
+    pub id: u64,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound: Option<String>,
+    /// 建立时刻（Unix 毫秒）。
+    pub opened_millis: u64,
+}
+
+/// 收敛范围。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Converge {
+    /// 全部连接（切默认出口 / 整体重连）。
+    All,
+    /// 只断命中该场景规则组的连接（`scene toggle`）。
+    Scene(String),
+    /// 只断使用该线路的连接（线路摘除 / 出口切换的精细化版本）。
+    Outbound(String),
+}
+
+impl Converge {
+    /// 是否命中某条连接。
+    pub fn matches(&self, record: &ConnectionRecord) -> bool {
+        match self {
+            Converge::All => true,
+            Converge::Scene(scene) => record.scene.as_deref() == Some(scene.as_str()),
+            Converge::Outbound(outbound) => record.outbound.as_deref() == Some(outbound.as_str()),
+        }
+    }
+
+    /// 传给 DNS 清理钩子的原因字符串。
+    pub fn reason(&self) -> String {
+        match self {
+            Converge::All => "exit-change".to_owned(),
+            Converge::Scene(scene) => format!("scene-toggle:{scene}"),
+            Converge::Outbound(outbound) => format!("outbound-change:{outbound}"),
+        }
+    }
+}
+
+/// DNS 缓存清理钩子。
+///
+/// 单独成 trait 而不是直接依赖 `znet_stack`：客户端 fake-ip DNS 在
+/// `znet-stack`（Wave 2 分组 A），daemon 只负责在正确的时机调它。
+pub trait DnsCachePurge: Send + Sync {
+    /// 清理 DNS 缓存（含负缓存）。`reason` 用于日志与诊断。
+    fn purge(&self, reason: &str);
+}
+
+/// 空实现（未接入内置 DNS 时）。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopDnsPurge;
+
+impl DnsCachePurge for NoopDnsPurge {
+    fn purge(&self, _reason: &str) {}
+}
+
+/// 记录型实现（单测断言用）。
+#[derive(Debug, Default)]
+pub struct RecordingDnsPurge {
+    reasons: Mutex<Vec<String>>,
+}
+
+impl RecordingDnsPurge {
+    /// 记录到的清理原因。
+    pub fn reasons(&self) -> Vec<String> {
+        self.reasons.lock().unwrap().clone()
+    }
+}
+
+impl DnsCachePurge for RecordingDnsPurge {
+    fn purge(&self, reason: &str) {
+        self.reasons.lock().unwrap().push(reason.to_owned());
+    }
+}
+
+struct Entry {
+    record: ConnectionRecord,
+    opened_millis: u64,
+    cancellation: Arc<Cancellation>,
+}
+
+struct Inner {
+    next: u64,
+    entries: HashMap<u64, Entry>,
+}
+
+/// 活跃连接注册表。
+pub struct ConnectionRegistry {
+    inner: Mutex<Inner>,
+    purge: Mutex<Arc<dyn DnsCachePurge>>,
+}
+
+impl Default for ConnectionRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for ConnectionRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionRegistry")
+            .field("connections", &self.len())
+            .finish()
+    }
+}
+
+impl ConnectionRegistry {
+    /// 空注册表（DNS 清理钩子为空实现）。
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(Inner {
+                next: 1,
+                entries: HashMap::new(),
+            }),
+            purge: Mutex::new(Arc::new(NoopDnsPurge)),
+        }
+    }
+
+    /// 带 DNS 清理钩子。
+    pub fn with_purge(purge: Arc<dyn DnsCachePurge>) -> Self {
+        let registry = Self::new();
+        registry.set_purge(purge);
+        registry
+    }
+
+    /// 替换 DNS 清理钩子。
+    pub fn set_purge(&self, purge: Arc<dyn DnsCachePurge>) {
+        *self.purge.lock().unwrap() = purge;
+    }
+
+    /// 登记一条连接，返回 `(ID, 取消句柄)`。
+    pub fn register(&self, record: ConnectionRecord) -> (ConnectionId, Arc<Cancellation>) {
+        self.register_at(record, now_millis())
+    }
+
+    /// 带时间戳登记（测试可注入固定时刻）。
+    pub fn register_at(
+        &self,
+        record: ConnectionRecord,
+        opened_millis: u64,
+    ) -> (ConnectionId, Arc<Cancellation>) {
+        let cancellation = Cancellation::new();
+        let mut inner = self.inner.lock().unwrap();
+        let id = inner.next;
+        inner.next += 1;
+        inner.entries.insert(
+            id,
+            Entry {
+                record,
+                opened_millis,
+                cancellation: Arc::clone(&cancellation),
+            },
+        );
+        (ConnectionId(id), cancellation)
+    }
+
+    /// 连接正常结束（任务自己退出时调用）。
+    pub fn remove(&self, id: ConnectionId) -> bool {
+        self.inner.lock().unwrap().entries.remove(&id.0).is_some()
+    }
+
+    /// 当前连接数。
+    pub fn len(&self) -> usize {
+        self.inner.lock().unwrap().entries.len()
+    }
+
+    /// 是否为空。
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// 快照（按 ID 升序，保证 CLI 输出稳定）。
+    pub fn snapshot(&self) -> Vec<ConnectionSnapshot> {
+        let inner = self.inner.lock().unwrap();
+        let mut out: Vec<ConnectionSnapshot> = inner
+            .entries
+            .iter()
+            .map(|(id, entry)| ConnectionSnapshot {
+                id: *id,
+                target: entry.record.target.clone(),
+                scene: entry.record.scene.clone(),
+                outbound: entry.record.outbound.clone(),
+                opened_millis: entry.opened_millis,
+            })
+            .collect();
+        out.sort_by_key(|snapshot| snapshot.id);
+        out
+    }
+
+    /// 收敛：取消并移除命中的连接，返回取消数量。
+    ///
+    /// 只要有连接被取消就触发一次 DNS 清理（即使 0 条也清也没意义，
+    /// 反而会在频繁开关时刷爆 mDNSResponder）。
+    pub fn converge(&self, filter: &Converge) -> usize {
+        let cancelled: Vec<(u64, Arc<Cancellation>)> = {
+            let mut inner = self.inner.lock().unwrap();
+            let ids: Vec<u64> = inner
+                .entries
+                .iter()
+                .filter(|(_, entry)| filter.matches(&entry.record))
+                .map(|(id, _)| *id)
+                .collect();
+            let mut cancelled = Vec::with_capacity(ids.len());
+            for id in ids {
+                if let Some(entry) = inner.entries.remove(&id) {
+                    cancelled.push((id, entry.cancellation));
+                }
+            }
+            cancelled
+        };
+
+        for (_, cancellation) in &cancelled {
+            cancellation.cancel();
+        }
+        if !cancelled.is_empty() {
+            let purge = Arc::clone(&*self.purge.lock().unwrap());
+            purge.purge(&filter.reason());
+        }
+        cancelled.len()
+    }
+
+    /// 断开全部连接（切默认出口）。
+    pub fn converge_all(&self) -> usize {
+        self.converge(&Converge::All)
+    }
+
+    /// 只断命中某场景的连接（`scene toggle`）。
+    pub fn converge_scene(&self, scene: &str) -> usize {
+        self.converge(&Converge::Scene(scene.to_owned()))
+    }
+
+    /// 只断使用某线路的连接。
+    pub fn converge_outbound(&self, outbound: &str) -> usize {
+        self.converge(&Converge::Outbound(outbound.to_owned()))
+    }
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn registry() -> (ConnectionRegistry, Arc<RecordingDnsPurge>) {
+        let purge = Arc::new(RecordingDnsPurge::default());
+        let registry = ConnectionRegistry::with_purge(purge.clone());
+        (registry, purge)
+    }
+
+    fn register(
+        registry: &ConnectionRegistry,
+        target: &str,
+        scene: Option<&str>,
+        outbound: Option<&str>,
+    ) -> (ConnectionId, Arc<Cancellation>) {
+        let mut record = ConnectionRecord::new(target);
+        if let Some(scene) = scene {
+            record = record.with_scene(scene);
+        }
+        if let Some(outbound) = outbound {
+            record = record.with_outbound(outbound);
+        }
+        registry.register_at(record, 1_700_000_000_000)
+    }
+
+    #[test]
+    fn records_id_target_scene_outbound_and_handle() {
+        let (registry, _) = registry();
+        let (id, cancellation) = register(
+            &registry,
+            "internal.corp:443",
+            Some("company-vpn"),
+            Some("atrust"),
+        );
+        assert_eq!(id, ConnectionId(1));
+        assert!(!cancellation.is_cancelled());
+        let snapshot = registry.snapshot();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].id, 1);
+        assert_eq!(snapshot[0].target, "internal.corp:443");
+        assert_eq!(snapshot[0].scene.as_deref(), Some("company-vpn"));
+        assert_eq!(snapshot[0].outbound.as_deref(), Some("atrust"));
+        assert_eq!(snapshot[0].opened_millis, 1_700_000_000_000);
+    }
+
+    #[test]
+    fn ids_increase_and_removal_is_reported() {
+        let (registry, _) = registry();
+        let (first, _) = register(&registry, "a:1", None, None);
+        let (second, _) = register(&registry, "b:2", None, None);
+        assert!(second > first);
+        assert_eq!(registry.len(), 2);
+        assert!(registry.remove(first));
+        assert!(!registry.remove(first));
+        assert_eq!(registry.len(), 1);
+        assert_eq!(registry.snapshot()[0].target, "b:2");
+    }
+
+    #[test]
+    fn scene_toggle_only_cancels_matching_connections() {
+        let (registry, purge) = registry();
+        let (_, company_long) = register(&registry, "a:443", Some("company-vpn"), Some("atrust"));
+        let (_, company_ws) = register(&registry, "b:443", Some("company-vpn"), Some("atrust"));
+        let (_, ai) = register(
+            &registry,
+            "api.openai.com:443",
+            Some("ai-direct"),
+            Some("direct"),
+        );
+        let (_, plain) = register(&registry, "cdn.example:443", None, None);
+
+        assert_eq!(registry.converge_scene("company-vpn"), 2);
+        assert!(company_long.is_cancelled());
+        assert!(company_ws.is_cancelled());
+        assert!(!ai.is_cancelled());
+        assert!(!plain.is_cancelled());
+        assert_eq!(registry.len(), 2);
+        assert_eq!(
+            purge.reasons(),
+            vec!["scene-toggle:company-vpn".to_owned()],
+            "DNS cache must be flushed exactly once per converge"
+        );
+    }
+
+    #[test]
+    fn exit_change_cancels_everything_and_flushes_dns() {
+        let (registry, purge) = registry();
+        let (_, first) = register(&registry, "a:1", Some("s1"), Some("x"));
+        let (_, second) = register(&registry, "b:2", None, Some("y"));
+
+        assert_eq!(registry.converge_all(), 2);
+        assert!(first.is_cancelled() && second.is_cancelled());
+        assert!(registry.is_empty());
+        assert_eq!(purge.reasons(), vec!["exit-change".to_owned()]);
+    }
+
+    #[test]
+    fn converge_without_matches_does_not_flush_dns() {
+        let (registry, purge) = registry();
+        register(&registry, "a:1", Some("ai-direct"), Some("direct"));
+        assert_eq!(registry.converge_scene("company-vpn"), 0);
+        assert_eq!(registry.len(), 1, "non-matching connections must survive");
+        assert!(purge.reasons().is_empty());
+    }
+
+    #[test]
+    fn outbound_scoped_converge_is_supported() {
+        let (registry, purge) = registry();
+        let (_, atrust) = register(&registry, "a:1", Some("company-vpn"), Some("atrust"));
+        let (_, direct) = register(&registry, "b:2", None, Some("direct"));
+        assert_eq!(registry.converge_outbound("atrust"), 1);
+        assert!(atrust.is_cancelled());
+        assert!(!direct.is_cancelled());
+        assert_eq!(purge.reasons(), vec!["outbound-change:atrust".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn awaiting_cancellation_wakes_up() {
+        let (registry, _) = registry();
+        let (_, cancellation) = register(&registry, "a:1", None, None);
+
+        let waiter = Arc::clone(&cancellation);
+        let task = tokio::spawn(async move {
+            waiter.cancelled().await;
+        });
+        // 让 waiter 先进入 await。
+        tokio::task::yield_now().await;
+        registry.converge_all();
+        task.await.unwrap();
+        assert!(cancellation.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn cancelling_before_awaiting_returns_immediately() {
+        let cancellation = Cancellation::new();
+        cancellation.cancel();
+        cancellation.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(1), cancellation.cancelled())
+            .await
+            .expect("already-cancelled signal must resolve immediately");
+        assert!(cancellation.is_cancelled());
+    }
+
+    #[test]
+    fn converge_filters_are_described_for_dns_hook() {
+        assert_eq!(Converge::All.reason(), "exit-change");
+        assert_eq!(Converge::Scene("s".into()).reason(), "scene-toggle:s");
+        assert_eq!(Converge::Outbound("o".into()).reason(), "outbound-change:o");
+        let record = ConnectionRecord::new("x:1")
+            .with_scene("s")
+            .with_outbound("o");
+        assert!(Converge::All.matches(&record));
+        assert!(Converge::Scene("s".into()).matches(&record));
+        assert!(!Converge::Scene("t".into()).matches(&record));
+        assert!(Converge::Outbound("o".into()).matches(&record));
+        assert!(!Converge::Outbound("p".into()).matches(&record));
+    }
+
+    #[test]
+    fn snapshot_is_sorted_by_id() {
+        let (registry, _) = registry();
+        for idx in 0..5 {
+            register(&registry, &format!("t{idx}:1"), None, None);
+        }
+        let ids: Vec<u64> = registry.snapshot().iter().map(|s| s.id).collect();
+        assert_eq!(ids, vec![1, 2, 3, 4, 5]);
+    }
+}

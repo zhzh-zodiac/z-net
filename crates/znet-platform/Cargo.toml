@@ -1,0 +1,27 @@
+[package]
+name = "znet-platform"
+description = "z-net 平台抽象：TUN / 路由 / DNS / 进程与网络变更监听（Wave 1 / 任务 A2）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# 本 crate **不继承 workspace lints**。
+#
+# 原因：workspace 级 `unsafe_code = "forbid"`，而 macOS utun 只能通过
+# `socket(PF_SYSTEM)` + `ioctl(CTLIOCGINFO)` + `connect()` 这套私有系统调用创建，
+# 无法避免 unsafe。这里改为局部策略：允许 unsafe，但把它全部关在 `src/tun.rs` 里，
+# 并要求 `unsafe_op_in_unsafe_fn` 为 deny（块内仍须显式写 unsafe 并附 SAFETY 注释）。
+[lints.rust]
+unsafe_code = "allow"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[dependencies]
+ipnet = "2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"

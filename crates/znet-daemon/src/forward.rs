@@ -1,0 +1,1243 @@
+//! 数据面接线：把 Wave 1 的 `znet-stack` 与 `znet-proxy` 真正接到 daemon 上。
+//!
+//! Wave 1 的 daemon 只做到「读帧 -> 判定 -> 投递」的编排骨架（`dataplane`），
+//! 本模块补上判定之后的两条真实数据通路：
+//!
+//! ```text
+//! TCP: TUN 报文 -> TcpTerminator（四元组终结）-> LineRouter（线路）-> 上游 -> 回写 terminator
+//! UDP: TUN 报文 -> parse_udp -> UdpNat（会话表 -> Transport）-> 回写完整 IP 包
+//! ```
+//!
+//! 三个关键设计：
+//!
+//! - [`LineRouter`] 把「命名线路」翻译成真实拨号：`Direct` 走 [`Transport`]，
+//!   `Socks5` / `Http` 走 `znet-proxy` 的客户端（域名目标用 `ATYP=3` / CONNECT
+//!   authority 透传，由上游解析）。
+//! - **每条连接双向并发**：`split_conn` 拆读 / 写两半，各自一个 task，
+//!   避免一个方向的大传输把另一个方向饿死。
+//! - **收敛可控**：每条连接登记到 [`ConnectionRegistry`]，拿到
+//!   [`Cancellation`]；场景开关 / 切出口时 registry 取消它，转发 task 立刻退出。
+//!
+//! 端到端测试全部跑在 `MockTransport` 上：不依赖真实网络与 EasyTier。
+
+use std::collections::HashMap;
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+
+use smoltcp::iface::SocketHandle;
+use tokio::sync::mpsc;
+use znet_core::{Endpoint, NetError, NetResult, Outbound, Target};
+use znet_proxy::anytls::AnyTlsClient;
+use znet_proxy::urltest::UrlTest;
+use znet_proxy::{Auth, HttpConnectClient, ProxyAuth, Socks5Client};
+use znet_stack::{TcpEvent, TcpTerminator, UdpDatagram, UdpKey, UdpNat};
+use znet_transport::{BoxDatagram, BoxFuture, BoxStreamConn, Datagram, StreamConn, Transport};
+
+use crate::conns::{Cancellation, ConnectionId, ConnectionRecord, ConnectionRegistry};
+
+/// 单条线路的拨号方式。
+#[derive(Clone)]
+pub enum Line {
+    /// Direct virtual-socket connection to an overlay address.
+    OverlayDirect { transport: Arc<dyn Transport> },
+    /// 直连（物理网卡 / 回环）。
+    Direct { transport: Arc<dyn Transport> },
+    /// SOCKS5 出口（本机 `docker-atrust`、对端共享端口）。
+    Socks5 {
+        transport: Arc<dyn Transport>,
+        proxy: Endpoint,
+        auth: Auth,
+    },
+    /// HTTP CONNECT 出口（旁路由 OpenClash / mihomo）。
+    Http {
+        transport: Arc<dyn Transport>,
+        proxy: Endpoint,
+        auth: Option<ProxyAuth>,
+    },
+    /// AnyTLS 出口（TCP + UoT UDP），首期主用协议。
+    AnyTls {
+        transport: Arc<dyn Transport>,
+        server: Endpoint,
+        sni: Option<String>,
+        password: String,
+        skip_cert_verify: bool,
+    },
+}
+
+impl Line {
+    pub fn overlay_direct(transport: Arc<dyn Transport>) -> Self {
+        Self::OverlayDirect { transport }
+    }
+    /// 直连线路。
+    pub fn direct(transport: Arc<dyn Transport>) -> Self {
+        Line::Direct { transport }
+    }
+
+    /// SOCKS5 线路。
+    pub fn socks5(transport: Arc<dyn Transport>, proxy: Endpoint) -> Self {
+        Line::Socks5 {
+            transport,
+            proxy,
+            auth: Auth::None,
+        }
+    }
+
+    /// 带认证的 SOCKS5 线路。
+    pub fn socks5_with_auth(transport: Arc<dyn Transport>, proxy: Endpoint, auth: Auth) -> Self {
+        Line::Socks5 {
+            transport,
+            proxy,
+            auth,
+        }
+    }
+
+    /// HTTP CONNECT 线路。
+    pub fn http(transport: Arc<dyn Transport>, proxy: Endpoint) -> Self {
+        Line::Http {
+            transport,
+            proxy,
+            auth: None,
+        }
+    }
+
+    /// AnyTLS 线路。
+    pub fn anytls(
+        transport: Arc<dyn Transport>,
+        server: Endpoint,
+        password: impl Into<String>,
+    ) -> Self {
+        Line::AnyTls {
+            transport,
+            server,
+            sni: None,
+            password: password.into(),
+            skip_cert_verify: false,
+        }
+    }
+
+    /// 从 `znet-core` 的线路配置装配拨号方式。
+    ///
+    /// 覆盖网端点已经编码在 `Endpoint::Overlay` 里，具体走哪个 `Transport`
+    /// 由调用方注入（`OsTransport` / `OverlayTransport`），本层不再判断。
+    pub fn from_outbound(transport: Arc<dyn Transport>, outbound: &Outbound) -> NetResult<Self> {
+        Ok(match outbound {
+            Outbound::Direct(_) => Line::Direct { transport },
+            Outbound::Socks5(o) => Line::Socks5 {
+                transport,
+                proxy: o.server,
+                auth: credentials(&o.username, &o.password),
+            },
+            Outbound::Http(o) => Line::Http {
+                transport,
+                proxy: o.server,
+                auth: optional_auth(&o.username, &o.password),
+            },
+            Outbound::AnyTls(o) => Line::AnyTls {
+                transport,
+                server: o.server,
+                sni: o.sni.clone(),
+                password: o.password.clone(),
+                skip_cert_verify: o.skip_cert_verify,
+            },
+            Outbound::PeerExit(o) => Line::Socks5 {
+                transport,
+                proxy: Endpoint::overlay(o.peer, o.port),
+                auth: credentials(&o.username, &o.password),
+            },
+        })
+    }
+
+    /// 线路类型标签（`conns` / 日志）。
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Line::OverlayDirect { .. } => "overlay-direct",
+            Line::Direct { .. } => "direct",
+            Line::Socks5 { .. } => "socks5",
+            Line::Http { .. } => "http",
+            Line::AnyTls { .. } => "anytls",
+        }
+    }
+
+    /// 这条线路是否把域名透传给远端解析。
+    pub fn passes_domain(&self) -> bool {
+        !matches!(self, Line::Direct { .. })
+    }
+
+    /// 建立一条到 `target` 的连接。
+    pub async fn connect(&self, target: &Target) -> NetResult<BoxStreamConn> {
+        match self {
+            Line::OverlayDirect { transport } => match target {
+                Target::Ip(addr) => {
+                    transport
+                        .dial(Endpoint::overlay(addr.ip(), addr.port()))
+                        .await
+                }
+                Target::Domain { .. } => Err(NetError::Unsupported(
+                    "overlay direct requires an IP".into(),
+                )),
+            },
+            Line::Direct { transport } => match target {
+                Target::Ip(addr) => transport.dial(Endpoint::direct(*addr)).await,
+                // 直连必须先解析；这一步属于 `znet-stack` 的 fake-ip / 域名解析职责，
+                // 这里显式报错，而不是悄悄把域名丢掉。
+                Target::Domain { host, port } => Err(NetError::Unsupported(format!(
+                    "direct line cannot dial domain {host}:{port} without resolution"
+                ))),
+            },
+            Line::Socks5 {
+                transport,
+                proxy,
+                auth,
+            } => {
+                let client = Socks5Client::new(Arc::clone(transport), *proxy, auth.clone());
+                client.connect(target).await
+            }
+            Line::Http {
+                transport,
+                proxy,
+                auth,
+            } => {
+                let client = HttpConnectClient::new(Arc::clone(transport), *proxy, auth.clone());
+                client.connect(target).await
+            }
+            Line::AnyTls {
+                transport,
+                server,
+                sni,
+                password,
+                skip_cert_verify,
+            } => {
+                let mut client =
+                    AnyTlsClient::new(Arc::clone(transport), *server, password.clone());
+                if let Some(sni) = sni {
+                    client = client.with_sni(sni.clone());
+                }
+                client
+                    .with_skip_cert_verify(*skip_cert_verify)
+                    .connect(target)
+                    .await
+            }
+        }
+    }
+
+    /// 建立一条 UDP 出站通道（UoT / SOCKS5 UDP ASSOCIATE / 直连）。
+    ///
+    /// `remote` 是 NAT 会话固定下来的真实目标；HTTP CONNECT 没有 UDP 语义，
+    /// 明确报 [`NetError::Unsupported`]，不静默丢弃。
+    pub async fn connect_udp(&self, remote: SocketAddr) -> NetResult<BoxDatagram> {
+        match self {
+            Line::OverlayDirect { transport } => {
+                transport
+                    .bind_udp(Endpoint::overlay(remote.ip(), remote.port()))
+                    .await
+            }
+            Line::Direct { transport } => transport.bind_udp(Endpoint::direct(remote)).await,
+            Line::Socks5 {
+                transport,
+                proxy,
+                auth,
+            } => {
+                let client = Socks5Client::new(Arc::clone(transport), *proxy, auth.clone());
+                let association = client.associate_udp().await?;
+                Ok(Box::new(Socks5Datagram { inner: association }))
+            }
+            Line::AnyTls {
+                transport,
+                server,
+                sni,
+                password,
+                skip_cert_verify,
+            } => {
+                let mut client =
+                    AnyTlsClient::new(Arc::clone(transport), *server, password.clone());
+                if let Some(sni) = sni {
+                    client = client.with_sni(sni.clone());
+                }
+                let socket = client
+                    .with_skip_cert_verify(*skip_cert_verify)
+                    .connect_udp(remote)
+                    .await?;
+                Ok(Box::new(socket))
+            }
+            Line::Http { .. } => Err(NetError::Unsupported(
+                "http connect lines do not support udp".into(),
+            )),
+        }
+    }
+}
+
+/// 把 `Socks5UdpAssociation` 适配成 [`Datagram`]（daemon 内部类型）。
+struct Socks5Datagram {
+    inner: znet_proxy::Socks5UdpAssociation,
+}
+
+impl Datagram for Socks5Datagram {
+    fn send_to<'a>(&'a mut self, buf: &'a [u8], dst: Endpoint) -> BoxFuture<'a, io::Result<usize>> {
+        Box::pin(async move {
+            self.inner
+                .send_to(&endpoint_target(dst), buf)
+                .await
+                .map_err(io::Error::other)
+        })
+    }
+
+    fn recv_from<'a>(
+        &'a mut self,
+        buf: &'a mut [u8],
+    ) -> BoxFuture<'a, io::Result<(usize, Endpoint)>> {
+        Box::pin(async move {
+            let (target, len) = self.inner.recv_from(buf).await.map_err(io::Error::other)?;
+            match target {
+                Target::Ip(addr) => Ok((len, Endpoint::direct(addr))),
+                Target::Domain { host, port } => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("socks5 udp replied with domain {host}:{port}, expected an ip"),
+                )),
+            }
+        })
+    }
+
+    fn local_endpoint(&self) -> Option<Endpoint> {
+        None
+    }
+}
+
+fn endpoint_target(endpoint: Endpoint) -> Target {
+    match endpoint {
+        Endpoint::Direct { addr } => Target::Ip(addr),
+        Endpoint::Overlay { ip, port } => Target::Ip(SocketAddr::new(ip, port)),
+    }
+}
+
+fn credentials(username: &Option<String>, password: &Option<String>) -> Auth {
+    match (username, password) {
+        (Some(username), Some(password)) => Auth::UsernamePassword {
+            username: username.clone(),
+            password: password.clone(),
+        },
+        _ => Auth::None,
+    }
+}
+
+fn optional_auth(username: &Option<String>, password: &Option<String>) -> Option<ProxyAuth> {
+    match (username, password) {
+        (Some(username), Some(password)) => Some(ProxyAuth::new(username, password)),
+        _ => None,
+    }
+}
+
+/// 一个 `URLTest` 节点组：组名可被规则直接引用，拨号时选当前最快节点。
+#[derive(Clone)]
+pub struct UrlTestLine {
+    /// 参与测速的线路名（与 `LineRouter::lines` 中的 key 对应）。
+    pub nodes: Vec<String>,
+    /// 缓存 + 探测结果；`run_once` 由 runtime 定时触发。
+    pub test: Arc<UrlTest>,
+}
+
+/// 命名线路表（含 `URLTest` 节点组）。
+#[derive(Default, Clone)]
+pub struct LineRouter {
+    lines: HashMap<String, Line>,
+    urltest: HashMap<String, UrlTestLine>,
+    default: Option<String>,
+}
+
+impl std::fmt::Debug for LineRouter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LineRouter")
+            .field("lines", &self.names())
+            .field("urltest", &self.urltest.keys().collect::<Vec<_>>())
+            .field("default", &self.default)
+            .finish()
+    }
+}
+
+impl LineRouter {
+    /// 空表。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 登记一条线路；同名覆盖（配置热更新语义）。
+    pub fn insert(&mut self, name: impl Into<String>, line: Line) -> &mut Self {
+        self.lines.insert(name.into(), line);
+        self
+    }
+
+    /// 登记一个 `URLTest` 节点组。
+    pub fn insert_urltest(
+        &mut self,
+        name: impl Into<String>,
+        nodes: Vec<String>,
+        test: Arc<UrlTest>,
+    ) -> &mut Self {
+        self.urltest
+            .insert(name.into(), UrlTestLine { nodes, test });
+        self
+    }
+
+    /// 设置默认线路名。
+    pub fn set_default(&mut self, name: impl Into<String>) {
+        self.default = Some(name.into());
+    }
+
+    /// 已登记的线路名（含 `URLTest` 组，排序后便于断言与展示）。
+    pub fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.lines.keys().cloned().collect();
+        names.extend(self.urltest.keys().cloned());
+        names.sort();
+        names
+    }
+
+    pub fn len(&self) -> usize {
+        self.lines.len() + self.urltest.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty() && self.urltest.is_empty()
+    }
+
+    /// 线路 / 组是否存在。
+    pub fn contains(&self, name: &str) -> bool {
+        self.lines.contains_key(name) || self.urltest.contains_key(name)
+    }
+
+    /// 线路类型（用于把命中线路写进连接记录）。
+    pub fn kind_of(&self, name: &str) -> Option<&'static str> {
+        self.lines
+            .get(name)
+            .map(Line::kind)
+            .or_else(|| self.urltest.contains_key(name).then_some("urltest"))
+    }
+
+    /// `URLTest` 组快照（诊断 / 控制面）。
+    pub fn urltest(&self, name: &str) -> Option<&UrlTestLine> {
+        self.urltest.get(name)
+    }
+
+    /// 把名字解析成**真实可拨号的线路名**。
+    ///
+    /// - 普通线路：原样返回；
+    /// - `URLTest` 组：取缓存里最快且仍可用的节点；全部失败时退回组内第一条
+    ///   已登记线路（保证「测速全挂」不会直接断网）。
+    pub fn resolve_node(&self, name: &str) -> Option<String> {
+        if self.lines.contains_key(name) {
+            return Some(name.to_owned());
+        }
+        let group = self.urltest.get(name)?;
+        if let Some(fastest) = group.test.fastest() {
+            if group.nodes.iter().any(|node| node == &fastest) && self.lines.contains_key(&fastest)
+            {
+                return Some(fastest);
+            }
+        }
+        group
+            .nodes
+            .iter()
+            .find(|node| self.lines.contains_key(*node))
+            .cloned()
+    }
+
+    fn requested_name(&self, name: Option<&str>) -> NetResult<String> {
+        match name {
+            Some(name) => Ok(name.to_owned()),
+            None => self
+                .default
+                .clone()
+                .or_else(|| self.names().into_iter().next())
+                .ok_or_else(|| NetError::Config("no line registered".into())),
+        }
+    }
+
+    /// 按名字或默认线路拨号，返回 `(逻辑线路名, 连接)`。
+    ///
+    /// 未知线路名直接报错：静默回落到默认出口会把「规则指向了不存在的线路」
+    /// 这类配置错误藏起来。`URLTest` 组返回**组名**作为逻辑线路名，
+    /// 实际节点只是本次拨号的选择，不改变规则归属。
+    pub async fn dial(
+        &self,
+        name: Option<&str>,
+        target: &Target,
+    ) -> NetResult<(String, BoxStreamConn)> {
+        let requested = self.requested_name(name)?;
+        if let Some(line) = self.lines.get(&requested) {
+            let conn = line.connect(target).await?;
+            return Ok((requested, conn));
+        }
+        let node = self.resolve_node(&requested).ok_or_else(|| {
+            NetError::Config(format!(
+                "unknown or empty urltest group {requested:?}; available: {:?}",
+                self.names()
+            ))
+        })?;
+        let line = self.lines.get(&node).ok_or_else(|| {
+            NetError::Config(format!("urltest node {node:?} is not a registered line"))
+        })?;
+        let conn = line.connect(target).await?;
+        Ok((requested, conn))
+    }
+
+    /// UDP 版本：`URLTest` 组同样选当前最快节点，AnyTLS 走 UoT。
+    pub async fn dial_udp(
+        &self,
+        name: Option<&str>,
+        remote: SocketAddr,
+    ) -> NetResult<(String, BoxDatagram)> {
+        let requested = self.requested_name(name)?;
+        let node = self.resolve_node(&requested).ok_or_else(|| {
+            NetError::Config(format!(
+                "unknown or empty urltest group {requested:?}; available: {:?}",
+                self.names()
+            ))
+        })?;
+        let line = self.lines.get(&node).ok_or_else(|| {
+            NetError::Config(format!("urltest node {node:?} is not a registered line"))
+        })?;
+        let socket = line.connect_udp(remote).await?;
+        Ok((requested, socket))
+    }
+}
+
+/// TCP 数据面计数。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TcpRelayStats {
+    /// 成功建立（经线路拨号成功）的连接数。
+    pub established: u64,
+    pub closed: u64,
+    pub bytes_up: u64,
+    pub bytes_down: u64,
+    /// 拨号失败被直接断开的连接数。
+    pub dial_failures: u64,
+}
+
+struct Session {
+    id: ConnectionId,
+    cancellation: Arc<Cancellation>,
+    /// TUN -> 上游。
+    upstream_tx: mpsc::Sender<Vec<u8>>,
+    /// 上游 -> TUN。
+    inbound_rx: mpsc::Receiver<Vec<u8>>,
+}
+
+/// TCP 侧数据面：`TcpTerminator` + 线路拨号 + 双向转发。
+pub struct TcpRelay {
+    terminator: TcpTerminator,
+    router: Arc<LineRouter>,
+    registry: Arc<ConnectionRegistry>,
+    scene: Option<String>,
+    line: Option<String>,
+    /// 可选：按「反查域名 + 目标 IP + 进程」实时选场景 / 线路。
+    ///
+    /// 接上它之后，每条连接独立命中场景，不再受 `with_scene` 的粗粒度设置影响。
+    scene_router: Option<Arc<crate::pipeline::SceneRouter>>,
+    sessions: HashMap<SocketHandle, Session>,
+    stats: TcpRelayStats,
+}
+
+impl TcpRelay {
+    /// 构造。
+    pub fn new(router: Arc<LineRouter>, registry: Arc<ConnectionRegistry>) -> Self {
+        Self {
+            terminator: TcpTerminator::new(),
+            router,
+            registry,
+            scene: None,
+            line: None,
+            scene_router: None,
+            sessions: HashMap::new(),
+            stats: TcpRelayStats::default(),
+        }
+    }
+
+    /// 接上场景路由：新连接按反查域名 / 目标 IP / 进程实时命中规则组。
+    pub fn with_scene_router(mut self, router: Arc<crate::pipeline::SceneRouter>) -> Self {
+        self.scene_router = Some(router);
+        self
+    }
+
+    /// 指定终结器占位本机地址。
+    ///
+    /// 默认占位地址是 `198.18.0.1`（fake-ip 池首地址）；测试里若目标恰好是
+    /// 该地址会被 smoltcp 当作本机地址，需显式换成一个普通私网地址。
+    pub fn with_local(mut self, local: Ipv4Addr) -> Self {
+        self.terminator = TcpTerminator::with_local(local);
+        self
+    }
+
+    /// 指定所有新连接命中的场景（由规则引擎在 Wave 2 后续接入）。
+    pub fn with_scene(mut self, scene: impl Into<String>) -> Self {
+        self.scene = Some(scene.into());
+        self
+    }
+
+    /// 指定走哪条线路；`None` 走 router 的默认线路。
+    pub fn with_line(mut self, line: impl Into<String>) -> Self {
+        self.line = Some(line.into());
+        self
+    }
+
+    /// 计数快照。
+    pub fn stats(&self) -> TcpRelayStats {
+        self.stats
+    }
+
+    /// 当前活跃连接数。
+    pub fn active(&self) -> usize {
+        self.sessions.len()
+    }
+
+    /// 正在握手的监听数（诊断用）。
+    pub fn pending(&self) -> usize {
+        self.terminator.pending_count()
+    }
+
+    /// 已建立的四元组（诊断）。
+    pub fn established_tuples(&self) -> Vec<znet_stack::FourTuple> {
+        self.terminator.established_tuples()
+    }
+
+    /// 喂入一个 TUN 侧 IP 报文，返回需要写回 TUN 的报文。
+    ///
+    /// 一次调用内完成：喂包 -> 轮询终结器 -> 处理事件（建连 / 上行 / 关闭）
+    /// -> 收下行的上游数据 -> 取出待回写报文。
+    pub async fn on_packet(&mut self, packet: Vec<u8>, now_millis: i64) -> NetResult<Vec<Vec<u8>>> {
+        self.terminator.feed(packet);
+        self.pump(now_millis).await
+    }
+
+    /// 只推进时间（没有新报文时也需要，用来让握手 / 重传前进）。
+    pub async fn pump(&mut self, now_millis: i64) -> NetResult<Vec<Vec<u8>>> {
+        let events = self.terminator.poll(now_millis);
+        for event in events {
+            match event {
+                TcpEvent::Established { handle, tuple } => {
+                    self.establish(handle, tuple).await;
+                }
+                TcpEvent::Data { handle, data } => {
+                    if let Some(session) = self.sessions.get(&handle) {
+                        self.stats.bytes_up += data.len() as u64;
+                        // 发送端 task 已退出时 send 会失败：说明上游刚断，
+                        // 此时让 terminator 看到 Close 事件即可，不算协议错误。
+                        let _ = session.upstream_tx.send(data).await;
+                    }
+                }
+                TcpEvent::Closed { handle } => {
+                    self.teardown(handle);
+                }
+            }
+        }
+
+        self.drain_inbound();
+        Ok(self.terminator.take_outgoing())
+    }
+
+    /// 建立连接：拨号 + 拆双半 + 起两个转发 task。
+    async fn establish(&mut self, handle: SocketHandle, tuple: znet_stack::FourTuple) {
+        let remote = Target::Ip(tuple.server);
+        let mut target = remote.clone();
+        let mut scene = self.scene.clone();
+        let mut line = self.line.clone();
+
+        // 反查域名 -> 规则引擎 -> 场景 / 线路；域名目标继续以 `ATYP=3` 透传。
+        if let Some(scene_router) = &self.scene_router {
+            if let Some(route) = scene_router.decide(
+                &remote,
+                tuple.client,
+                tuple.server,
+                znet_platform::SocketProto::Tcp,
+            ) {
+                if route.scene.is_some() {
+                    scene = route.scene.clone();
+                }
+                line = Some(route.outbound.clone());
+                if let Some(domain) = route.domain {
+                    // 只有具备远端解析能力的线路才接收域名；直连线路必须回落 IP。
+                    if self
+                        .router
+                        .kind_of(&route.outbound)
+                        .is_some_and(|kind| kind != "direct")
+                    {
+                        match Target::domain(domain, tuple.server.port()) {
+                            Ok(domain_target) => target = domain_target,
+                            Err(_) => target = remote.clone(),
+                        }
+                    }
+                }
+            }
+        }
+
+        let record = {
+            let mut record = ConnectionRecord::new(target.to_string());
+            if let Some(scene) = &scene {
+                record = record.with_scene(scene.clone());
+            }
+            record
+        };
+
+        match self.router.dial(line.as_deref(), &target).await {
+            Ok((line_name, conn)) => {
+                let Some((read_half, write_half)) = split(conn) else {
+                    self.stats.dial_failures += 1;
+                    self.terminator.close(handle);
+                    return;
+                };
+                let (id, cancellation) = self
+                    .registry
+                    .register(record.clone().with_outbound(line_name.clone()));
+                let (upstream_tx, upstream_rx) = mpsc::channel::<Vec<u8>>(64);
+                let (inbound_tx, inbound_rx) = mpsc::channel::<Vec<u8>>(64);
+
+                spawn_writer(write_half, upstream_rx, Arc::clone(&cancellation));
+                spawn_reader(read_half, inbound_tx, Arc::clone(&cancellation));
+
+                self.stats.established += 1;
+                self.sessions.insert(
+                    handle,
+                    Session {
+                        id,
+                        cancellation,
+                        upstream_tx,
+                        inbound_rx,
+                    },
+                );
+            }
+            Err(_) => {
+                // 拨号失败：给客户端一个正常的关闭而不是让 SYN 悬着。
+                self.stats.dial_failures += 1;
+                self.terminator.close(handle);
+            }
+        }
+    }
+
+    /// 回收一条连接。
+    fn teardown(&mut self, handle: SocketHandle) {
+        if let Some(session) = self.sessions.remove(&handle) {
+            session.cancellation.cancel();
+            self.registry.remove(session.id);
+            self.stats.closed += 1;
+        }
+    }
+
+    /// 把上游下行数据写回 terminator。
+    fn drain_inbound(&mut self) {
+        let handles: Vec<SocketHandle> = self.sessions.keys().copied().collect();
+        let mut dead = Vec::new();
+        for handle in handles {
+            let Some(session) = self.sessions.get_mut(&handle) else {
+                continue;
+            };
+            loop {
+                match session.inbound_rx.try_recv() {
+                    Ok(chunk) => {
+                        self.stats.bytes_down += chunk.len() as u64;
+                        // `send_to` 返回 0 表示 smoltcp 发送窗口满；剩下的数据
+                        // 留在上游 socket 里由下一次读取继续推进（TCP 背压）。
+                        if self.terminator.send_to(handle, &chunk) == 0 {
+                            break;
+                        }
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        self.terminator.close(handle);
+                        dead.push(handle);
+                        break;
+                    }
+                }
+            }
+        }
+        for handle in dead {
+            self.teardown(handle);
+        }
+    }
+}
+
+/// 把一条连接拆成读 / 写两半。
+///
+/// 只接受 `split_conn`：TCP 隧道必须双向并发，`read` / `write_all` 都借
+/// `&mut self`，没有拆分就无法同时流动。`split_conn` 会消耗连接，因此不能
+/// 「先试一个再试另一个」；`OsTransport` / `OverlayTransport` / `MockTransport`
+/// 都实现了它，缺失时按拨号失败处理并如实计数。
+fn split(conn: BoxStreamConn) -> Option<(BoxStreamConn, BoxStreamConn)> {
+    conn.split_conn()
+}
+
+fn spawn_writer(
+    mut write_half: BoxStreamConn,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+    cancellation: Arc<Cancellation>,
+) {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = cancellation.cancelled() => break,
+                chunk = rx.recv() => match chunk {
+                    Some(chunk) => {
+                        if write_half.write_all(&chunk).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                },
+            }
+        }
+        let _ = write_half.shutdown().await;
+    });
+}
+
+fn spawn_reader(
+    mut read_half: BoxStreamConn,
+    tx: mpsc::Sender<Vec<u8>>,
+    cancellation: Arc<Cancellation>,
+) {
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            tokio::select! {
+                _ = cancellation.cancelled() => break,
+                read = read_half.read(&mut buf) => match read {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if tx.send(buf[..n].to_vec()).await.is_err() {
+                            break;
+                        }
+                    }
+                },
+            }
+        }
+        // 主动退出时也把写方向关掉，让上游看到 FIN。
+        let _ = read_half.shutdown().await;
+    });
+}
+
+/// UDP 数据面：`UdpNat` 会话表。
+pub struct UdpRelay {
+    nat: UdpNat,
+    sents: u64,
+    received: u64,
+}
+
+impl UdpRelay {
+    /// 用给定传输构造。
+    pub fn new(transport: Arc<dyn Transport>) -> Self {
+        Self {
+            nat: UdpNat::new(transport),
+            sents: 0,
+            received: 0,
+        }
+    }
+
+    /// 上行：TUN 数据报 -> 真实目标。
+    pub async fn outbound(&mut self, datagram: &UdpDatagram, now_millis: i64) -> NetResult<usize> {
+        let written = self
+            .nat
+            .outbound(datagram, now_millis)
+            .await
+            .map_err(|err| NetError::Other(err.to_string()))?;
+        self.sents += 1;
+        Ok(written)
+    }
+
+    /// 下行：从会话通道取一个数据报，返回完整 IP 包。
+    pub async fn inbound(&mut self, key: UdpKey, now_millis: i64) -> NetResult<Vec<u8>> {
+        let packet = self
+            .nat
+            .inbound(key, now_millis)
+            .await
+            .map_err(|err| NetError::Other(err.to_string()))?;
+        self.received += 1;
+        Ok(packet)
+    }
+
+    /// 回收空闲会话。
+    pub fn purge_idle(&mut self, now_millis: i64) -> usize {
+        self.nat.purge_idle(now_millis)
+    }
+
+    /// 会话数。
+    pub fn sessions(&self) -> usize {
+        self.nat.len()
+    }
+
+    /// `(上行报文数, 下行报文数)`。
+    pub fn stats(&self) -> (u64, u64) {
+        (self.sents, self.received)
+    }
+
+    /// 某会话的出站本地端点（诊断）。
+    pub fn local_endpoint(&self, key: &UdpKey) -> Option<Endpoint> {
+        self.nat.local_endpoint(key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::net::SocketAddr;
+    use std::time::Duration;
+
+    use smoltcp::wire::{
+        IpAddress, IpProtocol, Ipv4Address, Ipv4Packet, Ipv4Repr, TcpControl, TcpPacket, TcpRepr,
+        TcpSeqNumber,
+    };
+    use znet_proxy::Socks5Server;
+    use znet_stack::{build_udp, parse_udp};
+    use znet_transport::{MockTransport, StreamAcceptor};
+
+    use crate::conns::RecordingDnsPurge;
+
+    const CLIENT: (u8, u8, u8, u8) = (10, 0, 0, 2);
+    const SERVER: (u8, u8, u8, u8) = (1, 2, 3, 4);
+    const SERVER_PORT: u16 = 443;
+
+    fn transport() -> Arc<dyn Transport> {
+        Arc::new(MockTransport::new())
+    }
+
+    fn registry() -> (Arc<ConnectionRegistry>, Arc<RecordingDnsPurge>) {
+        let purge = Arc::new(RecordingDnsPurge::default());
+        (
+            Arc::new(ConnectionRegistry::with_purge(purge.clone())),
+            purge,
+        )
+    }
+
+    /// 构造完整的 IPv4 + TCP 报文（校验和交给 smoltcp）。
+    #[allow(clippy::too_many_arguments)]
+    fn build_tcp(
+        src: (u8, u8, u8, u8),
+        dst: (u8, u8, u8, u8),
+        src_port: u16,
+        dst_port: u16,
+        seq: u32,
+        ack: Option<u32>,
+        control: TcpControl,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let tcp_repr = TcpRepr {
+            src_port,
+            dst_port,
+            control,
+            seq_number: TcpSeqNumber(seq as i32),
+            ack_number: ack.map(|ack| TcpSeqNumber(ack as i32)),
+            window_len: 65535,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: None,
+            payload,
+        };
+        let ip_repr = Ipv4Repr {
+            src_addr: Ipv4Address::new(src.0, src.1, src.2, src.3),
+            dst_addr: Ipv4Address::new(dst.0, dst.1, dst.2, dst.3),
+            next_header: IpProtocol::Tcp,
+            payload_len: tcp_repr.buffer_len(),
+            hop_limit: 64,
+        };
+        let mut buf = vec![0u8; ip_repr.buffer_len() + tcp_repr.buffer_len()];
+        {
+            let mut ip = Ipv4Packet::new_unchecked(&mut buf[..]);
+            ip_repr.emit(&mut ip, &Default::default());
+            let header_len = ip_repr.buffer_len();
+            let mut tcp = TcpPacket::new_unchecked(&mut buf[header_len..]);
+            tcp_repr.emit(
+                &mut tcp,
+                &IpAddress::Ipv4(ip_repr.src_addr),
+                &IpAddress::Ipv4(ip_repr.dst_addr),
+                &Default::default(),
+            );
+        }
+        buf
+    }
+
+    fn syn_ack_of(packet: &[u8]) -> (u16, u32) {
+        let ip = Ipv4Packet::new_checked(packet).expect("valid ipv4");
+        let tcp = TcpPacket::new_checked(ip.payload()).expect("valid tcp");
+        assert!(tcp.syn() && tcp.ack(), "expected SYN-ACK");
+        (tcp.dst_port(), tcp.seq_number().0 as u32)
+    }
+
+    fn payloads(packets: &[Vec<u8>]) -> Vec<Vec<u8>> {
+        packets
+            .iter()
+            .filter_map(|packet| {
+                let ip = Ipv4Packet::new_checked(packet).ok()?;
+                let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
+                if tcp.payload().is_empty() {
+                    None
+                } else {
+                    Some(tcp.payload().to_vec())
+                }
+            })
+            .collect()
+    }
+
+    async fn spawn_echo(transport: &Arc<dyn Transport>, addr: SocketAddr) {
+        let mut acceptor = transport
+            .listen(Endpoint::direct(addr))
+            .await
+            .expect("bind echo");
+        tokio::spawn(async move {
+            while let Ok((mut conn, _peer)) = acceptor.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match conn.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                if conn.write_all(&buf[..n]).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    async fn spawn_socks5(transport: &Arc<dyn Transport>, addr: SocketAddr) {
+        let acceptor = transport
+            .listen(Endpoint::direct(addr))
+            .await
+            .expect("bind socks5");
+        let transport = Arc::clone(transport);
+        tokio::spawn(async move {
+            let server = Arc::new(Socks5Server::new(transport, Auth::None));
+            let _ = server.serve(acceptor).await;
+        });
+    }
+
+    #[tokio::test]
+    async fn router_dials_direct_and_socks5_lines() {
+        let transport = transport();
+        let echo_addr: SocketAddr = "1.1.1.1:9000".parse().unwrap();
+        spawn_echo(&transport, echo_addr).await;
+        let socks_addr: SocketAddr = "1.1.1.1:1080".parse().unwrap();
+        spawn_socks5(&transport, socks_addr).await;
+
+        let mut router = LineRouter::new();
+        router.insert("direct", Line::direct(Arc::clone(&transport)));
+        router.insert(
+            "atrust",
+            Line::socks5(Arc::clone(&transport), Endpoint::direct(socks_addr)),
+        );
+        router.insert(
+            "clash",
+            Line::http(Arc::clone(&transport), Endpoint::direct(socks_addr)),
+        );
+        router.set_default("direct");
+        assert_eq!(router.names(), vec!["atrust", "clash", "direct"]);
+        assert_eq!(router.kind_of("atrust"), Some("socks5"));
+        assert!(router.contains("clash"));
+
+        let target = Target::Ip(echo_addr);
+        let (name, mut conn) = router.dial(None, &target).await.unwrap();
+        assert_eq!(name, "direct");
+        conn.write_all(b"direct").await.unwrap();
+        let mut buf = [0u8; 16];
+        let n = conn.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"direct");
+
+        let (name, mut conn) = router.dial(Some("atrust"), &target).await.unwrap();
+        assert_eq!(name, "atrust");
+        conn.write_all(b"via atrust").await.unwrap();
+        let n = conn.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"via atrust");
+
+        // 域名目标只能交给代理线路：直连必须显式报错而不是悄悄丢掉域名。
+        let domain = Target::domain("internal.corp.example", 443).unwrap();
+        let err = match router.dial(Some("direct"), &domain).await {
+            Ok(_) => panic!("direct line must reject domain targets"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("cannot dial domain"));
+        // 未知线路同样是可判定错误
+        assert!(router.dial(Some("nope"), &target).await.is_err());
+        assert!(LineRouter::new().dial(None, &target).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn tcp_relay_forwards_through_socks5_line_end_to_end() {
+        let transport = transport();
+        let echo_addr: SocketAddr = "1.2.3.4:443".parse().unwrap();
+        spawn_echo(&transport, echo_addr).await;
+        let socks_addr: SocketAddr = "127.0.0.1:1080".parse().unwrap();
+        spawn_socks5(&transport, socks_addr).await;
+
+        let mut router = LineRouter::new();
+        router.insert(
+            "atrust",
+            Line::socks5(Arc::clone(&transport), Endpoint::direct(socks_addr)),
+        );
+        router.set_default("atrust");
+
+        let (registry, purge) = registry();
+        let mut relay =
+            TcpRelay::new(Arc::new(router), Arc::clone(&registry)).with_scene("company-vpn");
+
+        // 1) SYN -> SYN-ACK
+        let client_port = 41_000u16;
+        let syn = build_tcp(
+            CLIENT,
+            SERVER,
+            client_port,
+            SERVER_PORT,
+            1000,
+            None,
+            TcpControl::Syn,
+            &[],
+        );
+        let outgoing = relay.on_packet(syn, 1).await.unwrap();
+        let (_, server_seq) = syn_ack_of(&outgoing[0]);
+
+        // 2) ACK -> 连接建立（拨号真实经过 MockTransport 上的 SOCKS5 服务端）
+        let ack = build_tcp(
+            CLIENT,
+            SERVER,
+            client_port,
+            SERVER_PORT,
+            1001,
+            Some(server_seq.wrapping_add(1)),
+            TcpControl::None,
+            &[],
+        );
+        relay.on_packet(ack, 2).await.unwrap();
+        assert_eq!(relay.active(), 1);
+        assert_eq!(relay.stats().established, 1);
+        assert_eq!(registry.len(), 1, "连接必须登记进注册表");
+
+        // 3) 上行数据 -> 上游 echo -> 下行数据回到 TUN
+        let data = build_tcp(
+            CLIENT,
+            SERVER,
+            client_port,
+            SERVER_PORT,
+            1001,
+            Some(server_seq.wrapping_add(1)),
+            TcpControl::None,
+            b"hello relay",
+        );
+        relay.on_packet(data, 3).await.unwrap();
+
+        let mut received = Vec::new();
+        for tick in 0..200 {
+            let outgoing = relay.pump(10 + tick).await.unwrap();
+            let mut got = payloads(&outgoing);
+            if !got.is_empty() {
+                received.append(&mut got);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(received.concat(), b"hello relay");
+        assert!(relay.stats().bytes_up >= 11);
+        assert!(relay.stats().bytes_down >= 11);
+        assert_eq!(relay.stats().closed, 0);
+
+        // 4) 场景开关：注册表取消句柄后连接必须收敛，并清 DNS 缓存。
+        assert_eq!(registry.converge_scene("company-vpn"), 1);
+        assert_eq!(purge.reasons(), vec!["scene-toggle:company-vpn".to_owned()]);
+        assert!(registry.is_empty());
+
+        for tick in 0..200 {
+            relay.pump(1_000 + tick).await.unwrap();
+            if relay.active() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(relay.active(), 0, "被收敛的连接必须从活跃表里消失");
+        assert_eq!(relay.stats().closed, 1);
+    }
+
+    #[tokio::test]
+    async fn tcp_relay_closes_when_line_cannot_dial() {
+        // 线路表为空：拨号必然失败，连接必须被正常关闭而不是挂死。
+        let (registry, _purge) = registry();
+        let mut relay = TcpRelay::new(Arc::new(LineRouter::new()), Arc::clone(&registry));
+
+        let client_port = 42_000u16;
+        let syn = build_tcp(
+            CLIENT,
+            SERVER,
+            client_port,
+            SERVER_PORT,
+            5000,
+            None,
+            TcpControl::Syn,
+            &[],
+        );
+        let outgoing = relay.on_packet(syn, 1).await.unwrap();
+        let (_, server_seq) = syn_ack_of(&outgoing[0]);
+        let ack = build_tcp(
+            CLIENT,
+            SERVER,
+            client_port,
+            SERVER_PORT,
+            5001,
+            Some(server_seq.wrapping_add(1)),
+            TcpControl::None,
+            &[],
+        );
+        let outgoing = relay.on_packet(ack, 2).await.unwrap();
+        assert_eq!(relay.stats().dial_failures, 1);
+        assert!(registry.is_empty());
+        assert_eq!(relay.active(), 0);
+        // 拨号失败要产生关闭帧（FIN/RST）：再推进一次时间后必须能看到下行报文，
+        // 不能静默丢包让客户端一直等。
+        let mut outgoing = outgoing;
+        outgoing.extend(relay.pump(3).await.unwrap());
+        assert!(!outgoing.is_empty());
+    }
+
+    #[tokio::test]
+    async fn udp_relay_round_trips_through_nat() {
+        let transport = transport();
+        let echo_addr: SocketAddr = "1.2.3.4:53".parse().unwrap();
+        spawn_udp_echo(&transport, echo_addr).await;
+
+        let mut relay = UdpRelay::new(Arc::clone(&transport));
+        let client: SocketAddr = "10.0.0.2:5000".parse().unwrap();
+        let datagram = parse_udp(&build_udp(client, echo_addr, b"dns query").unwrap()).unwrap();
+        assert_eq!(relay.outbound(&datagram, 1).await.unwrap(), 9);
+        assert_eq!(relay.sessions(), 1);
+
+        let key = UdpKey::new(client, echo_addr);
+        let packet = relay.inbound(key, 2).await.unwrap();
+        let parsed = parse_udp(&packet).unwrap();
+        assert_eq!(parsed.payload, b"dns query");
+        assert_eq!(parsed.src, echo_addr);
+        assert_eq!(parsed.dst, client);
+        assert_eq!(relay.stats(), (1, 1));
+        assert!(relay.local_endpoint(&key).is_some());
+
+        // 空闲回收：超过默认 120s 的会话必须被清掉。
+        assert_eq!(relay.purge_idle(200_000), 1);
+        assert_eq!(relay.sessions(), 0);
+        assert!(relay.inbound(key, 200_001).await.is_err());
+    }
+
+    async fn spawn_udp_echo(transport: &Arc<dyn Transport>, addr: SocketAddr) {
+        let mut socket = transport
+            .bind_udp(Endpoint::direct(addr))
+            .await
+            .expect("bind udp echo");
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            loop {
+                match socket.recv_from(&mut buf).await {
+                    Ok((0, _)) | Err(_) => return,
+                    Ok((n, from)) => {
+                        if socket.send_to(&buf[..n], from).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+    }
+}

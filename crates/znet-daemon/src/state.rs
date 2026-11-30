@@ -1,0 +1,710 @@
+//! 守护进程状态。
+//!
+//! 一份 `DaemonState` 就是「CLI / UI 能看到的一切」：阶段、TUN、组网对端与路由、
+//! 默认出口、场景开关、连接计数。
+//!
+//! 设计要点：
+//!
+//! - **单一写锁**：所有字段在一个 `Mutex` 里，快照与变更是同一把锁，不会出现
+//!   「status 里 exit 已改、scenes 还是旧值」的撕裂读；
+//! - **变更即收敛**：场景开关 / 切出口会推进 `epoch` 并清零连接计数——对应架构里
+//!   「切换时主动中断受影响的存量长连接」（`ARCHITECTURE.md` §2.3）；
+//! - **可判定错误**：未知出口名 / 未知场景 ID 返回 `NetError::Config`，
+//!   由控制 API 原样转成错误响应，不静默接受。
+
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
+
+use ipnet::IpNet;
+use serde::{Deserialize, Serialize};
+use znet_core::{NetError, NetResult, Outbound, SceneRuleGroup};
+use znet_overlay::{OverlayRoutes, PeerInfo, SubnetRoute};
+
+use crate::conns::{ConnectionRecord, ConnectionRegistry, ConnectionSnapshot, DnsCachePurge};
+
+/// 守护进程阶段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Phase {
+    /// 未启动。
+    Stopped,
+    /// 正在拉起 TUN / EasyTier。
+    Starting,
+    /// 正常运行。
+    Running,
+    /// 正在退出并还原系统状态。
+    Stopping,
+    /// 运行中但能力受限（例如 EasyTier 未接入真实数据面）。
+    Degraded,
+}
+
+impl Phase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Phase::Stopped => "stopped",
+            Phase::Starting => "starting",
+            Phase::Running => "running",
+            Phase::Stopping => "stopping",
+            Phase::Degraded => "degraded",
+        }
+    }
+}
+
+/// 一条路由的展示项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteEntry {
+    pub cidr: String,
+    /// `virtual` / `home-subnet` / `exit-node`。
+    pub kind: String,
+    pub via_peer: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_vip: Option<String>,
+}
+
+impl RouteEntry {
+    fn from_route(route: &SubnetRoute) -> Self {
+        Self {
+            cidr: route.cidr.to_string(),
+            kind: route.kind.as_str().to_owned(),
+            via_peer: route.via_peer,
+            via_vip: route.via_vip.map(|ip| ip.to_string()),
+        }
+    }
+}
+
+/// `status` 报告。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StatusReport {
+    pub phase: Phase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tun: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtual_ipv4: Option<String>,
+    /// EasyTier 真实数据面是否已接入（Wave 1 恒为 `false`）。
+    pub overlay_wired: bool,
+    /// 平台实现形态（`macos-utun`）。
+    pub platform: String,
+    /// 本平台是否已能创建真实 TUN。
+    pub tun_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<PeerInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<RouteEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scenes: Vec<SceneRuleGroup>,
+    /// 当前活跃连接数（切换场景 / 出口时清零）。
+    pub connections: usize,
+    /// 配置世代：每次「需要收敛存量连接」的变更 +1。
+    pub epoch: u64,
+}
+
+/// 场景开关结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SceneToggleOutcome {
+    pub id_hash: u64,
+    pub enabled: bool,
+    /// 是否真的发生了状态变化（`false` 表示无需收敛连接）。
+    pub changed: bool,
+    /// 变更后推进到的配置世代。
+    pub epoch: u64,
+    /// 因本次开关被主动断开的存量连接数。
+    pub connections_cancelled: usize,
+}
+
+/// `reload` 结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReloadOutcome {
+    pub epoch: u64,
+    pub outbounds: Vec<String>,
+    pub scenes: usize,
+    pub connections_cancelled: usize,
+    pub dns_cleared: bool,
+    /// 运行期是否已重建（`--dry-run` 未挂 Runtime 时为 `false`）。
+    pub runtime_rebuilt: bool,
+}
+
+struct Inner {
+    phase: Phase,
+    tun: Option<String>,
+    virtual_ipv4: Option<IpNet>,
+    peers: Vec<PeerInfo>,
+    routes: Vec<SubnetRoute>,
+    outbounds: Vec<Outbound>,
+    exit: Option<String>,
+    scenes: Vec<SceneRuleGroup>,
+    epoch: u64,
+    tun_available: bool,
+}
+
+/// 守护进程共享状态。
+pub struct DaemonState {
+    inner: Mutex<Inner>,
+    registry: Arc<ConnectionRegistry>,
+    /// 运行期装配（规则引擎 / 线路 / URLTest / 共享）；`--dry-run` 也会挂一个。
+    runtime: Mutex<Option<Arc<crate::runtime::Runtime>>>,
+}
+
+impl Default for DaemonState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DaemonState {
+    /// 空状态：`Stopped`、无线路、无场景、无路由。
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(Inner {
+                phase: Phase::Stopped,
+                tun: None,
+                virtual_ipv4: None,
+                peers: Vec::new(),
+                routes: Vec::new(),
+                outbounds: Vec::new(),
+                exit: None,
+                scenes: Vec::new(),
+                epoch: 0,
+                tun_available: znet_platform::tun_available(),
+            }),
+            registry: Arc::new(ConnectionRegistry::new()),
+            runtime: Mutex::new(None),
+        }
+    }
+
+    /// 挂上运行期装配。
+    pub fn with_runtime(self, runtime: Arc<crate::runtime::Runtime>) -> Self {
+        *self.runtime.lock().unwrap() = Some(runtime);
+        self
+    }
+
+    /// 当前运行期（未挂载时为 `None`）。
+    pub fn runtime(&self) -> Option<Arc<crate::runtime::Runtime>> {
+        self.runtime.lock().unwrap().clone()
+    }
+
+    /// 热重载配置：校验 -> 重建运行期 -> 收敛存量连接 -> 清 DNS 缓存。
+    ///
+    /// 重建失败时**旧运行期保持不变**（与 `RuleEngine::reload` 同一语义）。
+    pub fn reload_config(&self, config: &crate::config::ZnetConfig) -> NetResult<ReloadOutcome> {
+        config.validate()?;
+        let outbounds = config.outbounds()?;
+        let scenes = config.scenes();
+        let default_exit = config.default_exit();
+        if let Some(name) = &default_exit {
+            if !config.all_node_names().iter().any(|node| node == name) {
+                return Err(NetError::Config(format!(
+                    "default exit {name:?} does not name an outbound or urltest group"
+                )));
+            }
+        }
+
+        let current = self.runtime();
+        // 先重建（可能失败），成功后才动任何共享状态。
+        let rebuilt = match &current {
+            Some(runtime) => Some(Arc::new(runtime.rebuild(config.clone())?)),
+            None => None,
+        };
+
+        if let Some(runtime) = &current {
+            runtime.dns().clear();
+        }
+        let cancelled = self.registry.converge_all();
+        let names: Vec<String> = outbounds.iter().map(|o| o.name().to_owned()).collect();
+        let scene_count = scenes.len();
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.outbounds = outbounds;
+            inner.scenes = scenes;
+            inner.exit = default_exit;
+            inner.epoch += 1;
+        }
+        if let Some(runtime) = rebuilt {
+            self.registry
+                .set_purge(Arc::clone(runtime.dns()) as Arc<dyn DnsCachePurge>);
+            *self.runtime.lock().unwrap() = Some(runtime);
+        }
+        Ok(ReloadOutcome {
+            epoch: self.epoch(),
+            outbounds: names,
+            scenes: scene_count,
+            connections_cancelled: cancelled,
+            dns_cleared: current.is_some(),
+            runtime_rebuilt: current.is_some(),
+        })
+    }
+
+    /// 注入连接注册表（共享给数据面）。
+    pub fn with_registry(self, registry: Arc<ConnectionRegistry>) -> Self {
+        Self { registry, ..self }
+    }
+
+    /// 注入 DNS 缓存清理钩子（`scene toggle` / `exit set` 收敛连接时调用）。
+    pub fn with_dns_purge(self, purge: Arc<dyn DnsCachePurge>) -> Self {
+        self.registry.set_purge(purge);
+        self
+    }
+
+    /// 连接注册表。
+    pub fn registry(&self) -> &Arc<ConnectionRegistry> {
+        &self.registry
+    }
+
+    /// 注册线路表（`exit set` 的合法取值来自这里）。
+    pub fn with_outbounds<I>(self, outbounds: I) -> Self
+    where
+        I: IntoIterator<Item = Outbound>,
+    {
+        self.inner.lock().unwrap().outbounds = outbounds.into_iter().collect();
+        self
+    }
+
+    /// 注册场景规则组。
+    pub fn with_scenes<I>(self, scenes: I) -> Self
+    where
+        I: IntoIterator<Item = SceneRuleGroup>,
+    {
+        self.inner.lock().unwrap().scenes = scenes.into_iter().collect();
+        self
+    }
+
+    /// 设置阶段。
+    pub fn set_phase(&self, phase: Phase) {
+        self.inner.lock().unwrap().phase = phase;
+    }
+
+    /// 当前阶段。
+    pub fn phase(&self) -> Phase {
+        self.inner.lock().unwrap().phase
+    }
+
+    /// 记录 TUN 设备名。
+    pub fn set_tun(&self, name: impl Into<String>) {
+        self.inner.lock().unwrap().tun = Some(name.into());
+    }
+
+    /// TUN 设备名。
+    pub fn tun(&self) -> Option<String> {
+        self.inner.lock().unwrap().tun.clone()
+    }
+
+    /// 用 EasyTier 的实时状态刷新对端与路由。
+    ///
+    /// 路由表是**全量替换**而不是增量：EasyTier 的对端会掉线，增量合并会留下
+    /// 幽灵路由，把流量导到已经不存在的对端。
+    pub fn update_overlay(&self, peers: Vec<PeerInfo>, virtual_ipv4: Option<IpNet>) {
+        let mut inner = self.inner.lock().unwrap();
+        let table = OverlayRoutes::from_peers(&peers, virtual_ipv4);
+        inner.routes = table.sorted();
+        inner.peers = peers;
+        inner.virtual_ipv4 = virtual_ipv4;
+    }
+
+    /// 直接用一份路由表刷新（测试与外部注入用）。
+    pub fn update_routes(&self, routes: Vec<SubnetRoute>) {
+        self.inner.lock().unwrap().routes = routes;
+    }
+
+    /// 覆盖网路由表（供分流判定）。
+    pub fn overlay_routes(&self) -> OverlayRoutes {
+        let inner = self.inner.lock().unwrap();
+        let mut table = OverlayRoutes::new(inner.virtual_ipv4);
+        for route in &inner.routes {
+            table.insert(route.clone());
+        }
+        table
+    }
+
+    /// 设置默认出口。名称必须在已注册线路表里。
+    pub fn set_exit(&self, name: &str) -> NetResult<()> {
+        let mut inner = self.inner.lock().unwrap();
+        if !inner
+            .outbounds
+            .iter()
+            .any(|outbound| outbound.name() == name)
+        {
+            return Err(NetError::Config(format!(
+                "unknown outbound {name:?}; available: {:?}",
+                inner
+                    .outbounds
+                    .iter()
+                    .map(Outbound::name)
+                    .collect::<Vec<_>>()
+            )));
+        }
+        if inner.exit.as_deref() != Some(name) {
+            inner.exit = Some(name.to_owned());
+            inner.epoch += 1;
+            drop(inner);
+            // 切出口会影响所有出站：断开全部存量长连接并清 DNS 缓存。
+            self.registry.converge_all();
+        }
+        Ok(())
+    }
+
+    /// 当前默认出口名。
+    pub fn exit(&self) -> Option<String> {
+        self.inner.lock().unwrap().exit.clone()
+    }
+
+    /// 切换 / 设置场景开关。`enabled` 为 `None` 表示翻转。
+    ///
+    /// 场景可以按 **ID 或展示名**（`company-vpn` / `公司内网`）定位，
+    /// 因为 CLI 与 UI 都更常拿名字来操作。
+    pub fn toggle_scene(&self, id: &str, enabled: Option<bool>) -> NetResult<SceneToggleOutcome> {
+        let (scene_id, changed, enabled_now, epoch) = {
+            let mut inner = self.inner.lock().unwrap();
+            let index = inner
+                .scenes
+                .iter()
+                .position(|scene| scene.id == id)
+                .or_else(|| inner.scenes.iter().position(|scene| scene.name == id))
+                .ok_or_else(|| NetError::Config(format!("unknown scene {id:?}")))?;
+            let scene = &mut inner.scenes[index];
+            let changed = match enabled {
+                Some(value) => scene.set_enabled(value),
+                None => scene.toggle(),
+            };
+            let scene_id = scene.id.clone();
+            let enabled_now = scene.enabled;
+            if changed {
+                inner.epoch += 1;
+            }
+            (scene_id, changed, enabled_now, inner.epoch)
+        };
+
+        let connections_cancelled = if changed {
+            // 开关变化 -> 断开会命中该规则组的存量长连接（HTTP/2、WebSocket、QUIC）
+            // 并联动刷新 DNS 缓存，避免旧连接 / 负缓存残留。
+            self.registry.converge_scene(&scene_id)
+        } else {
+            0
+        };
+
+        Ok(SceneToggleOutcome {
+            id_hash: hash_id(&scene_id),
+            enabled: enabled_now,
+            changed,
+            epoch,
+            connections_cancelled,
+        })
+    }
+
+    /// 场景列表快照。
+    pub fn scenes(&self) -> Vec<SceneRuleGroup> {
+        self.inner.lock().unwrap().scenes.clone()
+    }
+
+    /// 已启用的场景（按配置顺序）。
+    pub fn active_scenes(&self) -> Vec<SceneRuleGroup> {
+        self.inner
+            .lock()
+            .unwrap()
+            .scenes
+            .iter()
+            .filter(|scene| scene.is_active())
+            .cloned()
+            .collect()
+    }
+
+    /// 活跃连接数。
+    pub fn connections(&self) -> usize {
+        self.registry.len()
+    }
+
+    /// 活跃连接快照（`conns` 命令）。
+    pub fn connections_snapshot(&self) -> Vec<ConnectionSnapshot> {
+        self.registry.snapshot()
+    }
+
+    /// 登记一条连接（数据面建立连接后调用）。
+    ///
+    /// 返回 `(ID, 取消句柄)`；数据面把取消句柄与转发 task `select!` 起来，
+    /// 场景开关 / 切出口时就会被主动断开。
+    pub fn register_connection(
+        &self,
+        record: ConnectionRecord,
+    ) -> (crate::conns::ConnectionId, Arc<crate::conns::Cancellation>) {
+        self.registry.register(record)
+    }
+
+    /// 配置世代。
+    pub fn epoch(&self) -> u64 {
+        self.inner.lock().unwrap().epoch
+    }
+
+    /// 路由清单（已按优先级排序）。
+    pub fn route_entries(&self) -> Vec<RouteEntry> {
+        let inner = self.inner.lock().unwrap();
+        inner.routes.iter().map(RouteEntry::from_route).collect()
+    }
+
+    /// 对端清单。
+    pub fn peers(&self) -> Vec<PeerInfo> {
+        self.inner.lock().unwrap().peers.clone()
+    }
+
+    /// 生成 `status` 报告。
+    pub fn status(&self) -> StatusReport {
+        let connections = self.registry.len();
+        let inner = self.inner.lock().unwrap();
+        StatusReport {
+            phase: inner.phase,
+            tun: inner.tun.clone(),
+            virtual_ipv4: inner.virtual_ipv4.map(|net| net.to_string()),
+            overlay_wired: crate::OVERLAY_NATIVE_WIRED,
+            platform: znet_platform::PLATFORM_IMPL.to_owned(),
+            tun_available: inner.tun_available,
+            exit: inner.exit.clone(),
+            peers: inner.peers.clone(),
+            routes: inner.routes.iter().map(RouteEntry::from_route).collect(),
+            scenes: inner.scenes.clone(),
+            connections,
+            epoch: inner.epoch,
+        }
+    }
+}
+
+/// 稳定的短 ID 哈希（只用于日志 / 展示压缩，不承担安全语义）。
+fn hash_id(id: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    id.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// 便于测试与日志：把虚拟网 CIDR 归一（`10.144.0.3/24` -> `10.144.0.0/24`）。
+pub fn normalize_virtual_cidr(cidr: IpNet) -> IpNet {
+    cidr.trunc()
+}
+
+/// 判断地址是否落在某个网段内（`status` 之外的分流逻辑共用）。
+pub fn cidr_contains(cidr: &IpNet, ip: IpAddr) -> bool {
+    cidr.contains(&ip)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    use znet_core::Endpoint;
+    use znet_overlay::{PeerInfo, RouteKind, SubnetRoute};
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    fn net(s: &str) -> IpNet {
+        s.parse().unwrap()
+    }
+
+    fn state() -> DaemonState {
+        DaemonState::new()
+            .with_outbounds([
+                Outbound::Direct(znet_core::DirectOutbound::new("direct")),
+                Outbound::Socks5(znet_core::Socks5Outbound::new(
+                    "atrust",
+                    Endpoint::loopback(1080),
+                )),
+            ])
+            .with_scenes([
+                SceneRuleGroup::enabled("company-vpn", "公司内网", "atrust"),
+                SceneRuleGroup::new("ai-direct", "AI 专线", "direct"),
+            ])
+    }
+
+    #[test]
+    fn new_state_is_stopped_and_empty() {
+        let state = DaemonState::new();
+        let status = state.status();
+        assert_eq!(status.phase, Phase::Stopped);
+        assert!(status.tun.is_none());
+        assert!(status.exit.is_none());
+        assert!(status.routes.is_empty());
+        assert_eq!(status.connections, 0);
+        assert_eq!(status.epoch, 0);
+        assert_eq!(status.platform, znet_platform::PLATFORM_IMPL);
+        assert_eq!(status.tun_available, znet_platform::tun_available());
+    }
+
+    #[test]
+    fn set_exit_validates_and_bumps_epoch_once() {
+        let state = state();
+        state
+            .registry()
+            .register(ConnectionRecord::new("api.example:443").with_outbound("direct"));
+        state.set_exit("atrust").unwrap();
+        assert_eq!(state.exit().as_deref(), Some("atrust"));
+        assert_eq!(state.epoch(), 1);
+        assert_eq!(
+            state.connections(),
+            0,
+            "switching exit must converge connections"
+        );
+        assert!(state.registry().is_empty());
+
+        // 幂等：同名不推进世代
+        state.set_exit("atrust").unwrap();
+        assert_eq!(state.epoch(), 1);
+    }
+
+    #[test]
+    fn set_exit_rejects_unknown_outbound() {
+        let state = state();
+        let err = state.set_exit("nope").unwrap_err();
+        assert!(err.to_string().contains("unknown outbound"));
+        assert!(
+            err.to_string().contains("atrust"),
+            "should list available: {err}"
+        );
+        assert!(state.exit().is_none());
+    }
+
+    #[test]
+    fn scene_toggle_flips_and_reports_change() {
+        let state = state();
+        let first = state.toggle_scene("ai-direct", None).unwrap();
+        assert!(first.changed);
+        assert!(first.enabled);
+        assert_eq!(first.epoch, 1);
+
+        let second = state.toggle_scene("ai-direct", None).unwrap();
+        assert!(second.changed);
+        assert!(!second.enabled);
+        assert_eq!(second.epoch, 2);
+
+        // 显式设置成相同值：不推进世代
+        let third = state.toggle_scene("ai-direct", Some(false)).unwrap();
+        assert!(!third.changed);
+        assert_eq!(third.epoch, 2);
+    }
+
+    #[test]
+    fn scene_toggle_rejects_unknown_id() {
+        let state = state();
+        let err = state.toggle_scene("missing", None).unwrap_err();
+        assert!(err.to_string().contains("unknown scene"));
+    }
+
+    #[test]
+    fn scene_toggle_converges_connections() {
+        let state = state();
+        let (_, company) = state
+            .registry()
+            .register(ConnectionRecord::new("internal.corp:443").with_scene("company-vpn"));
+        let (_, ai) = state
+            .registry()
+            .register(ConnectionRecord::new("api.example:443").with_scene("ai-direct"));
+        assert_eq!(state.connections(), 2);
+
+        let outcome = state.toggle_scene("company-vpn", Some(false)).unwrap();
+        assert_eq!(outcome.connections_cancelled, 1);
+        assert!(company.is_cancelled());
+        assert!(!ai.is_cancelled());
+        assert_eq!(state.connections(), 1);
+    }
+
+    #[test]
+    fn scene_toggle_accepts_display_name() {
+        let state = state();
+        let (_, company) = state
+            .registry()
+            .register(ConnectionRecord::new("internal.corp:443").with_scene("company-vpn"));
+        let outcome = state.toggle_scene("公司内网", None).unwrap();
+        assert!(outcome.changed);
+        assert!(!outcome.enabled);
+        assert_eq!(outcome.connections_cancelled, 1);
+        assert!(company.is_cancelled());
+        // 返回的 id_hash 仍按稳定 ID 计算
+        assert_eq!(outcome.id_hash, hash_id("company-vpn"));
+    }
+
+    #[test]
+    fn active_scenes_filters_disabled() {
+        let state = state();
+        assert_eq!(state.active_scenes().len(), 1);
+        assert_eq!(state.active_scenes()[0].id, "company-vpn");
+        state.toggle_scene("ai-direct", Some(true)).unwrap();
+        assert_eq!(state.active_scenes().len(), 2);
+    }
+
+    #[test]
+    fn update_overlay_replaces_routes_wholesale() {
+        let state = state();
+        state.update_overlay(
+            vec![
+                PeerInfo::new(1, "router")
+                    .with_vip(ip("10.144.0.2"))
+                    .with_subnets([net("192.168.1.0/24")]),
+                PeerInfo::new(2, "pc").with_exit_node(true),
+            ],
+            Some(net("10.144.0.0/24")),
+        );
+        let status = state.status();
+        assert_eq!(status.peers.len(), 2);
+        assert_eq!(status.virtual_ipv4.as_deref(), Some("10.144.0.0/24"));
+        // 家庭子网 + 两条 /1 接管路由
+        assert_eq!(status.routes.len(), 3);
+        assert_eq!(status.routes[0].kind, "home-subnet");
+
+        // 掉线后全量刷新：路由必须消失，不留幽灵
+        state.update_overlay(vec![], Some(net("10.144.0.0/24")));
+        assert!(state.status().routes.is_empty());
+    }
+
+    #[test]
+    fn connection_registry_is_the_single_source_of_truth() {
+        let state = DaemonState::new();
+        assert_eq!(state.connections(), 0);
+        let (id, cancellation) = state.register_connection(ConnectionRecord::new("a:1"));
+        assert_eq!(state.connections(), 1);
+        assert_eq!(state.connections_snapshot().len(), 1);
+        assert!(!cancellation.is_cancelled());
+        assert!(state.registry().remove(id));
+        assert_eq!(state.connections(), 0);
+        assert!(state.connections_snapshot().is_empty());
+    }
+
+    #[test]
+    fn route_entries_report_kind_and_vip() {
+        let state = DaemonState::new();
+        state.update_routes(vec![
+            SubnetRoute::new(net("192.168.1.0/24"), 7, Some(ip("10.144.0.2"))),
+            SubnetRoute::with_kind(net("0.0.0.0/1"), 7, RouteKind::ExitNode),
+        ]);
+        let entries = state.route_entries();
+        assert_eq!(entries[0].kind, "home-subnet");
+        assert_eq!(entries[0].via_peer, 7);
+        assert_eq!(entries[0].via_vip.as_deref(), Some("10.144.0.2"));
+        assert_eq!(entries[1].kind, "exit-node");
+        assert!(entries[1].via_vip.is_none());
+    }
+
+    #[test]
+    fn overlay_routes_snapshot_matches_state() {
+        let state = DaemonState::new();
+        state.update_overlay(
+            vec![PeerInfo::new(1, "router").with_subnets([net("10.8.0.0/24")])],
+            Some(net("10.144.0.0/24")),
+        );
+        let table = state.overlay_routes();
+        assert!(table.is_virtual(ip("10.144.0.9")));
+        assert!(table.contains_overlay(ip("10.8.0.9")));
+        assert!(!table.contains_overlay(ip("8.8.8.8")));
+    }
+
+    #[test]
+    fn helpers_normalize_and_match() {
+        assert_eq!(
+            normalize_virtual_cidr(net("10.144.0.3/24")),
+            net("10.144.0.0/24")
+        );
+        assert!(cidr_contains(&net("192.168.1.0/24"), ip("192.168.1.5")));
+        assert!(!cidr_contains(
+            &net("192.168.1.0/24"),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 2, 5))
+        ));
+    }
+}

@@ -1,0 +1,74 @@
+//! # znet-platform
+//!
+//! 平台抽象层（Wave 1 / 任务 A2）。
+//!
+//! 三个关注点，全部尽量做成**纯函数 + 可注入执行器**，以便在没有 root、
+//! 不动真实系统路由表的前提下完整单测：
+//!
+//! | 模块 | 职责 | 可测性 |
+//! | --- | --- | --- |
+//! | [`frame`] | macOS `utun` 帧编解码（4 字节地址族头 + IP 报文） | 纯函数，全量单测 |
+//! | [`tun`] | `utun` 设备：`from_fd`（helper 交付）/ `open`（root）+ 帧读写 | `UnixDatagram::pair` 模拟内核侧 |
+//! | [`route`] | 路由规划：虚拟网 > 家庭子网 > `0.0.0.0/1` + `128.0.0.0/1` | 命令逐字断言 |
+//! | [`dns`] | DNS 接管与快照还原 | `networksetup` 输出解析单测 |
+//! | [`restore`] | 接管日志：中途失败自动逆序回滚 | [`DryRun`] 记录 + 注入失败 |
+//! | [`plan`] | 路由 + DNS 合成计划，整体 dry-run / 还原 | 顺序与逐项还原断言 |
+//!
+//! ## 全局约束
+//!
+//! - **退出时必须逐项还原**（`ARCHITECTURE.md` §4）：任何接管动作都必须有对应还原
+//!   动作，由 [`restore::CommandPair`] 在类型层面强制；
+//! - **永不修改默认路由**：互联网接管只用两条 `/1`，不碰 `default`；
+//! - **unsafe 隔离**：系统调用只在 `tun.rs` 与 `windows/` 的平台接缝中使用。
+//!
+//! 顶层拓扑（`znet-daemon`）拿到的是 [`TakeoverPlan`]，落盘/执行由特权 helper 完成。
+
+mod dns;
+mod error;
+mod frame;
+mod netmon;
+mod plan;
+mod process;
+mod restore;
+mod route;
+mod tun;
+pub mod windows;
+
+pub use dns::{
+    flush_cache_pairs, parse_networksetup_dnsservers, DnsPlan, DEFAULT_SERVICE,
+};
+pub use error::PlatformError;
+pub use netmon::{
+    kind_for_port_label, parse_default_route_interface, parse_hardware_ports,
+    parse_ifconfig_inet, InterfaceKind, MacNetworkMonitor, MockNetworkMonitor, MonitorHandle,
+    NetworkEvent, NetworkEventSink, NetworkMonitor, PhysicalInterface, RecoveryLog,
+    RecoverySink, RecoverySnapshot, RecoverySupervisor, DEFAULT_POLL_INTERVAL,
+};
+pub use process::{
+    app_bundle_of, parse_lsof_path, parse_lsof_sockets, CommandExecutor, LsofSocket,
+    MacProcessResolver, MockProcessResolver, ProcessMatch, ProcessResolver, SocketKey,
+    SocketProto, SystemExecutor,
+};
+pub use frame::{
+    decode_frame, encode_frame, FrameError, IpFamily, FRAME_HEADER_LEN, HEADER_IPV4,
+    HEADER_IPV6, MAX_PACKET_LEN,
+};
+pub use plan::TakeoverPlan;
+pub use restore::{
+    CommandPair, CommandRunner, DryRun, SystemCommand, SystemRunner, Takeover,
+};
+pub use route::{
+    RouteKind, RoutePlan, RouteSpec, CAPTURE_ROUTE_A, CAPTURE_ROUTE_B,
+};
+pub use tun::TunDevice;
+
+/// 本 crate 当前实现的平台形态。
+pub const PLATFORM_IMPL: &str = "macos-utun";
+
+/// 传输层是否已能在本平台创建真实 TUN。
+///
+/// macOS 可直接创建 utun；Windows 的 Wintun session 由特权服务提供，
+/// 因此在服务接入前这里仍返回 false。iOS 的 packetFlow 由扩展提供。
+pub const fn tun_available() -> bool {
+    cfg!(target_os = "macos")
+}

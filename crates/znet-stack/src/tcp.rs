@@ -1,0 +1,416 @@
+//! 四元组 TCP 终结器：把 TUN 里的 TCP 连接接到代理。
+//!
+//! TUN 收到的包目的地址是**真实服务器**（`1.2.3.4:443`），不是本机地址，
+//! 所以启用 smoltcp 的 `AnyIP`：目的地址不属于本机的包也交给用户态栈。
+//!
+//! # 为什么必须是四元组，而不是 `(dst_ip, dst_port)`
+//!
+//! 参考实现 `surge/surge-rs/crates/rea-tcpip` 的 `maybe_listen` 按
+//! `(dst_ip, dst_port)` 去重：当浏览器同时向同一站点开 6 条连接（`example.com:443`
+//! 的并发请求、HTTP/2 之外的多流下载、多个标签页）时，第二条之后的 SYN 会被
+//! 判为「已有连接」而直接丢给 smoltcp——此时那条 socket 已经处于 `SynReceived`，
+//! 不会再接受新的握手，于是第二条连接**永久卡在 SYN**，直到客户端超时重试。
+//!
+//! 这里的规则是：**每个不同的四元组都创建一个监听 socket**，去重键是
+//! `(源 IP, 源端口, 目的 IP, 目的端口)`。同一目标的不同客户端端口因此各自拥有一条
+//! 独立的握手通道。握手完成后按 socket 实际协商出的 `remote_endpoint` 回填映射，
+//! 即使在并发下 smoltcp 把 SYN 分派给了另一个监听 socket，四元组也不会串线。
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
+use smoltcp::socket::tcp;
+use smoltcp::time::Instant;
+use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpProtocol};
+
+use crate::device::QueueDevice;
+
+/// 单条连接每个方向的 smoltcp 缓冲区。
+pub const SOCKET_BUF: usize = 64 * 1024;
+/// 只创建了监听 socket 却迟迟没有完成握手的回收时限。
+pub const LISTEN_TIMEOUT_MILLIS: i64 = 10_000;
+/// AnyIP 的占位地址（与 fake-ip 段一致）；实际接受任意目的地址。
+const PLACEHOLDER_LOCAL: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
+
+/// 一条 TCP 连接的四元组。
+///
+/// `client` 是 TUN 侧（发起方），`server` 是被访问的真实目标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FourTuple {
+    pub client: SocketAddr,
+    pub server: SocketAddr,
+}
+
+impl FourTuple {
+    pub fn new(client: SocketAddr, server: SocketAddr) -> Self {
+        Self { client, server }
+    }
+}
+
+impl std::fmt::Display for FourTuple {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} -> {}", self.client, self.server)
+    }
+}
+
+/// 终结器上发生的事件。
+#[derive(Debug)]
+pub enum TcpEvent {
+    /// 三次握手完成，可以开始转发。
+    Established {
+        handle: SocketHandle,
+        tuple: FourTuple,
+    },
+    /// 客户端发来的字节流。
+    Data {
+        handle: SocketHandle,
+        data: Vec<u8>,
+    },
+    /// 连接结束（RST / FIN 处理完，或握手失败被回收）。
+    Closed { handle: SocketHandle },
+}
+
+/// 等待握手完成的监听 socket。
+#[derive(Debug, Clone, Copy)]
+struct PendingListener {
+    tuple: FourTuple,
+    created_millis: i64,
+}
+
+/// 四元组 TCP 终结器。
+pub struct TcpTerminator {
+    device: QueueDevice,
+    iface: Interface,
+    sockets: SocketSet<'static>,
+    /// 已建立：socket → 四元组。
+    conns: HashMap<SocketHandle, FourTuple>,
+    /// 等待握手：socket → 监听记录。
+    listeners: HashMap<SocketHandle, PendingListener>,
+    /// 四元组 → socket。**这是唯一的去重依据**。
+    tuples: HashMap<FourTuple, SocketHandle>,
+    /// 最近一次 `poll` 的时间，用于给 `feed` 创建的监听打时间戳。
+    now_millis: i64,
+}
+
+impl TcpTerminator {
+    /// 用默认占位地址构造。
+    pub fn new() -> Self {
+        Self::with_local(PLACEHOLDER_LOCAL)
+    }
+
+    /// 用指定本机地址构造（AnyIP 会同时接受其它目的地址）。
+    pub fn with_local(local: Ipv4Addr) -> Self {
+        let mut device = QueueDevice::new();
+        let config = Config::new(HardwareAddress::Ip);
+        let mut iface = Interface::new(config, &mut device, Instant::from_millis(0));
+        iface.update_ip_addrs(|addrs| {
+            let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(local), 15));
+        });
+        // 关键：TUN 里所有包的目的地址都不是本机。
+        iface.set_any_ip(true);
+
+        Self {
+            device,
+            iface,
+            sockets: SocketSet::new(Vec::new()),
+            conns: HashMap::new(),
+            listeners: HashMap::new(),
+            tuples: HashMap::new(),
+            now_millis: 0,
+        }
+    }
+
+    /// 喂入一个从 TUN 收到的 IP 报文。
+    ///
+    /// 必须先识别新 SYN 并建好监听 socket，再入队：smoltcp 在 `poll` 时
+    /// 若发现无人监听会直接丢弃该 SYN，晚一步就得等客户端重传。
+    pub fn feed(&mut self, packet: Vec<u8>) {
+        self.maybe_listen(&packet);
+        self.device.push_rx(packet);
+    }
+
+    /// 为新四元组创建一个监听 socket。
+    fn maybe_listen(&mut self, packet: &[u8]) {
+        let Some(tuple) = parse_tcp_syn(packet) else {
+            return;
+        };
+
+        // 已有同四元组（握手中或已建立）→ 这是重传 SYN，不重复建 socket。
+        // 注意这里用的是**完整四元组**，不是 (dst_ip, dst_port)。
+        if self.tuples.contains_key(&tuple) {
+            return;
+        }
+
+        let mut socket = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; SOCKET_BUF]),
+            tcp::SocketBuffer::new(vec![0u8; SOCKET_BUF]),
+        );
+        let endpoint = smoltcp::wire::IpListenEndpoint {
+            addr: Some(to_smoltcp_ip(tuple.server.ip())),
+            port: tuple.server.port(),
+        };
+        if socket.listen(endpoint).is_err() {
+            return;
+        }
+
+        let handle = self.sockets.add(socket);
+        self.listeners.insert(
+            handle,
+            PendingListener {
+                tuple,
+                created_millis: self.now_millis,
+            },
+        );
+        self.tuples.insert(tuple, handle);
+    }
+
+    /// 推进状态机并返回本轮事件。
+    ///
+    /// 调用方应先 [`Self::feed`] 完本轮所有新包，再调用本方法一次。
+    pub fn poll(&mut self, now_millis: i64) -> Vec<TcpEvent> {
+        self.now_millis = now_millis;
+        let now = Instant::from_millis(now_millis);
+        self.iface.poll(now, &mut self.device, &mut self.sockets);
+
+        let mut events = Vec::new();
+        self.finish_handshakes(now_millis, &mut events);
+        self.drain_data(&mut events);
+        events
+    }
+
+    /// 把握手完成的监听 socket 迁移到连接表，回收失败的监听 socket。
+    fn finish_handshakes(&mut self, now_millis: i64, events: &mut Vec<TcpEvent>) {
+        let handles: Vec<SocketHandle> = self.listeners.keys().copied().collect();
+
+        for handle in handles {
+            let socket = self.sockets.get::<tcp::Socket>(handle);
+            let state = socket.state();
+            let local = socket.local_endpoint();
+            let remote = socket.remote_endpoint();
+
+            match state {
+                tcp::State::Established => {
+                    let Some(pending) = self.listeners.remove(&handle) else {
+                        continue;
+                    };
+                    let tuple = match (local, remote) {
+                        (Some(local), Some(remote)) => FourTuple {
+                            client: socket_addr(&remote),
+                            server: socket_addr(&local),
+                        },
+                        _ => pending.tuple,
+                    };
+                    // 并发下 smoltcp 可能把某个 SYN 分给了“另一位客户端”的监听
+                    // socket；以 socket 实际协商结果为准修正映射，避免串线。
+                    if tuple != pending.tuple && self.tuples.get(&pending.tuple) == Some(&handle) {
+                        self.tuples.remove(&pending.tuple);
+                    }
+                    self.tuples.insert(tuple, handle);
+                    self.conns.insert(handle, tuple);
+                    events.push(TcpEvent::Established { handle, tuple });
+                }
+                tcp::State::Listen | tcp::State::SynReceived => {
+                    let expired = self
+                        .listeners
+                        .get(&handle)
+                        .is_some_and(|p| now_millis - p.created_millis >= LISTEN_TIMEOUT_MILLIS);
+                    if expired {
+                        self.recycle_listener(handle);
+                        events.push(TcpEvent::Closed { handle });
+                    }
+                }
+                // 握手失败 / 被 RST：直接回收。
+                _ => {
+                    self.recycle_listener(handle);
+                    events.push(TcpEvent::Closed { handle });
+                }
+            }
+        }
+    }
+
+    fn recycle_listener(&mut self, handle: SocketHandle) {
+        if let Some(pending) = self.listeners.remove(&handle) {
+            if self.tuples.get(&pending.tuple) == Some(&handle) {
+                self.tuples.remove(&pending.tuple);
+            }
+        }
+        self.sockets.remove(handle);
+    }
+
+    /// 读出所有已建立连接的上行数据，并回收已结束的连接。
+    fn drain_data(&mut self, events: &mut Vec<TcpEvent>) {
+        let handles: Vec<SocketHandle> = self.conns.keys().copied().collect();
+        let mut closed = Vec::new();
+
+        for handle in handles {
+            let socket = self.sockets.get_mut::<tcp::Socket>(handle);
+            let mut buf = vec![0u8; 16 * 1024];
+            loop {
+                match socket.recv_slice(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => events.push(TcpEvent::Data {
+                        handle,
+                        data: buf[..n].to_vec(),
+                    }),
+                }
+            }
+            if !socket.is_open() && !socket.may_recv() {
+                closed.push(handle);
+            }
+        }
+
+        for handle in closed {
+            self.conns.remove(&handle);
+            self.tuples.retain(|_, mapped| *mapped != handle);
+            self.sockets.remove(handle);
+            events.push(TcpEvent::Closed { handle });
+        }
+    }
+
+    /// 向某个连接写入数据（来自代理的响应），返回实际写入字节数。
+    ///
+    /// 返回 0 说明 smoltcp 发送缓冲区已满，调用方应等待下一次 `poll` 再试。
+    pub fn send_to(&mut self, handle: SocketHandle, data: &[u8]) -> usize {
+        if !self.conns.contains_key(&handle) {
+            return 0;
+        }
+        let socket = self.sockets.get_mut::<tcp::Socket>(handle);
+        match socket.send_slice(data) {
+            Ok(n) => n,
+            Err(_) => 0,
+        }
+    }
+
+    /// 主动关闭连接（代理侧结束），走正常的 FIN 挥手。
+    pub fn close(&mut self, handle: SocketHandle) {
+        if self.conns.contains_key(&handle) {
+            self.sockets.get_mut::<tcp::Socket>(handle).close();
+        }
+    }
+
+    /// 取出所有待写回 TUN 的 IP 报文。
+    pub fn take_outgoing(&mut self) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        while let Some(packet) = self.device.pop_tx() {
+            out.push(packet);
+        }
+        out
+    }
+
+    /// 当前已建立连接数。
+    pub fn established_count(&self) -> usize {
+        self.conns.len()
+    }
+
+    /// 正在等待握手的连接数。
+    pub fn pending_count(&self) -> usize {
+        self.listeners.len()
+    }
+
+    /// 连接的服务器侧地址（诊断用）。
+    pub fn remote_of(&self, handle: SocketHandle) -> Option<SocketAddr> {
+        self.conns.get(&handle).map(|tuple| tuple.server)
+    }
+
+    /// 连接的四元组（诊断用）。
+    pub fn tuple_of(&self, handle: SocketHandle) -> Option<FourTuple> {
+        self.conns.get(&handle).copied()
+    }
+
+    /// 当前所有已建立连接的四元组。
+    pub fn established_tuples(&self) -> Vec<FourTuple> {
+        self.conns.values().copied().collect()
+    }
+}
+
+impl Default for TcpTerminator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn socket_addr(endpoint: &smoltcp::wire::IpEndpoint) -> SocketAddr {
+    SocketAddr::new(from_smoltcp_ip(endpoint.addr), endpoint.port)
+}
+
+fn to_smoltcp_ip(ip: IpAddr) -> IpAddress {
+    match ip {
+        IpAddr::V4(v4) => IpAddress::Ipv4(v4),
+        IpAddr::V6(v6) => IpAddress::Ipv6(v6),
+    }
+}
+
+fn from_smoltcp_ip(ip: IpAddress) -> IpAddr {
+    match ip {
+        IpAddress::Ipv4(v4) => IpAddr::V4(v4),
+        IpAddress::Ipv6(v6) => IpAddr::V6(v6),
+    }
+}
+
+/// 从 IP 包里取出完整四元组，并确认它是**纯 SYN**（SYN=1, ACK=0）。
+fn parse_tcp_syn(packet: &[u8]) -> Option<FourTuple> {
+    match packet.first()? >> 4 {
+        4 => parse_tcp_syn_v4(packet),
+        6 => parse_tcp_syn_v6(packet),
+        _ => None,
+    }
+}
+
+fn parse_tcp_syn_v4(packet: &[u8]) -> Option<FourTuple> {
+    if packet.len() < 20 {
+        return None;
+    }
+    let ihl = (packet[0] & 0x0f) as usize * 4;
+    if ihl < 20 || packet.len() < ihl + 20 {
+        return None;
+    }
+    if packet[9] != IpProtocol::Tcp.into() {
+        return None;
+    }
+    let total_len = u16::from_be_bytes([packet[2], packet[3]]) as usize;
+    if total_len > packet.len() {
+        return None;
+    }
+    // 只有首分片才带完整 TCP 头。
+    let frag = u16::from_be_bytes([packet[6], packet[7]]);
+    if frag & 0x1fff != 0 {
+        return None;
+    }
+
+    let src = IpAddr::V4(Ipv4Addr::new(
+        packet[12], packet[13], packet[14], packet[15],
+    ));
+    let dst = IpAddr::V4(Ipv4Addr::new(
+        packet[16], packet[17], packet[18], packet[19],
+    ));
+    let tcp = &packet[ihl..];
+    if tcp[13] & 0x02 == 0 || tcp[13] & 0x10 != 0 {
+        return None;
+    }
+    Some(FourTuple::new(
+        SocketAddr::new(src, u16::from_be_bytes([tcp[0], tcp[1]])),
+        SocketAddr::new(dst, u16::from_be_bytes([tcp[2], tcp[3]])),
+    ))
+}
+
+fn parse_tcp_syn_v6(packet: &[u8]) -> Option<FourTuple> {
+    if packet.len() < 40 + 20 {
+        return None;
+    }
+    if packet[6] != IpProtocol::Tcp.into() {
+        return None;
+    }
+    let mut src = [0u8; 16];
+    src.copy_from_slice(&packet[8..24]);
+    let mut dst = [0u8; 16];
+    dst.copy_from_slice(&packet[24..40]);
+    let tcp = &packet[40..];
+    if tcp[13] & 0x02 == 0 || tcp[13] & 0x10 != 0 {
+        return None;
+    }
+    Some(FourTuple::new(
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::from(src)), u16::from_be_bytes([tcp[0], tcp[1]])),
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::from(dst)), u16::from_be_bytes([tcp[2], tcp[3]])),
+    ))
+}

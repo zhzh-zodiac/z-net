@@ -1,0 +1,682 @@
+//! `znetd` —— z-net 常驻守护进程入口（Wave 2.5 分组 A）。
+//!
+//! 用法：
+//!
+//! ```text
+//! znetd --config <path> [--dry-run] [--socket <path>]
+//! ```
+//!
+//! - **默认（真实模式）**：打开 macOS `utun`、下发路由与 DNS、跑单 TUN 数据面，
+//!   收到 `SIGINT` / `SIGTERM` 时**逆序回滚**（`Takeover::restore`）后再退出。
+//! - **`--dry-run`**：不需要 root、不碰系统状态；完整跑一遍配置校验与运行期装配，
+//!   打开 UDS 控制面供 `znet-cli` 查询 / 触发 URLTest / 热重载。
+//!
+//! 真实模式通过 EasyTier 子进程的 SOCKS5 门户拨号；其门户不支持入站监听。
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use znet_core::Endpoint;
+use znet_daemon::bypass::BypassList;
+use znet_daemon::config::ZnetConfig;
+use znet_daemon::conns::{ConnectionRegistry, DnsCachePurge};
+use znet_daemon::dispatch::{Dispatcher, Egress};
+use znet_daemon::forward::{Line, LineRouter, TcpRelay, UdpRelay};
+use znet_daemon::packet;
+use znet_daemon::pipeline::DnsAction;
+use znet_daemon::runtime::Runtime;
+use znet_daemon::state::normalize_virtual_cidr;
+use znet_daemon::{ControlServer, DaemonState, Phase};
+use znet_overlay::{EasyTierProvider, OverlayTransport, SubprocessEasyTierProvider};
+use znet_platform::{
+    DnsPlan, RoutePlan, SystemRunner, TakeoverPlan, TunDevice, FRAME_HEADER_LEN, MAX_PACKET_LEN,
+};
+use znet_stack::parse_udp;
+use znet_transport::{BoxDatagram, BoxFuture, BoxStreamAcceptor, BoxStreamConn, Datagram};
+use znet_transport::{OsTransport, Transport};
+
+const USAGE: &str = "\
+znetd - z-net 常驻守护进程
+
+用法:
+  znetd --config <path> [--dry-run] [--socket <path>]
+
+选项:
+  --config <path>   配置文件名（TOML）
+  --dry-run         只做配置校验与运行期装配，不需要 root，不改系统路由 / DNS
+  --socket <path>   覆盖控制 UDS 路径
+  -h, --help        显示本帮助
+";
+
+/// 解析后的命令行参数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Args {
+    config: PathBuf,
+    dry_run: bool,
+    socket: Option<PathBuf>,
+}
+
+fn main() {
+    let args = match parse_args(std::env::args().skip(1)) {
+        Ok(Some(args)) => args,
+        Ok(None) => {
+            print!("{USAGE}");
+            return;
+        }
+        Err(err) => {
+            eprintln!("znetd: {err}");
+            eprint!("{USAGE}");
+            std::process::exit(2);
+        }
+    };
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("znetd: cannot create tokio runtime: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    if let Err(err) = runtime.block_on(run(args)) {
+        eprintln!("znetd: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn parse_args<I, S>(args: I) -> Result<Option<Args>, String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let args: Vec<String> = args.into_iter().map(Into::into).collect();
+    let mut config = None;
+    let mut dry_run = false;
+    let mut socket = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--config" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "--config requires a path".to_owned())?;
+                config = Some(PathBuf::from(value));
+                index += 2;
+            }
+            "--socket" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "--socket requires a path".to_owned())?;
+                socket = Some(PathBuf::from(value));
+                index += 2;
+            }
+            "--dry-run" => {
+                dry_run = true;
+                index += 1;
+            }
+            "-h" | "--help" => return Ok(None),
+            other => return Err(format!("unknown argument {other:?}")),
+        }
+    }
+    let config = config.ok_or_else(|| "--config <path> is required".to_owned())?;
+    Ok(Some(Args {
+        config,
+        dry_run,
+        socket,
+    }))
+}
+
+async fn run(args: Args) -> Result<(), String> {
+    let config = ZnetConfig::load_validated(&args.config)
+        .map_err(|err| format!("config {}: {err}", args.config.display()))?;
+
+    println!("config       {}", args.config.display());
+    let summary = config.summary();
+    println!(
+        "network      {} {}",
+        summary["network"]["network_name"].as_str().unwrap_or("?"),
+        summary["network"]["virtual_ipv4"].as_str().unwrap_or("?")
+    );
+    println!(
+        "outbounds    {} / urltest {} / scenes {}",
+        config.outbounds.len(),
+        config.urltest.len(),
+        config.scenes.len()
+    );
+
+    let transport: Arc<dyn Transport> = Arc::new(OsTransport::new());
+    let overlay = if args.dry_run {
+        None
+    } else {
+        let mut provider = SubprocessEasyTierProvider::new(
+            config
+                .daemon
+                .easytier_bin
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("easytier-core")),
+        );
+        if let Some(port) = config.daemon.easytier_socks5_port {
+            provider = provider.with_socks5(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+        }
+        let provider: Arc<dyn EasyTierProvider> = Arc::new(provider);
+        provider
+            .start(&config.network.to_easytier().map_err(|e| e.to_string())?)
+            .map_err(|e| format!("start EasyTier: {e}"))?;
+        Some(OverlaySession(provider))
+    };
+    let overlay_transport = overlay
+        .as_ref()
+        .map(|session| {
+            OverlayTransport::from_provider(session.0.as_ref())
+                .map(|t| Arc::new(t) as Arc<dyn Transport>)
+        })
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let runtime = Arc::new(
+        Runtime::build_with_overlay(config.clone(), Arc::clone(&transport), overlay_transport)
+            .map_err(|err| format!("runtime assembly failed: {err}"))?,
+    );
+
+    let socket = args
+        .socket
+        .clone()
+        .or_else(|| config.daemon.socket.clone())
+        .unwrap_or_else(znet_daemon::default_socket_path);
+
+    let registry = Arc::new(ConnectionRegistry::with_purge(
+        Arc::clone(runtime.dns()) as Arc<dyn DnsCachePurge>
+    ));
+    let outbounds = config
+        .outbounds()
+        .map_err(|err| format!("outbounds: {err}"))?;
+    let state = DaemonState::new()
+        .with_runtime(Arc::clone(&runtime))
+        .with_registry(registry)
+        .with_outbounds(outbounds)
+        .with_scenes(config.scenes());
+    if let Some(default_exit) = config.default_exit() {
+        state
+            .set_exit(&default_exit)
+            .map_err(|err| format!("default exit {default_exit:?}: {err}"))?;
+    }
+    state.update_overlay(
+        overlay
+            .as_ref()
+            .and_then(|s| s.0.peers().ok())
+            .unwrap_or_default(),
+        Some(config.network.virtual_ipv4),
+    );
+    let state = Arc::new(state);
+
+    for group in runtime.urltest_names() {
+        if let Some(view) = runtime.urltest_view(&group) {
+            println!(
+                "urltest      {} ({} nodes, fastest={})",
+                view.name,
+                view.nodes.len(),
+                view.fastest.as_deref().unwrap_or("-")
+            );
+        }
+    }
+    if let Some(plan) = runtime.sharing() {
+        println!("sharing      vip={} ports={:?}", plan.vip(), plan.ports());
+    }
+
+    if args.dry_run {
+        return dry_run(config, runtime, state, socket).await;
+    }
+    real_mode(config, transport, runtime, state, socket, overlay).await
+}
+
+struct OverlaySession(Arc<dyn EasyTierProvider>);
+
+impl Drop for OverlaySession {
+    fn drop(&mut self) {
+        let _ = self.0.stop();
+    }
+}
+
+/// Adapt the NAT's direct-address UDP contract to EasyTier's SOCKS5 data plane.
+struct OverlayNatTransport(Arc<dyn znet_overlay::OverlayDataPlane>);
+
+impl Transport for OverlayNatTransport {
+    fn name(&self) -> &str {
+        "overlay-nat"
+    }
+    fn dial(&self, _: Endpoint) -> BoxFuture<'_, znet_core::NetResult<BoxStreamConn>> {
+        Box::pin(async {
+            Err(znet_core::NetError::Unsupported(
+                "TCP not supported by UDP adapter".into(),
+            ))
+        })
+    }
+    fn listen(&self, _: Endpoint) -> BoxFuture<'_, znet_core::NetResult<BoxStreamAcceptor>> {
+        Box::pin(async {
+            Err(znet_core::NetError::Unsupported(
+                "listen not supported by UDP adapter".into(),
+            ))
+        })
+    }
+    fn bind_udp(&self, endpoint: Endpoint) -> BoxFuture<'_, znet_core::NetResult<BoxDatagram>> {
+        Box::pin(async move {
+            let Endpoint::Direct { addr } = endpoint else {
+                return Err(znet_core::NetError::InvalidEndpoint(
+                    "UDP NAT expects direct local endpoint".into(),
+                ));
+            };
+            let socket = self
+                .0
+                .bind_udp(addr)
+                .await
+                .map_err(znet_core::NetError::Io)?;
+            Ok(Box::new(OverlayNatDatagram(socket)) as BoxDatagram)
+        })
+    }
+}
+
+struct OverlayNatDatagram(BoxDatagram);
+impl Datagram for OverlayNatDatagram {
+    fn send_to<'a>(
+        &'a mut self,
+        buf: &'a [u8],
+        dst: Endpoint,
+    ) -> BoxFuture<'a, std::io::Result<usize>> {
+        let endpoint = match dst {
+            Endpoint::Direct { addr } => Endpoint::overlay(addr.ip(), addr.port()),
+            other => other,
+        };
+        self.0.send_to(buf, endpoint)
+    }
+    fn recv_from<'a>(
+        &'a mut self,
+        buf: &'a mut [u8],
+    ) -> BoxFuture<'a, std::io::Result<(usize, Endpoint)>> {
+        self.0.recv_from(buf)
+    }
+    fn local_endpoint(&self) -> Option<Endpoint> {
+        self.0.local_endpoint()
+    }
+}
+
+/// 空跑：不建 TUN、不改路由 / DNS，只验证装配 + 提供控制面。
+async fn dry_run(
+    config: ZnetConfig,
+    runtime: Arc<Runtime>,
+    state: Arc<DaemonState>,
+    socket: PathBuf,
+) -> Result<(), String> {
+    // 预览接管命令（用假接口名，不执行）。
+    let route_plan = RoutePlan::build(
+        "utun0",
+        [normalize_virtual_cidr(config.network.virtual_ipv4)],
+        config.network.subnets.clone(),
+        config.daemon.capture_internet,
+    )
+    .map_err(|err| format!("route plan: {err}"))?;
+    let dns_plan = if config.dns.enabled {
+        Some(
+            DnsPlan::new(
+                config.daemon.dns_service.clone(),
+                vec![config
+                    .dns
+                    .listen_addr()
+                    .map_err(|err| err.to_string())?
+                    .ip()],
+            )
+            .map_err(|err| format!("dns plan: {err}"))?,
+        )
+    } else {
+        None
+    };
+    let plan = TakeoverPlan::new(route_plan, dns_plan);
+    println!("dry-run      {} takeover command(s)", plan.pairs().len());
+    for line in plan.preview() {
+        println!("  apply   {line}");
+    }
+    for line in plan.preview_restore() {
+        println!("  restore {line}");
+    }
+    println!(
+        "dns          fake-ip={} ttl={}s filter={} listener={}",
+        config.dns.fake_ip_range,
+        config.dns.ttl_secs,
+        config.dns.fake_ip_filter.len(),
+        config.dns.listen
+    );
+    println!("control      {}", socket.display());
+    println!(
+        "rule engine  {} scene(s)",
+        runtime.rules().snapshot().groups().len()
+    );
+
+    state.set_phase(Phase::Degraded);
+    let server = ControlServer::new(&socket);
+    eprintln!("znetd: dry-run ready (no root, no system changes); Ctrl-C to quit");
+    tokio::select! {
+        result = server.serve(Arc::clone(&state)) => {
+            result.map_err(|err| format!("control server: {err}"))
+        }
+        _ = shutdown_signal() => {
+            state.set_phase(Phase::Stopped);
+            Ok(())
+        }
+    }
+}
+
+/// 真实模式：打开 utun、下发路由 / DNS、跑数据面；退出前逆序回滚。
+async fn real_mode(
+    config: ZnetConfig,
+    transport: Arc<dyn Transport>,
+    runtime: Arc<Runtime>,
+    state: Arc<DaemonState>,
+    socket: PathBuf,
+    overlay: Option<OverlaySession>,
+) -> Result<(), String> {
+    if !znet_platform::tun_available() {
+        return Err("real TUN is not available on this platform; use --dry-run".into());
+    }
+
+    let tun =
+        Arc::new(TunDevice::open(None).map_err(|err| format!("open utun (need root): {err}"))?);
+    state.set_tun(tun.name());
+    state.set_phase(Phase::Starting);
+    println!("tun          {}", tun.name());
+
+    let route_plan = RoutePlan::build(
+        tun.name(),
+        [normalize_virtual_cidr(config.network.virtual_ipv4)],
+        config.network.subnets.clone(),
+        config.daemon.capture_internet,
+    )
+    .map_err(|err| format!("route plan: {err}"))?;
+    let dns_plan = if config.dns.enabled {
+        Some(
+            DnsPlan::new(
+                config.daemon.dns_service.clone(),
+                vec![config
+                    .dns
+                    .listen_addr()
+                    .map_err(|err| err.to_string())?
+                    .ip()],
+            )
+            .map_err(|err| format!("dns plan: {err}"))?,
+        )
+    } else {
+        None
+    };
+    let plan = TakeoverPlan::new(route_plan, dns_plan);
+    let mut runner = SystemRunner;
+    let mut takeover = plan
+        .apply(&mut runner)
+        .map_err(|err| format!("system takeover failed: {err}"))?;
+    state.set_phase(Phase::Running);
+    println!("takeover     {} command(s) applied", plan.pairs().len());
+
+    let server = ControlServer::new(&socket);
+    let server_state = Arc::clone(&state);
+    let server_task = tokio::spawn(async move { server.serve(server_state).await });
+
+    let outcome = data_loop(
+        &config,
+        transport,
+        runtime,
+        Arc::clone(&state),
+        &tun,
+        overlay.as_ref(),
+    )
+    .await;
+
+    server_task.abort();
+    state.set_phase(Phase::Stopping);
+    let restore = takeover
+        .restore(&mut runner)
+        .map_err(|err| format!("system restore failed: {err}"));
+    state.set_phase(Phase::Stopped);
+
+    drop(overlay);
+    outcome?;
+    restore.map(|_| ())
+}
+
+async fn data_loop(
+    config: &ZnetConfig,
+    transport: Arc<dyn Transport>,
+    runtime: Arc<Runtime>,
+    state: Arc<DaemonState>,
+    tun: &Arc<TunDevice>,
+    overlay: Option<&OverlaySession>,
+) -> Result<(), String> {
+    let mut bypass = BypassList::new();
+    for cidr in config.bypass.effective_cidrs() {
+        bypass = bypass.with_custom(&cidr.to_string());
+    }
+    let mut tcp = TcpRelay::new(Arc::clone(runtime.router()), Arc::clone(state.registry()))
+        .with_scene_router(Arc::new(runtime.scene_router()));
+    let mut overlay_router = LineRouter::new();
+    let overlay_transport: Arc<dyn Transport> = match overlay {
+        Some(session) => Arc::new(
+            OverlayTransport::from_provider(session.0.as_ref()).map_err(|e| e.to_string())?,
+        ),
+        None => Arc::clone(&transport),
+    };
+    overlay_router.insert("overlay", Line::overlay_direct(overlay_transport));
+    overlay_router.set_default("overlay");
+    let mut overlay_tcp = TcpRelay::new(Arc::new(overlay_router), Arc::clone(state.registry()));
+    let mut udp = UdpRelay::new(Arc::clone(&transport));
+    let mut overlay_udp = overlay
+        .and_then(|session| session.0.data_plane())
+        .map(|plane| UdpRelay::new(Arc::new(OverlayNatTransport(plane))));
+    let mut dns = runtime.dns_interceptor();
+    let mut scene_router = runtime.scene_router();
+    let mut active_epoch = state.epoch();
+    let mut capture_internet = config.daemon.capture_internet;
+    let mut overlay_poll = tokio::time::interval(Duration::from_secs(2));
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, String>>(256);
+    let reader = Arc::clone(tun);
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; FRAME_HEADER_LEN + MAX_PACKET_LEN];
+        loop {
+            match reader.read_frame(&mut buf) {
+                Ok((_, len)) => {
+                    let packet = buf[FRAME_HEADER_LEN..FRAME_HEADER_LEN + len].to_vec();
+                    if tx.blocking_send(Ok(packet)).is_err() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.blocking_send(Err(err.to_string()));
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    loop {
+        tokio::select! {
+            _ = shutdown_signal() => return Ok(()),
+            _ = overlay_poll.tick() => {
+                if let Some(session) = overlay {
+                    if let Ok(peers) = session.0.peers() {
+                        state.update_overlay(peers, Some(config.network.virtual_ipv4));
+                    }
+                }
+            }
+            _ = tick.tick() => {
+                if state.epoch() != active_epoch {
+                    if let Some(current) = state.runtime() {
+                        tcp = TcpRelay::new(Arc::clone(current.router()), Arc::clone(state.registry())).with_scene_router(Arc::new(current.scene_router()));
+                        dns = current.dns_interceptor();
+                        scene_router = current.scene_router();
+                        bypass = BypassList::new();
+                        for cidr in current.config().bypass.effective_cidrs() {
+                            bypass = bypass.with_custom(&cidr.to_string());
+                        }
+                        capture_internet = current.config().daemon.capture_internet;
+                    }
+                    active_epoch = state.epoch();
+                }
+                let now = znet_daemon::pipeline::now_millis();
+                for packet in tcp.pump(now).await.map_err(|err| err.to_string())? {
+                    tun.write_packet(&packet).map_err(|err| err.to_string())?;
+                }
+                for packet in overlay_tcp.pump(now).await.map_err(|err| err.to_string())? {
+                    tun.write_packet(&packet).map_err(|err| err.to_string())?;
+                }
+                udp.purge_idle(now);
+                if let Some(relay) = &mut overlay_udp { relay.purge_idle(now); }
+            }
+            frame = rx.recv() => {
+                let Some(frame) = frame else {
+                    return Err("tun reader stopped".into());
+                };
+                let packet = frame?;
+                let now = znet_daemon::pipeline::now_millis();
+
+                // 1) 内置 DNS 优先：UDP:53 直接应答，不进 NAT。
+                if let DnsAction::Respond(reply) = dns.handle(&packet, now) {
+                    tun.write_packet(&reply).map_err(|err| err.to_string())?;
+                    continue;
+                }
+
+                // 2) 分流：覆盖网方向当前未接入，如实计数丢弃。
+                let Some(dst) = packet::dst_ip(
+                    if packet.first().map(|byte| byte >> 4) == Some(6) {
+                        znet_platform::IpFamily::V6
+                    } else {
+                        znet_platform::IpFamily::V4
+                    },
+                    &packet,
+                ) else {
+                    continue;
+                };
+                let dispatcher = Dispatcher::new(state.overlay_routes(), capture_internet).with_default_bypass().with_bypass_list(bypass.clone());
+                match dispatcher.decide(dst) {
+                    Egress::Overlay => {
+                        if let Ok(datagram) = parse_udp(&packet) {
+                            if let Some(relay) = &mut overlay_udp {
+                                relay.outbound(&datagram, now).await.map_err(|e| e.to_string())?;
+                                let key = znet_stack::UdpKey::new(datagram.src, datagram.dst);
+                                if let Ok(reply) = relay.inbound(key, now).await { tun.write_packet(&reply).map_err(|e| e.to_string())?; }
+                            }
+                        } else {
+                            for packet in overlay_tcp.on_packet(packet, now).await.map_err(|err| err.to_string())? {
+                                tun.write_packet(&packet).map_err(|err| err.to_string())?;
+                            }
+                        }
+                    }
+                    Egress::Stack => {
+                        if let Ok(datagram) = parse_udp(&packet) {
+                            // 让规则引擎有机会为 UDP 流量选线路（诊断 / 未来 UoT）。
+                            let _ = scene_router.decide(
+                                &znet_core::Target::Ip(datagram.dst),
+                                datagram.src,
+                                datagram.dst,
+                                znet_platform::SocketProto::Udp,
+                            );
+            let _ = udp.outbound(&datagram, now).await;
+                            let key = znet_stack::UdpKey::new(datagram.src, datagram.dst);
+                            if let Ok(reply) = udp.inbound(key, now).await {
+                                tun.write_packet(&reply).map_err(|err| err.to_string())?;
+                            }
+                        } else {
+                            for packet in tcp
+                                .on_packet(packet, now)
+                                .await
+                                .map_err(|err| err.to_string())?
+                            {
+                                tun.write_packet(&packet).map_err(|err| err.to_string())?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn shutdown_signal() {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut interrupt = match signal(SignalKind::interrupt()) {
+        Ok(signal) => signal,
+        Err(_) => return,
+    };
+    let mut terminate = match signal(SignalKind::terminate()) {
+        Ok(signal) => signal,
+        Err(_) => {
+            let _ = interrupt.recv().await;
+            return;
+        }
+    };
+    tokio::select! {
+        _ = interrupt.recv() => {}
+        _ = terminate.recv() => {}
+    }
+}
+
+#[cfg(not(unix))]
+async fn shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_config_and_dry_run() {
+        let args = parse_args(["--config", "/tmp/znet.toml", "--dry-run"])
+            .unwrap()
+            .expect("not help");
+        assert_eq!(args.config, PathBuf::from("/tmp/znet.toml"));
+        assert!(args.dry_run);
+        assert!(args.socket.is_none());
+    }
+
+    #[test]
+    fn socket_flag_is_accepted_anywhere() {
+        let args = parse_args(["--socket", "/tmp/x.sock", "--config", "/tmp/z.toml"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(args.socket, Some(PathBuf::from("/tmp/x.sock")));
+    }
+
+    #[test]
+    fn help_and_missing_config() {
+        assert!(parse_args(["--help"]).unwrap().is_none());
+        assert!(parse_args(["--dry-run"]).unwrap_err().contains("--config"));
+        assert!(parse_args(["--nope"]).unwrap_err().contains("unknown"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn subprocess_session_starts_and_reaps_core() {
+        use std::os::unix::fs::PermissionsExt;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let path =
+            std::env::temp_dir().join(format!("znetd-fake-core-{}-{port}", std::process::id()));
+        std::fs::write(&path, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let provider = Arc::new(
+            SubprocessEasyTierProvider::new(&path)
+                .with_socks5(std::net::SocketAddr::from(([127, 0, 0, 1], port))),
+        );
+        let config = znet_daemon::config::NetworkConfig {
+            listeners: vec!["tcp://127.0.0.1:11010".into()],
+            ..znet_daemon::config::NetworkConfig::default()
+        };
+        provider.start(&config.to_easytier().unwrap()).unwrap();
+        assert!(provider.is_running());
+        let session = OverlaySession(Arc::clone(&provider) as Arc<dyn EasyTierProvider>);
+        drop(session);
+        assert!(!provider.is_running());
+        std::fs::remove_file(path).unwrap();
+    }
+}
