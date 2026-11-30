@@ -135,22 +135,33 @@ pub(super) async fn real_mode(
     };
     pairs.extend(WindowsTakeoverPlan::new(routes, dns).pairs());
     let mut runner = SystemRunner;
-    let mut takeover =
-        Takeover::apply(&pairs, &mut runner).map_err(|e| format!("Windows takeover: {e}"))?;
     let server = ControlServer::new(&socket);
     let server_state = Arc::clone(&state);
     let server_task = tokio::spawn(async move { server.serve(server_state).await });
-    state.set_phase(Phase::Running);
-    println!("tun          znet0 (index {index})");
-    let outcome = data_loop(
-        &config,
-        transport,
-        runtime,
-        Arc::clone(&state),
-        &tun,
-        overlay.as_ref(),
-    )
-    .await;
+    let mut takeover = match Takeover::apply(&pairs, &mut runner) {
+        Ok(takeover) => takeover,
+        Err(err) => {
+            state.set_phase(Phase::Stopping);
+            server_task.abort();
+            state.set_phase(Phase::Stopped);
+            return Err(format!("Windows takeover: {err}"));
+        }
+    };
+    let outcome = if state.phase() == Phase::Stopping {
+        Ok(())
+    } else {
+        state.set_phase(Phase::Running);
+        println!("tun          znet0 (index {index})");
+        data_loop(
+            &config,
+            transport,
+            runtime,
+            Arc::clone(&state),
+            &tun,
+            overlay.as_ref(),
+        )
+        .await
+    };
     state.set_phase(Phase::Stopping);
     server_task.abort();
     let restore = takeover

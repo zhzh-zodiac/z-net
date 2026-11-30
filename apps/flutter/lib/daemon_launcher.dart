@@ -113,7 +113,7 @@ default_exit = "direct"
     final exited = process.exitCode.then((code) {
       exitCode = code;
     });
-    final deadline = DateTime.now().add(const Duration(seconds: 4));
+    final deadline = DateTime.now().add(Duration(seconds: dryRun ? 4 : 12));
     while (DateTime.now().isBefore(deadline)) {
       if (exitCode != null) {
         _ownedProcess = null;
@@ -135,8 +135,32 @@ default_exit = "direct"
 
   /// Stops the daemon process only if it was spawned by this app instance.
   void dispose() {
-    _ownedProcess?.kill();
+    final process = _ownedProcess;
     _ownedProcess = null;
+    if (process == null) return;
+    final uri = Uri.tryParse(endpoint);
+    if (uri?.scheme != 'tcp' || uri!.host.isEmpty || !uri.hasPort) {
+      process.kill();
+      return;
+    }
+    unawaited(_shutdownTcp(process, uri));
+  }
+
+  Future<void> _shutdownTcp(Process process, Uri uri) async {
+    Socket? socket;
+    try {
+      socket = await Socket.connect(
+        uri.host,
+        uri.port,
+        timeout: const Duration(seconds: 1),
+      );
+      socket.write('{"cmd":"shutdown"}\n');
+      await socket.flush().timeout(const Duration(seconds: 1));
+    } catch (_) {
+      process.kill();
+    } finally {
+      socket?.destroy();
+    }
   }
 
   Future<bool> _isAlive(DaemonClient client) async {

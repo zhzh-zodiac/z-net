@@ -22,7 +22,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use smoltcp::iface::SocketHandle;
@@ -36,13 +36,122 @@ use znet_transport::{BoxDatagram, BoxFuture, BoxStreamConn, Datagram, StreamConn
 
 use crate::conns::{Cancellation, ConnectionId, ConnectionRecord, ConnectionRegistry};
 
+const DIRECT_DNS_ID: u16 = 0x5a4e;
+
+fn dns_a_query(host: &str) -> NetResult<Vec<u8>> {
+    let mut query = vec![0u8; 12];
+    query[..2].copy_from_slice(&DIRECT_DNS_ID.to_be_bytes());
+    query[2] = 1; // RD
+    query[5] = 1; // one question
+    let name = host.trim_end_matches('.');
+    if name.is_empty() || name.len() > 253 || !name.is_ascii() {
+        return Err(NetError::Dns(format!("invalid DNS name: {host}")));
+    }
+    for label in name.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(NetError::Dns(format!("invalid DNS name: {host}")));
+        }
+        query.push(label.len() as u8);
+        query.extend_from_slice(label.as_bytes());
+    }
+    query.extend_from_slice(&[0, 0, 1, 0, 1]); // root, A, IN
+    Ok(query)
+}
+
+fn skip_dns_name(packet: &[u8], mut offset: usize) -> Option<usize> {
+    loop {
+        let len = *packet.get(offset)?;
+        offset += 1;
+        match len & 0xc0 {
+            0xc0 => {
+                let next = *packet.get(offset)? as usize;
+                let pointer = (((len & 0x3f) as usize) << 8) | next;
+                if pointer >= packet.len() {
+                    return None;
+                }
+                return Some(offset + 1);
+            }
+            0 => {
+                if len == 0 {
+                    return Some(offset);
+                }
+                offset = offset.checked_add(len as usize)?;
+                if offset > packet.len() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn dns_a_answer(packet: &[u8]) -> NetResult<Ipv4Addr> {
+    let malformed = || NetError::Dns("malformed DNS response".into());
+    if packet.len() < 12
+        || u16::from_be_bytes([packet[0], packet[1]]) != DIRECT_DNS_ID
+        || packet[2] & 0x80 == 0
+        || packet[3] & 0x0f != 0
+    {
+        return Err(malformed());
+    }
+    let questions = u16::from_be_bytes([packet[4], packet[5]]);
+    let answers = u16::from_be_bytes([packet[6], packet[7]]);
+    let mut offset = 12;
+    for _ in 0..questions {
+        offset = skip_dns_name(packet, offset).ok_or_else(malformed)?;
+        offset = offset
+            .checked_add(4)
+            .filter(|&n| n <= packet.len())
+            .ok_or_else(malformed)?;
+    }
+    for _ in 0..answers {
+        offset = skip_dns_name(packet, offset).ok_or_else(malformed)?;
+        let header = packet.get(offset..offset + 10).ok_or_else(malformed)?;
+        let kind = u16::from_be_bytes([header[0], header[1]]);
+        let class = u16::from_be_bytes([header[2], header[3]]);
+        let len = u16::from_be_bytes([header[8], header[9]]) as usize;
+        offset += 10;
+        let data = packet.get(offset..offset + len).ok_or_else(malformed)?;
+        if kind == 1 && class == 1 && len == 4 {
+            return Ok(Ipv4Addr::new(data[0], data[1], data[2], data[3]));
+        }
+        offset += len;
+    }
+    Err(NetError::Dns("DNS response has no IPv4 A answer".into()))
+}
+
+async fn resolve_direct_ipv4(
+    transport: &Arc<dyn Transport>,
+    host: &str,
+    upstream: SocketAddr,
+) -> NetResult<Ipv4Addr> {
+    let query = dns_a_query(host)?;
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let mut socket = transport
+            .bind_udp(Endpoint::direct(SocketAddr::from(([0, 0, 0, 0], 0))))
+            .await?;
+        socket.send_to(&query, Endpoint::direct(upstream)).await?;
+        let mut response = [0u8; 4096];
+        let (len, source) = socket.recv_from(&mut response).await?;
+        if source != Endpoint::direct(upstream) {
+            return Err(NetError::Dns("DNS response from unexpected server".into()));
+        }
+        dns_a_answer(&response[..len])
+    })
+    .await
+    .map_err(|_| NetError::Timeout(format!("DNS lookup timed out for {host}")))?
+}
+
 /// 单条线路的拨号方式。
 #[derive(Clone)]
 pub enum Line {
     /// Direct virtual-socket connection to an overlay address.
     OverlayDirect { transport: Arc<dyn Transport> },
     /// 直连（物理网卡 / 回环）。
-    Direct { transport: Arc<dyn Transport> },
+    Direct {
+        transport: Arc<dyn Transport>,
+        dns_upstream: Option<SocketAddr>,
+    },
     /// SOCKS5 出口（本机 `docker-atrust`、对端共享端口）。
     Socks5 {
         transport: Arc<dyn Transport>,
@@ -71,7 +180,17 @@ impl Line {
     }
     /// 直连线路。
     pub fn direct(transport: Arc<dyn Transport>) -> Self {
-        Line::Direct { transport }
+        Line::Direct {
+            transport,
+            dns_upstream: None,
+        }
+    }
+
+    pub fn direct_with_dns(transport: Arc<dyn Transport>, upstream: SocketAddr) -> Self {
+        Line::Direct {
+            transport,
+            dns_upstream: Some(upstream),
+        }
     }
 
     /// SOCKS5 线路。
@@ -122,7 +241,9 @@ impl Line {
     /// 由调用方注入（`OsTransport` / `OverlayTransport`），本层不再判断。
     pub fn from_outbound(transport: Arc<dyn Transport>, outbound: &Outbound) -> NetResult<Self> {
         Ok(match outbound {
-            Outbound::Direct(_) => Line::Direct { transport },
+            Outbound::Direct(_) => {
+                Line::direct_with_dns(transport, SocketAddr::from(([223, 5, 5, 5], 53)))
+            }
             Outbound::Socks5(o) => Line::Socks5 {
                 transport,
                 proxy: o.server,
@@ -177,13 +298,22 @@ impl Line {
                     "overlay direct requires an IP".into(),
                 )),
             },
-            Line::Direct { transport } => match target {
+            Line::Direct {
+                transport,
+                dns_upstream,
+            } => match target {
                 Target::Ip(addr) => transport.dial(Endpoint::direct(*addr)).await,
-                // 直连必须先解析；这一步属于 `znet-stack` 的 fake-ip / 域名解析职责，
-                // 这里显式报错，而不是悄悄把域名丢掉。
-                Target::Domain { host, port } => Err(NetError::Unsupported(format!(
-                    "direct line cannot dial domain {host}:{port} without resolution"
-                ))),
+                Target::Domain { host, port } => {
+                    let Some(upstream) = dns_upstream else {
+                        return Err(NetError::Unsupported(format!(
+                            "direct line cannot dial domain {host}:{port} without resolution"
+                        )));
+                    };
+                    let ip = resolve_direct_ipv4(transport, host, *upstream).await?;
+                    transport
+                        .dial(Endpoint::direct(SocketAddr::new(IpAddr::V4(ip), *port)))
+                        .await
+                }
             },
             Line::Socks5 {
                 transport,
@@ -232,7 +362,7 @@ impl Line {
                     .bind_udp(Endpoint::overlay(remote.ip(), remote.port()))
                     .await
             }
-            Line::Direct { transport } => transport.bind_udp(Endpoint::direct(remote)).await,
+            Line::Direct { transport, .. } => transport.bind_udp(Endpoint::direct(remote)).await,
             Line::Socks5 {
                 transport,
                 proxy,
@@ -653,11 +783,11 @@ impl TcpRelay {
                 }
                 line = Some(route.outbound.clone());
                 if let Some(domain) = route.domain {
-                    // 只有具备远端解析能力的线路才接收域名；直连线路必须回落 IP。
                     if self
                         .router
                         .kind_of(&route.outbound)
                         .is_some_and(|kind| kind != "direct")
+                        || matches!(tuple.server.ip(), IpAddr::V4(ip) if ip.octets()[0] == 198 && ip.octets()[1] & 0xfe == 18)
                     {
                         match Target::domain(domain, tuple.server.port()) {
                             Ok(domain_target) => target = domain_target,
@@ -891,6 +1021,52 @@ mod tests {
     const CLIENT: (u8, u8, u8, u8) = (10, 0, 0, 2);
     const SERVER: (u8, u8, u8, u8) = (1, 2, 3, 4);
     const SERVER_PORT: u16 = 443;
+
+    #[test]
+    fn builds_rfc1035_a_query() {
+        let query = dns_a_query("www.baidu.com").unwrap();
+        assert_eq!(&query[..12], &[0x5a, 0x4e, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&query[12..], b"\x03www\x05baidu\x03com\x00\x00\x01\x00\x01");
+        assert!(dns_a_query("bad..name").is_err());
+    }
+
+    #[test]
+    fn parses_compressed_dns_a_answer() {
+        let mut response = dns_a_query("www.baidu.com").unwrap();
+        response[2] = 0x81;
+        response[3] = 0x80;
+        response[7] = 1;
+        response.extend_from_slice(&[
+            0xc0, 0x0c, // compressed answer name
+            0, 1, 0, 1, // A, IN
+            0, 0, 0, 30, // TTL
+            0, 4, 220, 181, 38, 150,
+        ]);
+        assert_eq!(
+            dns_a_answer(&response).unwrap(),
+            Ipv4Addr::new(220, 181, 38, 150)
+        );
+        assert!(dns_a_answer(&response[..response.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn skips_cname_before_a_answer() {
+        let mut response = dns_a_query("www.baidu.com").unwrap();
+        response[2] = 0x81;
+        response[3] = 0x80;
+        response[7] = 2;
+        response.extend_from_slice(&[
+            0xc0, 0x0c, // compressed owner name
+            0, 5, 0, 1, // CNAME, IN
+            0, 0, 0, 30, // TTL
+            0, 2, 0xc0, 0x10, // baidu.com
+            0xc0, 0x10, // compressed CNAME target
+            0, 1, 0, 1, // A, IN
+            0, 0, 0, 30, // TTL
+            0, 4, 1, 2, 3, 4,
+        ]);
+        assert_eq!(dns_a_answer(&response).unwrap(), Ipv4Addr::new(1, 2, 3, 4));
+    }
 
     fn transport() -> Arc<dyn Transport> {
         Arc::new(MockTransport::new())

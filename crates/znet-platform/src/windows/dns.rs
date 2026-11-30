@@ -71,7 +71,7 @@ impl WindowsDnsPlan {
             ))
         };
         let remove = || {
-            ps(format!("Get-DnsClientNrptRule | Where-Object {{ $_.Namespace -contains {ns} }} | Remove-DnsClientNrptRule -Force"))
+            ps(format!("Get-DnsClientNrptRule | Where-Object {{ $_.Namespace -contains {ns} }} | ForEach-Object {{ Remove-DnsClientNrptRule -Name $_.Name -Force }}"))
         };
         let mut pairs = Vec::new();
         if let Some(previous) = &self.previous_rule {
@@ -117,7 +117,7 @@ mod tests {
         takeover.restore(&mut runner).unwrap();
         let lines = runner.executed_lines();
         assert!(lines[3].contains("ResetServerAddresses"));
-        assert!(lines[4].contains("Remove-DnsClientNrptRule"));
+        assert!(lines[4].contains("ForEach-Object { Remove-DnsClientNrptRule -Name $_.Name -Force }"));
         assert!(lines[5].contains("10.0.0.53"));
     }
     #[test]

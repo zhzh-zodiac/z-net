@@ -174,7 +174,7 @@ async fn run(args: Args) -> Result<(), String> {
     };
     #[cfg(not(windows))]
     let transport: Arc<dyn Transport> = Arc::new(OsTransport::new());
-    let overlay = if args.dry_run {
+    let overlay = if args.dry_run || config.network.peers.is_empty() {
         None
     } else {
         let mut provider = SubprocessEasyTierProvider::new(
@@ -188,10 +188,13 @@ async fn run(args: Args) -> Result<(), String> {
             provider = provider.with_socks5(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
         }
         let provider: Arc<dyn EasyTierProvider> = Arc::new(provider);
-        provider
-            .start(&config.network.to_easytier().map_err(|e| e.to_string())?)
-            .map_err(|e| format!("start EasyTier: {e}"))?;
-        Some(OverlaySession(provider))
+        match provider.start(&config.network.to_easytier().map_err(|e| e.to_string())?) {
+            Ok(()) => Some(OverlaySession(provider)),
+            Err(err) => {
+                eprintln!("znetd: warning: EasyTier unavailable: {err}");
+                None
+            }
+        }
     };
     let overlay_transport = overlay
         .as_ref()
