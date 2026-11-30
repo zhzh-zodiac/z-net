@@ -48,6 +48,11 @@ abstract class DaemonClient {
   Future<Map<String, dynamic>> exitSet(String outbound);
   Future<Map<String, dynamic>> urltest({String? group});
   Future<Map<String, dynamic>> reload(String config);
+  Future<Map<String, dynamic>> exportSnapshot();
+  Future<Map<String, dynamic>> importSnapshot(
+    Map<String, dynamic> snapshot, {
+    bool replace = false,
+  });
 }
 
 /// Base JSON-Lines socket client shared by UDS (macOS/Linux) and loopback TCP (Windows).
@@ -109,6 +114,21 @@ abstract class _SocketDaemonClient implements DaemonClient {
   @override
   Future<Map<String, dynamic>> reload(String config) async =>
       DaemonProtocol.object(await request('reload', {'config': config}));
+
+  @override
+  Future<Map<String, dynamic>> exportSnapshot() async =>
+      DaemonProtocol.object(await request('export-snapshot'));
+
+  @override
+  Future<Map<String, dynamic>> importSnapshot(
+    Map<String, dynamic> snapshot, {
+    bool replace = false,
+  }) async => DaemonProtocol.object(
+    await request('import-snapshot', {
+      'snapshot': snapshot,
+      'replace': replace,
+    }),
+  );
 }
 
 /// One JSON request and one JSON response per Unix socket connection.

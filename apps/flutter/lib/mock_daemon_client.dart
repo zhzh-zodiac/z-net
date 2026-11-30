@@ -20,9 +20,17 @@ class MockDaemonClient implements DaemonClient {
       'fake_ip_filter': [],
     },
     {
+      'id': 'home-subnet',
+      'name': '家庭网段',
+      'enabled': true,
+      'outbound': 'Direct',
+      'rules': ['IP-CIDR,192.168.31.0/24'],
+      'fake_ip_filter': [],
+    },
+    {
       'id': 'overseas',
       'name': '常规出海',
-      'enabled': true,
+      'enabled': false,
       'outbound': 'AnyTLS-URLTest',
       'rules': ['GEOIP,!CN'],
       'fake_ip_filter': [],
@@ -192,6 +200,64 @@ class MockDaemonClient implements DaemonClient {
       ],
       'scenes': _scenes.length,
       'connections_cancelled': cancelled,
+      'dns_cleared': true,
+      'runtime_rebuilt': true,
+    };
+  }
+
+  @override
+  Future<Map<String, dynamic>> exportSnapshot() async => {
+    'version': 1,
+    'outbounds': [
+      for (final name in [
+        'Direct',
+        'docker-atrust',
+        'OpenClash-ET',
+        'AnyTLS-URLTest',
+      ])
+        {'type': 'direct', 'name': name, 'no_resolve': false},
+    ],
+    'urltest': <Map<String, dynamic>>[],
+    'scenes': _scenes.map((s) => Map<String, dynamic>.from(s)).toList(),
+    'fake_ip_filter': <String>[],
+    'bypass': {
+      'cidrs': <String>[],
+      'include_defaults': true,
+      'no_resolve': true,
+    },
+    'shared_lines': <Map<String, dynamic>>[],
+  };
+
+  @override
+  Future<Map<String, dynamic>> importSnapshot(
+    Map<String, dynamic> snapshot, {
+    bool replace = false,
+  }) async {
+    if (snapshot['version'] != 1 || snapshot['scenes'] is! List) {
+      throw DaemonException('invalid snapshot');
+    }
+    final incoming = DaemonProtocol.objects(snapshot['scenes']);
+    if (replace) _scenes.clear();
+    for (final scene in incoming) {
+      final index = _scenes.indexWhere((s) => s['id'] == scene['id']);
+      if (index < 0) {
+        _scenes.add(Map<String, dynamic>.from(scene));
+      } else {
+        _scenes[index] = Map<String, dynamic>.from(scene);
+      }
+    }
+    _connections.clear();
+    _epoch++;
+    return {
+      'epoch': _epoch,
+      'outbounds': [
+        'Direct',
+        'docker-atrust',
+        'OpenClash-ET',
+        'AnyTLS-URLTest',
+      ],
+      'scenes': _scenes.length,
+      'connections_cancelled': 0,
       'dns_cleared': true,
       'runtime_rebuilt': true,
     };

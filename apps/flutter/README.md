@@ -1,12 +1,12 @@
 # z-net Flutter 控制台
 
-macOS、Windows、iOS 共用的四页控制台：总览、场景、出口与测速、实时连接。桌面宽屏使用侧边栏，窄屏使用底部导航。
+macOS、Windows、iOS 共用的四视图原型：主控台、组网与设备、实时连接、同步与设置。窗口宽度达到 700px 时显示 184px 桌面侧栏，窄屏切换为底部四 Tab。浅色、深色及跟随系统主题均可在设置中切换。
 
 ## 连接方式
 
-macOS 默认连接系统临时目录下的 `znet-daemon.sock`，也可设置 `ZNET_SOCKET` 指向 daemon 启动时的 `--socket` 路径。连接失败时界面会显示错误，并可进入演示模式。Windows 和 iOS 当前使用演示模式；这两个平台的真实控制通道需要后续接入 Named Pipe / MethodChannel。
+macOS 默认连接系统临时目录下的 `znet-daemon.sock`，可用 `ZNET_SOCKET` 指定 daemon 的 `--socket` 路径。Windows 默认连接本机 `127.0.0.1:17890`，也可通过 `ZNET_SOCKET=tcp://127.0.0.1:端口` 指定。iOS 默认使用演示数据。连接失败时可点击「体验演示」。
 
-`UdsDaemonClient` 按 `api.rs` 的 JSON-Lines 协议逐条发送请求并解析 `ok/data/error` 响应。支持 `status`、`scene-list`、`scene-toggle`、`conns`、`net-routes`、`exit-set`、`urltest`、`reload`。场景开关结果中的 `connections_cancelled` 用于显示收敛提示。
+客户端使用 `api.rs` 的 JSON Lines 命令名：`status`、`scene-list`、`scene-toggle`、`conns`、`net-routes`、`exit-set`、`url-test`、`reload`、`export-snapshot`、`import-snapshot`。场景编辑通过导出快照、修改场景、导入快照完成；daemon 的导入命令本身会热重载。快照由 daemon 脱敏，界面支持显示、复制与粘贴 JSON。
 
 ## 开发与验证
 
@@ -17,4 +17,4 @@ flutter test
 flutter run -d macos
 ```
 
-无需第三方运行时包。`MockDaemonClient` 可供预览和测试，包含公司内网、AI 专线、常规出海、家庭网段、对端设备和活跃连接。
+无需第三方运行时包。`MockDaemonClient` 提供四个场景、对端设备、家庭子网、连接和快照同步示例数据。
