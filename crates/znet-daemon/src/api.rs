@@ -605,7 +605,10 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
         let path = std::env::temp_dir().join(format!(
             "znet-api-{}-{}.toml",
             std::process::id(),
-            std::thread::current().name().unwrap_or("test")
+            std::thread::current()
+                .name()
+                .unwrap_or("test")
+                .replace(':', "_")
         ));
         let state = configured_state(path.clone());
         let list = handle(&state, &Request::OutboundList).data.unwrap();

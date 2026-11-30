@@ -145,6 +145,7 @@ impl ZnetConfig {
             let result = (|| -> std::io::Result<()> {
                 file.write_all(text.as_bytes())?;
                 file.sync_all()?;
+                drop(file);
                 std::fs::rename(&temporary, path)?;
                 if let Ok(directory_file) = std::fs::File::open(directory) {
                     let _ = directory_file.sync_all();
