@@ -103,7 +103,7 @@ abstract class _SocketDaemonClient implements DaemonClient {
   Future<Map<String, dynamic>> urltest({String? group}) async {
     final fields = <String, Object?>{};
     if (group != null) fields['group'] = group;
-    return DaemonProtocol.object(await request('urltest', fields));
+    return DaemonProtocol.object(await request('url-test', fields));
   }
 
   @override

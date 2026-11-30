@@ -23,7 +23,7 @@ void main() {
       DaemonProtocol.encode('exit-set', {'outbound': 'Direct'}),
       '{"cmd":"exit-set","outbound":"Direct"}\n',
     );
-    expect(DaemonProtocol.encode('urltest'), '{"cmd":"urltest"}\n');
+    expect(DaemonProtocol.encode('url-test'), '{"cmd":"url-test"}\n');
     expect(jsonDecode(DaemonProtocol.encode('reload', {'config': 'a = "b"'})), {
       'cmd': 'reload',
       'config': 'a = "b"',

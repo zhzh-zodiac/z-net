@@ -213,7 +213,11 @@ class _DashboardState extends State<Dashboard> {
             ? null
             : NavigationBar(
                 selectedIndex: _page,
-                onDestinationSelected: (i) => setState(() => _page = i),
+                onDestinationSelected: (i) => setState(() {
+                  _page = i;
+                  _error = null;
+                  _notice = null;
+                }),
                 destinations: List.generate(
                   4,
                   (i) => NavigationDestination(
@@ -261,7 +265,11 @@ class _DashboardState extends State<Dashboard> {
               shape: RoundedRectangleBorder(
                 borderRadius: BorderRadius.circular(12),
               ),
-              onTap: () => setState(() => _page = i),
+              onTap: () => setState(() {
+                _page = i;
+                _error = null;
+                _notice = null;
+              }),
             ),
           ),
         ),
