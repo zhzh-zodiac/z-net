@@ -97,6 +97,7 @@ class _DashboardState extends State<Dashboard> {
   bool _demo = false;
   bool _loading = true;
   bool _busy = false;
+  bool? _takeoverPendingTarget;
   bool _testing = false;
   int _page = 0;
   int _version = 0;
@@ -257,7 +258,10 @@ class _DashboardState extends State<Dashboard> {
   /// 异步完成，所以这里轮询到阶段落定为止；演示 / 空跑模式一次刷新即可。
   Future<void> _toggleTakeover(bool enabled) async {
     if (_busy) return;
-    setState(() => _busy = true);
+    setState(() {
+      _busy = true;
+      _takeoverPendingTarget = enabled;
+    });
     try {
       await _client.setTakeover(enabled);
       final expected = enabled ? 'running' : 'paused';
@@ -276,16 +280,22 @@ class _DashboardState extends State<Dashboard> {
     } catch (error) {
       _toast('操作失败：$error');
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _takeoverPendingTarget = null;
+        });
+      }
     }
   }
 
   // -------------------------------------------------------------- 派生状态
 
   String get _phase => switch (_status['phase']) {
-    'running' => '${_status['platform']}' == 'windows-wintun'
-        ? '单 TUN 已接管'
-        : '已接管 · Wintun / utun',
+    'running' =>
+      '${_status['platform']}' == 'windows-wintun'
+          ? '单 TUN 已接管'
+          : '已接管 · Wintun / utun',
     'degraded' => '仅控制面（空跑）',
     'paused' => '已暂停接管（系统直连）',
     'starting' => '正在连接',
@@ -294,14 +304,16 @@ class _DashboardState extends State<Dashboard> {
   };
 
   /// 侧栏底部状态胶囊使用的短标签。
-  String get _phaseShort => switch (_status['phase']) {
-    'running' => '单 TUN 已接管',
-    'paused' => '已暂停接管',
-    'degraded' => '仅控制面（空跑）',
-    'starting' => '正在连接',
-    'stopping' => '正在停止',
-    _ => '未连接',
-  };
+  String get _phaseShort => _takeoverPendingTarget != null
+      ? (_takeoverPendingTarget! ? '开启中' : '还原中')
+      : switch (_status['phase']) {
+          'running' => '单 TUN 已接管',
+          'paused' => '已暂停接管',
+          'degraded' => '仅控制面（空跑）',
+          'starting' => '正在连接',
+          'stopping' => '正在停止',
+          _ => '未连接',
+        };
 
   /// 当前接管开关状态；老版本 daemon 没有 `takeover` 字段时按 phase 推断。
   bool get _takeoverOn {
@@ -328,16 +340,15 @@ class _DashboardState extends State<Dashboard> {
 
   bool _isBuiltinLine(Map<String, dynamic> line) => line['type'] == 'direct';
 
-  String _protocolTag(Map<String, dynamic> line) =>
-      switch ('${line['type']}') {
-        'direct' => 'DIRECT',
-        'socks5' => 'SOCKS5',
-        'http' => 'HTTP',
-        'anytls' => 'ANYTLS',
-        'peer-exit' => 'PEER',
-        'urltest' => 'URLTEST',
-        final other => other.toUpperCase(),
-      };
+  String _protocolTag(Map<String, dynamic> line) => switch ('${line['type']}') {
+    'direct' => 'DIRECT',
+    'socks5' => 'SOCKS5',
+    'http' => 'HTTP',
+    'anytls' => 'ANYTLS',
+    'peer-exit' => 'PEER',
+    'urltest' => 'URLTEST',
+    final other => other.toUpperCase(),
+  };
 
   /// 线路第二行的地址 / 描述。
   String _lineAddress(Map<String, dynamic> line) {
@@ -423,7 +434,12 @@ class _DashboardState extends State<Dashboard> {
                           child: ConstrainedBox(
                             constraints: const BoxConstraints(maxWidth: 1040),
                             child: Padding(
-                              padding: const EdgeInsets.fromLTRB(20, 18, 20, 24),
+                              padding: const EdgeInsets.fromLTRB(
+                                20,
+                                18,
+                                20,
+                                24,
+                              ),
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
@@ -484,10 +500,7 @@ class _DashboardState extends State<Dashboard> {
           ),
         ),
       ),
-      if (_demo) ...[
-        _pill('演示模式', palette.accent),
-        const SizedBox(width: 8),
-      ],
+      if (_demo) ...[_pill('演示模式', palette.accent), const SizedBox(width: 8)],
       if (_page == 1) ...[
         _headerAction(
           icon: Icons.refresh_rounded,
@@ -539,19 +552,19 @@ class _DashboardState extends State<Dashboard> {
           side: BorderSide(
             color: accent ? palette.accentBorder : palette.border,
           ),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(9),
-          ),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(9)),
         ),
       ),
     );
   }
 
-  Color _phaseColor(ZnetPalette palette) => switch (_status['phase']) {
-    'running' => palette.accent,
-    'paused' => palette.textMuted,
-    _ => palette.amber,
-  };
+  Color _phaseColor(ZnetPalette palette) => _takeoverPendingTarget != null
+      ? (_takeoverPendingTarget! ? palette.accent : palette.amber)
+      : switch (_status['phase']) {
+          'running' => palette.accent,
+          'paused' => palette.textMuted,
+          _ => palette.amber,
+        };
 
   // -------------------------------------------------------------- 桌面侧栏
 
@@ -564,10 +577,7 @@ class _DashboardState extends State<Dashboard> {
         : platform.isEmpty
         ? 'v0.2 · local'
         : 'macOS';
-    final counts = <int, int>{
-      1: _peerCount,
-      2: _conns.length,
-    };
+    final counts = <int, int>{1: _peerCount, 2: _conns.length};
     return Container(
       key: const Key('sidebar'),
       width: 212,
@@ -629,7 +639,9 @@ class _DashboardState extends State<Dashboard> {
                         border: Border.all(color: palette.border),
                       ),
                       child: Icon(
-                        dark ? Icons.light_mode_outlined : Icons.dark_mode_outlined,
+                        dark
+                            ? Icons.light_mode_outlined
+                            : Icons.dark_mode_outlined,
                         size: 14,
                         color: palette.textSecondary,
                       ),
@@ -724,7 +736,9 @@ class _DashboardState extends State<Dashboard> {
                       vertical: 1,
                     ),
                     decoration: BoxDecoration(
-                      color: selected ? palette.accentSoft : palette.surfaceHover,
+                      color: selected
+                          ? palette.accentSoft
+                          : palette.surfaceHover,
                       borderRadius: BorderRadius.circular(20),
                       border: Border.all(
                         color: selected ? palette.accentBorder : palette.border,
@@ -736,7 +750,9 @@ class _DashboardState extends State<Dashboard> {
                       style: monoStyle(
                         fontSize: 9.5,
                         fontWeight: FontWeight.w600,
-                        color: selected ? palette.accent : palette.textSecondary,
+                        color: selected
+                            ? palette.accent
+                            : palette.textSecondary,
                       ),
                     ),
                   ),
@@ -999,7 +1015,11 @@ class _DashboardState extends State<Dashboard> {
           ),
           const SizedBox(height: 2),
           Text(
-            '关闭将还原路由与 DNS',
+            _takeoverPendingTarget == null
+                ? '关闭将还原路由与 DNS'
+                : _takeoverPendingTarget!
+                ? '正在创建 znet0 与下发路由...'
+                : '正在撤销路由与 NRPT DNS...',
             style: TextStyle(fontSize: 10, color: palette.textMuted),
           ),
         ],
@@ -1007,7 +1027,8 @@ class _DashboardState extends State<Dashboard> {
       const SizedBox(width: 12),
       ZnetSwitch(
         key: const Key('takeover-switch'),
-        value: _takeoverOn,
+        value: _takeoverPendingTarget ?? _takeoverOn,
+        loading: _takeoverPendingTarget != null,
         width: 42,
         height: 24,
         onChanged: _busy ? null : _toggleTakeover,
@@ -1018,15 +1039,20 @@ class _DashboardState extends State<Dashboard> {
   Widget _hero() {
     final palette = ZnetColors.of(context);
     final phase = _status['phase'];
+    final pending = _takeoverPendingTarget;
     final running = phase == 'running';
     final paused = phase == 'paused';
     final starting = phase == 'starting';
-    final accent = running
+    final accent = pending != null
+        ? (pending ? palette.accent : palette.amber)
+        : running
         ? palette.accent
         : paused
         ? palette.textMuted
         : palette.amber;
-    final title = running
+    final title = pending != null
+        ? (pending ? '正在开启单 TUN 接管...' : '正在暂停并还原系统网络...')
+        : running
         ? '单 TUN 接管运行中'
         : paused
         ? '已暂停接管（系统直连）'
@@ -1044,15 +1070,28 @@ class _DashboardState extends State<Dashboard> {
           width: 40,
           height: 40,
           decoration: BoxDecoration(
-            color: running
+            color: pending == true || (pending == null && running)
                 ? palette.accentSoft
                 : palette.surfaceHover,
             borderRadius: BorderRadius.circular(12),
             border: Border.all(
-              color: running ? palette.accentBorder : palette.border,
+              color: pending == true || (pending == null && running)
+                  ? palette.accentBorder
+                  : palette.border,
             ),
           ),
-          child: Icon(Icons.shield_outlined, size: 19, color: accent),
+          child: Center(
+            child: pending == null
+                ? Icon(Icons.shield_outlined, size: 19, color: accent)
+                : SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: accent,
+                    ),
+                  ),
+          ),
         ),
         const SizedBox(width: 12),
         Expanded(
@@ -1077,7 +1116,9 @@ class _DashboardState extends State<Dashboard> {
                   _microTag('znet0 · Wintun', palette.textSecondary),
                   const SizedBox(width: 6),
                   _pill(
-                    paused
+                    pending != null
+                        ? (pending ? '开启中' : '还原中')
+                        : paused
                         ? '系统直连'
                         : running
                         ? '运行中'
@@ -1103,7 +1144,7 @@ class _DashboardState extends State<Dashboard> {
     return AnimatedContainer(
       duration: const Duration(milliseconds: 220),
       curve: Curves.easeOutCubic,
-      padding: const EdgeInsets.all(16),
+      clipBehavior: Clip.antiAlias,
       decoration: BoxDecoration(
         color: palette.surface,
         borderRadius: BorderRadius.circular(16),
@@ -1120,28 +1161,48 @@ class _DashboardState extends State<Dashboard> {
               ]
             : null,
       ),
-      child: LayoutBuilder(
-        builder: (context, size) {
-          if (!_showTakeoverSwitch) return left;
-          final controls = _takeoverControls(palette);
-          if (size.maxWidth < 460) {
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                left,
-                const SizedBox(height: 12),
-                Align(alignment: Alignment.centerRight, child: controls),
-              ],
-            );
-          }
-          return Row(
-            children: [
-              Expanded(child: left),
-              const SizedBox(width: 14),
-              controls,
-            ],
-          );
-        },
+      child: Stack(
+        children: [
+          Padding(
+            padding: const EdgeInsets.all(16),
+            child: LayoutBuilder(
+              builder: (context, size) {
+                if (!_showTakeoverSwitch) return left;
+                final controls = _takeoverControls(palette);
+                if (size.maxWidth < 460) {
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      left,
+                      const SizedBox(height: 12),
+                      Align(alignment: Alignment.centerRight, child: controls),
+                    ],
+                  );
+                }
+                return Row(
+                  children: [
+                    Expanded(child: left),
+                    const SizedBox(width: 14),
+                    controls,
+                  ],
+                );
+              },
+            ),
+          ),
+          if (pending != null)
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 0,
+              child: LinearProgressIndicator(
+                minHeight: 2,
+                color: accent,
+                backgroundColor: pending
+                    ? palette.accentSoft
+                    : palette.amber.withValues(alpha: 0.13),
+              ),
+            ),
+        ],
       ),
     );
   }
@@ -1178,9 +1239,7 @@ class _DashboardState extends State<Dashboard> {
             onPressed: _busy ? null : () => _openEditor(null),
             icon: const Icon(Icons.add_rounded, size: 15),
             label: const Text('新增场景'),
-            style: TextButton.styleFrom(
-              foregroundColor: palette.textSecondary,
-            ),
+            style: TextButton.styleFrom(foregroundColor: palette.textSecondary),
           ),
         ),
         _section(
@@ -1204,9 +1263,7 @@ class _DashboardState extends State<Dashboard> {
                       )
                     : const Icon(Icons.bolt_rounded, size: 15),
                 label: const Text('一键测速'),
-                style: TextButton.styleFrom(
-                  foregroundColor: palette.accent,
-                ),
+                style: TextButton.styleFrom(foregroundColor: palette.accent),
               ),
               TextButton.icon(
                 key: const Key('add-outbound'),
@@ -1249,10 +1306,7 @@ class _DashboardState extends State<Dashboard> {
         onTap: _busy
             ? null
             : () => _action(
-                () => _client.sceneToggle(
-                  '${scene['id']}',
-                  enabled: !enabled,
-                ),
+                () => _client.sceneToggle('${scene['id']}', enabled: !enabled),
                 (result) =>
                     '已${enabled ? '关闭' : '开启'}「${scene['name']}」，'
                     '断开 ${result['connections_cancelled'] ?? 0} 条旧连接',
@@ -1356,10 +1410,7 @@ class _DashboardState extends State<Dashboard> {
                   Expanded(
                     child: Align(
                       alignment: Alignment.centerLeft,
-                      child: _routePill(
-                        '→ ${scene['outbound']}',
-                        palette,
-                      ),
+                      child: _routePill('→ ${scene['outbound']}', palette),
                     ),
                   ),
                   const SizedBox(width: 8),
@@ -1815,7 +1866,8 @@ class _DashboardState extends State<Dashboard> {
                         ZnetSwitch(
                           key: const Key('outbound-skip-cert'),
                           value: skipVerify,
-                          onChanged: (value) => update(() => skipVerify = value),
+                          onChanged: (value) =>
+                              update(() => skipVerify = value),
                         ),
                       ],
                     ),
@@ -1957,8 +2009,7 @@ class _DashboardState extends State<Dashboard> {
                   ),
                   ZnetSwitch(
                     value: _draftEnabled,
-                    onChanged: (value) =>
-                        setState(() => _draftEnabled = value),
+                    onChanged: (value) => setState(() => _draftEnabled = value),
                   ),
                 ],
               ),
@@ -2029,8 +2080,9 @@ class _DashboardState extends State<Dashboard> {
                                   minHeight: 26,
                                 ),
                                 iconSize: 14,
-                                onPressed: () =>
-                                    setState(() => _draftRules.removeAt(entry.key)),
+                                onPressed: () => setState(
+                                  () => _draftRules.removeAt(entry.key),
+                                ),
                                 icon: const Icon(Icons.close_rounded),
                               ),
                             ],
@@ -2213,242 +2265,243 @@ class _DashboardState extends State<Dashboard> {
           subnetsController,
         ],
         child: StatefulBuilder(
-        builder: (dialogContext, setDialogState) {
-          final width = MediaQuery.sizeOf(dialogContext).width;
-          final panelWidth = width >= 560 ? 420.0 : width;
+          builder: (dialogContext, setDialogState) {
+            final width = MediaQuery.sizeOf(dialogContext).width;
+            final panelWidth = width >= 560 ? 420.0 : width;
 
-          Widget field({
-            required Key key,
-            required TextEditingController controller,
-            required String label,
-            required String tooltip,
-            String? hint,
-            int minLines = 1,
-            int maxLines = 1,
-            bool obscure = false,
-          }) => Padding(
-            padding: const EdgeInsets.only(bottom: 14),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Flexible(
-                      child: Text(
-                        label,
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w600,
-                          color: palette.textSecondary,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 4),
-                    Tooltip(
-                      message: tooltip,
-                      waitDuration: const Duration(milliseconds: 150),
-                      child: Icon(
-                        Icons.help_outline_rounded,
-                        size: 14,
-                        color: palette.textMuted,
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 6),
-                TextField(
-                  key: key,
-                  controller: controller,
-                  obscureText: obscure,
-                  minLines: minLines,
-                  maxLines: maxLines,
-                  style: monoStyle(
-                    fontSize: 12,
-                    color: palette.textPrimary,
-                  ),
-                  decoration: InputDecoration(
-                    hintText: hint,
-                    isDense: true,
-                  ),
-                ),
-              ],
-            ),
-          );
-
-          void save() {
-            final name = nameController.text.trim();
-            final ip = ipController.text.trim();
-            if (name.isEmpty || ip.isEmpty) {
-              setDialogState(() => error = '网络名称与本机虚拟 IP 不能为空');
-              return;
-            }
-            final secret = secretController.text.trim();
-            final peers = _splitLines(peersController.text);
-            final subnets = _splitLines(subnetsController.text);
-            Navigator.pop(dialogContext);
-            _saveMeshConfig(
-              networkName: name,
-              networkSecret: secret.isEmpty ? null : secret,
-              virtualIpv4: ip,
-              peers: peers,
-              subnets: subnets,
-            );
-          }
-
-          return Align(
-            alignment: Alignment.centerRight,
-            child: Material(
-              color: palette.bg,
-              child: Container(
-                width: panelWidth,
-                height: double.infinity,
-                decoration: BoxDecoration(
-                  border: Border(left: BorderSide(color: palette.border)),
-                ),
-                child: SafeArea(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
+            Widget field({
+              required Key key,
+              required TextEditingController controller,
+              required String label,
+              required String tooltip,
+              String? hint,
+              int minLines = 1,
+              int maxLines = 1,
+              bool obscure = false,
+            }) => Padding(
+              padding: const EdgeInsets.only(bottom: 14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
                     children: [
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(18, 16, 10, 14),
-                        child: Row(
-                          children: [
-                            Container(
-                              width: 32,
-                              height: 32,
-                              decoration: BoxDecoration(
-                                color: palette.accentSoft,
-                                borderRadius: BorderRadius.circular(9),
-                                border: Border.all(color: palette.accentBorder),
-                              ),
-                              child: Icon(
-                                Icons.hub_outlined,
-                                size: 16,
-                                color: palette.accent,
-                              ),
-                            ),
-                            const SizedBox(width: 10),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Text(
-                                    '配置组网',
-                                    style: TextStyle(
-                                      fontSize: 14.5,
-                                      fontWeight: FontWeight.w600,
-                                      color: palette.textPrimary,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 2),
-                                  Text(
-                                    'EasyTier Mesh 网络与节点',
-                                    style: TextStyle(
-                                      fontSize: 10,
-                                      color: palette.textMuted,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            IconButton(
-                              onPressed: () => Navigator.pop(dialogContext),
-                              icon: const Icon(Icons.close_rounded, size: 18),
-                              color: palette.textSecondary,
-                              visualDensity: VisualDensity.compact,
-                            ),
-                          ],
-                        ),
-                      ),
-                      Divider(height: 1, color: palette.border),
-                      Expanded(
-                        child: SingleChildScrollView(
-                          padding: const EdgeInsets.fromLTRB(18, 16, 18, 8),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              field(
-                                key: const Key('mesh-network-name'),
-                                controller: nameController,
-                                label: '网络名称',
-                                hint: 'rea-home',
-                                tooltip: '同一虚拟内网的标识，网络名称与密钥一致的节点才会互相发现。'
-                                    '示例：rea-home（公司内所有电脑 / 服务器填写相同名称）。',
-                              ),
-                              field(
-                                key: const Key('mesh-network-secret'),
-                                controller: secretController,
-                                label: '网络密钥（留空保持不变）',
-                                hint: '••••••',
-                                obscure: true,
-                                tooltip: '节点入网校验口令，必须与网络内其它节点完全一致。'
-                                    '留空表示沿用当前密钥；示例：n3t-2024-secret。',
-                              ),
-                              field(
-                                key: const Key('mesh-virtual-ip'),
-                                controller: ipController,
-                                label: '本机虚拟 IP/CIDR',
-                                hint: '10.144.0.3/24',
-                                tooltip: '本机在虚拟内网中的地址与前缀长度，需在同一网段内唯一。'
-                                    '示例：10.144.0.3/24（/24 表示 10.144.0.x 同网段）。',
-                              ),
-                              field(
-                                key: const Key('mesh-peers'),
-                                controller: peersController,
-                                label: '连接节点（中继 / 入口服务器）',
-                                hint: 'tcp://public.easytier.top:11010',
-                                minLines: 3,
-                                maxLines: 6,
-                                tooltip: '用于发现其它节点的中继 / 入口服务器地址，每行一个。'
-                                    '公网节点直接填公共中继，纯内网组网填公司服务器地址。'
-                                    '示例：tcp://public.easytier.top:11010 或 tcp://172.20.63.125:11010。',
-                              ),
-                              field(
-                                key: const Key('mesh-subnets'),
-                                controller: subnetsController,
-                                label: '发布的本地子网（可选，每行一个）',
-                                hint: '192.168.1.0/24',
-                                minLines: 2,
-                                maxLines: 4,
-                                tooltip: '把本机所在的真实局域网共享给其它节点访问，填写本地网段即可。'
-                                    '示例：192.168.1.0/24（对端可直接访问 192.168.1.x 设备）。',
-                              ),
-                              if (error != null)
-                                Padding(
-                                  padding: const EdgeInsets.only(bottom: 6),
-                                  child: Text(
-                                    error!,
-                                    style: TextStyle(
-                                      fontSize: 11,
-                                      color: palette.amber,
-                                    ),
-                                  ),
-                                ),
-                            ],
+                      Flexible(
+                        child: Text(
+                          label,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: palette.textSecondary,
                           ),
                         ),
                       ),
-                      Divider(height: 1, color: palette.border),
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(18, 12, 18, 16),
-                        child: FilledButton.icon(
-                          key: const Key('mesh-save'),
-                          onPressed: save,
-                          icon: const Icon(Icons.link_rounded, size: 16),
-                          label: const Text('保存并连接'),
-                          style: FilledButton.styleFrom(
-                            minimumSize: const Size.fromHeight(40),
-                          ),
+                      const SizedBox(width: 4),
+                      Tooltip(
+                        message: tooltip,
+                        waitDuration: const Duration(milliseconds: 150),
+                        child: Icon(
+                          Icons.help_outline_rounded,
+                          size: 14,
+                          color: palette.textMuted,
                         ),
                       ),
                     ],
                   ),
+                  const SizedBox(height: 6),
+                  TextField(
+                    key: key,
+                    controller: controller,
+                    obscureText: obscure,
+                    minLines: minLines,
+                    maxLines: maxLines,
+                    style: monoStyle(fontSize: 12, color: palette.textPrimary),
+                    decoration: InputDecoration(hintText: hint, isDense: true),
+                  ),
+                ],
+              ),
+            );
+
+            void save() {
+              final name = nameController.text.trim();
+              final ip = ipController.text.trim();
+              if (name.isEmpty || ip.isEmpty) {
+                setDialogState(() => error = '网络名称与本机虚拟 IP 不能为空');
+                return;
+              }
+              final secret = secretController.text.trim();
+              final peers = _splitLines(peersController.text);
+              final subnets = _splitLines(subnetsController.text);
+              Navigator.pop(dialogContext);
+              _saveMeshConfig(
+                networkName: name,
+                networkSecret: secret.isEmpty ? null : secret,
+                virtualIpv4: ip,
+                peers: peers,
+                subnets: subnets,
+              );
+            }
+
+            return Align(
+              alignment: Alignment.centerRight,
+              child: Material(
+                color: palette.bg,
+                child: Container(
+                  width: panelWidth,
+                  height: double.infinity,
+                  decoration: BoxDecoration(
+                    border: Border(left: BorderSide(color: palette.border)),
+                  ),
+                  child: SafeArea(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(18, 16, 10, 14),
+                          child: Row(
+                            children: [
+                              Container(
+                                width: 32,
+                                height: 32,
+                                decoration: BoxDecoration(
+                                  color: palette.accentSoft,
+                                  borderRadius: BorderRadius.circular(9),
+                                  border: Border.all(
+                                    color: palette.accentBorder,
+                                  ),
+                                ),
+                                child: Icon(
+                                  Icons.hub_outlined,
+                                  size: 16,
+                                  color: palette.accent,
+                                ),
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text(
+                                      '配置组网',
+                                      style: TextStyle(
+                                        fontSize: 14.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: palette.textPrimary,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      'EasyTier Mesh 网络与节点',
+                                      style: TextStyle(
+                                        fontSize: 10,
+                                        color: palette.textMuted,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              IconButton(
+                                onPressed: () => Navigator.pop(dialogContext),
+                                icon: const Icon(Icons.close_rounded, size: 18),
+                                color: palette.textSecondary,
+                                visualDensity: VisualDensity.compact,
+                              ),
+                            ],
+                          ),
+                        ),
+                        Divider(height: 1, color: palette.border),
+                        Expanded(
+                          child: SingleChildScrollView(
+                            padding: const EdgeInsets.fromLTRB(18, 16, 18, 8),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                field(
+                                  key: const Key('mesh-network-name'),
+                                  controller: nameController,
+                                  label: '网络名称',
+                                  hint: 'rea-home',
+                                  tooltip:
+                                      '同一虚拟内网的标识，网络名称与密钥一致的节点才会互相发现。'
+                                      '示例：rea-home（公司内所有电脑 / 服务器填写相同名称）。',
+                                ),
+                                field(
+                                  key: const Key('mesh-network-secret'),
+                                  controller: secretController,
+                                  label: '网络密钥（留空保持不变）',
+                                  hint: '••••••',
+                                  obscure: true,
+                                  tooltip:
+                                      '节点入网校验口令，必须与网络内其它节点完全一致。'
+                                      '留空表示沿用当前密钥；示例：n3t-2024-secret。',
+                                ),
+                                field(
+                                  key: const Key('mesh-virtual-ip'),
+                                  controller: ipController,
+                                  label: '本机虚拟 IP/CIDR',
+                                  hint: '10.144.0.3/24',
+                                  tooltip:
+                                      '本机在虚拟内网中的地址与前缀长度，需在同一网段内唯一。'
+                                      '示例：10.144.0.3/24（/24 表示 10.144.0.x 同网段）。',
+                                ),
+                                field(
+                                  key: const Key('mesh-peers'),
+                                  controller: peersController,
+                                  label: '连接节点（中继 / 入口服务器）',
+                                  hint: 'tcp://public.easytier.top:11010',
+                                  minLines: 3,
+                                  maxLines: 6,
+                                  tooltip:
+                                      '用于发现其它节点的中继 / 入口服务器地址，每行一个。'
+                                      '公网节点直接填公共中继，纯内网组网填公司服务器地址。'
+                                      '示例：tcp://public.easytier.top:11010 或 tcp://172.20.63.125:11010。',
+                                ),
+                                field(
+                                  key: const Key('mesh-subnets'),
+                                  controller: subnetsController,
+                                  label: '发布的本地子网（可选，每行一个）',
+                                  hint: '192.168.1.0/24',
+                                  minLines: 2,
+                                  maxLines: 4,
+                                  tooltip:
+                                      '把本机所在的真实局域网共享给其它节点访问，填写本地网段即可。'
+                                      '示例：192.168.1.0/24（对端可直接访问 192.168.1.x 设备）。',
+                                ),
+                                if (error != null)
+                                  Padding(
+                                    padding: const EdgeInsets.only(bottom: 6),
+                                    child: Text(
+                                      error!,
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        color: palette.amber,
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ),
+                        Divider(height: 1, color: palette.border),
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(18, 12, 18, 16),
+                          child: FilledButton.icon(
+                            key: const Key('mesh-save'),
+                            onPressed: save,
+                            icon: const Icon(Icons.link_rounded, size: 16),
+                            label: const Text('保存并连接'),
+                            style: FilledButton.styleFrom(
+                              minimumSize: const Size.fromHeight(40),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
                 ),
               ),
-            ),
-          );
-        },
+            );
+          },
         ),
       ),
       transitionBuilder: (dialogContext, animation, _, child) {
@@ -2577,8 +2630,10 @@ class _DashboardState extends State<Dashboard> {
                       _pill('网络 $networkName', palette.accent),
                     _pill(overlayLabel, overlayColor),
                     if (peersConfig.isNotEmpty)
-                      _microTag('已配置 ${peersConfig.length} 个节点',
-                          palette.textSecondary),
+                      _microTag(
+                        '已配置 ${peersConfig.length} 个节点',
+                        palette.textSecondary,
+                      ),
                   ],
                 ),
                 if (!overlayRunning) ...[

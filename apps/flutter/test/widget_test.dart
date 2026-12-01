@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -5,6 +6,18 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:znet_flutter/app.dart';
 import 'package:znet_flutter/mock_daemon_client.dart';
 import 'package:znet_flutter/theme.dart';
+
+class DelayedTakeoverClient extends MockDaemonClient {
+  Completer<void>? pending;
+
+  @override
+  Future<Map<String, dynamic>> setTakeover(bool enabled) async {
+    final gate = Completer<void>();
+    pending = gate;
+    await gate.future;
+    return super.setTakeover(enabled);
+  }
+}
 
 void main() {
   void size(WidgetTester tester, double width, double height) {
@@ -117,6 +130,54 @@ void main() {
     expect(
       tester.widget<ZnetSwitch>(find.byKey(const Key('takeover-switch'))).value,
       true,
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('master switch shows both pending phases until daemon settles', (
+    tester,
+  ) async {
+    size(tester, 920, 620);
+    final client = DelayedTakeoverClient();
+    await tester.pumpWidget(ZnetApp(client: client));
+    await tester.pumpAndSettle();
+
+    Future<void> checkTransition(
+      bool target,
+      String title,
+      String hint,
+      String badge,
+    ) async {
+      final control = find.byKey(const Key('takeover-switch'));
+      await tester.tap(control);
+      await tester.pump();
+      expect(find.text(title), findsOneWidget);
+      expect(find.text(hint), findsOneWidget);
+      expect(find.text(badge), findsWidgets);
+      expect(find.byType(LinearProgressIndicator), findsOneWidget);
+      final pendingSwitch = tester.widget<ZnetSwitch>(control);
+      expect(pendingSwitch.value, target);
+      expect(pendingSwitch.loading, true);
+      expect(pendingSwitch.onChanged, isNull);
+
+      client.pending!.complete();
+      await tester.pumpAndSettle();
+      expect(find.byType(LinearProgressIndicator), findsNothing);
+      expect(tester.widget<ZnetSwitch>(control).loading, false);
+      expect(tester.widget<ZnetSwitch>(control).value, target);
+    }
+
+    await checkTransition(
+      false,
+      '正在暂停并还原系统网络...',
+      '正在撤销路由与 NRPT DNS...',
+      '还原中',
+    );
+    await checkTransition(
+      true,
+      '正在开启单 TUN 接管...',
+      '正在创建 znet0 与下发路由...',
+      '开启中',
     );
     expect(tester.takeException(), isNull);
   });
@@ -374,7 +435,9 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('mesh config drawer saves network and virtual IP', (tester) async {
+  testWidgets('mesh config drawer saves network and virtual IP', (
+    tester,
+  ) async {
     size(tester, 920, 720);
     final client = MockDaemonClient();
     await tester.pumpWidget(ZnetApp(client: client));

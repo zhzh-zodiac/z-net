@@ -258,13 +258,14 @@ ThemeData znetTheme(Brightness brightness) {
         TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600),
       ),
     ),
-    textTheme: Typography.material2021(
-      platform: TargetPlatform.macOS,
-      colorScheme: scheme,
-    ).black.apply(
-      bodyColor: palette.textPrimary,
-      displayColor: palette.textPrimary,
-    ),
+    textTheme:
+        Typography.material2021(
+          platform: TargetPlatform.macOS,
+          colorScheme: scheme,
+        ).black.apply(
+          bodyColor: palette.textPrimary,
+          displayColor: palette.textPrimary,
+        ),
   );
 }
 
@@ -305,6 +306,7 @@ class ZnetSwitch extends StatelessWidget {
     this.width = 34,
     this.height = 20,
     this.activeColor,
+    this.loading = false,
   });
 
   final bool value;
@@ -312,6 +314,7 @@ class ZnetSwitch extends StatelessWidget {
   final double width;
   final double height;
   final Color? activeColor;
+  final bool loading;
 
   @override
   Widget build(BuildContext context) {
@@ -345,6 +348,7 @@ class ZnetSwitch extends StatelessWidget {
               child: Container(
                 width: thumb,
                 height: thumb,
+                alignment: Alignment.center,
                 decoration: const BoxDecoration(
                   color: Colors.white,
                   shape: BoxShape.circle,
@@ -356,6 +360,16 @@ class ZnetSwitch extends StatelessWidget {
                     ),
                   ],
                 ),
+                child: loading
+                    ? SizedBox(
+                        width: 10,
+                        height: 10,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 1.6,
+                          color: onColor,
+                        ),
+                      )
+                    : null,
               ),
             ),
           ),
