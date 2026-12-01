@@ -374,6 +374,43 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('mesh config drawer saves network and virtual IP', (tester) async {
+    size(tester, 920, 720);
+    final client = MockDaemonClient();
+    await tester.pumpWidget(ZnetApp(client: client));
+    await tester.pumpAndSettle();
+    await page(tester, '组网与设备');
+    expect(find.text('网络 rea-home'), findsOneWidget);
+    expect(find.text('overlay 已联通'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('mesh-config-button')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('mesh-network-name')), findsOneWidget);
+    await tester.enterText(
+      find.byKey(const Key('mesh-network-name')),
+      'rea-lab',
+    );
+    await tester.enterText(
+      find.byKey(const Key('mesh-virtual-ip')),
+      '10.144.0.9/24',
+    );
+    await tester.enterText(
+      find.byKey(const Key('mesh-peers')),
+      'tcp://public.easytier.top:11010',
+    );
+    await tester.tap(find.byKey(const Key('mesh-save')));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('mesh-network-name')), findsNothing);
+    expect(find.text('网络 rea-lab'), findsOneWidget);
+    expect(find.text('10.144.0.9/24'), findsWidgets);
+    expect(find.text('已配置 1 个节点'), findsOneWidget);
+    final status = await client.status();
+    expect(status['network_name'], 'rea-lab');
+    expect(status['virtual_ipv4'], '10.144.0.9/24');
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('all four pages render without overflow on mobile', (
     tester,
   ) async {

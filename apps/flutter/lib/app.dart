@@ -488,9 +488,64 @@ class _DashboardState extends State<Dashboard> {
         _pill('演示模式', palette.accent),
         const SizedBox(width: 8),
       ],
+      if (_page == 1) ...[
+        _headerAction(
+          icon: Icons.refresh_rounded,
+          label: '刷新',
+          onPressed: () => _refresh(),
+        ),
+        const SizedBox(width: 8),
+        _headerAction(
+          key: const Key('mesh-config-button'),
+          icon: Icons.tune_rounded,
+          label: '配置组网',
+          accent: true,
+          onPressed: _showMeshConfig,
+        ),
+        const SizedBox(width: 10),
+      ],
       _pill(_phaseShort, _phaseColor(palette)),
     ],
   );
+
+  /// 顶栏上的紧凑动作按钮，沿用仪器面板的描边 / 主色风格。
+  Widget _headerAction({
+    Key? key,
+    required IconData icon,
+    required String label,
+    required VoidCallback onPressed,
+    bool accent = false,
+  }) {
+    final palette = ZnetColors.of(context);
+    final color = accent ? palette.accent : palette.textSecondary;
+    return SizedBox(
+      height: 30,
+      child: OutlinedButton.icon(
+        key: key,
+        onPressed: onPressed,
+        icon: Icon(icon, size: 14, color: color),
+        label: Text(
+          label,
+          style: TextStyle(
+            fontSize: 11,
+            fontWeight: FontWeight.w600,
+            color: color,
+          ),
+        ),
+        style: OutlinedButton.styleFrom(
+          padding: const EdgeInsets.symmetric(horizontal: 10),
+          visualDensity: VisualDensity.compact,
+          backgroundColor: accent ? palette.accentSoft : null,
+          side: BorderSide(
+            color: accent ? palette.accentBorder : palette.border,
+          ),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(9),
+          ),
+        ),
+      ),
+    );
+  }
 
   Color _phaseColor(ZnetPalette palette) => switch (_status['phase']) {
     'running' => palette.accent,
@@ -2114,62 +2169,404 @@ class _DashboardState extends State<Dashboard> {
 
   // ------------------------------------------------------------ 组网与设备
 
+  List<String> _stringList(Object? value) => value is List
+      ? value
+            .map((item) => '$item'.trim())
+            .where((item) => item.isNotEmpty)
+            .toList()
+      : const <String>[];
+
+  List<String> _splitLines(String raw) => raw
+      .split('\n')
+      .map((line) => line.trim())
+      .where((line) => line.isNotEmpty)
+      .toList();
+
+  Future<void> _showMeshConfig() async {
+    final palette = ZnetColors.of(context);
+    final nameController = TextEditingController(
+      text: '${_status['network_name'] ?? ''}'.trim(),
+    );
+    final secretController = TextEditingController();
+    final ipController = TextEditingController(
+      text: '${_status['virtual_ipv4'] ?? ''}'.trim(),
+    );
+    final peersController = TextEditingController(
+      text: _stringList(_status['peers_config']).join('\n'),
+    );
+    final subnetsController = TextEditingController(
+      text: _stringList(_status['subnets_config']).join('\n'),
+    );
+    String? error;
+    await showGeneralDialog<void>(
+      context: context,
+      barrierDismissible: true,
+      barrierLabel: '配置组网',
+      barrierColor: Colors.black.withValues(alpha: 0.45),
+      transitionDuration: const Duration(milliseconds: 200),
+      pageBuilder: (dialogContext, _, _) => _DisposeOnUnmount(
+        controllers: [
+          nameController,
+          secretController,
+          ipController,
+          peersController,
+          subnetsController,
+        ],
+        child: StatefulBuilder(
+        builder: (dialogContext, setDialogState) {
+          final width = MediaQuery.sizeOf(dialogContext).width;
+          final panelWidth = width >= 560 ? 420.0 : width;
+
+          Widget field({
+            required Key key,
+            required TextEditingController controller,
+            required String label,
+            String? hint,
+            int minLines = 1,
+            int maxLines = 1,
+            bool obscure = false,
+          }) => Padding(
+            padding: const EdgeInsets.only(bottom: 14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  label,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                    color: palette.textSecondary,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                TextField(
+                  key: key,
+                  controller: controller,
+                  obscureText: obscure,
+                  minLines: minLines,
+                  maxLines: maxLines,
+                  style: monoStyle(
+                    fontSize: 12,
+                    color: palette.textPrimary,
+                  ),
+                  decoration: InputDecoration(
+                    hintText: hint,
+                    isDense: true,
+                  ),
+                ),
+              ],
+            ),
+          );
+
+          void save() {
+            final name = nameController.text.trim();
+            final ip = ipController.text.trim();
+            if (name.isEmpty || ip.isEmpty) {
+              setDialogState(() => error = '网络名称与本机虚拟 IP 不能为空');
+              return;
+            }
+            final secret = secretController.text.trim();
+            final peers = _splitLines(peersController.text);
+            final subnets = _splitLines(subnetsController.text);
+            Navigator.pop(dialogContext);
+            _saveMeshConfig(
+              networkName: name,
+              networkSecret: secret.isEmpty ? null : secret,
+              virtualIpv4: ip,
+              peers: peers,
+              subnets: subnets,
+            );
+          }
+
+          return Align(
+            alignment: Alignment.centerRight,
+            child: Material(
+              color: palette.bg,
+              child: Container(
+                width: panelWidth,
+                height: double.infinity,
+                decoration: BoxDecoration(
+                  border: Border(left: BorderSide(color: palette.border)),
+                ),
+                child: SafeArea(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(18, 16, 10, 14),
+                        child: Row(
+                          children: [
+                            Container(
+                              width: 32,
+                              height: 32,
+                              decoration: BoxDecoration(
+                                color: palette.accentSoft,
+                                borderRadius: BorderRadius.circular(9),
+                                border: Border.all(color: palette.accentBorder),
+                              ),
+                              child: Icon(
+                                Icons.hub_outlined,
+                                size: 16,
+                                color: palette.accent,
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    '配置组网',
+                                    style: TextStyle(
+                                      fontSize: 14.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: palette.textPrimary,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    'EasyTier Mesh 网络与节点',
+                                    style: TextStyle(
+                                      fontSize: 10,
+                                      color: palette.textMuted,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            IconButton(
+                              onPressed: () => Navigator.pop(dialogContext),
+                              icon: const Icon(Icons.close_rounded, size: 18),
+                              color: palette.textSecondary,
+                              visualDensity: VisualDensity.compact,
+                            ),
+                          ],
+                        ),
+                      ),
+                      Divider(height: 1, color: palette.border),
+                      Expanded(
+                        child: SingleChildScrollView(
+                          padding: const EdgeInsets.fromLTRB(18, 16, 18, 8),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              field(
+                                key: const Key('mesh-network-name'),
+                                controller: nameController,
+                                label: '网络名称',
+                                hint: 'rea-home',
+                              ),
+                              field(
+                                key: const Key('mesh-network-secret'),
+                                controller: secretController,
+                                label: '网络密钥（留空保持不变）',
+                                hint: '••••••',
+                                obscure: true,
+                              ),
+                              field(
+                                key: const Key('mesh-virtual-ip'),
+                                controller: ipController,
+                                label: '本机虚拟 IP/CIDR',
+                                hint: '10.144.0.3/24',
+                              ),
+                              field(
+                                key: const Key('mesh-peers'),
+                                controller: peersController,
+                                label: '对端节点 URI（每行一个）',
+                                hint: 'tcp://public.easytier.top:11010',
+                                minLines: 3,
+                                maxLines: 6,
+                              ),
+                              field(
+                                key: const Key('mesh-subnets'),
+                                controller: subnetsController,
+                                label: '发布的本地子网（可选，每行一个）',
+                                hint: '192.168.1.0/24',
+                                minLines: 2,
+                                maxLines: 4,
+                              ),
+                              if (error != null)
+                                Padding(
+                                  padding: const EdgeInsets.only(bottom: 6),
+                                  child: Text(
+                                    error!,
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      color: palette.amber,
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      Divider(height: 1, color: palette.border),
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(18, 12, 18, 16),
+                        child: FilledButton.icon(
+                          key: const Key('mesh-save'),
+                          onPressed: save,
+                          icon: const Icon(Icons.link_rounded, size: 16),
+                          label: const Text('保存并连接'),
+                          style: FilledButton.styleFrom(
+                            minimumSize: const Size.fromHeight(40),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          );
+        },
+        ),
+      ),
+      transitionBuilder: (dialogContext, animation, _, child) {
+        final curved = CurvedAnimation(
+          parent: animation,
+          curve: Curves.easeOutCubic,
+        );
+        return SlideTransition(
+          position: Tween<Offset>(
+            begin: const Offset(1, 0),
+            end: Offset.zero,
+          ).animate(curved),
+          child: FadeTransition(opacity: curved, child: child),
+        );
+      },
+    );
+  }
+
+  Future<void> _saveMeshConfig({
+    required String networkName,
+    String? networkSecret,
+    required String virtualIpv4,
+    required List<String> peers,
+    required List<String> subnets,
+  }) async {
+    try {
+      await _client.netJoin(
+        networkName: networkName,
+        networkSecret: networkSecret,
+        virtualIpv4: virtualIpv4,
+        peers: peers,
+        subnets: subnets,
+      );
+      await _refresh(silent: true);
+      _toast('组网配置已保存，正在连接 EasyTier...');
+    } catch (error) {
+      _toast('组网失败：$error');
+    }
+  }
+
   Widget _network() {
     final palette = ZnetColors.of(context);
     final peers = DaemonProtocol.objects(_status['peers'] ?? []);
     final homes = _routes
         .where((route) => route['kind'] == 'home-subnet')
         .toList();
+    final networkName = '${_status['network_name'] ?? ''}'.trim();
+    final overlayError = '${_status['overlay_error'] ?? ''}'.trim();
+    final overlayRunning =
+        _status['overlay_running'] == true || _status['overlay_wired'] == true;
+    final peersConfig = _stringList(_status['peers_config']);
+    final overlayLabel = overlayRunning
+        ? 'overlay 已联通'
+        : overlayError.isNotEmpty
+        ? 'overlay 未联通'
+        : 'overlay 未配置';
+    final overlayColor = overlayRunning
+        ? palette.accent
+        : overlayError.isNotEmpty
+        ? palette.amber
+        : palette.textMuted;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _section(
           '本机虚拟 IP',
           _card(
-            Row(
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Container(
-                  width: 36,
-                  height: 36,
-                  decoration: BoxDecoration(
-                    color: palette.accentSoft,
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(color: palette.accentBorder),
-                  ),
-                  child: Icon(
-                    Icons.lan_outlined,
-                    size: 17,
-                    color: palette.accent,
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        '${_status['virtual_ipv4'] ?? '未分配'}',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: monoStyle(
-                          fontSize: 15,
-                          fontWeight: FontWeight.w600,
-                          color: palette.textPrimary,
-                        ),
+                Row(
+                  children: [
+                    Container(
+                      width: 36,
+                      height: 36,
+                      decoration: BoxDecoration(
+                        color: palette.accentSoft,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: palette.accentBorder),
                       ),
-                      const SizedBox(height: 2),
-                      Text(
-                        'znet0 · ${_status['overlay_wired'] == true ? 'overlay 已联通' : 'overlay 未联通'}',
-                        style: TextStyle(
-                          fontSize: 10.5,
-                          color: palette.textMuted,
-                        ),
+                      child: Icon(
+                        Icons.lan_outlined,
+                        size: 17,
+                        color: palette.accent,
                       ),
-                    ],
-                  ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            '${_status['virtual_ipv4'] ?? '未分配'}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: monoStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.w600,
+                              color: palette.textPrimary,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            'znet0 · EasyTier Mesh',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              color: palette.textMuted,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    _pill(_phaseShort, _phaseColor(palette)),
+                  ],
                 ),
-                _pill(_phaseShort, _phaseColor(palette)),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    if (networkName.isNotEmpty)
+                      _pill('网络 $networkName', palette.accent),
+                    _pill(overlayLabel, overlayColor),
+                    if (peersConfig.isNotEmpty)
+                      _microTag('已配置 ${peersConfig.length} 个节点',
+                          palette.textSecondary),
+                  ],
+                ),
+                if (!overlayRunning) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    overlayError.isNotEmpty
+                        ? overlayError
+                        : '点击右上角「配置组网」填写网络与节点',
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      color: overlayError.isNotEmpty
+                          ? palette.amber
+                          : palette.textMuted,
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
@@ -2878,4 +3275,29 @@ class _DashboardState extends State<Dashboard> {
       ),
     );
   }
+}
+
+/// Disposes text controllers only once the route subtree is actually removed,
+/// so the slide-over's exit transition never touches a disposed controller.
+class _DisposeOnUnmount extends StatefulWidget {
+  const _DisposeOnUnmount({required this.controllers, required this.child});
+
+  final List<TextEditingController> controllers;
+  final Widget child;
+
+  @override
+  State<_DisposeOnUnmount> createState() => _DisposeOnUnmountState();
+}
+
+class _DisposeOnUnmountState extends State<_DisposeOnUnmount> {
+  @override
+  void dispose() {
+    for (final controller in widget.controllers) {
+      controller.dispose();
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
 }

@@ -60,6 +60,15 @@ pub const DEFAULT_DNS_UPSTREAM_TIMEOUT_MILLIS: u64 = 3_000;
 /// 默认恢复监听轮询间隔（毫秒）。
 pub const DEFAULT_RECOVERY_POLL_MILLIS: u64 = 2_000;
 
+/// z-net 内嵌 EasyTier 实例的默认 RPC 门户端口。
+///
+/// 刻意避开上游默认的 `15888`：宿主机上常驻着一份独立 EasyTier（`11010` /
+/// `15888`）时，两边会互相抢端口，z-net 就只能以「启动失败」的方式暴露问题。
+pub const DEFAULT_NETWORK_RPC_PORTAL: &str = "127.0.0.1:16888";
+
+/// z-net 内嵌 EasyTier 实例的默认监听端口（同上，避开上游默认的 `11010`）。
+pub const DEFAULT_NETWORK_PORT: u16 = 11020;
+
 /// 一份完整的 `znet.toml`。
 ///
 /// `deny_unknown_fields` 是刻意的：把 `[outbunds]` 这类拼写错误变成启动期错误，
@@ -400,8 +409,8 @@ pub struct NetworkConfig {
     /// 静态对端（`tcp://router.lan:11010`）。
     #[serde(default)]
     pub peers: Vec<String>,
-    /// 本机监听地址。
-    #[serde(default)]
+    /// 本机监听地址；缺省用 z-net 自己的 11020，避开宿主独立 EasyTier 的 11010。
+    #[serde(default = "default_network_listeners")]
     pub listeners: Vec<String>,
     /// RPC 监听地址，必须是回环。
     #[serde(default = "default_rpc_portal")]
@@ -428,7 +437,7 @@ impl Default for NetworkConfig {
             network_secret: String::new(),
             virtual_ipv4: "10.144.0.10/24".parse().expect("static cidr is valid"),
             peers: Vec::new(),
-            listeners: Vec::new(),
+            listeners: default_network_listeners(),
             rpc_portal: default_rpc_portal(),
             proxy_network: false,
             enable_exit_node: false,
@@ -439,6 +448,24 @@ impl Default for NetworkConfig {
 }
 
 impl NetworkConfig {
+    /// 实际生效的监听地址：显式配置为空时回落到 z-net 的默认端口（11020）。
+    pub fn effective_listeners(&self) -> Vec<String> {
+        if self.listeners.is_empty() {
+            default_network_listeners()
+        } else {
+            self.listeners.clone()
+        }
+    }
+
+    /// 实际生效的 RPC 门户：显式配置为空时回落到 `127.0.0.1:16888`。
+    pub fn effective_rpc_portal(&self) -> String {
+        if self.rpc_portal.trim().is_empty() {
+            default_rpc_portal()
+        } else {
+            self.rpc_portal.clone()
+        }
+    }
+
     /// 校验并转成 EasyTier 配置。
     pub fn to_easytier(&self) -> NetResult<EasyTierConfig> {
         self.validate()?;
@@ -452,8 +479,8 @@ impl NetworkConfig {
             network_secret: self.network_secret.clone(),
             ipv4: self.virtual_ipv4,
             peers,
-            listeners: self.listeners.clone(),
-            rpc_portal: self.rpc_portal.clone(),
+            listeners: self.effective_listeners(),
+            rpc_portal: self.effective_rpc_portal(),
             no_tun: true,
             proxy_network: self.proxy_network,
             enable_exit_node: self.enable_exit_node,
@@ -482,10 +509,10 @@ impl NetworkConfig {
                 self.mtu
             )));
         }
-        let rpc = self
-            .rpc_portal
+        let rpc_portal = self.effective_rpc_portal();
+        let rpc = rpc_portal
             .parse::<SocketAddr>()
-            .map_err(|_| NetError::Config(format!("bad rpc_portal: {:?}", self.rpc_portal)))?;
+            .map_err(|_| NetError::Config(format!("bad rpc_portal: {rpc_portal:?}")))?;
         if !rpc.ip().is_loopback() {
             return Err(NetError::Config(format!(
                 "rpc_portal must be loopback, got {rpc}"
@@ -494,8 +521,8 @@ impl NetworkConfig {
         for peer in &self.peers {
             PeerUri::parse(peer)?;
         }
-        for listener in &self.listeners {
-            PeerUri::parse(listener)?;
+        for listener in self.effective_listeners() {
+            PeerUri::parse(&listener)?;
         }
         self.to_easytier_unchecked().validate()
     }
@@ -509,7 +536,7 @@ impl NetworkConfig {
             ipv4: self.virtual_ipv4,
             peers: Vec::new(),
             listeners: Vec::new(),
-            rpc_portal: self.rpc_portal.clone(),
+            rpc_portal: self.effective_rpc_portal(),
             no_tun: true,
             proxy_network: self.proxy_network,
             enable_exit_node: self.enable_exit_node,
@@ -1231,6 +1258,41 @@ impl DaemonConfig {
     pub fn recovery_poll(&self) -> std::time::Duration {
         std::time::Duration::from_millis(self.recovery_poll_millis.max(1))
     }
+
+    /// 解析 `easytier-core` 可执行文件路径。
+    ///
+    /// 顺序：显式配置 -> 与本进程同目录的兄弟二进制 -> `PATH` 里的 `easytier-core`。
+    /// 中间这一档让「解压即用」的发布包零配置可用：安装包里 `easytier-core` 就躺在
+    /// `znetd` 旁边，用户不需要知道 `PATH` 是什么。
+    pub fn resolve_easytier_bin(&self) -> PathBuf {
+        resolve_easytier_bin(self.easytier_bin.as_deref())
+    }
+}
+
+/// 兄弟 EasyTier 二进制的文件名（Windows 带 `.exe`）。
+pub const EASYTIER_CORE_NAME: &str = "easytier-core";
+
+/// 按「配置 -> 兄弟二进制 -> PATH」的顺序解析 `easytier-core`。
+pub fn resolve_easytier_bin(configured: Option<&Path>) -> PathBuf {
+    if let Some(path) = configured {
+        if !path.as_os_str().is_empty() {
+            return path.to_path_buf();
+        }
+    }
+    let sibling_name = if cfg!(windows) {
+        format!("{EASYTIER_CORE_NAME}.exe")
+    } else {
+        EASYTIER_CORE_NAME.to_owned()
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(&sibling_name);
+            if sibling.is_file() {
+                return sibling;
+            }
+        }
+    }
+    PathBuf::from(sibling_name)
 }
 
 fn endpoint_of(kind: TransportKind, addr: &str) -> NetResult<Endpoint> {
@@ -1253,7 +1315,15 @@ fn default_mtu() -> u16 {
 }
 
 fn default_rpc_portal() -> String {
-    znet_overlay::DEFAULT_RPC_PORTAL.to_owned()
+    DEFAULT_NETWORK_RPC_PORTAL.to_owned()
+}
+
+/// 默认监听地址：TCP + UDP 同一个 11020。
+fn default_network_listeners() -> Vec<String> {
+    vec![
+        format!("tcp://0.0.0.0:{}", DEFAULT_NETWORK_PORT),
+        format!("udp://0.0.0.0:{}", DEFAULT_NETWORK_PORT),
+    ]
 }
 
 fn default_ttl() -> u8 {
@@ -1322,5 +1392,92 @@ impl IpNetParseExt for IpNet {
         raw.trim()
             .parse()
             .map_err(|_| NetError::Config(format!("invalid cidr {raw:?}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MINIMAL: &str = r#"
+[network]
+instance_name = "node"
+network_name = "net"
+virtual_ipv4 = "10.144.0.3/24"
+"#;
+
+    #[test]
+    fn network_defaults_avoid_the_standalone_easytier_ports() {
+        let config = ZnetConfig::parse(MINIMAL).unwrap();
+        // 宿主上的独立 EasyTier 常用 11010 / 15888，z-net 默认必须错开。
+        assert_eq!(config.network.rpc_portal, "127.0.0.1:16888");
+        assert_eq!(
+            config.network.listeners,
+            vec![
+                "tcp://0.0.0.0:11020".to_owned(),
+                "udp://0.0.0.0:11020".to_owned()
+            ]
+        );
+
+        let easytier = config.network.to_easytier().unwrap();
+        assert_eq!(easytier.rpc_portal, "127.0.0.1:16888");
+        assert_eq!(easytier.listeners, config.network.listeners);
+        assert!(easytier.validate().is_ok());
+    }
+
+    #[test]
+    fn explicit_ports_are_kept_and_empty_ones_fall_back() {
+        let config = ZnetConfig::parse(
+            r#"
+[network]
+instance_name = "node"
+network_name = "net"
+virtual_ipv4 = "10.144.0.3/24"
+listeners = ["tcp://0.0.0.0:21020"]
+rpc_portal = "127.0.0.1:26888"
+"#,
+        )
+        .unwrap();
+        let easytier = config.network.to_easytier().unwrap();
+        assert_eq!(easytier.rpc_portal, "127.0.0.1:26888");
+        assert_eq!(easytier.listeners, vec!["tcp://0.0.0.0:21020".to_owned()]);
+
+        // 程序化构造出的空值仍然回落到 z-net 自己的默认端口。
+        let empty = NetworkConfig {
+            listeners: Vec::new(),
+            rpc_portal: String::new(),
+            ..NetworkConfig::default()
+        };
+        assert_eq!(empty.effective_rpc_portal(), "127.0.0.1:16888");
+        assert_eq!(empty.effective_listeners().len(), 2);
+        assert!(empty.to_easytier().is_ok());
+    }
+
+    #[test]
+    fn easytier_bin_prefers_config_then_sibling_then_path() {
+        let explicit = PathBuf::from("/opt/znet/easytier-core");
+        let daemon = DaemonConfig {
+            easytier_bin: Some(explicit.clone()),
+            ..DaemonConfig::default()
+        };
+        assert_eq!(daemon.resolve_easytier_bin(), explicit);
+
+        let name = if cfg!(windows) {
+            "easytier-core.exe"
+        } else {
+            "easytier-core"
+        };
+        let resolved = resolve_easytier_bin(None);
+        let sibling = std::env::current_exe()
+            .expect("test binary path")
+            .parent()
+            .expect("test binary dir")
+            .join(name);
+        if sibling.is_file() {
+            assert_eq!(resolved, sibling);
+        } else {
+            // 没有兄弟二进制时交给 PATH 解析。
+            assert_eq!(resolved, PathBuf::from(name));
+        }
     }
 }

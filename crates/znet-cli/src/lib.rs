@@ -76,6 +76,8 @@ pub fn request_for(command: &Command) -> Option<Request> {
             network_name: network_name.clone(),
             virtual_ipv4: virtual_ipv4.clone(),
             peers: peers.clone(),
+            network_secret: None,
+            subnets: None,
         }),
         Command::Bench { rounds } => Some(Request::Bench { rounds: *rounds }),
         Command::UrlTest { group } => Some(Request::UrlTest {
@@ -321,6 +323,8 @@ mod tests {
                 network_name: "rea-home".into(),
                 virtual_ipv4: "10.144.0.3/24".into(),
                 peers: vec!["tcp://a:1".into()],
+                network_secret: None,
+                subnets: None,
             })
         );
         assert_eq!(
@@ -401,7 +405,9 @@ mod tests {
         assert!(outcome
             .text
             .contains("accepted network rea-home with 1 peer(s)"));
-        assert!(outcome.text.contains("restart required"));
+        // daemon 侧已热生效（overlay 世代推进 -> 后台 supervisor 重启 EasyTier），
+        // 不再提示用户重启实例。
+        assert!(!outcome.text.contains("restart required"));
 
         handle.join().unwrap();
         let _ = std::fs::remove_file(&path);

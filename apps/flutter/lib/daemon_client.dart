@@ -59,6 +59,13 @@ abstract class DaemonClient {
     bool replace = false,
   });
   Future<Map<String, dynamic>> setTakeover(bool enabled);
+  Future<Map<String, dynamic>> netJoin({
+    required String networkName,
+    String? networkSecret,
+    required String virtualIpv4,
+    required List<String> peers,
+    List<String>? subnets,
+  });
 }
 
 /// Base JSON-Lines socket client shared by UDS (macOS/Linux) and loopback TCP (Windows).
@@ -157,6 +164,24 @@ abstract class _SocketDaemonClient implements DaemonClient {
   @override
   Future<Map<String, dynamic>> setTakeover(bool enabled) async =>
       DaemonProtocol.object(await request('set-takeover', {'enabled': enabled}));
+
+  @override
+  Future<Map<String, dynamic>> netJoin({
+    required String networkName,
+    String? networkSecret,
+    required String virtualIpv4,
+    required List<String> peers,
+    List<String>? subnets,
+  }) async => DaemonProtocol.object(
+    await request('net-join', {
+      'network_name': networkName,
+      if (networkSecret != null && networkSecret.isNotEmpty)
+        'network_secret': networkSecret,
+      'virtual_ipv4': virtualIpv4,
+      'peers': peers,
+      'subnets': ?subnets,
+    }),
+  );
 }
 
 /// One JSON request and one JSON response per Unix socket connection.

@@ -107,14 +107,25 @@ class MockDaemonClient implements DaemonClient {
   int _epoch = 0;
   bool _takeover = true;
   int testRuns = 0;
+  String? _networkName = 'rea-home';
+  String? _overlayError;
+  String _virtualIpv4 = '10.144.0.8/24';
+  bool _overlayWired = true;
+  List<String> _peersConfig = ['tcp://router.lan:11010'];
+  List<String> _subnetsConfig = ['192.168.31.0/24'];
 
   @override
   Future<Map<String, dynamic>> status() async => {
     'phase': _takeover ? 'running' : 'paused',
     'takeover': _takeover,
     'tun': 'utun7',
-    'virtual_ipv4': '10.144.0.8/24',
-    'overlay_wired': true,
+    'virtual_ipv4': _virtualIpv4,
+    'overlay_wired': _overlayWired,
+    'overlay_running': _peersConfig.isNotEmpty,
+    'overlay_error': _overlayError,
+    'network_name': _networkName,
+    'peers_config': List<String>.from(_peersConfig),
+    'subnets_config': List<String>.from(_subnetsConfig),
     'platform': 'macos-utun',
     'tun_available': true,
     'exit': _exit,
@@ -318,6 +329,33 @@ class MockDaemonClient implements DaemonClient {
     // 暂停接管后 TUN 已经不在，存量连接不可能还活着。
     if (!enabled) _connections.clear();
     return {'enabled': enabled, 'phase': _takeover ? 'running' : 'paused'};
+  }
+
+  @override
+  Future<Map<String, dynamic>> netJoin({
+    required String networkName,
+    String? networkSecret,
+    required String virtualIpv4,
+    required List<String> peers,
+    List<String>? subnets,
+  }) async {
+    if (networkName.trim().isEmpty || virtualIpv4.trim().isEmpty) {
+      throw DaemonException('network name and virtual ipv4 are required');
+    }
+    _networkName = networkName;
+    _virtualIpv4 = virtualIpv4;
+    _peersConfig = List<String>.from(peers);
+    _subnetsConfig = List<String>.from(subnets ?? const <String>[]);
+    _overlayError = null;
+    _overlayWired = peers.isNotEmpty;
+    _epoch++;
+    return {
+      'network_name': networkName,
+      'virtual_ipv4': virtualIpv4,
+      'peers': peers,
+      'subnets': subnets ?? const <String>[],
+      'applied': true,
+    };
   }
 
   @override

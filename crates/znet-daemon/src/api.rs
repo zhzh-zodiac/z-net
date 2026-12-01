@@ -8,9 +8,10 @@
 //!
 //! - **请求可枚举**：[`Request`] 是完整命令集，未知 `cmd` 反序列化即失败；
 //! - **错误不抛出**：处理失败返回 `ok=false` + `error`，连接继续可用；
-//! - **`net join` 需要重启**：配置变更涉及 EasyTier 实例重建，因此响应里带
-//!   `restart_required`，不假装已经生效。
+//! - **`net join` 立即生效**：写内存配置 + 原子落盘，并推进 overlay 世代让后台
+//!   supervisor 热重启 EasyTier 子进程，不再要求用户手动重启 daemon。
 
+use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use znet_core::{NetError, NetResult};
@@ -52,13 +53,19 @@ pub enum Request {
     },
     /// 活跃连接清单（含命中场景 / 线路）。
     Conns,
-    /// 加入组网（写配置；生效需要重启实例）。
+    /// 加入组网：更新内存配置、原子落盘，并推进 overlay 世代触发 EasyTier 热重启。
     NetJoin {
         network_name: String,
         #[serde(default)]
         virtual_ipv4: String,
         #[serde(default)]
         peers: Vec<String>,
+        /// 网络密钥；缺省或空串表示「不改动已保存的密钥」。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        network_secret: Option<String>,
+        /// 本机向组网发布的子网；缺省表示「不改动已保存的子网」。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subnets: Option<Vec<String>>,
     },
     /// 设置默认出口。
     ExitSet {
@@ -252,15 +259,17 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
             network_name,
             virtual_ipv4,
             peers,
-        } => match validate_join(network_name, virtual_ipv4, peers) {
-            Ok((config, parsed_peers)) => Response::ok(json!({
-                "network_name": config.network_name,
-                "virtual_ipv4": config.ipv4.to_string(),
-                "no_tun": config.no_tun,
-                "peers": parsed_peers,
-                // 配置已接受，但实例需要重建才能生效——如实告知而不是假装已连通。
-                "restart_required": true,
-            })),
+            network_secret,
+            subnets,
+        } => match apply_net_join(
+            state,
+            network_name,
+            virtual_ipv4,
+            peers,
+            network_secret.as_deref(),
+            subnets.as_deref(),
+        ) {
+            Ok(value) => Response::ok(value),
             Err(err) => Response::err(err.to_string()),
         },
         Request::Bench { rounds } => Response::ok(json!({
@@ -426,33 +435,123 @@ fn urltest_json(view: &crate::runtime::UrlTestView) -> Value {
     })
 }
 
-/// 校验 `net join` 参数，产出（不落盘的）EasyTier 配置。
-fn validate_join(
+/// `net join` 的已校验参数。
+struct JoinRequest {
+    network_name: String,
+    virtual_ipv4: IpNet,
+    peers: Vec<String>,
+    subnets: Option<Vec<IpNet>>,
+}
+
+impl JoinRequest {
+    fn parse(
+        network_name: &str,
+        virtual_ipv4: &str,
+        peers: &[String],
+        subnets: Option<&[String]>,
+    ) -> NetResult<Self> {
+        if network_name.trim().is_empty() {
+            return Err(NetError::Config("network_name must not be empty".into()));
+        }
+        if virtual_ipv4.trim().is_empty() {
+            return Err(NetError::Config(
+                "virtual_ipv4 is required (e.g. 10.144.0.3/24)".into(),
+            ));
+        }
+        let virtual_ipv4: IpNet = virtual_ipv4
+            .parse()
+            .map_err(|_| NetError::Config(format!("bad virtual_ipv4: {virtual_ipv4:?}")))?;
+
+        // 先解析对端，再构造配置：错误信息会更精确。
+        let mut parsed = Vec::with_capacity(peers.len());
+        for peer in peers {
+            parsed.push(PeerUri::parse(peer)?.to_uri());
+        }
+        let subnets = subnets
+            .map(|list| {
+                list.iter()
+                    .map(|subnet| znet_overlay::parse_cidr(subnet))
+                    .collect::<NetResult<Vec<IpNet>>>()
+            })
+            .transpose()?;
+
+        EasyTierConfig::new("znet-node", network_name, virtual_ipv4).validate()?;
+        Ok(Self {
+            network_name: network_name.to_owned(),
+            virtual_ipv4,
+            peers: parsed,
+            subnets,
+        })
+    }
+}
+
+/// `net join`：校验 -> 写运行期配置（原子落盘）-> 推进 overlay 世代。
+///
+/// 落盘走 [`DaemonState::update_config`]，与 `upsert-outbound` / `upsert-scene`
+/// 同一条路径（先校验、再重建、最后 `save_atomic`），因此命令返回 `ok` 时
+/// `znet.toml` 里已经是新组网配置。
+fn apply_net_join(
+    state: &DaemonState,
     network_name: &str,
     virtual_ipv4: &str,
     peers: &[String],
-) -> NetResult<(EasyTierConfig, Vec<String>)> {
-    if network_name.trim().is_empty() {
-        return Err(NetError::Config("network_name must not be empty".into()));
-    }
-    if virtual_ipv4.trim().is_empty() {
-        return Err(NetError::Config(
-            "virtual_ipv4 is required (e.g. 10.144.0.3/24)".into(),
-        ));
-    }
-    let ipv4 = virtual_ipv4
-        .parse()
-        .map_err(|_| NetError::Config(format!("bad virtual_ipv4: {virtual_ipv4:?}")))?;
+    network_secret: Option<&str>,
+    subnets: Option<&[String]>,
+) -> NetResult<Value> {
+    let joined = JoinRequest::parse(network_name, virtual_ipv4, peers, subnets)?;
+    let secret = network_secret
+        .map(str::trim)
+        .filter(|secret| !secret.is_empty())
+        .map(str::to_owned);
 
-    // 先解析对端，再构造配置：错误信息会更精确。
-    let mut parsed = Vec::with_capacity(peers.len());
-    for peer in peers {
-        parsed.push(PeerUri::parse(peer)?.to_uri());
+    if state.runtime().is_some() {
+        state.update_config(None, |config| {
+            config.network.network_name = joined.network_name.clone();
+            config.network.virtual_ipv4 = joined.virtual_ipv4;
+            config.network.peers = joined.peers.clone();
+            // 只有明确给出非空密钥时才覆盖：UI 里「留空 = 不改变」是常见预期，
+            // 静默把密钥清掉会让组网里的其它节点全部掉线。
+            if let Some(secret) = &secret {
+                config.network.network_secret = secret.clone();
+            }
+            if let Some(subnets) = &joined.subnets {
+                config.network.subnets = subnets.clone();
+            }
+            Ok(())
+        })?;
     }
 
-    let config = EasyTierConfig::new("znet-node", network_name, ipv4);
-    config.validate()?;
-    Ok((config, parsed))
+    let subnets_view: Vec<String> = joined
+        .subnets
+        .clone()
+        .or_else(|| {
+            state
+                .runtime()
+                .map(|runtime| runtime.config().network.subnets.clone())
+        })
+        .unwrap_or_default()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+
+    // 内存状态 + overlay 世代：后台 supervisor 看到世代变化就热重启 EasyTier。
+    state.set_network_config(
+        joined.network_name.clone(),
+        Some(joined.virtual_ipv4),
+        joined.peers.clone(),
+        subnets_view.clone(),
+    );
+
+    Ok(json!({
+        "network_name": joined.network_name,
+        "virtual_ipv4": joined.virtual_ipv4.to_string(),
+        "peers": joined.peers,
+        "subnets": subnets_view,
+        "applied": true,
+        // CLI 展示用：EasyTier 恒以 no-tun 运行，且本次变更已在运行期生效。
+        "no_tun": true,
+        "restart_required": false,
+    }))
 }
 
 fn to_response(result: serde_json::Result<Value>) -> Response {
@@ -854,6 +953,8 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
                 network_name: "rea-home".into(),
                 virtual_ipv4: "10.144.0.3/24".into(),
                 peers: vec!["tcp://router.lan:11010".into()],
+                network_secret: Some("shared-secret".into()),
+                subnets: Some(vec!["192.168.1.0/24".into()]),
             },
             Request::Bench { rounds: 5 },
             Request::Ping,
@@ -1002,6 +1103,8 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
                 network_name: "rea-home".into(),
                 virtual_ipv4: "10.144.0.3/24".into(),
                 peers: vec!["router.lan:11010".into()],
+                network_secret: None,
+                subnets: None,
             },
         );
         let data = response.data.unwrap();
@@ -1009,17 +1112,174 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
         assert_eq!(data["virtual_ipv4"], "10.144.0.3/24");
         assert_eq!(data["no_tun"], true);
         assert_eq!(data["peers"][0], "tcp://router.lan:11010");
-        assert_eq!(data["restart_required"], true);
+        // 组网配置已在运行期生效，不需要重启 daemon。
+        assert_eq!(data["applied"], true);
+        assert_eq!(data["restart_required"], false);
+        assert_eq!(state.network_name().as_deref(), Some("rea-home"));
+        assert_eq!(state.overlay_generation(), 1);
+    }
+
+    #[test]
+    fn net_join_applies_secret_and_subnets_and_persists() {
+        let path = std::env::temp_dir().join(format!("znet-api-join-{}.toml", std::process::id()));
+        let state = configured_state(path.clone());
+        let generation = state.overlay_generation();
+
+        let response = handle(
+            &state,
+            &Request::NetJoin {
+                network_name: "rea-home".into(),
+                virtual_ipv4: "10.144.0.9/24".into(),
+                peers: vec!["tcp://router.lan:11020".into()],
+                network_secret: Some("shared-secret".into()),
+                subnets: Some(vec!["192.168.1.0/24".into(), "10.9.0.0/16".into()]),
+            },
+        );
+        assert!(response.is_ok(), "{:?}", response.error);
+        let data = response.data.unwrap();
+        assert_eq!(data["applied"], true);
+        assert_eq!(data["network_name"], "rea-home");
+        assert_eq!(data["virtual_ipv4"], "10.144.0.9/24");
+        assert_eq!(data["peers"][0], "tcp://router.lan:11020");
+        assert_eq!(data["subnets"][0], "192.168.1.0/24");
+        assert_eq!(data["subnets"][1], "10.9.0.0/16");
+
+        // 内存状态：status 立刻反映新组网，并推进了 overlay 世代。
+        let status = state.status();
+        assert_eq!(status.network_name.as_deref(), Some("rea-home"));
+        assert_eq!(status.peers_config, vec!["tcp://router.lan:11020".to_owned()]);
+        assert_eq!(
+            status.subnets_config,
+            vec!["192.168.1.0/24".to_owned(), "10.9.0.0/16".to_owned()]
+        );
+        assert!(state.overlay_generation() > generation);
+
+        // 落盘：`znet.toml` 里已经是新组网配置（原子写）。
+        let saved = ZnetConfig::load_validated(&path).unwrap();
+        assert_eq!(saved.network.network_name, "rea-home");
+        assert_eq!(saved.network.network_secret, "shared-secret");
+        assert_eq!(saved.network.virtual_ipv4.to_string(), "10.144.0.9/24");
+        assert_eq!(saved.network.peers, vec!["tcp://router.lan:11020".to_owned()]);
+        assert_eq!(saved.network.subnets.len(), 2);
+        // 运行期配置与磁盘一致，supervisor 重建时看到的就是这份。
+        assert_eq!(saved, *state.runtime().unwrap().config());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn net_join_keeps_saved_secret_and_subnets_when_omitted() {
+        let path = std::env::temp_dir().join(format!("znet-api-join2-{}.toml", std::process::id()));
+        let state = configured_state(path.clone());
+        assert!(handle(
+            &state,
+            &Request::NetJoin {
+                network_name: "rea-home".into(),
+                virtual_ipv4: "10.144.0.9/24".into(),
+                peers: vec!["tcp://router.lan:11020".into()],
+                network_secret: Some("keep-me".into()),
+                subnets: Some(vec!["192.168.7.0/24".into()]),
+            },
+        )
+        .is_ok());
+
+        // 空密钥 = 不改变；不给 subnets = 不改变。
+        let response = handle(
+            &state,
+            &Request::NetJoin {
+                network_name: "rea-home-2".into(),
+                virtual_ipv4: "10.144.0.10/24".into(),
+                peers: vec!["tcp://router.lan:11020".into()],
+                network_secret: Some("  ".into()),
+                subnets: None,
+            },
+        );
+        assert!(response.is_ok(), "{:?}", response.error);
+        let saved = ZnetConfig::load_validated(&path).unwrap();
+        assert_eq!(saved.network.network_name, "rea-home-2");
+        assert_eq!(saved.network.network_secret, "keep-me");
+        assert_eq!(saved.network.subnets.len(), 1);
+        assert_eq!(
+            state.status().subnets_config,
+            vec!["192.168.7.0/24".to_owned()]
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn status_reports_network_and_overlay_fields() {
+        let state = state();
+        state.set_network_config(
+            "rea-home",
+            Some(stdlib_net("10.144.0.9/24")),
+            vec!["tcp://router.lan:11020".into()],
+            vec!["192.168.1.0/24".into()],
+        );
+        state.set_overlay_status(false, Some("easytier-core not found".into()));
+        let report = state.status();
+        assert_eq!(report.network_name.as_deref(), Some("rea-home"));
+        assert_eq!(report.peers_config, vec!["tcp://router.lan:11020".to_owned()]);
+        assert_eq!(report.subnets_config, vec!["192.168.1.0/24".to_owned()]);
+        assert!(!report.overlay_running);
+        assert_eq!(
+            report.overlay_error.as_deref(),
+            Some("easytier-core not found")
+        );
+
+        // 实时快照：对端 + 路由一次刷新，虚拟网 CIDR 仍保留。
+        state.set_overlay_status(true, None);
+        state.update_overlay_snapshot(
+            vec![znet_overlay::PeerInfo::new(7, "router")
+                .with_subnets([stdlib_net("172.16.0.0/16")])],
+            vec![znet_overlay::SubnetRoute::new(
+                stdlib_net("10.20.0.0/16"),
+                9,
+                None,
+            )],
+        );
+        let report = state.status();
+        assert!(report.overlay_running);
+        assert_eq!(report.overlay_error, None);
+        assert_eq!(report.peers.len(), 1);
+        assert_eq!(report.peers[0].hostname, "router");
+        let cidrs: Vec<String> = report.routes.iter().map(|r| r.cidr.clone()).collect();
+        assert!(cidrs.contains(&"172.16.0.0/16".to_owned()), "{cidrs:?}");
+        assert!(cidrs.contains(&"10.20.0.0/16".to_owned()), "{cidrs:?}");
+
+        // 只剩对端也不留下幽灵路由。
+        state.update_overlay_snapshot(Vec::new(), Vec::new());
+        let report = state.status();
+        assert_eq!(report.peers.len(), 0);
+        assert_eq!(report.routes.len(), 0);
+    }
+
+    #[test]
+    fn status_report_deserializes_without_the_new_fields() {
+        // 向后兼容：旧版 daemon 的 `status` 响应仍能解析。
+        let legacy = serde_json::json!({
+            "phase": "running",
+            "overlay_wired": false,
+            "platform": "macos-utun",
+            "tun_available": true,
+            "connections": 0,
+            "epoch": 0,
+        });
+        let report: crate::state::StatusReport = serde_json::from_value(legacy).unwrap();
+        assert_eq!(report.network_name, None);
+        assert!(report.peers_config.is_empty());
+        assert!(report.subnets_config.is_empty());
+        assert!(!report.overlay_running);
+        assert_eq!(report.overlay_error, None);
     }
 
     #[test]
     fn net_join_rejects_bad_input() {
         let state = state();
-        for (name, ipv4, peer) in [
-            ("", "10.144.0.3/24", "tcp://a:1"),
-            ("net", "", "tcp://a:1"),
-            ("net", "not-a-cidr", "tcp://a:1"),
-            ("net", "10.144.0.3/24", "bad uri"),
+        for (name, ipv4, peer, subnet) in [
+            ("", "10.144.0.3/24", "tcp://a:1", None),
+            ("net", "", "tcp://a:1", None),
+            ("net", "not-a-cidr", "tcp://a:1", None),
+            ("net", "10.144.0.3/24", "bad uri", None),
+            ("net", "10.144.0.3/24", "tcp://a:1", Some("not-a-cidr")),
         ] {
             let response = handle(
                 &state,
@@ -1027,11 +1287,13 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
                     network_name: name.into(),
                     virtual_ipv4: ipv4.into(),
                     peers: vec![peer.into()],
+                    network_secret: None,
+                    subnets: subnet.map(|subnet| vec![subnet.to_owned()]),
                 },
             );
             assert!(
                 !response.is_ok(),
-                "should reject {name:?} {ipv4:?} {peer:?}"
+                "should reject {name:?} {ipv4:?} {peer:?} {subnet:?}"
             );
             assert!(response.error.is_some());
         }

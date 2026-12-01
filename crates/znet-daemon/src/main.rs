@@ -35,7 +35,7 @@ use znet_daemon::pipeline::DnsAction;
 use znet_daemon::runtime::Runtime;
 use znet_daemon::state::normalize_virtual_cidr;
 use znet_daemon::{ControlServer, DaemonState, Phase};
-use znet_overlay::{EasyTierProvider, OverlayTransport, SubprocessEasyTierProvider};
+use znet_overlay::{EasyTierConfig, EasyTierProvider, OverlayTransport, PeerInfo, SubnetRoute, SubprocessEasyTierProvider};
 use znet_platform::{DnsPlan, RoutePlan, SystemRunner, TakeoverPlan};
 #[cfg(not(windows))]
 use znet_platform::{TunDevice, FRAME_HEADER_LEN, MAX_PACKET_LEN};
@@ -174,27 +174,39 @@ async fn run(args: Args) -> Result<(), String> {
     };
     #[cfg(not(windows))]
     let transport: Arc<dyn Transport> = Arc::new(OsTransport::new());
-    let overlay = if args.dry_run || config.network.peers.is_empty() {
+
+    // 真实模式总是构造 provider：是否真正启动由「配置里有对端」与后台 supervisor 决定。
+    // 这样 `net join` 之后可以复用同一个数据面对象（SOCKS5 门户端口不变）。
+    let easytier_bin = config.daemon.resolve_easytier_bin();
+    println!("easytier     {}", easytier_bin.display());
+    let provider: Option<Arc<dyn EasyTierProvider>> = if args.dry_run {
         None
     } else {
-        let mut provider = SubprocessEasyTierProvider::new(
-            config
-                .daemon
-                .easytier_bin
-                .clone()
-                .unwrap_or_else(|| PathBuf::from("easytier-core")),
-        );
+        let mut subprocess = SubprocessEasyTierProvider::new(easytier_bin);
         if let Some(port) = config.daemon.easytier_socks5_port {
-            provider = provider.with_socks5(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+            subprocess = subprocess.with_socks5(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
         }
-        let provider: Arc<dyn EasyTierProvider> = Arc::new(provider);
-        match provider.start(&config.network.to_easytier().map_err(|e| e.to_string())?) {
-            Ok(()) => Some(OverlaySession(provider)),
-            Err(err) => {
-                eprintln!("znetd: warning: EasyTier unavailable: {err}");
-                None
+        Some(Arc::new(subprocess))
+    };
+
+    // 启动期同步拉起一次：数据面（SOCKS5 门户）必须在 real_mode 建 TUN 之前就绪。
+    let mut overlay_running = false;
+    let mut overlay_error = None;
+    if let Some(provider) = &provider {
+        if !config.network.peers.is_empty() {
+            match provider.start(&config.network.to_easytier().map_err(|e| e.to_string())?) {
+                Ok(()) => overlay_running = true,
+                Err(err) => {
+                    eprintln!("znetd: warning: EasyTier unavailable: {err}");
+                    overlay_error = Some(err.to_string());
+                }
             }
         }
+    }
+    let overlay = if overlay_running {
+        provider.clone().map(OverlaySession)
+    } else {
+        None
     };
     let overlay_transport = overlay
         .as_ref()
@@ -239,6 +251,19 @@ async fn run(args: Args) -> Result<(), String> {
             .unwrap_or_default(),
         Some(config.network.virtual_ipv4),
     );
+    // 组网配置种子：`net join` 之前 supervisor 与 `status` 都以启动配置为准。
+    state.set_network_config(
+        config.network.network_name.clone(),
+        Some(config.network.virtual_ipv4),
+        config.network.peers.clone(),
+        config
+            .network
+            .subnets
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+    );
+    state.set_overlay_status(overlay_running, overlay_error);
     let state = Arc::new(state);
 
     for group in runtime.urltest_names() {
@@ -258,14 +283,143 @@ async fn run(args: Args) -> Result<(), String> {
     if args.dry_run {
         return dry_run(config, runtime, state, socket).await;
     }
+    // 后台覆盖网监督：配置世代变化时热重启 EasyTier，并每 3 秒同步实时对端 / 子网。
+    let supervisor = spawn_overlay_supervisor(Arc::clone(&state), provider.clone());
+    let shutdown_provider = provider;
     #[cfg(windows)]
-    {
-        windows_mode::real_mode(config, transport, runtime, state, socket, overlay).await
-    }
+    let outcome = windows_mode::real_mode(config, transport, runtime, state, socket, overlay).await;
     #[cfg(not(windows))]
-    {
-        real_mode(config, transport, runtime, state, socket, overlay).await
+    let outcome = real_mode(config, transport, runtime, state, socket, overlay).await;
+    supervisor.abort();
+    if let Some(provider) = shutdown_provider {
+        let _ = tokio::task::spawn_blocking(move || provider.stop()).await;
     }
+    outcome
+}
+
+/// 后台 EasyTier 监督任务的句柄。
+fn spawn_overlay_supervisor(
+    state: Arc<DaemonState>,
+    provider: Option<Arc<dyn EasyTierProvider>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let Some(provider) = provider else {
+            return;
+        };
+        if let Err(err) = supervise_overlay(Arc::clone(&state), provider).await {
+            eprintln!("znetd: warning: overlay supervisor stopped: {err}");
+        }
+    })
+}
+
+/// 覆盖网监督循环。
+///
+/// 两件事：
+///
+/// 1. **热重启**：盯着 [`DaemonState::overlay_generation`]，世代一变就按运行期里
+///    最新的 `[network]` 重建 EasyTier 子进程——用户 `net join` 之后不再需要重启 daemon；
+/// 2. **实时同步**：运行期间每 3 秒拉一次 `easytier-cli` 的对端与路由，
+///    让 `status` / `net routes` 永远反映真实在线的对端与子网（对端掉线即时消失）。
+async fn supervise_overlay(
+    state: Arc<DaemonState>,
+    provider: Arc<dyn EasyTierProvider>,
+) -> Result<(), String> {
+    // 启动期已经按配置同步拉起过（见 `run`），这里把当前世代视为「已应用」。
+    let mut applied = state.overlay_generation();
+    let mut running = state.status().overlay_running;
+    let mut last_poll = std::time::Instant::now();
+    let mut ticker = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        ticker.tick().await;
+        if state.phase() == Phase::Stopping {
+            break;
+        }
+
+        let generation = state.overlay_generation();
+        if generation != applied {
+            applied = generation;
+            if running {
+                if let Err(err) = stop_overlay(&provider).await {
+                    eprintln!("znetd: warning: EasyTier stop failed: {err}");
+                }
+                running = false;
+            }
+            let network = state
+                .runtime()
+                .map(|runtime| runtime.config().network.clone());
+            let Some(network) = network else {
+                continue;
+            };
+            if network.peers.is_empty() {
+                // 没有静态对端：干净的「未加入」状态，等下一次 `net join`。
+                state.set_overlay_status(false, None);
+                state.update_overlay_snapshot(Vec::new(), Vec::new());
+                last_poll = std::time::Instant::now();
+                continue;
+            }
+            let easytier = network.to_easytier().map_err(|err| err.to_string())?;
+            match start_overlay(&provider, easytier).await {
+                Ok(()) => {
+                    running = true;
+                    state.set_overlay_status(true, None);
+                }
+                Err(err) => {
+                    // 起不来不是致命错误：控制面继续活着，用户还能改配置重试。
+                    eprintln!("znetd: warning: EasyTier restart failed: {err}");
+                    state.set_overlay_status(false, Some(err));
+                }
+            }
+            last_poll = std::time::Instant::now();
+            continue;
+        }
+
+        if running && last_poll.elapsed() >= Duration::from_secs(3) {
+            last_poll = std::time::Instant::now();
+            match refresh_overlay_snapshot(&provider).await {
+                Ok((peers, routes)) => state.update_overlay_snapshot(peers, routes),
+                // 查询失败不代表子进程已死（例如 RPC 门户刚好在重启），
+                // 保留运行态等下一轮，避免把一次抖动误报成「覆盖网挂了」。
+                Err(err) => eprintln!("znetd: warning: EasyTier snapshot failed: {err}"),
+            }
+        }
+    }
+
+    stop_overlay(&provider).await?;
+    state.set_overlay_status(false, None);
+    Ok(())
+}
+
+async fn start_overlay(
+    provider: &Arc<dyn EasyTierProvider>,
+    config: EasyTierConfig,
+) -> Result<(), String> {
+    let provider = Arc::clone(provider);
+    tokio::task::spawn_blocking(move || provider.start(&config).map_err(|err| err.to_string()))
+        .await
+        .map_err(|err| format!("overlay start task failed: {err}"))?
+}
+
+async fn stop_overlay(provider: &Arc<dyn EasyTierProvider>) -> Result<(), String> {
+    let provider = Arc::clone(provider);
+    tokio::task::spawn_blocking(move || provider.stop().map_err(|err| err.to_string()))
+        .await
+        .map_err(|err| format!("overlay stop task failed: {err}"))?
+}
+
+type OverlaySnapshot = (Vec<PeerInfo>, Vec<SubnetRoute>);
+
+/// 拉一次实时对端与子网路由（`easytier-cli` 是阻塞调用，必须挪出 async 上下文）。
+async fn refresh_overlay_snapshot(
+    provider: &Arc<dyn EasyTierProvider>,
+) -> Result<OverlaySnapshot, String> {
+    let provider = Arc::clone(provider);
+    tokio::task::spawn_blocking(move || -> Result<OverlaySnapshot, String> {
+        let peers = provider.peers().map_err(|err| err.to_string())?;
+        let routes = provider.subnet_routes().map_err(|err| err.to_string())?;
+        Ok((peers, routes))
+    })
+    .await
+    .map_err(|err| format!("overlay snapshot task failed: {err}"))?
 }
 
 struct OverlaySession(Arc<dyn EasyTierProvider>);
@@ -516,7 +670,6 @@ async fn data_loop(
     let mut scene_router = runtime.scene_router();
     let mut active_epoch = state.epoch();
     let mut capture_internet = config.daemon.capture_internet;
-    let mut overlay_poll = tokio::time::interval(Duration::from_secs(2));
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, String>>(256);
     let reader = Arc::clone(tun);
@@ -542,13 +695,6 @@ async fn data_loop(
     loop {
         tokio::select! {
             _ = shutdown_signal() => return Ok(()),
-            _ = overlay_poll.tick() => {
-                if let Some(session) = overlay {
-                    if let Ok(peers) = session.0.peers() {
-                        state.update_overlay(peers, Some(config.network.virtual_ipv4));
-                    }
-                }
-            }
             _ = tick.tick() => {
                 if state.epoch() != active_epoch {
                     if let Some(current) = state.runtime() {

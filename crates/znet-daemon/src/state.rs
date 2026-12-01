@@ -105,6 +105,21 @@ pub struct StatusReport {
     /// 当前是否真正处于单 TUN 接管状态（暂停后为 `false`）。
     #[serde(default)]
     pub takeover: bool,
+    /// 当前组网名；未加入任何组网时为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_name: Option<String>,
+    /// 配置里的静态对端（`tcp://router.lan:11020`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peers_config: Vec<String>,
+    /// 本机向组网发布的子网。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subnets_config: Vec<String>,
+    /// EasyTier 子进程是否正在运行。
+    #[serde(default)]
+    pub overlay_running: bool,
+    /// 最近一次启动覆盖网失败的原因。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_error: Option<String>,
 }
 
 /// 场景开关结果。
@@ -147,6 +162,15 @@ struct Inner {
     takeover_desired: bool,
     /// 数据面是否已真正接管系统路由 / DNS。
     takeover_active: bool,
+    /// 组网名 / 静态对端 / 发布子网（`status` 与后台 supervisor 都读这份）。
+    network_name: Option<String>,
+    peers_config: Vec<String>,
+    subnets_config: Vec<String>,
+    /// EasyTier 子进程状态（由后台 supervisor 维护）。
+    overlay_running: bool,
+    overlay_error: Option<String>,
+    /// 组网配置世代：`net join` 每次推进它，触发 supervisor 热重启 EasyTier。
+    overlay_generation: u64,
 }
 
 /// 守护进程共享状态。
@@ -182,6 +206,12 @@ impl DaemonState {
                 tun_available: znet_platform::tun_available(),
                 takeover_desired: true,
                 takeover_active: false,
+                network_name: None,
+                peers_config: Vec::new(),
+                subnets_config: Vec::new(),
+                overlay_running: false,
+                overlay_error: None,
+                overlay_generation: 0,
             }),
             registry: Arc::new(ConnectionRegistry::new()),
             runtime: Mutex::new(None),
@@ -408,6 +438,64 @@ impl DaemonState {
         table
     }
 
+    /// 记录组网配置（`net join` 与启动期种子都走这里）。
+    ///
+    /// 推进 `overlay_generation` 是这里的关键副作用：后台 supervisor 只靠这个
+    /// 计数器感知「组网配置变了」，随后热重启 EasyTier 子进程。
+    pub fn set_network_config(
+        &self,
+        network_name: impl Into<String>,
+        virtual_ipv4: Option<IpNet>,
+        peers: Vec<String>,
+        subnets: Vec<String>,
+    ) -> u64 {
+        let mut inner = self.inner.lock().unwrap();
+        inner.network_name = Some(network_name.into());
+        if virtual_ipv4.is_some() {
+            inner.virtual_ipv4 = virtual_ipv4;
+        }
+        inner.peers_config = peers;
+        inner.subnets_config = subnets;
+        inner.overlay_generation += 1;
+        inner.overlay_generation
+    }
+
+    /// 当前组网配置世代。
+    pub fn overlay_generation(&self) -> u64 {
+        self.inner.lock().unwrap().overlay_generation
+    }
+
+    /// 当前组网名。
+    pub fn network_name(&self) -> Option<String> {
+        self.inner.lock().unwrap().network_name.clone()
+    }
+
+    /// 当前配置里的静态对端。
+    pub fn peers_config(&self) -> Vec<String> {
+        self.inner.lock().unwrap().peers_config.clone()
+    }
+
+    /// 记录 EasyTier 子进程状态（后台 supervisor 维护）。
+    pub fn set_overlay_status(&self, running: bool, error: Option<String>) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.overlay_running = running;
+        inner.overlay_error = error;
+    }
+
+    /// 用一次实时快照刷新对端与子网路由。
+    ///
+    /// 与 [`Self::update_overlay`] 的区别：路由来自 EasyTier 自己的路由表（可能包含
+    /// 没挂到任何已知对端上的条目），因此先按对端派生，再用实时条目补齐并全量替换。
+    pub fn update_overlay_snapshot(&self, peers: Vec<PeerInfo>, routes: Vec<SubnetRoute>) {
+        let mut inner = self.inner.lock().unwrap();
+        let mut table = OverlayRoutes::from_peers(&peers, inner.virtual_ipv4);
+        for route in routes {
+            table.insert(route);
+        }
+        inner.routes = table.sorted();
+        inner.peers = peers;
+    }
+
     /// 设置默认出口。名称必须在已注册线路表里。
     pub fn set_exit(&self, name: &str) -> NetResult<()> {
         let mut inner = self.inner.lock().unwrap();
@@ -624,6 +712,11 @@ impl DaemonState {
             connections,
             epoch: inner.epoch,
             takeover: inner.takeover_active,
+            network_name: inner.network_name.clone(),
+            peers_config: inner.peers_config.clone(),
+            subnets_config: inner.subnets_config.clone(),
+            overlay_running: inner.overlay_running,
+            overlay_error: inner.overlay_error.clone(),
         }
     }
 }

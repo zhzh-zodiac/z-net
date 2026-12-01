@@ -428,6 +428,58 @@ void main() {
     },
   );
 
+  test('net-join wire payload omits an empty network secret', () async {
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final requests = <Map<String, dynamic>>[];
+    final subscription = server.listen((socket) async {
+      final line = await socket
+          .cast<List<int>>()
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .first;
+      final request = jsonDecode(line) as Map<String, dynamic>;
+      requests.add(request);
+      socket.write(jsonEncode({'ok': true, 'data': {'applied': true}}));
+      socket.write('\n');
+      await socket.flush();
+      socket.destroy();
+    });
+    try {
+      final client = TcpDaemonClient('127.0.0.1', server.port);
+      await client.netJoin(
+        networkName: 'rea-home',
+        virtualIpv4: '10.144.0.3/24',
+        peers: ['tcp://public.easytier.top:11010'],
+        subnets: ['192.168.1.0/24'],
+      );
+      await client.netJoin(
+        networkName: 'rea-home',
+        networkSecret: 's3cret',
+        virtualIpv4: '10.144.0.9/24',
+        peers: <String>[],
+      );
+      expect(requests, [
+        {
+          'cmd': 'net-join',
+          'network_name': 'rea-home',
+          'virtual_ipv4': '10.144.0.3/24',
+          'peers': ['tcp://public.easytier.top:11010'],
+          'subnets': ['192.168.1.0/24'],
+        },
+        {
+          'cmd': 'net-join',
+          'network_name': 'rea-home',
+          'network_secret': 's3cret',
+          'virtual_ipv4': '10.144.0.9/24',
+          'peers': <String>[],
+        },
+      ]);
+    } finally {
+      await subscription.cancel();
+      await server.close();
+    }
+  });
+
   test(
     'mock snapshot import updates scene rules and rejects bad version',
     () async {
