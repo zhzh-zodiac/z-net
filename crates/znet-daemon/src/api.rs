@@ -66,6 +66,8 @@ pub enum Request {
         /// 本机向组网发布的子网；缺省表示「不改动已保存的子网」。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         subnets: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enable_exit_node: Option<bool>,
     },
     /// 设置默认出口。
     ExitSet {
@@ -261,6 +263,7 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
             peers,
             network_secret,
             subnets,
+            enable_exit_node,
         } => match apply_net_join(
             state,
             network_name,
@@ -268,6 +271,7 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
             peers,
             network_secret.as_deref(),
             subnets.as_deref(),
+            *enable_exit_node,
         ) {
             Ok(value) => Response::ok(value),
             Err(err) => Response::err(err.to_string()),
@@ -506,6 +510,7 @@ fn apply_net_join(
     peers: &[String],
     network_secret: Option<&str>,
     subnets: Option<&[String]>,
+    enable_exit_node: Option<bool>,
 ) -> NetResult<Value> {
     let joined = JoinRequest::parse(network_name, virtual_ipv4, peers, subnets)?;
     let secret = network_secret
@@ -525,6 +530,9 @@ fn apply_net_join(
             }
             if let Some(subnets) = &joined.subnets {
                 config.network.subnets = subnets.clone();
+            }
+            if let Some(enabled) = enable_exit_node {
+                config.network.enable_exit_node = enabled;
             }
             Ok(())
         })?;
@@ -556,6 +564,7 @@ fn apply_net_join(
         "virtual_ipv4": joined.virtual_ipv4.to_string(),
         "peers": joined.peers,
         "subnets": subnets_view,
+        "enable_exit_node": state.runtime().is_some_and(|runtime| runtime.config().network.enable_exit_node),
         "applied": true,
         // CLI 展示用：EasyTier 恒以 no-tun 运行，且本次变更已在运行期生效。
         "no_tun": true,
@@ -964,6 +973,7 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
                 peers: vec!["tcp://router.lan:11010".into()],
                 network_secret: Some("shared-secret".into()),
                 subnets: Some(vec!["192.168.1.0/24".into()]),
+                enable_exit_node: None,
             },
             Request::Bench { rounds: 5 },
             Request::Ping,
@@ -1114,6 +1124,7 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
                 peers: vec!["router.lan:11010".into()],
                 network_secret: None,
                 subnets: None,
+                enable_exit_node: None,
             },
         );
         let data = response.data.unwrap();
@@ -1142,6 +1153,7 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
                 peers: vec!["tcp://router.lan:11020".into()],
                 network_secret: Some("shared-secret".into()),
                 subnets: Some(vec!["192.168.1.0/24".into(), "10.9.0.0/16".into()]),
+                enable_exit_node: Some(true),
             },
         );
         assert!(response.is_ok(), "{:?}", response.error);
@@ -1151,12 +1163,23 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
         assert_eq!(data["virtual_ipv4"], "10.144.0.9/24");
         assert_eq!(data["peers"][0], "tcp://router.lan:11020");
         assert_eq!(data["subnets"][0], "192.168.1.0/24");
+        assert_eq!(data["enable_exit_node"], true);
+        assert!(state.status().enable_exit_node);
+        assert!(
+            ZnetConfig::load_validated(&path)
+                .unwrap()
+                .network
+                .enable_exit_node
+        );
         assert_eq!(data["subnets"][1], "10.9.0.0/16");
 
         // 内存状态：status 立刻反映新组网，并推进了 overlay 世代。
         let status = state.status();
         assert_eq!(status.network_name.as_deref(), Some("rea-home"));
-        assert_eq!(status.peers_config, vec!["tcp://router.lan:11020".to_owned()]);
+        assert_eq!(
+            status.peers_config,
+            vec!["tcp://router.lan:11020".to_owned()]
+        );
         assert_eq!(
             status.subnets_config,
             vec!["192.168.1.0/24".to_owned(), "10.9.0.0/16".to_owned()]
@@ -1168,7 +1191,10 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
         assert_eq!(saved.network.network_name, "rea-home");
         assert_eq!(saved.network.network_secret, "shared-secret");
         assert_eq!(saved.network.virtual_ipv4.to_string(), "10.144.0.9/24");
-        assert_eq!(saved.network.peers, vec!["tcp://router.lan:11020".to_owned()]);
+        assert_eq!(
+            saved.network.peers,
+            vec!["tcp://router.lan:11020".to_owned()]
+        );
         assert_eq!(saved.network.subnets.len(), 2);
         // 运行期配置与磁盘一致，supervisor 重建时看到的就是这份。
         assert_eq!(saved, *state.runtime().unwrap().config());
@@ -1187,6 +1213,7 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
                 peers: vec!["tcp://router.lan:11020".into()],
                 network_secret: Some("keep-me".into()),
                 subnets: Some(vec!["192.168.7.0/24".into()]),
+                enable_exit_node: Some(true),
             },
         )
         .is_ok());
@@ -1200,12 +1227,14 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
                 peers: vec!["tcp://router.lan:11020".into()],
                 network_secret: Some("  ".into()),
                 subnets: None,
+                enable_exit_node: None,
             },
         );
         assert!(response.is_ok(), "{:?}", response.error);
         let saved = ZnetConfig::load_validated(&path).unwrap();
         assert_eq!(saved.network.network_name, "rea-home-2");
         assert_eq!(saved.network.network_secret, "keep-me");
+        assert!(saved.network.enable_exit_node);
         assert_eq!(saved.network.subnets.len(), 1);
         assert_eq!(
             state.status().subnets_config,
@@ -1226,7 +1255,10 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
         state.set_overlay_status(false, Some("easytier-core not found".into()));
         let report = state.status();
         assert_eq!(report.network_name.as_deref(), Some("rea-home"));
-        assert_eq!(report.peers_config, vec!["tcp://router.lan:11020".to_owned()]);
+        assert_eq!(
+            report.peers_config,
+            vec!["tcp://router.lan:11020".to_owned()]
+        );
         assert_eq!(report.subnets_config, vec!["192.168.1.0/24".to_owned()]);
         assert!(!report.overlay_running);
         assert_eq!(
@@ -1298,6 +1330,7 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
                     peers: vec![peer.into()],
                     network_secret: None,
                     subnets: subnet.map(|subnet| vec![subnet.to_owned()]),
+                    enable_exit_node: None,
                 },
             );
             assert!(

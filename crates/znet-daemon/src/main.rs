@@ -19,7 +19,7 @@ use std::sync::Arc;
 mod windows_mode;
 use std::time::Duration;
 
-use znet_core::Endpoint;
+use znet_core::{Endpoint, DEFAULT_PEER_EXIT_PORT};
 #[cfg(not(windows))]
 use znet_daemon::bypass::BypassList;
 use znet_daemon::config::ZnetConfig;
@@ -35,13 +35,13 @@ use znet_daemon::pipeline::DnsAction;
 use znet_daemon::runtime::Runtime;
 use znet_daemon::state::normalize_virtual_cidr;
 use znet_daemon::{ControlServer, DaemonState, Phase};
-use znet_overlay::{EasyTierConfig, EasyTierProvider, OverlayTransport, PeerInfo, SubnetRoute};
 #[cfg(feature = "easytier-native")]
 use znet_overlay::NativeEasyTierProvider;
 #[cfg(not(feature = "easytier-native"))]
 use znet_overlay::SubprocessEasyTierProvider;
 #[cfg(all(test, unix, feature = "easytier-native"))]
 use znet_overlay::SubprocessEasyTierProvider;
+use znet_overlay::{EasyTierConfig, EasyTierProvider, OverlayTransport, PeerInfo, SubnetRoute};
 use znet_platform::{DnsPlan, RoutePlan, SystemRunner, TakeoverPlan};
 #[cfg(not(windows))]
 use znet_platform::{TunDevice, FRAME_HEADER_LEN, MAX_PACKET_LEN};
@@ -163,8 +163,7 @@ async fn run(args: Args) -> Result<(), String> {
     );
 
     #[cfg(windows)]
-    let (transport, direct_dns): (Arc<dyn Transport>, Vec<std::net::SocketAddr>) = if args.dry_run
-    {
+    let (transport, direct_dns): (Arc<dyn Transport>, Vec<std::net::SocketAddr>) = if args.dry_run {
         (Arc::new(OsTransport::new()), Vec::new())
     } else {
         let source = Arc::new(znet_platform::windows::SystemInterfaceSource);
@@ -186,10 +185,7 @@ async fn run(args: Args) -> Result<(), String> {
                 .collect::<Vec<_>>()
                 .join(" -> ")
         );
-        (
-            Arc::new(OsTransport::with_interface_index(index)),
-            dns,
-        )
+        (Arc::new(OsTransport::with_interface_index(index)), dns)
     };
     #[cfg(not(windows))]
     let (transport, direct_dns): (Arc<dyn Transport>, Vec<std::net::SocketAddr>) =
@@ -207,13 +203,16 @@ async fn run(args: Args) -> Result<(), String> {
     } else {
         #[cfg(feature = "easytier-native")]
         {
-            Some(Arc::new(NativeEasyTierProvider::new(tokio::runtime::Handle::current())))
+            Some(Arc::new(NativeEasyTierProvider::new(
+                tokio::runtime::Handle::current(),
+            )))
         }
         #[cfg(not(feature = "easytier-native"))]
         {
             let mut subprocess = SubprocessEasyTierProvider::new(easytier_bin);
             if let Some(port) = config.daemon.easytier_socks5_port {
-                subprocess = subprocess.with_socks5(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+                subprocess =
+                    subprocess.with_socks5(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
             }
             Some(Arc::new(subprocess))
         }
@@ -322,17 +321,16 @@ async fn run(args: Args) -> Result<(), String> {
         return dry_run(config, runtime, state, socket).await;
     }
     // 后台覆盖网监督：配置世代变化时热重启 EasyTier，并每 3 秒同步实时对端 / 子网。
-    let supervisor = spawn_overlay_supervisor(Arc::clone(&state), provider.clone());
+    let supervisor = spawn_overlay_supervisor(
+        Arc::clone(&state),
+        provider.clone(),
+        Arc::clone(&transport),
+        direct_dns.clone(),
+    );
     let shutdown_provider = provider;
     #[cfg(windows)]
     let outcome = windows_mode::real_mode(
-        config,
-        transport,
-        runtime,
-        state,
-        socket,
-        overlay,
-        direct_dns,
+        config, transport, runtime, state, socket, overlay, direct_dns,
     )
     .await;
     #[cfg(not(windows))]
@@ -348,12 +346,14 @@ async fn run(args: Args) -> Result<(), String> {
 fn spawn_overlay_supervisor(
     state: Arc<DaemonState>,
     provider: Option<Arc<dyn EasyTierProvider>>,
+    transport: Arc<dyn Transport>,
+    dns: Vec<std::net::SocketAddr>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let Some(provider) = provider else {
             return;
         };
-        if let Err(err) = supervise_overlay(Arc::clone(&state), provider).await {
+        if let Err(err) = supervise_overlay(Arc::clone(&state), provider, transport, dns).await {
             eprintln!("znetd: warning: overlay supervisor stopped: {err}");
         }
     })
@@ -370,10 +370,17 @@ fn spawn_overlay_supervisor(
 async fn supervise_overlay(
     state: Arc<DaemonState>,
     provider: Arc<dyn EasyTierProvider>,
+    transport: Arc<dyn Transport>,
+    dns: Vec<std::net::SocketAddr>,
 ) -> Result<(), String> {
     // 启动期已经按配置同步拉起过（见 `run`），这里把当前世代视为「已应用」。
     let mut applied = state.overlay_generation();
     let mut running = state.status().overlay_running;
+    let mut exit_server = if running {
+        start_exit_server(&state, &provider, &transport, &dns).await
+    } else {
+        None
+    };
     let mut last_poll = std::time::Instant::now();
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     loop {
@@ -385,6 +392,10 @@ async fn supervise_overlay(
         let generation = state.overlay_generation();
         if generation != applied {
             applied = generation;
+            if let Some(mut task) = exit_server.take() {
+                task.0.abort();
+                let _ = (&mut task.0).await;
+            }
             if running {
                 if let Err(err) = stop_overlay(&provider).await {
                     eprintln!("znetd: warning: EasyTier stop failed: {err}");
@@ -409,6 +420,7 @@ async fn supervise_overlay(
                 Ok(()) => {
                     running = true;
                     state.set_overlay_status(true, None);
+                    exit_server = start_exit_server(&state, &provider, &transport, &dns).await;
                 }
                 Err(err) => {
                     // 起不来不是致命错误：控制面继续活着，用户还能改配置重试。
@@ -431,9 +443,43 @@ async fn supervise_overlay(
         }
     }
 
+    if let Some(mut task) = exit_server.take() {
+        task.0.abort();
+        let _ = (&mut task.0).await;
+    }
     stop_overlay(&provider).await?;
     state.set_overlay_status(false, None);
     Ok(())
+}
+
+async fn start_exit_server(
+    state: &DaemonState,
+    provider: &Arc<dyn EasyTierProvider>,
+    transport: &Arc<dyn Transport>,
+    dns: &[std::net::SocketAddr],
+) -> Option<ExitServerTask> {
+    let runtime = state.runtime()?;
+    let network = &runtime.config().network;
+    if !network.enable_exit_node {
+        return None;
+    }
+    let plane = provider.data_plane()?;
+    let local = std::net::SocketAddr::new(network.virtual_ipv4.addr(), DEFAULT_PEER_EXIT_PORT);
+    match plane.listen_tcp(local).await {
+        Ok(listener) => {
+            let transport = Arc::clone(transport);
+            let dns = dns.to_vec();
+            Some(ExitServerTask(tokio::spawn(async move {
+                if let Err(err) = znet_daemon::exit_server::serve(listener, transport, dns).await {
+                    eprintln!("znetd: warning: peer exit listener stopped: {err}");
+                }
+            })))
+        }
+        Err(err) => {
+            eprintln!("znetd: warning: peer exit unavailable on overlay: {err}");
+            None
+        }
+    }
 }
 
 async fn start_overlay(
@@ -470,6 +516,14 @@ async fn refresh_overlay_snapshot(
 }
 
 struct OverlaySession(Arc<dyn EasyTierProvider>);
+
+struct ExitServerTask(tokio::task::JoinHandle<()>);
+
+impl Drop for ExitServerTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 impl Drop for OverlaySession {
     fn drop(&mut self) {

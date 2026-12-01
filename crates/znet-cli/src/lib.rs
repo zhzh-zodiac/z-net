@@ -78,6 +78,7 @@ pub fn request_for(command: &Command) -> Option<Request> {
             peers: peers.clone(),
             network_secret: None,
             subnets: None,
+            enable_exit_node: None,
         }),
         Command::Bench { rounds } => Some(Request::Bench { rounds: *rounds }),
         Command::UrlTest { group } => Some(Request::UrlTest {
@@ -325,6 +326,7 @@ mod tests {
                 peers: vec!["tcp://a:1".into()],
                 network_secret: None,
                 subnets: None,
+                enable_exit_node: None,
             })
         );
         assert_eq!(

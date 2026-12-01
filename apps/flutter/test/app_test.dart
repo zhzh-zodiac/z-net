@@ -8,6 +8,27 @@ class PeerExitClient extends MockDaemonClient {
 
   final List<Map<String, dynamic>> onlinePeers;
   Map<String, dynamic>? submittedOutbound;
+  bool? submittedEnableExitNode;
+
+  @override
+  Future<Map<String, dynamic>> netJoin({
+    required String networkName,
+    String? networkSecret,
+    required String virtualIpv4,
+    required List<String> peers,
+    List<String>? subnets,
+    bool? enableExitNode,
+  }) async {
+    submittedEnableExitNode = enableExitNode;
+    return super.netJoin(
+      networkName: networkName,
+      networkSecret: networkSecret,
+      virtualIpv4: virtualIpv4,
+      peers: peers,
+      subnets: subnets,
+      enableExitNode: enableExitNode,
+    );
+  }
 
   @override
   Future<Map<String, dynamic>> status() async => {
@@ -51,6 +72,7 @@ void main() {
         'vip': '10.144.144.11',
         'cost': 'p2p',
         'latency_ms': 12,
+        'is_exit_node': true,
       },
       {'hostname': 'relay-only', 'vip': '-', 'cost': 'relay'},
       {'hostname': 'empty-vip', 'vip': '', 'cost': 'relay'},
@@ -65,6 +87,7 @@ void main() {
       findsOneWidget,
     );
     expect(find.text('zhzhdeMacBook-Pro'), findsOneWidget);
+    expect(find.text('共享出口'), findsOneWidget);
     expect(
       find.descendant(
         of: find.byKey(const Key('peer-exit-pick-10.144.144.11')),
@@ -91,12 +114,13 @@ void main() {
           .text,
       'zhzhdemacbook-pro',
     );
-    await tester.enterText(find.byKey(const Key('outbound-port')), '7890');
+    expect(find.byKey(const Key('outbound-port')), findsNothing);
+    expect(find.byKey(const Key('outbound-username')), findsNothing);
     await tester.tap(find.byKey(const Key('save-outbound')));
     await tester.pumpAndSettle();
     expect(client.submittedOutbound, containsPair('type', 'peer-exit'));
     expect(client.submittedOutbound, containsPair('peer', '10.144.144.11'));
-    expect(client.submittedOutbound, containsPair('port', 7890));
+    expect(client.submittedOutbound, containsPair('port', 10801));
     expect(tester.takeException(), isNull);
   });
 
@@ -115,10 +139,33 @@ void main() {
       find.byKey(const Key('outbound-host')),
       '10.144.144.12',
     );
-    await tester.enterText(find.byKey(const Key('outbound-port')), '1080');
+    await tester.tap(find.byKey(const Key('peer-exit-advanced-toggle')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('outbound-username')), findsOneWidget);
+    expect(find.byKey(const Key('outbound-password')), findsOneWidget);
+    await tester.enterText(find.byKey(const Key('outbound-port')), '7890');
     await tester.tap(find.byKey(const Key('save-outbound')));
     await tester.pumpAndSettle();
     expect(client.submittedOutbound, containsPair('peer', '10.144.144.12'));
+    expect(client.submittedOutbound, containsPair('port', 7890));
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Mesh config saves shared exit toggle', (tester) async {
+    size(tester);
+    final client = PeerExitClient(const []);
+    await tester.pumpWidget(ZnetApp(client: client));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('组网与设备'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('mesh-config-button')));
+    await tester.pumpAndSettle();
+    final toggle = find.byKey(const Key('mesh-enable-exit-node'));
+    await tester.ensureVisible(toggle);
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('mesh-save')));
+    await tester.pumpAndSettle();
+    expect(client.submittedEnableExitNode, true);
   });
 }

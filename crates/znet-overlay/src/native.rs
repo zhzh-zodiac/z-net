@@ -304,6 +304,10 @@ impl StreamConn for NativeTcpConn {
     fn shutdown(&mut self) -> BoxFuture<'_, io::Result<()>> {
         Box::pin(async move { self.0.shutdown().await })
     }
+    fn into_split(self: Box<Self>) -> Option<(Box<dyn tokio::io::AsyncRead + Send + Unpin>, Box<dyn tokio::io::AsyncWrite + Send + Unpin>)> {
+        let (read, write) = tokio::io::split(self.0);
+        Some((Box::new(read), Box::new(write)))
+    }
     fn split_conn(self: Box<Self>) -> Option<(BoxStreamConn, BoxStreamConn)> {
         let (read, write) = tokio::io::split(self.0);
         Some((Box::new(ReadHalfConn(read)), Box::new(WriteHalfConn(write))))

@@ -33,6 +33,7 @@ pub mod config;
 pub mod conns;
 pub mod dataplane;
 pub mod dispatch;
+pub mod exit_server;
 pub mod forward;
 pub mod packet;
 pub mod pipeline;

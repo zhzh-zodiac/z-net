@@ -93,6 +93,7 @@ class Dashboard extends StatefulWidget {
 }
 
 class _DashboardState extends State<Dashboard> {
+  static const int _defaultPeerExitPort = 10801;
   final _scaffold = GlobalKey<ScaffoldState>();
   late DaemonClient _client = widget.client;
   bool _demo = false;
@@ -1778,16 +1779,18 @@ class _DashboardState extends State<Dashboard> {
     var password = '';
     var sni = '';
     var skipVerify = false;
+    var peerExitAdvanced = false;
     final peers = DaemonProtocol.objects(_status['peers'] ?? const []).where((
       peer,
     ) {
       final vip = '${peer['virtualIp'] ?? peer['vip'] ?? ''}'.trim();
       return vip.isNotEmpty && InternetAddress.tryParse(vip) != null;
     }).toList();
-    try {
-      await showDialog<void>(
-        context: context,
-        builder: (dialogContext) => StatefulBuilder(
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => _DisposeOnUnmount(
+        controllers: [nameController, hostController],
+        child: StatefulBuilder(
           builder: (dialogContext, update) => AlertDialog(
             title: const Text(
               '新增线路',
@@ -1862,6 +1865,9 @@ class _DashboardState extends State<Dashboard> {
                               peer['cost'] == 'relay';
                           final latency =
                               peer['latencyMs'] ?? peer['latency_ms'];
+                          final isExitNode =
+                              peer['is_exit_node'] == true ||
+                              peer['isExitNode'] == true;
                           return Padding(
                             padding: const EdgeInsets.only(bottom: 6),
                             child: InkWell(
@@ -1900,17 +1906,35 @@ class _DashboardState extends State<Dashboard> {
                                 child: Column(
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
-                                    Text(
-                                      hostname.isEmpty ? 'peer-$vip' : hostname,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        fontSize: 12.5,
-                                        fontWeight: FontWeight.w600,
-                                        color: selected
-                                            ? palette.accent
-                                            : palette.textPrimary,
-                                      ),
+                                    Row(
+                                      children: [
+                                        Flexible(
+                                          child: Text(
+                                            hostname.isEmpty
+                                                ? 'peer-$vip'
+                                                : hostname,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              fontSize: 12.5,
+                                              fontWeight: FontWeight.w600,
+                                              color: selected
+                                                  ? palette.accent
+                                                  : palette.textPrimary,
+                                            ),
+                                          ),
+                                        ),
+                                        if (isExitNode) ...[
+                                          const SizedBox(width: 8),
+                                          Text(
+                                            '共享出口',
+                                            style: TextStyle(
+                                              fontSize: 10,
+                                              color: palette.accent,
+                                            ),
+                                          ),
+                                        ],
+                                      ],
                                     ),
                                     const SizedBox(height: 3),
                                     Text(
@@ -1946,20 +1970,45 @@ class _DashboardState extends State<Dashboard> {
                       onChanged: (value) => update(() => host = value),
                     ),
                     const SizedBox(height: 10),
-                    TextField(
-                      key: const Key('outbound-port'),
-                      keyboardType: TextInputType.number,
-                      decoration: InputDecoration(
-                        labelText: '端口',
-                        hintText: type == 'peer-exit'
-                            ? '对端 SOCKS5 代理端口，如 7890 / 1080'
-                            : null,
+                    if (type == 'peer-exit') ...[
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: Text(
+                          '默认使用 z-net 内置共享出口，无需填写端口',
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: palette.textMuted,
+                          ),
+                        ),
                       ),
-                      onChanged: (value) => port = value,
-                    ),
+                      TextButton.icon(
+                        key: const Key('peer-exit-advanced-toggle'),
+                        onPressed: () =>
+                            update(() => peerExitAdvanced = !peerExitAdvanced),
+                        icon: Icon(
+                          peerExitAdvanced
+                              ? Icons.expand_less
+                              : Icons.expand_more,
+                          size: 16,
+                        ),
+                        label: const Text('高级选项（自定义端口 / 第三方 SOCKS5 代理）'),
+                      ),
+                    ],
+                    if (type != 'peer-exit' || peerExitAdvanced)
+                      TextField(
+                        key: const Key('outbound-port'),
+                        keyboardType: TextInputType.number,
+                        decoration: InputDecoration(
+                          labelText: '端口',
+                          hintText: type == 'peer-exit'
+                              ? '对端 SOCKS5 代理端口，如 7890 / 1080'
+                              : null,
+                        ),
+                        onChanged: (value) => port = value,
+                      ),
                     if (type == 'socks5' ||
                         type == 'http' ||
-                        type == 'peer-exit') ...[
+                        (type == 'peer-exit' && peerExitAdvanced)) ...[
                       const SizedBox(height: 10),
                       TextField(
                         key: const Key('outbound-username'),
@@ -2023,7 +2072,9 @@ class _DashboardState extends State<Dashboard> {
                 onPressed: () async {
                   final name = nameController.text;
                   host = hostController.text;
-                  final parsedPort = int.tryParse(port.trim());
+                  final parsedPort = type == 'peer-exit' && port.trim().isEmpty
+                      ? _defaultPeerExitPort
+                      : int.tryParse(port.trim());
                   if (name.trim().isEmpty ||
                       host.trim().isEmpty ||
                       parsedPort == null ||
@@ -2064,11 +2115,8 @@ class _DashboardState extends State<Dashboard> {
             ],
           ),
         ),
-      );
-    } finally {
-      nameController.dispose();
-      hostController.dispose();
-    }
+      ),
+    );
   }
 
   // ---------------------------------------------------------------- 编辑抽屉
@@ -2379,6 +2427,7 @@ class _DashboardState extends State<Dashboard> {
 
   Future<void> _showMeshConfig() async {
     final palette = ZnetColors.of(context);
+    var enableExitNode = _status['enable_exit_node'] == true;
     final nameController = TextEditingController(
       text: '${_status['network_name'] ?? ''}'.trim(),
     );
@@ -2481,6 +2530,7 @@ class _DashboardState extends State<Dashboard> {
                 virtualIpv4: ip,
                 peers: peers,
                 subnets: subnets,
+                enableExitNode: enableExitNode,
               );
             }
 
@@ -2610,6 +2660,31 @@ class _DashboardState extends State<Dashboard> {
                                       '把本机所在的真实局域网共享给其它节点访问，填写本地网段即可。'
                                       '示例：192.168.1.0/24（对端可直接访问 192.168.1.x 设备）。',
                                 ),
+                                Row(
+                                  children: [
+                                    const Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Text('允许作为共享出口节点'),
+                                          SizedBox(height: 3),
+                                          Text(
+                                            '开启后，同组网的其他 z-net 设备可直接选择本机作为出口，无需填写端口',
+                                            style: TextStyle(fontSize: 11),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    ZnetSwitch(
+                                      key: const Key('mesh-enable-exit-node'),
+                                      value: enableExitNode,
+                                      onChanged: (value) => setDialogState(
+                                        () => enableExitNode = value,
+                                      ),
+                                    ),
+                                  ],
+                                ),
                                 if (error != null)
                                   Padding(
                                     padding: const EdgeInsets.only(bottom: 6),
@@ -2669,6 +2744,7 @@ class _DashboardState extends State<Dashboard> {
     required String virtualIpv4,
     required List<String> peers,
     required List<String> subnets,
+    required bool enableExitNode,
   }) async {
     try {
       await _client.netJoin(
@@ -2677,6 +2753,7 @@ class _DashboardState extends State<Dashboard> {
         virtualIpv4: virtualIpv4,
         peers: peers,
         subnets: subnets,
+        enableExitNode: enableExitNode,
       );
       await _refresh(silent: true);
       _toast('组网配置已保存，正在连接 EasyTier...');

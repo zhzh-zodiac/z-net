@@ -263,6 +263,11 @@ impl StreamConn for MockStream {
         Box::pin(async move { self.inner.shutdown().await })
     }
 
+    fn into_split(self: Box<Self>) -> Option<(Box<dyn tokio::io::AsyncRead + Send + Unpin>, Box<dyn tokio::io::AsyncWrite + Send + Unpin>)> {
+        let (read, write) = tokio::io::split(self.inner);
+        Some((Box::new(read), Box::new(write)))
+    }
+
     fn split_conn(self: Box<Self>) -> Option<(BoxStreamConn, BoxStreamConn)> {
         let (read, write) = tokio::io::split(self.inner);
         Some((

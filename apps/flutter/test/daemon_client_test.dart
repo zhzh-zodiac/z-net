@@ -439,7 +439,12 @@ void main() {
           .first;
       final request = jsonDecode(line) as Map<String, dynamic>;
       requests.add(request);
-      socket.write(jsonEncode({'ok': true, 'data': {'applied': true}}));
+      socket.write(
+        jsonEncode({
+          'ok': true,
+          'data': {'applied': true},
+        }),
+      );
       socket.write('\n');
       await socket.flush();
       socket.destroy();

@@ -111,6 +111,7 @@ class MockDaemonClient implements DaemonClient {
   String? _overlayError;
   String _virtualIpv4 = '10.144.0.8/24';
   bool _overlayWired = true;
+  bool _enableExitNode = false;
   List<String> _peersConfig = ['tcp://router.lan:11010'];
   List<String> _subnetsConfig = ['192.168.31.0/24'];
 
@@ -122,6 +123,7 @@ class MockDaemonClient implements DaemonClient {
     'virtual_ipv4': _virtualIpv4,
     'overlay_wired': _overlayWired,
     'overlay_running': _peersConfig.isNotEmpty,
+    'enable_exit_node': _enableExitNode,
     'overlay_error': _overlayError,
     'network_name': _networkName,
     'peers_config': List<String>.from(_peersConfig),
@@ -338,6 +340,7 @@ class MockDaemonClient implements DaemonClient {
     required String virtualIpv4,
     required List<String> peers,
     List<String>? subnets,
+    bool? enableExitNode,
   }) async {
     if (networkName.trim().isEmpty || virtualIpv4.trim().isEmpty) {
       throw DaemonException('network name and virtual ipv4 are required');
@@ -347,6 +350,7 @@ class MockDaemonClient implements DaemonClient {
     _peersConfig = List<String>.from(peers);
     _subnetsConfig = List<String>.from(subnets ?? const <String>[]);
     _overlayError = null;
+    if (enableExitNode != null) _enableExitNode = enableExitNode;
     _overlayWired = peers.isNotEmpty;
     _epoch++;
     return {

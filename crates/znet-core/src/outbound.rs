@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::endpoint::Endpoint;
 
+/// Built-in SOCKS5 listener on a peer's encrypted overlay address.
+pub const DEFAULT_PEER_EXIT_PORT: u16 = 10801;
+
 /// 线路类型标签，用于 UI 展示与规则匹配时按类型批量选中。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

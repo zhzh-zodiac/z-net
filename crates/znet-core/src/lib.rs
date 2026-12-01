@@ -21,7 +21,7 @@ pub use endpoint::Endpoint;
 pub use error::{ErrorKind, NetError, NetResult};
 pub use outbound::{
     AnyTlsOutbound, DirectOutbound, HttpOutbound, Outbound, OutboundKind, PeerExitOutbound,
-    Socks5Outbound,
+    Socks5Outbound, DEFAULT_PEER_EXIT_PORT,
 };
 pub use scene::SceneRuleGroup;
 pub use target::Target;

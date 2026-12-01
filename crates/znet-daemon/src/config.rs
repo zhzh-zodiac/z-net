@@ -38,7 +38,7 @@ use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use znet_core::{
     AnyTlsOutbound, DirectOutbound, Endpoint, HttpOutbound, NetError, NetResult, Outbound,
-    PeerExitOutbound, SceneRuleGroup, Socks5Outbound,
+    PeerExitOutbound, SceneRuleGroup, Socks5Outbound, DEFAULT_PEER_EXIT_PORT,
 };
 use znet_overlay::{EasyTierConfig, PeerUri};
 
@@ -614,12 +614,32 @@ pub enum OutboundConfig {
         name: String,
         /// 出口机 VIP。
         peer: IpAddr,
+        #[serde(
+            default = "default_peer_exit_port",
+            deserialize_with = "deserialize_peer_exit_port"
+        )]
         port: u16,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         username: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         password: Option<String>,
     },
+}
+
+fn default_peer_exit_port() -> u16 {
+    DEFAULT_PEER_EXIT_PORT
+}
+
+fn deserialize_peer_exit_port<'de, D>(deserializer: D) -> Result<u16, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let port = u16::deserialize(deserializer)?;
+    Ok(if port == 0 {
+        DEFAULT_PEER_EXIT_PORT
+    } else {
+        port
+    })
 }
 
 impl OutboundConfig {
@@ -1402,6 +1422,34 @@ impl IpNetParseExt for IpNet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_exit_port_defaults_in_json_and_toml() {
+        for raw in [
+            r#"{"type":"peer-exit","name":"peer","peer":"10.144.0.2"}"#,
+            r#"{"type":"peer-exit","name":"peer","peer":"10.144.0.2","port":0}"#,
+        ] {
+            let outbound: OutboundConfig = serde_json::from_str(raw).unwrap();
+            assert!(matches!(
+                outbound,
+                OutboundConfig::PeerExit { port: 10801, .. }
+            ));
+        }
+        let outbound: OutboundConfig =
+            toml::from_str("type = 'peer-exit'\nname = 'peer'\npeer = '10.144.0.2'").unwrap();
+        assert!(matches!(
+            outbound,
+            OutboundConfig::PeerExit { port: 10801, .. }
+        ));
+        let outbound: OutboundConfig = serde_json::from_str(
+            r#"{"type":"peer-exit","name":"peer","peer":"10.144.0.2","port":7890}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            outbound,
+            OutboundConfig::PeerExit { port: 7890, .. }
+        ));
+    }
 
     const MINIMAL: &str = r#"
 [network]

@@ -65,6 +65,7 @@ abstract class DaemonClient {
     required String virtualIpv4,
     required List<String> peers,
     List<String>? subnets,
+    bool? enableExitNode,
   });
 }
 
@@ -96,8 +97,11 @@ abstract class _SocketDaemonClient implements DaemonClient {
   }
 
   @override
-  Future<Map<String, dynamic>> status() async =>
-      DaemonProtocol.object(await request('status'));
+  Future<Map<String, dynamic>> status() async {
+    final status = DaemonProtocol.object(await request('status'));
+    return {...status, 'enable_exit_node': status['enable_exit_node'] == true};
+  }
+
   @override
   Future<List<Map<String, dynamic>>> sceneList() async =>
       DaemonProtocol.objects(await request('scene-list'));
@@ -163,7 +167,9 @@ abstract class _SocketDaemonClient implements DaemonClient {
 
   @override
   Future<Map<String, dynamic>> setTakeover(bool enabled) async =>
-      DaemonProtocol.object(await request('set-takeover', {'enabled': enabled}));
+      DaemonProtocol.object(
+        await request('set-takeover', {'enabled': enabled}),
+      );
 
   @override
   Future<Map<String, dynamic>> netJoin({
@@ -172,6 +178,7 @@ abstract class _SocketDaemonClient implements DaemonClient {
     required String virtualIpv4,
     required List<String> peers,
     List<String>? subnets,
+    bool? enableExitNode,
   }) async => DaemonProtocol.object(
     await request('net-join', {
       'network_name': networkName,
@@ -180,6 +187,7 @@ abstract class _SocketDaemonClient implements DaemonClient {
       'virtual_ipv4': virtualIpv4,
       'peers': peers,
       'subnets': ?subnets,
+      'enable_exit_node': ?enableExitNode,
     }),
   );
 }

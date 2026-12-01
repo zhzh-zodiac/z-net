@@ -117,6 +117,8 @@ pub struct StatusReport {
     /// EasyTier 子进程是否正在运行。
     #[serde(default)]
     pub overlay_running: bool,
+    #[serde(default)]
+    pub enable_exit_node: bool,
     /// 最近一次启动覆盖网失败的原因。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlay_error: Option<String>,
@@ -716,6 +718,9 @@ impl DaemonState {
             peers_config: inner.peers_config.clone(),
             subnets_config: inner.subnets_config.clone(),
             overlay_running: inner.overlay_running,
+            enable_exit_node: self
+                .runtime()
+                .is_some_and(|runtime| runtime.config().network.enable_exit_node),
             overlay_error: inner.overlay_error.clone(),
         }
     }
