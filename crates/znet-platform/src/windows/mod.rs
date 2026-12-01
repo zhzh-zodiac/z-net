@@ -9,6 +9,8 @@ mod plan;
 mod process;
 mod route;
 #[cfg(windows)]
+mod service;
+#[cfg(windows)]
 mod wintun;
 
 pub use device::{decode_packet, MemoryWintun, PacketIo, WintunDevice};
@@ -29,5 +31,7 @@ pub use network::bind_unicast_if;
 pub use network::SystemInterfaceSource;
 #[cfg(target_os = "windows")]
 pub use process::SystemIpHelper;
+#[cfg(target_os = "windows")]
+pub use service::run_windows_service;
 #[cfg(target_os = "windows")]
 pub use wintun::{WintunAdapter, WintunSession};
