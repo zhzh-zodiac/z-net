@@ -3140,15 +3140,22 @@ class _DashboardState extends State<Dashboard> {
         .toList();
     final networkName = '${_status['network_name'] ?? ''}'.trim();
     final overlayError = '${_status['overlay_error'] ?? ''}'.trim();
+    final overlayEnabled = _status['overlay_enabled'] != false;
     final overlayRunning =
-        _status['overlay_running'] == true || _status['overlay_wired'] == true;
+        overlayEnabled &&
+        (_status['overlay_running'] == true ||
+            _status['overlay_wired'] == true);
     final peersConfig = _stringList(_status['peers_config']);
-    final overlayLabel = overlayRunning
+    final overlayLabel = !overlayEnabled
+        ? '组网已关闭'
+        : overlayRunning
         ? 'overlay 已联通'
         : overlayError.isNotEmpty
         ? 'overlay 未联通'
         : 'overlay 未配置';
-    final overlayColor = overlayRunning
+    final overlayColor = !overlayEnabled
+        ? palette.textMuted
+        : overlayRunning
         ? palette.accent
         : overlayError.isNotEmpty
         ? palette.amber
@@ -3207,7 +3214,33 @@ class _DashboardState extends State<Dashboard> {
                         ],
                       ),
                     ),
-                    _pill(_phaseShort, _phaseColor(palette)),
+                    Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          'EasyTier 组网',
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            color: palette.textSecondary,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        ZnetSwitch(
+                          key: const Key('overlay-toggle'),
+                          value: overlayEnabled,
+                          width: 42,
+                          height: 24,
+                          onChanged: _busy
+                              ? null
+                              : (value) => _action(
+                                  () => _client.setOverlay(value),
+                                  (_) => value
+                                      ? '已开启 EasyTier 组网'
+                                      : '已关闭 EasyTier 组网',
+                                ),
+                        ),
+                      ],
+                    ),
                   ],
                 ),
                 const SizedBox(height: 12),
@@ -3226,7 +3259,7 @@ class _DashboardState extends State<Dashboard> {
                       ),
                   ],
                 ),
-                if (!overlayRunning) ...[
+                if (overlayEnabled && !overlayRunning) ...[
                   const SizedBox(height: 8),
                   Text(
                     overlayError.isNotEmpty
@@ -3250,7 +3283,7 @@ class _DashboardState extends State<Dashboard> {
           peers.isEmpty
               ? _card(
                   Text(
-                    '暂无对端设备',
+                    overlayEnabled ? '暂无对端设备' : '组网已关闭，开启上方开关即可重新连接',
                     style: TextStyle(fontSize: 11.5, color: palette.textMuted),
                   ),
                 )

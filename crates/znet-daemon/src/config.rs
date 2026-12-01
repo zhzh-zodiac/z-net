@@ -398,6 +398,9 @@ impl ZnetConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkConfig {
+    /// Whether the EasyTier mesh should be connected.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     /// 本机实例名。
     pub instance_name: String,
     /// 网络名（组网的「房间号」）。
@@ -433,6 +436,7 @@ pub struct NetworkConfig {
 impl Default for NetworkConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
             instance_name: "znet-node".into(),
             network_name: "znet".into(),
             network_secret: String::new(),
@@ -1552,6 +1556,16 @@ instance_name = "node"
 network_name = "net"
 virtual_ipv4 = "10.144.0.3/24"
 "#;
+
+    #[test]
+    fn network_enabled_defaults_true_and_round_trips_false() {
+        let mut config = ZnetConfig::parse(MINIMAL).unwrap();
+        assert!(config.network.enabled);
+        config.network.enabled = false;
+        let encoded = toml::to_string(&config).unwrap();
+        assert!(encoded.contains("enabled = false"));
+        assert!(!ZnetConfig::parse(&encoded).unwrap().network.enabled);
+    }
 
     #[test]
     fn network_defaults_avoid_the_standalone_easytier_ports() {

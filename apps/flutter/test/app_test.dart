@@ -66,6 +66,16 @@ class PeerExitClient extends MockDaemonClient {
   }
 }
 
+class OverlayToggleClient extends MockDaemonClient {
+  final toggles = <bool>[];
+
+  @override
+  Future<Map<String, dynamic>> setOverlay(bool enabled) async {
+    toggles.add(enabled);
+    return super.setOverlay(enabled);
+  }
+}
+
 void main() {
   void size(WidgetTester tester) {
     tester.view.physicalSize = const Size(920, 900);
@@ -82,6 +92,32 @@ void main() {
     await tester.tap(find.text('组网对端出口 PeerExit').last);
     await tester.pumpAndSettle();
   }
+
+  testWidgets('EasyTier mesh switch disconnects and reconnects', (
+    tester,
+  ) async {
+    size(tester);
+    final client = OverlayToggleClient();
+    await tester.pumpWidget(ZnetApp(client: client));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('组网与设备'));
+    await tester.pumpAndSettle();
+    final toggle = find.byKey(const Key('overlay-toggle'));
+    expect(tester.widget<ZnetSwitch>(toggle).value, true);
+
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(client.toggles, [false]);
+    expect(tester.widget<ZnetSwitch>(toggle).value, false);
+    expect(find.text('组网已关闭'), findsOneWidget);
+    expect(find.text('组网已关闭，开启上方开关即可重新连接'), findsOneWidget);
+
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(client.toggles, [false, true]);
+    expect(tester.widget<ZnetSwitch>(toggle).value, true);
+    expect((await client.status())['peers'], isNotEmpty);
+  });
 
   testWidgets('administrator error installs service and retries takeover', (
     tester,

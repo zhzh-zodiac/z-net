@@ -23,6 +23,10 @@ use znet_overlay::{OverlayRoutes, PeerInfo, SubnetRoute};
 
 use crate::conns::{ConnectionRecord, ConnectionRegistry, ConnectionSnapshot, DnsCachePurge};
 
+fn default_true() -> bool {
+    true
+}
+
 /// 守护进程阶段。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -117,6 +121,8 @@ pub struct StatusReport {
     /// EasyTier 子进程是否正在运行。
     #[serde(default)]
     pub overlay_running: bool,
+    #[serde(default = "default_true")]
+    pub overlay_enabled: bool,
     #[serde(default)]
     pub enable_exit_node: bool,
     #[serde(default)]
@@ -740,6 +746,9 @@ impl DaemonState {
             peers_config: inner.peers_config.clone(),
             subnets_config: inner.subnets_config.clone(),
             overlay_running: inner.overlay_running,
+            overlay_enabled: self
+                .runtime()
+                .is_none_or(|runtime| runtime.config().network.enabled),
             enable_exit_node: self
                 .runtime()
                 .is_some_and(|runtime| runtime.config().network.enable_exit_node),

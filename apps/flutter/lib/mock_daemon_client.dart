@@ -112,6 +112,7 @@ class MockDaemonClient implements DaemonClient {
   String? _overlayError;
   String _virtualIpv4 = '10.144.0.8/24';
   bool _overlayWired = true;
+  bool _overlayEnabled = true;
   bool _enableExitNode = false;
   List<String> _peersConfig = ['tcp://router.lan:11010'];
   List<String> _subnetsConfig = ['192.168.31.0/24'];
@@ -122,8 +123,9 @@ class MockDaemonClient implements DaemonClient {
     'takeover': _takeover,
     'tun': 'utun7',
     'virtual_ipv4': _virtualIpv4,
-    'overlay_wired': _overlayWired,
-    'overlay_running': _peersConfig.isNotEmpty,
+    'overlay_wired': _overlayEnabled && _overlayWired,
+    'overlay_running': _overlayEnabled && _peersConfig.isNotEmpty,
+    'overlay_enabled': _overlayEnabled,
     'enable_exit_node': _enableExitNode,
     'shared_exits': _sharedExits
         .map((e) => Map<String, dynamic>.from(e))
@@ -135,7 +137,9 @@ class MockDaemonClient implements DaemonClient {
     'platform': 'macos-utun',
     'tun_available': true,
     'exit': _exit,
-    'peers': _peers.map((p) => Map<String, dynamic>.from(p)).toList(),
+    'peers': _overlayEnabled
+        ? _peers.map((p) => Map<String, dynamic>.from(p)).toList()
+        : <Map<String, dynamic>>[],
     'routes': await netRoutes(),
     'scenes': await sceneList(),
     'connections': _connections.length,
@@ -323,8 +327,9 @@ class MockDaemonClient implements DaemonClient {
   Future<List<Map<String, dynamic>>> conns() async =>
       _connections.map((c) => Map<String, dynamic>.from(c)).toList();
   @override
-  Future<List<Map<String, dynamic>>> netRoutes() async =>
-      _routes.map((r) => Map<String, dynamic>.from(r)).toList();
+  Future<List<Map<String, dynamic>>> netRoutes() async => _overlayEnabled
+      ? _routes.map((r) => Map<String, dynamic>.from(r)).toList()
+      : <Map<String, dynamic>>[];
 
   @override
   Future<Map<String, dynamic>> exitSet(String outbound) async {
@@ -386,6 +391,13 @@ class MockDaemonClient implements DaemonClient {
     // 暂停接管后 TUN 已经不在，存量连接不可能还活着。
     if (!enabled) _connections.clear();
     return {'enabled': enabled, 'phase': _takeover ? 'running' : 'paused'};
+  }
+
+  @override
+  Future<Map<String, dynamic>> setOverlay(bool enabled) async {
+    _overlayEnabled = enabled;
+    _epoch++;
+    return {'enabled': enabled};
   }
 
   @override

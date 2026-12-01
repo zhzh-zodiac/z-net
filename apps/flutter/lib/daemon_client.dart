@@ -73,6 +73,7 @@ abstract class DaemonClient {
     bool replace = false,
   });
   Future<Map<String, dynamic>> setTakeover(bool enabled);
+  Future<Map<String, dynamic>> setOverlay(bool enabled);
   Future<Map<String, dynamic>> netJoin({
     required String networkName,
     String? networkSecret,
@@ -199,6 +200,10 @@ abstract class _SocketDaemonClient implements DaemonClient {
       DaemonProtocol.object(
         await request('set-takeover', {'enabled': enabled}),
       );
+
+  @override
+  Future<Map<String, dynamic>> setOverlay(bool enabled) async =>
+      DaemonProtocol.object(await request('set-overlay', {'enabled': enabled}));
 
   @override
   Future<Map<String, dynamic>> netJoin({

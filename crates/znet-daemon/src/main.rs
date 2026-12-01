@@ -237,7 +237,7 @@ async fn run(args: Args) -> Result<(), String> {
     let mut overlay_running = false;
     let mut overlay_error = None;
     if let Some(provider) = &provider {
-        if !config.network.peers.is_empty() {
+        if config.network.enabled && !config.network.peers.is_empty() {
             match provider.start(&config.network.to_easytier().map_err(|e| e.to_string())?) {
                 Ok(()) => overlay_running = true,
                 Err(err) => {
@@ -400,6 +400,10 @@ async fn supervise_overlay(
     // 启动期已经按配置同步拉起过（见 `run`），这里把当前世代视为「已应用」。
     let mut applied = state.overlay_generation();
     let mut running = state.status().overlay_running;
+    let mut applied_network = state
+        .runtime()
+        .map(|runtime| runtime.config().network.clone())
+        .filter(|network| running && network.enabled);
     if running {
         refresh_overlay_transport(&state, &provider);
     }
@@ -418,8 +422,12 @@ async fn supervise_overlay(
         }
 
         let generation = state.overlay_generation();
-        if generation != applied {
+        let network = state
+            .runtime()
+            .map(|runtime| runtime.config().network.clone());
+        if generation != applied || network != applied_network {
             applied = generation;
+            applied_network = network.clone();
             stop_exit_servers(&mut exit_server).await;
             state.set_overlay_transport(None);
             if running {
@@ -428,12 +436,15 @@ async fn supervise_overlay(
                 }
                 running = false;
             }
-            let network = state
-                .runtime()
-                .map(|runtime| runtime.config().network.clone());
             let Some(network) = network else {
                 continue;
             };
+            if !network.enabled {
+                state.set_overlay_status(false, None);
+                state.update_overlay(Vec::new(), Some(network.virtual_ipv4));
+                last_poll = std::time::Instant::now();
+                continue;
+            }
             if network.peers.is_empty() {
                 // 没有静态对端：干净的「未加入」状态，等下一次 `net join`。
                 state.set_overlay_status(false, None);

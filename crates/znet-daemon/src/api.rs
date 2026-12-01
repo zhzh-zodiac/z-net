@@ -124,6 +124,10 @@ pub enum Request {
     SetTakeover {
         enabled: bool,
     },
+    /// Connect or disconnect EasyTier without discarding mesh configuration.
+    SetOverlay {
+        enabled: bool,
+    },
 }
 
 /// 控制响应。
@@ -399,6 +403,30 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
                 }
             }
             Response::ok(json!({ "enabled": enabled, "phase": state.phase().as_str() }))
+        }
+        Request::SetOverlay { enabled } => {
+            let result = state.update_config(None, |config| {
+                config.network.enabled = *enabled;
+                Ok(())
+            });
+            match result {
+                Ok(_) => {
+                    if let Some(runtime) = state.runtime() {
+                        let network = &runtime.config().network;
+                        state.set_network_config(
+                            network.network_name.clone(),
+                            Some(network.virtual_ipv4),
+                            network.peers.clone(),
+                            network.subnets.iter().map(ToString::to_string).collect(),
+                        );
+                        if !enabled {
+                            state.update_overlay(Vec::new(), Some(network.virtual_ipv4));
+                        }
+                    }
+                    Response::ok(json!({ "enabled": enabled }))
+                }
+                Err(err) => Response::err(err.to_string()),
+            }
         }
         Request::Shutdown => {
             state.set_phase(crate::state::Phase::Stopping);
@@ -1485,6 +1513,32 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
             encode_request(&Request::SetTakeover { enabled: false }).unwrap(),
             "{\"cmd\":\"set-takeover\",\"enabled\":false}\n"
         );
+    }
+
+    #[test]
+    fn set_overlay_persists_switch_and_preserves_network() {
+        let path =
+            std::env::temp_dir().join(format!("znet-api-overlay-{}.toml", std::process::id()));
+        let state = configured_state(path.clone());
+        let original = state.runtime().unwrap().config().network.clone();
+        let generation = state.overlay_generation();
+        let encoded = encode_request(&Request::SetOverlay { enabled: false }).unwrap();
+        assert_eq!(encoded, "{\"cmd\":\"set-overlay\",\"enabled\":false}\n");
+
+        let off = handle(&state, &Request::SetOverlay { enabled: false });
+        assert!(off.is_ok(), "{:?}", off.error);
+        assert_eq!(off.data.unwrap()["enabled"], false);
+        assert!(!state.status().overlay_enabled);
+        assert!(!ZnetConfig::load_validated(&path).unwrap().network.enabled);
+        assert!(state.overlay_generation() > generation);
+
+        let on = handle(&state, &Request::SetOverlay { enabled: true });
+        assert!(on.is_ok(), "{:?}", on.error);
+        assert_eq!(on.data.unwrap()["enabled"], true);
+        assert!(state.status().overlay_enabled);
+        let saved = ZnetConfig::load_validated(&path).unwrap().network;
+        assert_eq!(saved, original);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
