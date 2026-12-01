@@ -360,15 +360,15 @@ class _DashboardState extends State<Dashboard> {
     return null;
   }
 
-  /// URLTest 已测出的节点延迟，按节点名索引。
-  Map<String, num> get _nodeLatency {
-    final map = <String, num>{};
+  /// URLTest 结果按节点名索引：有数值表示测得的延迟，`null` 表示已探测但
+  /// 不可用（失败 / 超时），键不存在表示尚未测速。
+  Map<String, num?> get _nodeLatency {
+    final map = <String, num?>{};
     for (final group in _groups) {
       for (final node in DaemonProtocol.objects(group['nodes'] ?? [])) {
+        final name = '${node['name']}';
         final ms = node['latency_ms'];
-        if (node['available'] != false && ms is num) {
-          map['${node['name']}'] = ms;
-        }
+        map[name] = node['available'] != false && ms is num ? ms : null;
       }
     }
     return map;
@@ -965,6 +965,7 @@ class _DashboardState extends State<Dashboard> {
     final phase = _status['phase'];
     final running = phase == 'running';
     final paused = phase == 'paused';
+    final starting = phase == 'starting';
     final accent = running
         ? palette.accent
         : paused
@@ -1021,7 +1022,13 @@ class _DashboardState extends State<Dashboard> {
                   _microTag('znet0 · Wintun', palette.textSecondary),
                   const SizedBox(width: 6),
                   _pill(
-                    paused ? '系统直连' : running ? '运行中' : '空跑',
+                    paused
+                        ? '系统直连'
+                        : running
+                        ? '运行中'
+                        : starting
+                        ? '启动中'
+                        : '空跑',
                     accent,
                   ),
                 ],
@@ -1169,8 +1176,15 @@ class _DashboardState extends State<Dashboard> {
     final enabled = scene['enabled'] == true;
     final active = _activeFor(scene['id']);
     final paused = _status['phase'] == 'paused';
+    // `enabled` 是配置态，`paused` 是总闸：两者都为真时必须显示「已开启 ·
+    // 待接管」，否则用户点了卡片却仍看到「未开启」。
     final lit = enabled && !paused;
-    final dotColor = lit ? palette.accent : palette.textMuted;
+    final pending = enabled && paused;
+    final dotColor = lit
+        ? palette.accent
+        : pending
+        ? palette.accent.withValues(alpha: 0.65)
+        : palette.textMuted;
     final rules = (scene['rules'] as List?)?.length ?? 0;
     return Material(
       color: Colors.transparent,
@@ -1193,10 +1207,14 @@ class _DashboardState extends State<Dashboard> {
           curve: Curves.easeOutCubic,
           padding: const EdgeInsets.all(13),
           decoration: BoxDecoration(
-            color: lit ? palette.accentSoft : palette.surface,
+            color: lit || pending ? palette.accentSoft : palette.surface,
             borderRadius: BorderRadius.circular(16),
             border: Border.all(
-              color: lit ? palette.accentBorder : palette.border,
+              color: lit
+                  ? palette.accentBorder
+                  : pending
+                  ? palette.accentBorder.withValues(alpha: 0.35)
+                  : palette.border,
             ),
           ),
           child: Column(
@@ -1230,7 +1248,9 @@ class _DashboardState extends State<Dashboard> {
                       style: TextStyle(
                         fontSize: 13,
                         fontWeight: FontWeight.w600,
-                        color: lit ? palette.textPrimary : palette.textSecondary,
+                        color: enabled
+                            ? palette.textPrimary
+                            : palette.textSecondary,
                       ),
                     ),
                   ),
@@ -1241,19 +1261,35 @@ class _DashboardState extends State<Dashboard> {
                       vertical: 2,
                     ),
                     decoration: BoxDecoration(
-                      color: lit ? palette.accent : palette.surfaceHover,
+                      color: lit
+                          ? palette.accent
+                          : pending
+                          ? palette.accentSoft
+                          : palette.surfaceHover,
                       borderRadius: BorderRadius.circular(20),
                       border: Border.all(
-                        color: lit ? palette.accent : palette.border,
+                        color: lit
+                            ? palette.accent
+                            : pending
+                            ? palette.accentBorder
+                            : palette.border,
                       ),
                     ),
                     child: Text(
-                      lit ? '已开启' : '未开启',
+                      !enabled
+                          ? '未开启'
+                          : pending
+                          ? '已开启 · 待接管'
+                          : '已开启',
                       style: TextStyle(
                         fontSize: 9,
                         fontWeight: FontWeight.w600,
                         letterSpacing: 0.2,
-                        color: lit ? Colors.white : palette.textMuted,
+                        color: lit
+                            ? Colors.white
+                            : pending
+                            ? palette.accent
+                            : palette.textMuted,
                       ),
                     ),
                   ),
@@ -1286,7 +1322,11 @@ class _DashboardState extends State<Dashboard> {
                 children: [
                   Expanded(
                     child: Text(
-                      lit ? '$active 条活跃连接' : '点击卡片开启',
+                      !enabled
+                          ? '点击卡片开启'
+                          : pending
+                          ? '恢复接管后生效'
+                          : '$active 条活跃连接',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: monoStyle(
@@ -1371,7 +1411,18 @@ class _DashboardState extends State<Dashboard> {
             final selected = _status['exit'] == name;
             final deletable =
                 !_isBuiltinLine(line) && line['type'] != 'urltest';
+            final measured = latency.containsKey(name);
             final ms = latency[name];
+            final latencyText = !measured
+                ? '—'
+                : ms is num
+                ? '$ms ms'
+                : '不可用';
+            final latencyTint = !measured
+                ? latencyColor(context, null)
+                : ms is num
+                ? latencyColor(context, ms)
+                : palette.amber;
             return Container(
               decoration: BoxDecoration(
                 color: selected ? palette.accentSoft : Colors.transparent,
@@ -1461,12 +1512,12 @@ class _DashboardState extends State<Dashboard> {
                         SizedBox(
                           width: 62,
                           child: Text(
-                            ms == null ? '—' : '$ms ms',
+                            latencyText,
                             textAlign: TextAlign.right,
                             style: monoStyle(
                               fontSize: 10.5,
                               fontWeight: FontWeight.w600,
-                              color: latencyColor(context, ms),
+                              color: latencyTint,
                             ),
                           ),
                         ),

@@ -121,6 +121,36 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('paused scene card shows pending badge and toggles immediately', (
+    tester,
+  ) async {
+    size(tester, 920, 620);
+    final client = MockDaemonClient();
+    await tester.pumpWidget(ZnetApp(client: client));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('takeover-switch')));
+    await tester.pumpAndSettle();
+    expect((await client.status())['phase'], 'paused');
+
+    final card = find.byKey(const Key('scene-company-vpn'));
+    Finder badge(String text) =>
+        find.descendant(of: card, matching: find.text(text));
+    // 总闸关掉后，配置里仍开启的场景必须显示「已开启 · 待接管」。
+    expect(badge('已开启 · 待接管'), findsOneWidget);
+    expect(badge('未开启'), findsNothing);
+
+    await tester.tap(card);
+    await tester.pumpAndSettle();
+    expect((await client.sceneList()).first['enabled'], false);
+    expect(badge('未开启'), findsOneWidget);
+    expect(badge('已开启 · 待接管'), findsNothing);
+
+    await tester.tap(card);
+    await tester.pumpAndSettle();
+    expect(badge('已开启 · 待接管'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('theme, snapshot export/import and scene drawer edit', (
     tester,
   ) async {

@@ -224,6 +224,42 @@ impl Runtime {
             test.run_once().await;
             out.push(view_of(&name, test));
         }
+        // `None` 表示「全部线路测速」：配置里的 URLTest 组未必覆盖所有出站
+        // （默认 Windows 配置只有 direct / atrust 且没有任何 [[urltest]]），
+        // 此时补测所有尚未被任何组覆盖的出站，避免 UI 恒显示 `-`。
+        if group.is_none() {
+            let covered: std::collections::HashSet<&str> = out
+                .iter()
+                .flat_map(|view| view.nodes.iter().map(|node| node.name.as_str()))
+                .collect();
+            let uncovered: Vec<String> = self
+                .config
+                .outbounds()?
+                .into_iter()
+                .map(|outbound| outbound.name().to_owned())
+                .filter(|name| !covered.contains(name.as_str()))
+                .collect();
+            if !uncovered.is_empty() {
+                let direct_probe: SocketAddr =
+                    DIRECT_PROBE.parse().expect("static direct probe address is valid");
+                let prober = Arc::new(TransportProber::new(
+                    Arc::clone(&self.transport),
+                    self.config.outbounds()?,
+                    direct_probe,
+                ));
+                let test = UrlTest::new(
+                    uncovered,
+                    prober,
+                    UrlTestConfig {
+                        interval: UrlTestConfig::default().interval,
+                        timeout: std::time::Duration::from_secs(3),
+                        max_failures: UrlTestConfig::default().max_failures,
+                    },
+                );
+                test.run_once().await;
+                out.push(view_of("outbounds", &test));
+            }
+        }
         Ok(out)
     }
 }
@@ -433,6 +469,45 @@ upstream_outbound = "atrust"
         let runtime = Runtime::build(config(), transport).unwrap();
         let err = block_on(runtime.run_urltest(Some("nope")));
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn urltest_without_groups_probes_every_outbound() {
+        // 默认 Windows 配置没有 [[urltest]]：`run_urltest(None)` 必须补测所有出站，
+        // 否则「一键测速」返回空组、UI 上每条线路都显示 `-`。
+        let toml = r#"
+[network]
+instance_name = "test"
+network_name = "net"
+virtual_ipv4 = "10.144.0.3/24"
+[daemon]
+default_exit = "atrust"
+[[outbounds]]
+name = "direct"
+type = "direct"
+[[outbounds]]
+name = "atrust"
+type = "socks5"
+server = "127.0.0.1:1080"
+"#;
+        let transport = Arc::new(MockTransport::new());
+        // 让两路探测都能建连，断言拿到的是真实测量值而非失败占位。
+        let _direct = block_on(transport.listen_addr(DIRECT_PROBE.parse().unwrap())).unwrap();
+        let _atrust = block_on(transport.listen_addr("127.0.0.1:1080".parse().unwrap())).unwrap();
+        let runtime = Runtime::build(ZnetConfig::parse(toml).unwrap(), transport).unwrap();
+        assert!(runtime.urltest_names().is_empty());
+
+        let views = block_on(runtime.run_urltest(None)).unwrap();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].name, "outbounds");
+        let mut names: Vec<&str> = views[0].nodes.iter().map(|node| node.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, vec!["atrust", "direct"]);
+        assert!(views[0]
+            .nodes
+            .iter()
+            .all(|node| node.available && node.latency_ms.is_some()));
+        assert!(views[0].tested_at_millis.is_some());
     }
 
     // 该测试只需同步路径；避免引入额外依赖，用当前线程 runtime 驱动。
