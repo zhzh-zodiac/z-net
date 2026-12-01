@@ -2,6 +2,27 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:znet_flutter/app.dart';
 import 'package:znet_flutter/mock_daemon_client.dart';
+import 'package:znet_flutter/theme.dart';
+
+class AdministratorTakeoverClient extends MockDaemonClient {
+  bool installed = false;
+  int enableAttempts = 0;
+
+  @override
+  Future<Map<String, dynamic>> status() async => {
+    ...await super.status(),
+    'phase': installed && enableAttempts > 0 ? 'running' : 'paused',
+    'takeover': installed && enableAttempts > 0,
+    if (!installed && enableAttempts > 0)
+      'takeover_error': 'open Wintun znet0 (run as administrator)',
+  };
+
+  @override
+  Future<Map<String, dynamic>> setTakeover(bool enabled) async {
+    if (enabled) enableAttempts++;
+    return {'enabled': enabled};
+  }
+}
 
 class PeerExitClient extends MockDaemonClient {
   PeerExitClient(this.onlinePeers);
@@ -61,6 +82,64 @@ void main() {
     await tester.tap(find.text('组网对端出口 PeerExit').last);
     await tester.pumpAndSettle();
   }
+
+  testWidgets('administrator error installs service and retries takeover', (
+    tester,
+  ) async {
+    size(tester);
+    final client = AdministratorTakeoverClient();
+    var installations = 0;
+    await tester.pumpWidget(
+      ZnetApp(
+        client: client,
+        onInstallService: () async {
+          installations++;
+          client.installed = true;
+          return true;
+        },
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('takeover-switch')));
+    await tester.pumpAndSettle();
+    expect(installations, 1);
+    expect(client.enableAttempts, 2);
+    expect((await client.status())['phase'], 'running');
+    expect(
+      tester
+          .widget<ZnetSwitch>(find.byKey(const Key('takeover-switch')))
+          .loading,
+      false,
+    );
+    expect(find.textContaining('已自动安装系统服务并开启单 TUN 接管'), findsOneWidget);
+  });
+
+  testWidgets('cancelled UAC clears takeover loading state', (tester) async {
+    size(tester);
+    final client = AdministratorTakeoverClient();
+    var installations = 0;
+    await tester.pumpWidget(
+      ZnetApp(
+        client: client,
+        onInstallService: () async {
+          installations++;
+          return false;
+        },
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('takeover-switch')));
+    await tester.pumpAndSettle();
+    expect(installations, 1);
+    expect(client.enableAttempts, 1);
+    expect(
+      tester
+          .widget<ZnetSwitch>(find.byKey(const Key('takeover-switch')))
+          .loading,
+      false,
+    );
+    expect(find.textContaining('已取消授权'), findsOneWidget);
+  });
 
   testWidgets('adds, toggles and deletes a local shared exit', (tester) async {
     size(tester);

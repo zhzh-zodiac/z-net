@@ -4,13 +4,104 @@ import 'dart:io';
 
 import 'daemon_client.dart';
 
+typedef DaemonCommandRunner =
+    Future<ProcessResult> Function(String executable, List<String> arguments);
+
 /// Automatically locates and launches the bundled/local `znetd` backend on
 /// desktop platforms so double-clicking the app works out of the box.
 class DaemonLauncher {
-  DaemonLauncher({required this.endpoint});
+  DaemonLauncher({required this.endpoint, DaemonCommandRunner? commandRunner})
+    : _commandRunner = commandRunner ?? Process.run;
 
   final String endpoint;
+  final DaemonCommandRunner _commandRunner;
   Process? _ownedProcess;
+
+  static String _psQuote(String value) => value.replaceAll("'", "''");
+
+  /// Script run by the single elevated PowerShell child process.
+  static String windowsServiceInstallScript(
+    String daemonPath,
+    String configPath,
+  ) {
+    final daemon = _psQuote(daemonPath);
+    final config = _psQuote(configPath);
+    return '''
+\$ErrorActionPreference = 'Stop'
+\$target = 'C:\\ProgramData\\z-net\\znet.toml'
+New-Item -ItemType Directory -Force -Path 'C:\\ProgramData\\z-net' | Out-Null
+if (-not (Test-Path -LiteralPath \$target)) {
+  Copy-Item -LiteralPath '$config' -Destination \$target
+}
+if (Get-Service -Name ZNetDaemon -ErrorAction SilentlyContinue) {
+  sc.exe stop ZNetDaemon | Out-Null
+  try { (Get-Service ZNetDaemon).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30)) } catch { throw 'Service did not stop' }
+  sc.exe delete ZNetDaemon | Out-Null
+  if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
+  for (\$i = 0; \$i -lt 30 -and (Get-Service ZNetDaemon -ErrorAction SilentlyContinue); \$i++) { Start-Sleep -Seconds 1 }
+  if (Get-Service ZNetDaemon -ErrorAction SilentlyContinue) { throw 'Service is still pending deletion' }
+}
+\$binPath = '"$daemon" --service --config "C:\\ProgramData\\z-net\\znet.toml" --socket tcp://127.0.0.1:17777'
+sc.exe create ZNetDaemon binPath= \$binPath start= auto obj= LocalSystem | Out-Null
+if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
+sc.exe failure ZNetDaemon reset= 86400 actions= restart/5000/restart/10000/restart/30000 | Out-Null
+if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
+sc.exe start ZNetDaemon | Out-Null
+if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
+''';
+  }
+
+  /// Installs or repairs the SYSTEM daemon after one UAC approval.
+  Future<bool> installWindowsService(DaemonClient client) async {
+    if (!Platform.isWindows) return false;
+    final daemonPath = _findDaemonBinary();
+    if (daemonPath == null) return false;
+    final configPath = await _ensureConfigFile();
+    if (_ownedProcess != null) await shutdownGracefully();
+
+    Directory? tempDir;
+    try {
+      tempDir = await Directory.systemTemp.createTemp('znet-service-');
+      final script = File(
+        '${tempDir.path}${Platform.pathSeparator}install.ps1',
+      );
+      await script.writeAsString(
+        windowsServiceInstallScript(daemonPath, configPath),
+      );
+      // Start-Process joins ArgumentList into one command line. Quoting the
+      // -File value keeps paths containing spaces intact in Windows PowerShell.
+      final scriptArgument = _psQuote('"${script.path}"');
+      final command =
+          "\$p = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden "
+          "-PassThru -Wait -ArgumentList @('-NoProfile','-ExecutionPolicy',"
+          "'Bypass','-File','$scriptArgument'); exit \$p.ExitCode";
+      final result = await _commandRunner('powershell.exe', [
+        '-NoProfile',
+        '-Command',
+        command,
+      ]);
+      if (result.exitCode == 0) {
+        final deadline = DateTime.now().add(const Duration(seconds: 10));
+        while (DateTime.now().isBefore(deadline)) {
+          if (await _isAlive(client)) return true;
+          await Future<void>.delayed(const Duration(milliseconds: 250));
+        }
+      }
+    } catch (_) {
+      // UAC cancellation and PowerShell failures both leave the UI connected
+      // through the original unprivileged daemon.
+    } finally {
+      if (tempDir != null) {
+        try {
+          await tempDir.delete(recursive: true);
+        } catch (_) {}
+      }
+    }
+    try {
+      await ensureRunning(client);
+    } catch (_) {}
+    return false;
+  }
 
   static const String defaultConfigTemplate = '''
 [network]

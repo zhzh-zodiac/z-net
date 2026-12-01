@@ -17,12 +17,14 @@ class ZnetApp extends StatefulWidget {
     this.demoClient,
     this.launcher,
     this.onEnsureDaemon,
+    this.onInstallService,
     this.onDisposeDaemon,
   });
   final DaemonClient client;
   final DaemonClient? demoClient;
   final DaemonLauncher? launcher;
   final Future<void> Function()? onEnsureDaemon;
+  final Future<bool> Function()? onInstallService;
   final VoidCallback? onDisposeDaemon;
 
   @override
@@ -67,6 +69,7 @@ class _ZnetAppState extends State<ZnetApp> {
       client: widget.client,
       demoClient: widget.demoClient,
       onEnsureDaemon: widget.onEnsureDaemon,
+      onInstallService: widget.onInstallService,
       themeMode: mode,
       onThemeChanged: (next) => setState(() => mode = next),
     ),
@@ -79,12 +82,14 @@ class Dashboard extends StatefulWidget {
     required this.client,
     this.demoClient,
     this.onEnsureDaemon,
+    this.onInstallService,
     this.themeMode = ThemeMode.system,
     this.onThemeChanged,
   });
   final DaemonClient client;
   final DaemonClient? demoClient;
   final Future<void> Function()? onEnsureDaemon;
+  final Future<bool> Function()? onInstallService;
   final ThemeMode themeMode;
   final ValueChanged<ThemeMode>? onThemeChanged;
 
@@ -299,15 +304,51 @@ class _DashboardState extends State<Dashboard> {
         }
       }
       if (!mounted) return;
+      if (enabled &&
+          takeoverError?.toLowerCase().contains('administrator') == true &&
+          widget.onInstallService != null) {
+        _toast('正在请求管理员权限安装后台服务（仅需一次）...');
+        final installed = await widget.onInstallService!();
+        if (!mounted) return;
+        if (!installed) {
+          failed = true;
+          await _refresh(silent: true);
+          _toast('已取消授权；如需开启接管，请允许安装系统服务或右键以管理员运行 z-net.exe');
+          return;
+        }
+        takeoverError = null;
+        await _client.setTakeover(true);
+        for (var attempt = 0; attempt < 40; attempt++) {
+          await _refresh(silent: true);
+          if (!mounted) return;
+          if (_status['phase'] == 'running') {
+            settled = true;
+            break;
+          }
+          final err = '${_status['takeover_error'] ?? ''}'.trim();
+          if (err.isNotEmpty) {
+            takeoverError = err;
+            break;
+          }
+          if (attempt < 39) {
+            await Future<void>.delayed(const Duration(milliseconds: 350));
+          }
+        }
+        if (settled) {
+          _toast('已自动安装系统服务并开启单 TUN 接管（后续免 UAC 弹窗）');
+          return;
+        }
+      }
       if (takeoverError != null) {
         failed = true;
         final hint = takeoverError.toLowerCase().contains('administrator')
-            ? '开启接管失败：需要管理员权限（请以管理员运行一次 scripts\\install-windows-service.ps1 安装系统服务，或右键以管理员身份运行 z-net.exe）'
+            ? '开启接管失败：需要管理员权限（请安装后台服务，或右键以管理员身份运行 z-net.exe）'
             : '开启接管失败：$takeoverError';
         _toast(hint);
       } else if (settled) {
         _toast(enabled ? '已恢复单 TUN 接管' : '已暂停接管，路由与 DNS 已还原');
       } else {
+        if (enabled && widget.onInstallService != null) failed = true;
         _toast(enabled ? '正在后台开启接管，请稍候...' : '正在后台还原网络，请稍候...');
       }
     } catch (error) {
@@ -322,6 +363,22 @@ class _DashboardState extends State<Dashboard> {
           }
         });
       }
+    }
+  }
+
+  Future<void> _installService() async {
+    if (_busy || widget.onInstallService == null) return;
+    setState(() => _busy = true);
+    _toast('正在请求管理员权限安装后台服务（仅需一次）...');
+    try {
+      final installed = await widget.onInstallService!();
+      if (!mounted) return;
+      await _refresh(silent: true);
+      _toast(installed ? '后台服务已安装并启动' : '后台服务安装未完成，请检查授权或重试');
+    } catch (error) {
+      _toast('后台服务安装失败：$error');
+    } finally {
+      if (mounted) setState(() => _busy = false);
     }
   }
 
@@ -3685,6 +3742,13 @@ class _DashboardState extends State<Dashboard> {
                       icon: const Icon(Icons.download_rounded, size: 16),
                       label: const Text('导入快照'),
                     ),
+                    if (widget.onInstallService != null)
+                      OutlinedButton.icon(
+                        key: const Key('install-windows-service'),
+                        onPressed: _busy ? null : _installService,
+                        icon: const Icon(Icons.security_rounded, size: 16),
+                        label: const Text('安装 / 重装后台服务（免 UAC）'),
+                      ),
                     if (json != null)
                       OutlinedButton.icon(
                         key: const Key('copy-snapshot'),

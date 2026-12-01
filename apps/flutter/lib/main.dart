@@ -41,6 +41,9 @@ Future<void> main() async {
       onEnsureDaemon: launcher == null
           ? null
           : () => launcher.ensureRunning(client),
+      onInstallService: Platform.isWindows && launcher != null
+          ? () => launcher.installWindowsService(client)
+          : null,
       onDisposeDaemon: launcher?.dispose,
     ),
   );

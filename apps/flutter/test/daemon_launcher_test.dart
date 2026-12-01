@@ -5,6 +5,19 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:znet_flutter/daemon_launcher.dart';
 
 void main() {
+  test('Windows service script installs the bundled daemon as SYSTEM', () {
+    final script = DaemonLauncher.windowsServiceInstallScript(
+      r"C:\Portable App\znetd.exe",
+      r"C:\Users\O'Brien\AppData\Roaming\z-net\znet.toml",
+    );
+    expect(script, contains('sc.exe create ZNetDaemon'));
+    expect(script, contains('--service'));
+    expect(script, contains(r'C:\ProgramData\z-net\znet.toml'));
+    expect(script, contains('127.0.0.1:17777'));
+    expect(script, contains("O''Brien"));
+    expect(script, contains('obj= LocalSystem'));
+  });
+
   test('external TCP daemon receives pause request on graceful exit', () async {
     final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     final received = <String>[];

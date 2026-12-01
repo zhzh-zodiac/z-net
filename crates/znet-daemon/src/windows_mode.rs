@@ -140,7 +140,7 @@ pub(super) async fn real_mode(
     let server_state = Arc::clone(&state);
     let server_task = tokio::spawn(async move { server.serve(server_state).await });
     let mut runner = SystemRunner;
-    let mut outcome = Ok(());
+    let outcome = Ok(());
     while state.phase() != Phase::Stopping {
         if state.takeover_desired() {
             state.set_takeover_error(None);
