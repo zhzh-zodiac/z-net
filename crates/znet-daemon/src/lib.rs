@@ -65,10 +65,8 @@ pub const SOCKET_ENV: &str = "ZNET_SOCKET";
 
 /// 上游 EasyTier 是否已**进程内**接入。
 ///
-/// 当前 `znet-overlay` 走的是独立进程 + SOCKS5 数据面适配（`SubprocessEasyTierProvider`），
-/// 进程内 `data_plane_*` 虚拟 Socket 仍未接入，因此这里是 `false`——如实报告，
-/// 不假装已经可用。
-pub const OVERLAY_NATIVE_WIRED: bool = false;
+/// 当前二进制是否编入 EasyTier 进程内数据面。
+pub const OVERLAY_NATIVE_WIRED: bool = cfg!(feature = "easytier-native");
 
 /// 默认本地控制地址。
 ///
@@ -139,8 +137,7 @@ mod tests {
     fn capabilities_are_honest() {
         let caps = Capabilities::current();
         assert!(caps.control_api);
-        // Wave 1 未接入上游数据面
-        assert!(!caps.overlay_native);
+        assert_eq!(caps.overlay_native, OVERLAY_NATIVE_WIRED);
         assert_eq!(caps.tun, znet_platform::tun_available());
     }
 }

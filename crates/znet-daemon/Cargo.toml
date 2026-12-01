@@ -11,6 +11,10 @@ publish.workspace = true
 name = "znetd"
 path = "src/main.rs"
 
+[features]
+default = ["easytier-native"]
+easytier-native = ["znet-overlay/easytier-native"]
+
 [dependencies]
 znet-core.workspace = true
 znet-transport.workspace = true

@@ -17,12 +17,10 @@
 //! 1. **子进程（当前真机可用）**：[`SubprocessEasyTierProvider`] 把上游发行版
 //!    `easytier-core --no-tun --socks5 127.0.0.1:<port>` 作为外部进程运行，
 //!    用 [`ProcessEasyTierCli`] 读 `easytier-cli` 的 JSON 拿对端与子网路由，
-//!    再用内置 SOCKS5 门户完成覆盖网 TCP/UDP 拨号。本 crate 因此**零上游构建依赖**
-//!    （不需要 `protoc`、不需要链接 LGPL 代码）。
-//! 2. **进程内嵌入（`easytier-native`，尚未接线）**：上游 `v2.7.1`
-//!    （commit `0d9c52b169dc2112687ddefcf571cd01d383193c`）实测可编译，
-//!    但构建期需要 `protoc`，且数据面 API 需要先装配 `InstanceManager`。
-//!    结论与映射表见 `src/native.rs`。
+//!    再用内置 SOCKS5 门户完成覆盖网 TCP/UDP 拨号。关闭 native feature 时
+//!    不需要构建上游或安装 `protoc`。
+//! 2. **进程内嵌入（`easytier-native`）**：直接使用 EasyTier v2.7.1 的
+//!    `InstanceManager` 与虚拟 TCP/UDP Socket；构建期需要 `protoc`。
 //! 3. **内存 Mock**：[`mock`] 让 `OverlayTransport`、`znet-daemon` 的测试
 //!    完全脱离 EasyTier 运行。
 
@@ -43,6 +41,8 @@ pub use config::{
     EasyTierConfig, PeerScheme, PeerUri, DEFAULT_MTU, DEFAULT_RPC_PORTAL,
 };
 pub use instance::EasyTierInstance;
+#[cfg(feature = "easytier-native")]
+pub use native::{NativeDataPlane, NativeEasyTierProvider};
 pub use provider::{EasyTierProvider, OverlayDataPlane, OverlayStatus, PeerCost, PeerId, PeerInfo};
 pub use routes::{
     parse_cidr, OverlayRoutes, RouteKind, SubnetRoute, CAPTURE_ROUTE_A, CAPTURE_ROUTE_B,

@@ -1025,7 +1025,7 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
         let data = response.data.unwrap();
         assert_eq!(data["phase"], "running");
         assert_eq!(data["tun"], "utun7");
-        assert_eq!(data["overlay_wired"], false);
+        assert_eq!(data["overlay_wired"], crate::OVERLAY_NATIVE_WIRED);
         assert_eq!(
             data["platform"],
             if cfg!(windows) {

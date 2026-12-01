@@ -35,7 +35,13 @@ use znet_daemon::pipeline::DnsAction;
 use znet_daemon::runtime::Runtime;
 use znet_daemon::state::normalize_virtual_cidr;
 use znet_daemon::{ControlServer, DaemonState, Phase};
-use znet_overlay::{EasyTierConfig, EasyTierProvider, OverlayTransport, PeerInfo, SubnetRoute, SubprocessEasyTierProvider};
+use znet_overlay::{EasyTierConfig, EasyTierProvider, OverlayTransport, PeerInfo, SubnetRoute};
+#[cfg(feature = "easytier-native")]
+use znet_overlay::NativeEasyTierProvider;
+#[cfg(not(feature = "easytier-native"))]
+use znet_overlay::SubprocessEasyTierProvider;
+#[cfg(all(test, unix, feature = "easytier-native"))]
+use znet_overlay::SubprocessEasyTierProvider;
 use znet_platform::{DnsPlan, RoutePlan, SystemRunner, TakeoverPlan};
 #[cfg(not(windows))]
 use znet_platform::{TunDevice, FRAME_HEADER_LEN, MAX_PACKET_LEN};
@@ -189,21 +195,31 @@ async fn run(args: Args) -> Result<(), String> {
     let (transport, direct_dns): (Arc<dyn Transport>, Vec<std::net::SocketAddr>) =
         (Arc::new(OsTransport::new()), Vec::new());
 
-    // 真实模式总是构造 provider：是否真正启动由「配置里有对端」与后台 supervisor 决定。
-    // 这样 `net join` 之后可以复用同一个数据面对象（SOCKS5 门户端口不变）。
+    // 真实模式总是构造 provider；是否启动由配置和后台 supervisor 决定。
+    #[cfg(not(feature = "easytier-native"))]
     let easytier_bin = config.daemon.resolve_easytier_bin();
+    #[cfg(not(feature = "easytier-native"))]
     println!("easytier     {}", easytier_bin.display());
+    #[cfg(feature = "easytier-native")]
+    println!("easytier     embedded v2.7.1");
     let provider: Option<Arc<dyn EasyTierProvider>> = if args.dry_run {
         None
     } else {
-        let mut subprocess = SubprocessEasyTierProvider::new(easytier_bin);
-        if let Some(port) = config.daemon.easytier_socks5_port {
-            subprocess = subprocess.with_socks5(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+        #[cfg(feature = "easytier-native")]
+        {
+            Some(Arc::new(NativeEasyTierProvider::new(tokio::runtime::Handle::current())))
         }
-        Some(Arc::new(subprocess))
+        #[cfg(not(feature = "easytier-native"))]
+        {
+            let mut subprocess = SubprocessEasyTierProvider::new(easytier_bin);
+            if let Some(port) = config.daemon.easytier_socks5_port {
+                subprocess = subprocess.with_socks5(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+            }
+            Some(Arc::new(subprocess))
+        }
     };
 
-    // 启动期同步拉起一次：数据面（SOCKS5 门户）必须在 real_mode 建 TUN 之前就绪。
+    // 启动期拉起一次；虚拟 Socket 会在首次绑定时等待数据面就绪。
     let mut overlay_running = false;
     let mut overlay_error = None;
     if let Some(provider) = &provider {
