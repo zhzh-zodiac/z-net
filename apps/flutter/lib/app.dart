@@ -280,9 +280,16 @@ class _DashboardState extends State<Dashboard> {
       final expected = enabled ? 'running' : 'paused';
       final waiting = !_demo && _status['tun_available'] == true;
       final attempts = waiting ? 40 : 1;
+      String? takeoverError;
       for (var attempt = 0; attempt < attempts; attempt++) {
+        await _client.status();
         await _refresh(silent: true);
         if (!mounted) return;
+        final err = '${_status['takeover_error'] ?? ''}'.trim();
+        if (enabled && err.isNotEmpty) {
+          takeoverError = err;
+          break;
+        }
         if (!waiting || _status['phase'] == expected) {
           settled = true;
           break;
@@ -292,7 +299,13 @@ class _DashboardState extends State<Dashboard> {
         }
       }
       if (!mounted) return;
-      if (settled) {
+      if (takeoverError != null) {
+        failed = true;
+        final hint = takeoverError.toLowerCase().contains('administrator')
+            ? '开启接管失败：需要管理员权限（请以管理员运行一次 scripts\\install-windows-service.ps1 安装系统服务，或右键以管理员身份运行 z-net.exe）'
+            : '开启接管失败：$takeoverError';
+        _toast(hint);
+      } else if (settled) {
         _toast(enabled ? '已恢复单 TUN 接管' : '已暂停接管，路由与 DNS 已还原');
       } else {
         _toast(enabled ? '正在后台开启接管，请稍候...' : '正在后台还原网络，请稍候...');

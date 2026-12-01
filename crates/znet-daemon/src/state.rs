@@ -124,6 +124,9 @@ pub struct StatusReport {
     /// 最近一次启动覆盖网失败的原因。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlay_error: Option<String>,
+    /// 最近一次开启/还原单 TUN 接管失败的原因（例如未以管理员或 SYSTEM 服务运行）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takeover_error: Option<String>,
 }
 
 /// 场景开关结果。
@@ -173,6 +176,7 @@ struct Inner {
     /// EasyTier 子进程状态（由后台 supervisor 维护）。
     overlay_running: bool,
     overlay_error: Option<String>,
+    takeover_error: Option<String>,
     /// 组网配置世代：`net join` 每次推进它，触发 supervisor 热重启 EasyTier。
     overlay_generation: u64,
 }
@@ -216,6 +220,7 @@ impl DaemonState {
                 subnets_config: Vec::new(),
                 overlay_running: false,
                 overlay_error: None,
+                takeover_error: None,
                 overlay_generation: 0,
             }),
             registry: Arc::new(ConnectionRegistry::new()),
@@ -423,6 +428,11 @@ impl DaemonState {
     /// 记录数据面是否已真正接管。
     pub fn set_takeover_active(&self, active: bool) {
         self.inner.lock().unwrap().takeover_active = active;
+    }
+
+    /// 记录最近一次接管失败的原因（成功或重新尝试时传入 `None` 清空）。
+    pub fn set_takeover_error(&self, error: Option<String>) {
+        self.inner.lock().unwrap().takeover_error = error;
     }
 
     /// 用 EasyTier 的实时状态刷新对端与路由。
@@ -737,6 +747,7 @@ impl DaemonState {
                 runtime.config().daemon.shared_exits.clone()
             }),
             overlay_error: inner.overlay_error.clone(),
+            takeover_error: inner.takeover_error.clone(),
         }
     }
 }

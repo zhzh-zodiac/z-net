@@ -143,6 +143,7 @@ pub(super) async fn real_mode(
     let mut outcome = Ok(());
     while state.phase() != Phase::Stopping {
         if state.takeover_desired() {
+            state.set_takeover_error(None);
             let current_runtime = state.runtime().unwrap_or_else(|| Arc::clone(&runtime));
             if let Err(err) = takeover_cycle(
                 &config,
@@ -155,9 +156,12 @@ pub(super) async fn real_mode(
             )
             .await
             {
-                state.set_phase(Phase::Stopping);
-                outcome = Err(err);
-                break;
+                eprintln!("znetd: Windows takeover failed (staying paused): {err}");
+                state.set_takeover_desired(false);
+                state.set_takeover_active(false);
+                state.set_takeover_error(Some(err));
+                state.clear_tun();
+                state.set_phase(Phase::Paused);
             }
         } else {
             state.set_phase(Phase::Paused);
