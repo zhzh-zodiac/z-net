@@ -90,6 +90,10 @@ try {
     if ($EasyTierDir) { $candidates += (Join-Path $EasyTierDir $Name) }
     $candidates += (Join-Path 'D:\tools\easytier' $Name)
     $candidates += (Join-Path $RepoRoot $Name)
+    if ($env:LOCALAPPDATA) {
+      $wingetMatches = Get-ChildItem -Path (Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages\EasyTier.EasyTier_*') -Filter $Name -Recurse -ErrorAction SilentlyContinue
+      foreach ($m in $wingetMatches) { $candidates += $m.FullName }
+    }
     foreach ($candidate in $candidates) {
       if (Test-Path -LiteralPath $candidate) { return $candidate }
     }
@@ -98,17 +102,31 @@ try {
     return $null
   }
 
+  $resolvedEtDir = $null
   foreach ($exe in @('easytier-core.exe', 'easytier-cli.exe')) {
     $source = Resolve-EasyTierBinary $exe
     if (-not $source) {
       Write-Warning "$exe not found; EasyTier Mesh networking will be unavailable. Pass -EasyTierDir <path>."
       continue
     }
+    if (-not $resolvedEtDir) { $resolvedEtDir = Split-Path -Parent $source }
     $dest = Join-Path $out $exe
     if ((Resolve-Path -LiteralPath $source).Path -ne $dest) {
       Copy-Item -LiteralPath $source -Destination $dest -Force
     }
     Write-Host "==> $exe <- $source"
+  }
+
+  # Copy EasyTier companion DLLs (e.g. Packet.dll) so easytier-core.exe does not fail with 0xC0000135.
+  if ($resolvedEtDir -and (Test-Path -LiteralPath $resolvedEtDir)) {
+    foreach ($dll in (Get-ChildItem -Path $resolvedEtDir -Filter '*.dll' -ErrorAction SilentlyContinue)) {
+      $dest = Join-Path $out $dll.Name
+      if ($dll.Name -ieq 'wintun.dll' -and (Test-Path -LiteralPath $dest)) { continue }
+      if ((Resolve-Path -LiteralPath $dll.FullName).Path -ne $dest) {
+        Copy-Item -LiteralPath $dll.FullName -Destination $dest -Force
+      }
+      Write-Host "==> $($dll.Name) <- $($dll.FullName)"
+    }
   }
 
   Write-Host ''
