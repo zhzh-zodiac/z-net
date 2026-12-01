@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:ui' show AppExitResponse;
 
 import 'package:flutter/material.dart';
@@ -1768,169 +1769,306 @@ class _DashboardState extends State<Dashboard> {
   Future<void> _openOutboundDialog() async {
     final palette = ZnetColors.of(context);
     var type = 'socks5';
-    var name = '';
+    final nameController = TextEditingController();
+    final hostController = TextEditingController();
+    String? autoFilledName;
     var host = '';
     var port = '';
     var username = '';
     var password = '';
     var sni = '';
     var skipVerify = false;
-    await showDialog<void>(
-      context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (dialogContext, update) => AlertDialog(
-          title: const Text(
-            '新增线路',
-            style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
-          ),
-          content: SizedBox(
-            width: 400,
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  DropdownButtonFormField<String>(
-                    key: const Key('outbound-type'),
-                    initialValue: type,
-                    decoration: const InputDecoration(labelText: '线路类型'),
-                    items: const [
-                      DropdownMenuItem(value: 'socks5', child: Text('SOCKS5')),
-                      DropdownMenuItem(value: 'http', child: Text('HTTP')),
-                      DropdownMenuItem(
-                        value: 'peer-exit',
-                        child: Text('组网对端出口 PeerExit'),
-                      ),
-                      DropdownMenuItem(value: 'anytls', child: Text('AnyTLS')),
-                    ],
-                    onChanged: (value) => update(() => type = value ?? type),
-                  ),
-                  const SizedBox(height: 10),
-                  TextField(
-                    key: const Key('outbound-name'),
-                    decoration: const InputDecoration(labelText: '名称'),
-                    onChanged: (value) => name = value,
-                  ),
-                  const SizedBox(height: 10),
-                  TextField(
-                    key: const Key('outbound-host'),
-                    decoration: InputDecoration(
-                      labelText: type == 'peer-exit' ? '对端 VIP' : '地址',
-                    ),
-                    onChanged: (value) => host = value,
-                  ),
-                  const SizedBox(height: 10),
-                  TextField(
-                    key: const Key('outbound-port'),
-                    keyboardType: TextInputType.number,
-                    decoration: const InputDecoration(labelText: '端口'),
-                    onChanged: (value) => port = value,
-                  ),
-                  if (type == 'socks5' ||
-                      type == 'http' ||
-                      type == 'peer-exit') ...[
-                    const SizedBox(height: 10),
-                    TextField(
-                      key: const Key('outbound-username'),
-                      decoration: const InputDecoration(labelText: '用户名（可选）'),
-                      onChanged: (value) => username = value,
-                    ),
-                    const SizedBox(height: 10),
-                    TextField(
-                      key: const Key('outbound-password'),
-                      decoration: const InputDecoration(labelText: '密码（可选）'),
-                      obscureText: true,
-                      onChanged: (value) => password = value,
-                    ),
-                  ],
-                  if (type == 'anytls') ...[
-                    const SizedBox(height: 10),
-                    TextField(
-                      key: const Key('outbound-sni'),
-                      decoration: const InputDecoration(labelText: 'SNI（可选）'),
-                      onChanged: (value) => sni = value,
-                    ),
-                    const SizedBox(height: 10),
-                    TextField(
-                      key: const Key('outbound-password'),
-                      decoration: const InputDecoration(labelText: '密码'),
-                      obscureText: true,
-                      onChanged: (value) => password = value,
-                    ),
-                    const SizedBox(height: 6),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            '跳过证书校验',
-                            style: TextStyle(
-                              fontSize: 12.5,
-                              color: palette.textSecondary,
-                            ),
-                          ),
+    final peers = DaemonProtocol.objects(_status['peers'] ?? const []).where((
+      peer,
+    ) {
+      final vip = '${peer['virtualIp'] ?? peer['vip'] ?? ''}'.trim();
+      return vip.isNotEmpty && InternetAddress.tryParse(vip) != null;
+    }).toList();
+    try {
+      await showDialog<void>(
+        context: context,
+        builder: (dialogContext) => StatefulBuilder(
+          builder: (dialogContext, update) => AlertDialog(
+            title: const Text(
+              '新增线路',
+              style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+            ),
+            content: SizedBox(
+              width: 400,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    DropdownButtonFormField<String>(
+                      key: const Key('outbound-type'),
+                      initialValue: type,
+                      decoration: const InputDecoration(labelText: '线路类型'),
+                      items: const [
+                        DropdownMenuItem(
+                          value: 'socks5',
+                          child: Text('SOCKS5'),
                         ),
-                        ZnetSwitch(
-                          key: const Key('outbound-skip-cert'),
-                          value: skipVerify,
-                          onChanged: (value) =>
-                              update(() => skipVerify = value),
+                        DropdownMenuItem(value: 'http', child: Text('HTTP')),
+                        DropdownMenuItem(
+                          value: 'peer-exit',
+                          child: Text('组网对端出口 PeerExit'),
+                        ),
+                        DropdownMenuItem(
+                          value: 'anytls',
+                          child: Text('AnyTLS'),
                         ),
                       ],
+                      onChanged: (value) => update(() => type = value ?? type),
                     ),
+                    if (type == 'peer-exit') ...[
+                      const SizedBox(height: 12),
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: Text(
+                          '在线对端设备',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: palette.textSecondary,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 7),
+                      if (peers.isEmpty)
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: palette.surfaceHover,
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: palette.border),
+                          ),
+                          child: Text(
+                            '暂无带虚拟 IP 的在线对端设备，可在下方手动填写对端 VIP',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: palette.textMuted,
+                            ),
+                          ),
+                        )
+                      else
+                        ...peers.map((peer) {
+                          final vip = '${peer['virtualIp'] ?? peer['vip']}'
+                              .trim();
+                          final hostname = '${peer['hostname'] ?? ''}'.trim();
+                          final selected = hostController.text.trim() == vip;
+                          final relay =
+                              peer['direct'] == false ||
+                              peer['cost'] == 'relay';
+                          final latency =
+                              peer['latencyMs'] ?? peer['latency_ms'];
+                          return Padding(
+                            padding: const EdgeInsets.only(bottom: 6),
+                            child: InkWell(
+                              key: Key('peer-exit-pick-$vip'),
+                              borderRadius: BorderRadius.circular(8),
+                              onTap: () => update(() {
+                                final defaultName = hostname.isEmpty
+                                    ? 'peer-$vip'
+                                    : hostname.toLowerCase();
+                                if (nameController.text.trim().isEmpty ||
+                                    nameController.text.trim() ==
+                                        autoFilledName) {
+                                  nameController.text = defaultName;
+                                  autoFilledName = defaultName;
+                                }
+                                hostController.text = vip;
+                                host = vip;
+                              }),
+                              child: Container(
+                                width: double.infinity,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 9,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: selected
+                                      ? palette.accentSoft
+                                      : palette.surfaceHover,
+                                  borderRadius: BorderRadius.circular(8),
+                                  border: Border.all(
+                                    color: selected
+                                        ? palette.accentBorder
+                                        : palette.border,
+                                  ),
+                                ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      hostname.isEmpty ? 'peer-$vip' : hostname,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 12.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: selected
+                                            ? palette.accent
+                                            : palette.textPrimary,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 3),
+                                    Text(
+                                      '$vip  ·  ${relay ? '中继' : 'P2P'}${latency == null ? '' : '  ·  $latency ms'}',
+                                      style: monoStyle(
+                                        fontSize: 10.5,
+                                        color: palette.textSecondary,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          );
+                        }),
+                    ],
+                    const SizedBox(height: 10),
+                    TextField(
+                      key: const Key('outbound-name'),
+                      controller: nameController,
+                      decoration: const InputDecoration(labelText: '名称'),
+                    ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      key: const Key('outbound-host'),
+                      controller: hostController,
+                      decoration: InputDecoration(
+                        labelText: type == 'peer-exit' ? '对端 VIP' : '地址',
+                        hintText: type == 'peer-exit'
+                            ? '例如 10.144.144.11'
+                            : null,
+                      ),
+                      onChanged: (value) => update(() => host = value),
+                    ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      key: const Key('outbound-port'),
+                      keyboardType: TextInputType.number,
+                      decoration: InputDecoration(
+                        labelText: '端口',
+                        hintText: type == 'peer-exit'
+                            ? '对端 SOCKS5 代理端口，如 7890 / 1080'
+                            : null,
+                      ),
+                      onChanged: (value) => port = value,
+                    ),
+                    if (type == 'socks5' ||
+                        type == 'http' ||
+                        type == 'peer-exit') ...[
+                      const SizedBox(height: 10),
+                      TextField(
+                        key: const Key('outbound-username'),
+                        decoration: const InputDecoration(labelText: '用户名（可选）'),
+                        onChanged: (value) => username = value,
+                      ),
+                      const SizedBox(height: 10),
+                      TextField(
+                        key: const Key('outbound-password'),
+                        decoration: const InputDecoration(labelText: '密码（可选）'),
+                        obscureText: true,
+                        onChanged: (value) => password = value,
+                      ),
+                    ],
+                    if (type == 'anytls') ...[
+                      const SizedBox(height: 10),
+                      TextField(
+                        key: const Key('outbound-sni'),
+                        decoration: const InputDecoration(labelText: 'SNI（可选）'),
+                        onChanged: (value) => sni = value,
+                      ),
+                      const SizedBox(height: 10),
+                      TextField(
+                        key: const Key('outbound-password'),
+                        decoration: const InputDecoration(labelText: '密码'),
+                        obscureText: true,
+                        onChanged: (value) => password = value,
+                      ),
+                      const SizedBox(height: 6),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              '跳过证书校验',
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                color: palette.textSecondary,
+                              ),
+                            ),
+                          ),
+                          ZnetSwitch(
+                            key: const Key('outbound-skip-cert'),
+                            value: skipVerify,
+                            onChanged: (value) =>
+                                update(() => skipVerify = value),
+                          ),
+                        ],
+                      ),
+                    ],
                   ],
-                ],
+                ),
               ),
             ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialogContext),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              key: const Key('save-outbound'),
-              onPressed: () async {
-                final parsedPort = int.tryParse(port.trim());
-                if (name.trim().isEmpty ||
-                    host.trim().isEmpty ||
-                    parsedPort == null ||
-                    parsedPort < 1 ||
-                    parsedPort > 65535 ||
-                    (type == 'anytls' && password.isEmpty)) {
-                  _toast('请填写有效的名称、地址、端口及必需密码');
-                  return;
-                }
-                final outbound = <String, dynamic>{
-                  'type': type,
-                  'name': name.trim(),
-                };
-                if (type == 'peer-exit') {
-                  outbound['peer'] = host.trim();
-                  outbound['port'] = parsedPort;
-                } else {
-                  outbound['server'] = '${host.trim()}:$parsedPort';
-                }
-                if (type == 'anytls') {
-                  outbound['password'] = password;
-                  if (sni.trim().isNotEmpty) outbound['sni'] = sni.trim();
-                  outbound['skip_cert_verify'] = skipVerify;
-                } else {
-                  if (username.trim().isNotEmpty) {
-                    outbound['username'] = username.trim();
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                key: const Key('save-outbound'),
+                onPressed: () async {
+                  final name = nameController.text;
+                  host = hostController.text;
+                  final parsedPort = int.tryParse(port.trim());
+                  if (name.trim().isEmpty ||
+                      host.trim().isEmpty ||
+                      parsedPort == null ||
+                      parsedPort < 1 ||
+                      parsedPort > 65535 ||
+                      (type == 'anytls' && password.isEmpty)) {
+                    _toast('请填写有效的名称、地址、端口及必需密码');
+                    return;
                   }
-                  if (password.isNotEmpty) outbound['password'] = password;
-                }
-                Navigator.pop(dialogContext);
-                await _action(
-                  () => _client.upsertOutbound(outbound),
-                  (_) => '已新增线路「${name.trim()}」',
-                );
-              },
-              child: const Text('保存并热生效'),
-            ),
-          ],
+                  final outbound = <String, dynamic>{
+                    'type': type,
+                    'name': name.trim(),
+                  };
+                  if (type == 'peer-exit') {
+                    outbound['peer'] = host.trim();
+                    outbound['port'] = parsedPort;
+                  } else {
+                    outbound['server'] = '${host.trim()}:$parsedPort';
+                  }
+                  if (type == 'anytls') {
+                    outbound['password'] = password;
+                    if (sni.trim().isNotEmpty) outbound['sni'] = sni.trim();
+                    outbound['skip_cert_verify'] = skipVerify;
+                  } else {
+                    if (username.trim().isNotEmpty) {
+                      outbound['username'] = username.trim();
+                    }
+                    if (password.isNotEmpty) outbound['password'] = password;
+                  }
+                  Navigator.pop(dialogContext);
+                  await _action(
+                    () => _client.upsertOutbound(outbound),
+                    (_) => '已新增线路「${name.trim()}」',
+                  );
+                },
+                child: const Text('保存并热生效'),
+              ),
+            ],
+          ),
         ),
-      ),
-    );
+      );
+    } finally {
+      nameController.dispose();
+      hostController.dispose();
+    }
   }
 
   // ---------------------------------------------------------------- 编辑抽屉
