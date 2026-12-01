@@ -260,9 +260,9 @@ class _DashboardState extends State<Dashboard> {
 
   List<String> get _outbounds {
     final names = <String>{
-      if (_status['exit'] is String) _status['exit'] as String,
       ..._lines.map((line) => '${line['name']}'),
       ..._scenes.map((scene) => '${scene['outbound']}'),
+      if (_status['exit'] is String) _status['exit'] as String,
     };
     names.remove('null');
     return names.toList();
