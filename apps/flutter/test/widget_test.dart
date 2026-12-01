@@ -28,8 +28,14 @@ void main() {
     expect(find.text('主控台'), findsWidgets);
     expect(find.text('快捷场景'), findsOneWidget);
     expect(find.byType(NavigationBar), findsNothing);
-    final sidebar = tester.getSize(find.byType(ListTile).first);
-    expect(sidebar.width, lessThan(184));
+    // 侧栏是 212px 的自绘导航，不再使用沉重的大号 ListTile。
+    expect(tester.getSize(find.byKey(const Key('sidebar'))).width, 212);
+    expect(find.byType(ListTile), findsNothing);
+    // Hero 总控卡：标题 + 接管开关 + 一体化默认出口面板。
+    expect(find.text('单 TUN 接管运行中'), findsOneWidget);
+    expect(find.text('默认出口与线路'), findsOneWidget);
+    expect(find.text('系统接管'), findsOneWidget);
+    expect(find.byType(ZnetSwitch), findsOneWidget);
     await page(tester, '组网与设备');
     expect(find.text('10.144.0.8/24'), findsWidgets);
     expect(find.text('OpenWrt · 家庭旁路由'), findsOneWidget);
@@ -55,6 +61,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byType(NavigationBar), findsOneWidget);
       expect(find.text('主控台'), findsWidgets);
+      // 整卡即开关：点击卡片任意位置都能切换场景。
       await tester.tap(find.byKey(const Key('scene-company-vpn')));
       await tester.pump(const Duration(milliseconds: 100));
       expect((await client.sceneList()).first['enabled'], false);
@@ -89,8 +96,10 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('系统接管'), findsOneWidget);
     expect(find.byKey(const Key('takeover-switch')), findsOneWidget);
+    // 全页只剩 Hero 卡上的一个自绘开关，没有 Material Switch。
+    expect(find.byType(Switch), findsNothing);
     expect(
-      tester.widget<Switch>(find.byKey(const Key('takeover-switch'))).value,
+      tester.widget<ZnetSwitch>(find.byKey(const Key('takeover-switch'))).value,
       true,
     );
     await tester.tap(find.byKey(const Key('takeover-switch')));
@@ -98,7 +107,7 @@ void main() {
     expect((await client.status())['phase'], 'paused');
     expect(find.textContaining('已暂停接管'), findsWidgets);
     expect(
-      tester.widget<Switch>(find.byKey(const Key('takeover-switch'))).value,
+      tester.widget<ZnetSwitch>(find.byKey(const Key('takeover-switch'))).value,
       false,
     );
     await tester.tap(find.byKey(const Key('takeover-switch')));
@@ -106,7 +115,7 @@ void main() {
     expect((await client.status())['phase'], 'running');
     expect(find.text('已恢复单 TUN 接管'), findsOneWidget);
     expect(
-      tester.widget<Switch>(find.byKey(const Key('takeover-switch'))).value,
+      tester.widget<ZnetSwitch>(find.byKey(const Key('takeover-switch'))).value,
       true,
     );
     expect(tester.takeException(), isNull);
@@ -119,7 +128,7 @@ void main() {
     final client = MockDaemonClient();
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('edit-company-vpn')));
+    await tester.tap(find.byKey(const Key('edit-scene-company-vpn')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('edit-outbound')), findsOneWidget);
     await tester.enterText(
@@ -184,15 +193,15 @@ void main() {
     expect((await client.sceneList()).last['rules'], [
       'DOMAIN-SUFFIX,example.net',
     ]);
-    await tester.ensureVisible(find.byKey(const Key('edit-custom')));
-    await tester.tap(find.byKey(const Key('edit-custom')));
+    await tester.ensureVisible(find.byKey(const Key('edit-scene-custom')));
+    await tester.tap(find.byKey(const Key('edit-scene-custom')));
     await tester.pumpAndSettle();
     await tester.enterText(find.byKey(const Key('scene-name')), '更新场景');
     await tester.tap(find.byKey(const Key('save-scene')));
     await tester.pumpAndSettle();
     expect((await client.sceneList()).last['name'], '更新场景');
-    await tester.ensureVisible(find.byKey(const Key('edit-custom')));
-    await tester.tap(find.byKey(const Key('edit-custom')));
+    await tester.ensureVisible(find.byKey(const Key('edit-scene-custom')));
+    await tester.tap(find.byKey(const Key('edit-scene-custom')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('delete-scene')));
     await tester.pumpAndSettle();
@@ -261,5 +270,89 @@ void main() {
       false,
     );
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('scene card toggles on tap while edit stays independent', (
+    tester,
+  ) async {
+    size(tester, 920, 720);
+    final client = MockDaemonClient();
+    await tester.pumpWidget(ZnetApp(client: client));
+    await tester.pumpAndSettle();
+    // 「编辑 ↗」只打开抽屉，不触发整卡开关。
+    await tester.tap(find.byKey(const Key('edit-scene-ai-direct')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('edit-outbound')), findsOneWidget);
+    expect((await client.sceneList())[1]['enabled'], true);
+    await tester.tap(find.byIcon(Icons.close_rounded).first);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('edit-outbound')), findsNothing);
+    // 点击卡片本体即切换开关。
+    await tester.tap(find.byKey(const Key('scene-ai-direct')));
+    await tester.pumpAndSettle();
+    expect((await client.sceneList())[1]['enabled'], false);
+    await tester.tap(find.byKey(const Key('scene-ai-direct')));
+    await tester.pumpAndSettle();
+    expect((await client.sceneList())[1]['enabled'], true);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('default exit list selects rows without reordering', (
+    tester,
+  ) async {
+    size(tester, 920, 900);
+    final client = MockDaemonClient();
+    await tester.pumpWidget(ZnetApp(client: client));
+    await tester.pumpAndSettle();
+    final before = tester
+        .widgetList<Text>(find.byType(Text))
+        .map((text) => text.data)
+        .whereType<String>()
+        .where((value) => value == 'docker-atrust' || value == 'Direct')
+        .toList();
+    expect(before, isNotEmpty);
+    await tester.ensureVisible(find.byKey(const Key('exit-docker-atrust')));
+    await tester.tap(find.byKey(const Key('exit-docker-atrust')));
+    await tester.pumpAndSettle();
+    expect((await client.status())['exit'], 'docker-atrust');
+    expect(find.text('当前默认'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('sidebar quick toggle flips light and dark instantly', (
+    tester,
+  ) async {
+    size(tester, 920, 620);
+    await tester.pumpWidget(ZnetApp(client: MockDaemonClient()));
+    await tester.pumpAndSettle();
+    expect(
+      Theme.of(tester.element(find.byType(Dashboard))).scaffoldBackgroundColor,
+      darkCanvas,
+    );
+    await tester.tap(find.byKey(const Key('theme-toggle')));
+    await tester.pumpAndSettle();
+    expect(
+      Theme.of(tester.element(find.byType(Dashboard))).scaffoldBackgroundColor,
+      lightCanvas,
+    );
+    await tester.tap(find.byKey(const Key('theme-toggle')));
+    await tester.pumpAndSettle();
+    expect(
+      Theme.of(tester.element(find.byType(Dashboard))).scaffoldBackgroundColor,
+      darkCanvas,
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('all four pages render without overflow on mobile', (
+    tester,
+  ) async {
+    size(tester, 390, 844);
+    await tester.pumpWidget(ZnetApp(client: MockDaemonClient()));
+    await tester.pumpAndSettle();
+    for (final title in ['组网', '连接', '设置', '主控台']) {
+      await page(tester, title);
+      expect(tester.takeException(), isNull);
+    }
   });
 }

@@ -29,7 +29,8 @@ class ZnetApp extends StatefulWidget {
 }
 
 class _ZnetAppState extends State<ZnetApp> {
-  ThemeMode mode = ThemeMode.system;
+  // 桌面端默认深色：这是「精密仪器」气质的主场；浅色 / 跟随系统仍可在设置里切换。
+  ThemeMode mode = ThemeMode.dark;
   AppLifecycleListener? _lifecycle;
 
   @override
@@ -124,8 +125,8 @@ class _DashboardState extends State<Dashboard> {
   static const _icons = [
     Icons.dashboard_outlined,
     Icons.hub_outlined,
-    Icons.route_outlined,
-    Icons.settings_outlined,
+    Icons.swap_vert_rounded,
+    Icons.tune_rounded,
   ];
 
   @override
@@ -143,6 +144,8 @@ class _DashboardState extends State<Dashboard> {
     _ruleInput.dispose();
     super.dispose();
   }
+
+  // ---------------------------------------------------------------- 基础行为
 
   void _toast(String message) {
     if (!mounted) return;
@@ -277,12 +280,24 @@ class _DashboardState extends State<Dashboard> {
     }
   }
 
+  // -------------------------------------------------------------- 派生状态
+
   String get _phase => switch (_status['phase']) {
     'running' => '${_status['platform']}' == 'windows-wintun'
         ? '单 TUN 已接管'
         : '已接管 · Wintun / utun',
     'degraded' => '仅控制面（空跑）',
     'paused' => '已暂停接管（系统直连）',
+    'starting' => '正在连接',
+    'stopping' => '正在停止',
+    _ => '未连接',
+  };
+
+  /// 侧栏底部状态胶囊使用的短标签。
+  String get _phaseShort => switch (_status['phase']) {
+    'running' => '单 TUN 已接管',
+    'paused' => '已暂停接管',
+    'degraded' => '仅控制面（空跑）',
     'starting' => '正在连接',
     'stopping' => '正在停止',
     _ => '未连接',
@@ -313,15 +328,1283 @@ class _DashboardState extends State<Dashboard> {
 
   bool _isBuiltinLine(Map<String, dynamic> line) => line['type'] == 'direct';
 
-  String _lineSummary(Map<String, dynamic> line) {
-    final type = '${line['type'] ?? 'unknown'}';
-    final destination = type == 'peer-exit'
-        ? '${line['peer'] ?? ''}:${line['port'] ?? ''}'
-        : '${line['server'] ?? ''}';
-    return destination.isEmpty ? type : '$type · $destination';
+  String _protocolTag(Map<String, dynamic> line) =>
+      switch ('${line['type']}') {
+        'direct' => 'DIRECT',
+        'socks5' => 'SOCKS5',
+        'http' => 'HTTP',
+        'anytls' => 'ANYTLS',
+        'peer-exit' => 'PEER',
+        'urltest' => 'URLTEST',
+        final other => other.toUpperCase(),
+      };
+
+  /// 线路第二行的地址 / 描述。
+  String _lineAddress(Map<String, dynamic> line) {
+    if (line['type'] == 'urltest') {
+      final group = _groupOf('${line['name']}');
+      final fastest = group?['fastest'];
+      return fastest == null ? '自动选择最快节点' : '自动选择 · 最快 $fastest';
+    }
+    if (line['type'] == 'direct') return '直连 · 不经过任何代理';
+    if (line['type'] == 'peer-exit') {
+      return '${line['peer'] ?? ''}:${line['port'] ?? ''}';
+    }
+    return '${line['server'] ?? ''}';
   }
 
+  Map<String, dynamic>? _groupOf(String name) {
+    for (final group in _groups) {
+      if ('${group['name']}' == name) return group;
+    }
+    return null;
+  }
+
+  /// URLTest 已测出的节点延迟，按节点名索引。
+  Map<String, num> get _nodeLatency {
+    final map = <String, num>{};
+    for (final group in _groups) {
+      for (final node in DaemonProtocol.objects(group['nodes'] ?? [])) {
+        final ms = node['latency_ms'];
+        if (node['available'] != false && ms is num) {
+          map['${node['name']}'] = ms;
+        }
+      }
+    }
+    return map;
+  }
+
+  /// 一体化「默认出口与线路」的固定顺序行：配置里的 outbound 在前，
+  /// 场景 / 默认出口引用的 URLTest 组补在末尾；永远不因选中而跳位。
+  List<Map<String, dynamic>> get _routeRows {
+    final rows = _lines.map(Map<String, dynamic>.from).toList();
+    final seen = rows.map((row) => '${row['name']}').toSet();
+    final referenced = <String>{
+      ..._scenes.map((scene) => '${scene['outbound']}'),
+      if (_status['exit'] is String) _status['exit'] as String,
+    };
+    for (final name in referenced) {
+      if (name.isEmpty || name == 'null' || seen.contains(name)) continue;
+      seen.add(name);
+      rows.add({'name': name, 'type': 'urltest'});
+    }
+    return rows;
+  }
+
+  int get _peerCount => DaemonProtocol.objects(_status['peers'] ?? []).length;
+
+  int _activeFor(Object? sceneId) =>
+      _conns.where((conn) => conn['scene'] == sceneId).length;
+
+  // ------------------------------------------------------------------ 布局
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, size) {
+      final desktop = size.maxWidth >= 700;
+      final palette = ZnetColors.of(context);
+      return Scaffold(
+        key: _scaffold,
+        backgroundColor: palette.bg,
+        endDrawer: _editing == null
+            ? null
+            : SizedBox(width: 400, child: _editDrawer()),
+        body: SafeArea(
+          child: Row(
+            children: [
+              if (desktop) _sidebar(),
+              Expanded(
+                child: _loading && _status.isEmpty
+                    ? const Center(child: CircularProgressIndicator())
+                    : _loadError != null && _status.isEmpty
+                    ? _offline()
+                    : SingleChildScrollView(
+                        child: Center(
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 1040),
+                            child: Padding(
+                              padding: const EdgeInsets.fromLTRB(20, 18, 20, 24),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  _pageHeader(palette),
+                                  const SizedBox(height: 16),
+                                  switch (_page) {
+                                    0 => _console(desktop),
+                                    1 => _network(),
+                                    2 => _connections(desktop),
+                                    _ => _settings(),
+                                  },
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+              ),
+            ],
+          ),
+        ),
+        bottomNavigationBar: desktop
+            ? null
+            : Container(
+                decoration: BoxDecoration(
+                  color: palette.sidebar,
+                  border: Border(top: BorderSide(color: palette.border)),
+                ),
+                child: NavigationBar(
+                  selectedIndex: _page,
+                  onDestinationSelected: (index) =>
+                      setState(() => _page = index),
+                  destinations: List.generate(
+                    4,
+                    (index) => NavigationDestination(
+                      icon: Icon(_icons[index], size: 20),
+                      label: _shortTitles[index],
+                    ),
+                  ),
+                ),
+              ),
+      );
+    },
+  );
+
+  Widget _pageHeader(ZnetPalette palette) => Row(
+    children: [
+      Expanded(
+        child: Text(
+          _titles[_page],
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            fontSize: 16,
+            fontWeight: FontWeight.w600,
+            letterSpacing: -0.2,
+            color: palette.textPrimary,
+          ),
+        ),
+      ),
+      if (_demo) ...[
+        _pill('演示模式', palette.accent),
+        const SizedBox(width: 8),
+      ],
+      _pill(_phaseShort, _phaseColor(palette)),
+    ],
+  );
+
+  Color _phaseColor(ZnetPalette palette) => switch (_status['phase']) {
+    'running' => palette.accent,
+    'paused' => palette.textMuted,
+    _ => palette.amber,
+  };
+
+  // -------------------------------------------------------------- 桌面侧栏
+
+  Widget _sidebar() {
+    final palette = ZnetColors.of(context);
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final platform = '${_status['platform'] ?? ''}';
+    final subtitle = platform == 'windows-wintun'
+        ? 'v0.2 · Wintun'
+        : platform.isEmpty
+        ? 'v0.2 · local'
+        : 'macOS';
+    final counts = <int, int>{
+      1: _peerCount,
+      2: _conns.length,
+    };
+    return Container(
+      key: const Key('sidebar'),
+      width: 212,
+      decoration: BoxDecoration(
+        color: palette.sidebar,
+        border: Border(right: BorderSide(color: palette.border)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 18, 8, 16),
+            child: Row(
+              children: [
+                _brandBadge(palette),
+                const SizedBox(width: 9),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        'z-net',
+                        style: TextStyle(
+                          fontSize: 14.5,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: -0.2,
+                          height: 1.15,
+                          color: palette.textPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        subtitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: monoStyle(
+                          fontSize: 9.5,
+                          color: palette.textMuted,
+                          letterSpacing: 0.2,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                Tooltip(
+                  message: dark ? '切换到浅色' : '切换到深色',
+                  child: InkWell(
+                    key: const Key('theme-toggle'),
+                    borderRadius: BorderRadius.circular(7),
+                    onTap: () => widget.onThemeChanged?.call(
+                      dark ? ThemeMode.light : ThemeMode.dark,
+                    ),
+                    child: Container(
+                      width: 26,
+                      height: 26,
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(7),
+                        border: Border.all(color: palette.border),
+                      ),
+                      child: Icon(
+                        dark ? Icons.light_mode_outlined : Icons.dark_mode_outlined,
+                        size: 14,
+                        color: palette.textSecondary,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          ...List.generate(
+            4,
+            (index) => _navItem(index, palette, counts[index]),
+          ),
+          const Spacer(),
+          _daemonCard(palette),
+          const SizedBox(height: 10),
+        ],
+      ),
+    );
+  }
+
+  Widget _brandBadge(ZnetPalette palette) => Container(
+    width: 28,
+    height: 28,
+    decoration: BoxDecoration(
+      borderRadius: BorderRadius.circular(8),
+      gradient: LinearGradient(
+        begin: Alignment.topLeft,
+        end: Alignment.bottomRight,
+        colors: [palette.accent, const Color(0xFF38BDF8)],
+      ),
+      boxShadow: [
+        BoxShadow(
+          color: palette.accent.withValues(alpha: 0.28),
+          blurRadius: 10,
+          offset: const Offset(0, 2),
+        ),
+      ],
+    ),
+    child: const Icon(Icons.hub_rounded, size: 15, color: Colors.white),
+  );
+
+  Widget _navItem(int index, ZnetPalette palette, int? count) {
+    final selected = _page == index;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(10, 2, 10, 2),
+      child: Material(
+        color: Colors.transparent,
+        borderRadius: BorderRadius.circular(10),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(10),
+          onTap: () => setState(() => _page = index),
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 160),
+            curve: Curves.easeOutCubic,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: selected ? palette.surface : Colors.transparent,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: selected ? palette.border : Colors.transparent,
+              ),
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  _icons[index],
+                  size: 15,
+                  color: selected ? palette.accent : palette.textSecondary,
+                ),
+                const SizedBox(width: 9),
+                Expanded(
+                  child: Text(
+                    _titles[index],
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                      color: selected
+                          ? palette.textPrimary
+                          : palette.textSecondary,
+                    ),
+                  ),
+                ),
+                if (count != null && count > 0) ...[
+                  const SizedBox(width: 6),
+                  Container(
+                    constraints: const BoxConstraints(minWidth: 18),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 5,
+                      vertical: 1,
+                    ),
+                    decoration: BoxDecoration(
+                      color: selected ? palette.accentSoft : palette.surfaceHover,
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(
+                        color: selected ? palette.accentBorder : palette.border,
+                      ),
+                    ),
+                    child: Text(
+                      '$count',
+                      textAlign: TextAlign.center,
+                      style: monoStyle(
+                        fontSize: 9.5,
+                        fontWeight: FontWeight.w600,
+                        color: selected ? palette.accent : palette.textSecondary,
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _daemonCard(ZnetPalette palette) {
+    final running = _status['phase'] == 'running';
+    final exit = _status['exit'] ?? '未设置';
+    return Container(
+      margin: const EdgeInsets.symmetric(horizontal: 10),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: palette.surface,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: palette.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 6,
+                height: 6,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: _phaseColor(palette),
+                  boxShadow: running
+                      ? [
+                          BoxShadow(
+                            color: palette.accent.withValues(alpha: 0.45),
+                            blurRadius: 6,
+                          ),
+                        ]
+                      : null,
+                ),
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  _phaseShort,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: palette.textPrimary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 7),
+          Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                decoration: BoxDecoration(
+                  color: palette.surfaceHover,
+                  borderRadius: BorderRadius.circular(5),
+                  border: Border.all(color: palette.border),
+                ),
+                child: Text(
+                  'znet0',
+                  style: monoStyle(fontSize: 9, color: palette.textSecondary),
+                ),
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  '${_status['virtual_ipv4'] ?? '未分配'}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.right,
+                  style: monoStyle(fontSize: 9.5, color: palette.textSecondary),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            '→ $exit',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            textDirection: TextDirection.ltr,
+            style: monoStyle(fontSize: 9.5, color: palette.textMuted),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // ---------------------------------------------------------------- 通用件
+
+  Widget _card(
+    Widget child, {
+    EdgeInsets padding = const EdgeInsets.all(16),
+    Color? color,
+    Color? borderColor,
+    double radius = 16,
+  }) {
+    final palette = ZnetColors.of(context);
+    return Container(
+      decoration: BoxDecoration(
+        color: color ?? palette.surface,
+        borderRadius: BorderRadius.circular(radius),
+        border: Border.all(color: borderColor ?? palette.border),
+      ),
+      child: Padding(padding: padding, child: child),
+    );
+  }
+
+  Widget _section(String title, Widget body, {Widget? action}) {
+    final palette = ZnetColors.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: -0.1,
+                  color: palette.textPrimary,
+                ),
+              ),
+            ),
+            ?action,
+          ],
+        ),
+        const SizedBox(height: 9),
+        body,
+        const SizedBox(height: 18),
+      ],
+    );
+  }
+
+  Widget _pill(String text, Color color) => Container(
+    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+    decoration: BoxDecoration(
+      color: color.withValues(alpha: 0.13),
+      borderRadius: BorderRadius.circular(20),
+      border: Border.all(color: color.withValues(alpha: 0.28)),
+    ),
+    child: Text(
+      text,
+      style: TextStyle(
+        color: color,
+        fontSize: 10,
+        fontWeight: FontWeight.w600,
+        letterSpacing: 0.1,
+      ),
+    ),
+  );
+
+  Widget _microTag(String text, Color color, {Color? border, Color? fill}) {
+    final palette = ZnetColors.of(context);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+      decoration: BoxDecoration(
+        color: fill ?? palette.surfaceHover,
+        borderRadius: BorderRadius.circular(5),
+        border: Border.all(color: border ?? palette.border),
+      ),
+      child: Text(
+        text,
+        style: monoStyle(
+          fontSize: 9,
+          fontWeight: FontWeight.w600,
+          letterSpacing: 0.3,
+          color: color,
+        ),
+      ),
+    );
+  }
+
+  Widget _offline() {
+    final palette = ZnetColors.of(context);
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 48,
+              height: 48,
+              decoration: BoxDecoration(
+                color: palette.surfaceHover,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: palette.border),
+              ),
+              child: Icon(
+                Icons.wifi_off_rounded,
+                size: 22,
+                color: palette.textSecondary,
+              ),
+            ),
+            const SizedBox(height: 14),
+            Text(
+              '无法连接本机服务',
+              style: TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.w600,
+                color: palette.textPrimary,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              _loadError ?? '',
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 11.5, color: palette.textMuted),
+            ),
+            const SizedBox(height: 16),
+            Wrap(
+              spacing: 8,
+              children: [
+                OutlinedButton(onPressed: _refresh, child: const Text('重试')),
+                if (widget.demoClient != null)
+                  FilledButton(
+                    onPressed: () => _switchDemo(true),
+                    child: const Text('体验演示'),
+                  ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // -------------------------------------------------------------- 主控台 Hero
+
+  Widget _takeoverControls(ZnetPalette palette) => Row(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      Column(
+        crossAxisAlignment: CrossAxisAlignment.end,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            '系统接管',
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+              color: palette.textPrimary,
+            ),
+          ),
+          const SizedBox(height: 2),
+          Text(
+            '关闭将还原路由与 DNS',
+            style: TextStyle(fontSize: 10, color: palette.textMuted),
+          ),
+        ],
+      ),
+      const SizedBox(width: 12),
+      ZnetSwitch(
+        key: const Key('takeover-switch'),
+        value: _takeoverOn,
+        width: 42,
+        height: 24,
+        onChanged: _busy ? null : _toggleTakeover,
+      ),
+    ],
+  );
+
+  Widget _hero() {
+    final palette = ZnetColors.of(context);
+    final phase = _status['phase'];
+    final running = phase == 'running';
+    final paused = phase == 'paused';
+    final accent = running
+        ? palette.accent
+        : paused
+        ? palette.textMuted
+        : palette.amber;
+    final title = running
+        ? '单 TUN 接管运行中'
+        : paused
+        ? '已暂停接管（系统直连）'
+        : phase == 'degraded'
+        ? '仅控制面（空跑）'
+        : '正在建立接管…';
+    final summary =
+        '虚拟 IP ${_status['virtual_ipv4'] ?? '未分配'} · '
+        '活跃连接 ${_conns.length} · '
+        '默认出口 ${_status['exit'] ?? '未设置'}';
+    final left = Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Container(
+          width: 40,
+          height: 40,
+          decoration: BoxDecoration(
+            color: running
+                ? palette.accentSoft
+                : palette.surfaceHover,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(
+              color: running ? palette.accentBorder : palette.border,
+            ),
+          ),
+          child: Icon(Icons.shield_outlined, size: 19, color: accent),
+        ),
+        const SizedBox(width: 12),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 14.5,
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: -0.2,
+                  color: palette.textPrimary,
+                ),
+              ),
+              const SizedBox(height: 5),
+              Row(
+                children: [
+                  _microTag('znet0 · Wintun', palette.textSecondary),
+                  const SizedBox(width: 6),
+                  _pill(
+                    paused ? '系统直连' : running ? '运行中' : '空跑',
+                    accent,
+                  ),
+                ],
+              ),
+              const SizedBox(height: 7),
+              Text(
+                summary,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: monoStyle(fontSize: 10.5, color: palette.textSecondary),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 220),
+      curve: Curves.easeOutCubic,
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: palette.surface,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(
+          color: running ? palette.accentBorder : palette.border,
+        ),
+        boxShadow: running
+            ? [
+                BoxShadow(
+                  color: palette.accent.withValues(alpha: 0.07),
+                  blurRadius: 22,
+                  offset: const Offset(0, 6),
+                ),
+              ]
+            : null,
+      ),
+      child: LayoutBuilder(
+        builder: (context, size) {
+          if (!_showTakeoverSwitch) return left;
+          final controls = _takeoverControls(palette);
+          if (size.maxWidth < 460) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                left,
+                const SizedBox(height: 12),
+                Align(alignment: Alignment.centerRight, child: controls),
+              ],
+            );
+          }
+          return Row(
+            children: [
+              Expanded(child: left),
+              const SizedBox(width: 14),
+              controls,
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _console(bool desktop) {
+    final palette = ZnetColors.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _hero(),
+        const SizedBox(height: 18),
+        _section(
+          '快捷场景',
+          LayoutBuilder(
+            builder: (context, size) {
+              final columns = size.maxWidth >= 470 ? 2 : 1;
+              final gap = 10.0;
+              return Wrap(
+                spacing: gap,
+                runSpacing: gap,
+                children: _scenes
+                    .map(
+                      (scene) => SizedBox(
+                        width: (size.maxWidth - gap * (columns - 1)) / columns,
+                        child: _sceneCard(scene),
+                      ),
+                    )
+                    .toList(),
+              );
+            },
+          ),
+          action: TextButton.icon(
+            key: const Key('add-scene'),
+            onPressed: _busy ? null : () => _openEditor(null),
+            icon: const Icon(Icons.add_rounded, size: 15),
+            label: const Text('新增场景'),
+            style: TextButton.styleFrom(
+              foregroundColor: palette.textSecondary,
+            ),
+          ),
+        ),
+        _section(
+          '默认出口与线路',
+          _outboundPanel(),
+          action: Wrap(
+            spacing: 2,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              TextButton.icon(
+                key: const Key('urltest-button'),
+                onPressed: _busy ? null : _runTest,
+                icon: _testing
+                    ? SizedBox(
+                        width: 13,
+                        height: 13,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 1.8,
+                          color: palette.accent,
+                        ),
+                      )
+                    : const Icon(Icons.bolt_rounded, size: 15),
+                label: const Text('一键测速'),
+                style: TextButton.styleFrom(
+                  foregroundColor: palette.accent,
+                ),
+              ),
+              TextButton.icon(
+                key: const Key('add-outbound'),
+                onPressed: _busy ? null : _openOutboundDialog,
+                icon: const Icon(Icons.add_rounded, size: 15),
+                label: const Text('新增线路'),
+                style: TextButton.styleFrom(
+                  foregroundColor: palette.textSecondary,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  // ---------------------------------------------------------- 2×2 场景磁贴
+
+  Widget _sceneCard(Map<String, dynamic> scene) {
+    final palette = ZnetColors.of(context);
+    final enabled = scene['enabled'] == true;
+    final active = _activeFor(scene['id']);
+    final paused = _status['phase'] == 'paused';
+    final lit = enabled && !paused;
+    final dotColor = lit ? palette.accent : palette.textMuted;
+    final rules = (scene['rules'] as List?)?.length ?? 0;
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        key: Key('scene-${scene['id']}'),
+        borderRadius: BorderRadius.circular(16),
+        onTap: _busy
+            ? null
+            : () => _action(
+                () => _client.sceneToggle(
+                  '${scene['id']}',
+                  enabled: !enabled,
+                ),
+                (result) =>
+                    '已${enabled ? '关闭' : '开启'}「${scene['name']}」，'
+                    '断开 ${result['connections_cancelled'] ?? 0} 条旧连接',
+              ),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 180),
+          curve: Curves.easeOutCubic,
+          padding: const EdgeInsets.all(13),
+          decoration: BoxDecoration(
+            color: lit ? palette.accentSoft : palette.surface,
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(
+              color: lit ? palette.accentBorder : palette.border,
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    width: 6,
+                    height: 6,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: dotColor,
+                      boxShadow: lit
+                          ? [
+                              BoxShadow(
+                                color: palette.accent.withValues(alpha: 0.5),
+                                blurRadius: 6,
+                              ),
+                            ]
+                          : null,
+                    ),
+                  ),
+                  const SizedBox(width: 7),
+                  Expanded(
+                    child: Text(
+                      '${scene['name']}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                        color: lit ? palette.textPrimary : palette.textSecondary,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 7,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: lit ? palette.accent : palette.surfaceHover,
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(
+                        color: lit ? palette.accent : palette.border,
+                      ),
+                    ),
+                    child: Text(
+                      lit ? '已开启' : '未开启',
+                      style: TextStyle(
+                        fontSize: 9,
+                        fontWeight: FontWeight.w600,
+                        letterSpacing: 0.2,
+                        color: lit ? Colors.white : palette.textMuted,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 9),
+              Row(
+                children: [
+                  Expanded(
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: _routePill(
+                        '→ ${scene['outbound']}',
+                        palette,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    '$rules 条规则',
+                    style: monoStyle(fontSize: 10, color: palette.textMuted),
+                  ),
+                ],
+              ),
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 9),
+                child: Container(height: 1, color: palette.border),
+              ),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      lit ? '$active 条活跃连接' : '点击卡片开启',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: monoStyle(
+                        fontSize: 10.5,
+                        color: lit && active > 0
+                            ? palette.accent
+                            : palette.textMuted,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Material(
+                    color: Colors.transparent,
+                    child: InkWell(
+                      key: Key('edit-scene-${scene['id']}'),
+                      borderRadius: BorderRadius.circular(6),
+                      onTap: () => _openEditor(scene),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
+                        child: Text(
+                          '编辑 ↗',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            color: palette.accent,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _routePill(String text, ZnetPalette palette) => Container(
+    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+    decoration: BoxDecoration(
+      color: palette.surfaceHover,
+      borderRadius: BorderRadius.circular(5),
+      border: Border.all(color: palette.border),
+    ),
+    child: Text(
+      text,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: monoStyle(fontSize: 10, color: palette.textSecondary),
+    ),
+  );
+
+  // ------------------------------------------------- 一体化默认出口与线路面板
+
+  Widget _outboundPanel() {
+    final palette = ZnetColors.of(context);
+    final rows = _routeRows;
+    final latency = _nodeLatency;
+    final nodes = _groups
+        .expand((group) => DaemonProtocol.objects(group['nodes'] ?? []))
+        .toList();
+    return _card(
+      Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (rows.isEmpty)
+            Padding(
+              padding: const EdgeInsets.all(16),
+              child: Text(
+                '暂无可用线路，点击右上角新增',
+                style: TextStyle(fontSize: 11.5, color: palette.textMuted),
+              ),
+            ),
+          ...rows.asMap().entries.map((entry) {
+            final line = entry.value;
+            final name = '${line['name']}';
+            final selected = _status['exit'] == name;
+            final deletable =
+                !_isBuiltinLine(line) && line['type'] != 'urltest';
+            final ms = latency[name];
+            return Container(
+              decoration: BoxDecoration(
+                color: selected ? palette.accentSoft : Colors.transparent,
+                border: entry.key == 0
+                    ? null
+                    : Border(top: BorderSide(color: palette.border)),
+                borderRadius: entry.key == 0
+                    ? const BorderRadius.vertical(top: Radius.circular(16))
+                    : entry.key == rows.length - 1
+                    ? const BorderRadius.vertical(bottom: Radius.circular(16))
+                    : null,
+              ),
+              child: Material(
+                color: Colors.transparent,
+                child: InkWell(
+                  key: Key('exit-$name'),
+                  borderRadius: BorderRadius.circular(10),
+                  onTap: _busy
+                      ? null
+                      : () => _action(
+                          () => _client.exitSet(name),
+                          (_) => '默认出口已切换为 $name',
+                        ),
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(14, 10, 8, 10),
+                    child: Row(
+                      children: [
+                        _radioCircle(selected, palette),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Row(
+                                children: [
+                                  Flexible(
+                                    child: Text(
+                                      name,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 12.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: palette.textPrimary,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  _microTag(
+                                    _protocolTag(line),
+                                    selected
+                                        ? palette.accent
+                                        : palette.textSecondary,
+                                    border: selected
+                                        ? palette.accentBorder
+                                        : palette.border,
+                                    fill: selected
+                                        ? palette.accentSoft
+                                        : palette.surfaceHover,
+                                  ),
+                                  if (selected) ...[
+                                    const SizedBox(width: 6),
+                                    _microTag(
+                                      '当前默认',
+                                      palette.accent,
+                                      border: palette.accentBorder,
+                                      fill: palette.accentSoft,
+                                    ),
+                                  ],
+                                ],
+                              ),
+                              const SizedBox(height: 3),
+                              Text(
+                                _lineAddress(line),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: monoStyle(
+                                  fontSize: 10,
+                                  color: palette.textMuted,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        SizedBox(
+                          width: 62,
+                          child: Text(
+                            ms == null ? '—' : '$ms ms',
+                            textAlign: TextAlign.right,
+                            style: monoStyle(
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w600,
+                              color: latencyColor(context, ms),
+                            ),
+                          ),
+                        ),
+                        SizedBox(
+                          width: 30,
+                          child: deletable
+                              ? IconButton(
+                                  key: Key('delete-outbound-$name'),
+                                  tooltip: '删除线路',
+                                  padding: EdgeInsets.zero,
+                                  constraints: const BoxConstraints(
+                                    minWidth: 28,
+                                    minHeight: 28,
+                                  ),
+                                  iconSize: 15,
+                                  onPressed: _busy
+                                      ? null
+                                      : () => _action(
+                                          () => _client.deleteOutbound(name),
+                                          (_) => '已删除线路「$name」',
+                                        ),
+                                  icon: Icon(
+                                    Icons.delete_outline_rounded,
+                                    color: palette.textMuted,
+                                  ),
+                                )
+                              : null,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            );
+          }),
+          if (nodes.isNotEmpty) ...[
+            Container(height: 1, color: palette.border),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(14, 9, 14, 11),
+              child: Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Text(
+                    'URLTest',
+                    style: monoStyle(
+                      fontSize: 9,
+                      fontWeight: FontWeight.w600,
+                      letterSpacing: 0.3,
+                      color: palette.textMuted,
+                    ),
+                  ),
+                  ...nodes.map((node) {
+                    final available = node['available'] != false;
+                    final ms = available ? node['latency_ms'] : null;
+                    return Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: palette.surfaceHover,
+                        borderRadius: BorderRadius.circular(5),
+                        border: Border.all(color: palette.border),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            width: 4,
+                            height: 4,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: latencyColor(context, ms),
+                            ),
+                          ),
+                          const SizedBox(width: 5),
+                          Text(
+                            '${node['name']}',
+                            style: monoStyle(
+                              fontSize: 9.5,
+                              color: palette.textSecondary,
+                            ),
+                          ),
+                          const SizedBox(width: 5),
+                          Text(
+                            ms is num ? '$ms ms' : '不可用',
+                            style: monoStyle(
+                              fontSize: 9.5,
+                              fontWeight: FontWeight.w600,
+                              color: latencyColor(context, ms),
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  }),
+                ],
+              ),
+            ),
+          ],
+        ],
+      ),
+      padding: EdgeInsets.zero,
+    );
+  }
+
+  Widget _radioCircle(bool selected, ZnetPalette palette) => AnimatedContainer(
+    duration: const Duration(milliseconds: 160),
+    width: 16,
+    height: 16,
+    decoration: BoxDecoration(
+      shape: BoxShape.circle,
+      color: selected ? palette.accent : Colors.transparent,
+      border: Border.all(
+        color: selected ? palette.accent : palette.borderStrong,
+        width: 1.5,
+      ),
+    ),
+    child: selected
+        ? Center(
+            child: Container(
+              width: 5,
+              height: 5,
+              decoration: const BoxDecoration(
+                shape: BoxShape.circle,
+                color: Colors.white,
+              ),
+            ),
+          )
+        : null,
+  );
+
+  // -------------------------------------------------------------- 新增线路
+
   Future<void> _openOutboundDialog() async {
+    final palette = ZnetColors.of(context);
     var type = 'socks5';
     var name = '';
     var host = '';
@@ -334,7 +1617,10 @@ class _DashboardState extends State<Dashboard> {
       context: context,
       builder: (dialogContext) => StatefulBuilder(
         builder: (dialogContext, update) => AlertDialog(
-          title: const Text('新增线路'),
+          title: const Text(
+            '新增线路',
+            style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+          ),
           content: SizedBox(
             width: 400,
             child: SingleChildScrollView(
@@ -356,11 +1642,13 @@ class _DashboardState extends State<Dashboard> {
                     ],
                     onChanged: (value) => update(() => type = value ?? type),
                   ),
+                  const SizedBox(height: 10),
                   TextField(
                     key: const Key('outbound-name'),
                     decoration: const InputDecoration(labelText: '名称'),
                     onChanged: (value) => name = value,
                   ),
+                  const SizedBox(height: 10),
                   TextField(
                     key: const Key('outbound-host'),
                     decoration: InputDecoration(
@@ -368,6 +1656,7 @@ class _DashboardState extends State<Dashboard> {
                     ),
                     onChanged: (value) => host = value,
                   ),
+                  const SizedBox(height: 10),
                   TextField(
                     key: const Key('outbound-port'),
                     keyboardType: TextInputType.number,
@@ -377,11 +1666,13 @@ class _DashboardState extends State<Dashboard> {
                   if (type == 'socks5' ||
                       type == 'http' ||
                       type == 'peer-exit') ...[
+                    const SizedBox(height: 10),
                     TextField(
                       key: const Key('outbound-username'),
                       decoration: const InputDecoration(labelText: '用户名（可选）'),
                       onChanged: (value) => username = value,
                     ),
+                    const SizedBox(height: 10),
                     TextField(
                       key: const Key('outbound-password'),
                       decoration: const InputDecoration(labelText: '密码（可选）'),
@@ -390,22 +1681,37 @@ class _DashboardState extends State<Dashboard> {
                     ),
                   ],
                   if (type == 'anytls') ...[
+                    const SizedBox(height: 10),
                     TextField(
                       key: const Key('outbound-sni'),
                       decoration: const InputDecoration(labelText: 'SNI（可选）'),
                       onChanged: (value) => sni = value,
                     ),
+                    const SizedBox(height: 10),
                     TextField(
                       key: const Key('outbound-password'),
                       decoration: const InputDecoration(labelText: '密码'),
                       obscureText: true,
                       onChanged: (value) => password = value,
                     ),
-                    SwitchListTile(
-                      key: const Key('outbound-skip-cert'),
-                      title: const Text('跳过证书校验'),
-                      value: skipVerify,
-                      onChanged: (value) => update(() => skipVerify = value),
+                    const SizedBox(height: 6),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            '跳过证书校验',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: palette.textSecondary,
+                            ),
+                          ),
+                        ),
+                        ZnetSwitch(
+                          key: const Key('outbound-skip-cert'),
+                          value: skipVerify,
+                          onChanged: (value) => update(() => skipVerify = value),
+                        ),
+                      ],
                     ),
                   ],
                 ],
@@ -464,559 +1770,7 @@ class _DashboardState extends State<Dashboard> {
     );
   }
 
-  @override
-  Widget build(BuildContext context) => LayoutBuilder(
-    builder: (context, size) {
-      final desktop = size.maxWidth >= 700;
-      final theme = Theme.of(context);
-      return Scaffold(
-        key: _scaffold,
-        endDrawer: _editing == null
-            ? null
-            : SizedBox(width: 380, child: _editDrawer()),
-        body: SafeArea(
-          child: Row(
-            children: [
-              if (desktop) _sidebar(),
-              Expanded(
-                child: _loading && _status.isEmpty
-                    ? const Center(child: CircularProgressIndicator())
-                    : _loadError != null && _status.isEmpty
-                    ? _offline()
-                    : SingleChildScrollView(
-                        child: Center(
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 1040),
-                            child: Padding(
-                              padding: const EdgeInsets.all(20),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Row(
-                                    children: [
-                                      Expanded(
-                                        child: Text(
-                                          _titles[_page],
-                                          style: theme.textTheme.headlineSmall
-                                              ?.copyWith(
-                                                fontWeight: FontWeight.w700,
-                                              ),
-                                        ),
-                                      ),
-                                      if (_demo)
-                                        _pill(
-                                          '演示模式',
-                                          theme.colorScheme.primary,
-                                        ),
-                                    ],
-                                  ),
-                                  const SizedBox(height: 18),
-                                  switch (_page) {
-                                    0 => _console(desktop),
-                                    1 => _network(),
-                                    2 => _connections(desktop),
-                                    _ => _settings(),
-                                  },
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-              ),
-            ],
-          ),
-        ),
-        bottomNavigationBar: desktop
-            ? null
-            : NavigationBar(
-                selectedIndex: _page,
-                onDestinationSelected: (index) => setState(() => _page = index),
-                destinations: List.generate(
-                  4,
-                  (index) => NavigationDestination(
-                    icon: Icon(_icons[index]),
-                    label: _shortTitles[index],
-                  ),
-                ),
-              ),
-      );
-    },
-  );
-
-  Widget _sidebar() {
-    final theme = Theme.of(context);
-    return Material(
-      color: theme.colorScheme.surface,
-      child: Container(
-        width: 184,
-        decoration: BoxDecoration(
-          border: Border(right: BorderSide(color: theme.dividerColor)),
-        ),
-        child: Column(
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(20, 25, 12, 28),
-              child: Row(
-                children: [
-                  Icon(Icons.hub, color: theme.colorScheme.primary),
-                  const SizedBox(width: 9),
-                  const Text(
-                    'z-net',
-                    style: TextStyle(fontSize: 22, fontWeight: FontWeight.w700),
-                  ),
-                ],
-              ),
-            ),
-            ...List.generate(
-              4,
-              (index) => Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                child: ListTile(
-                  dense: true,
-                  leading: Icon(_icons[index], size: 20),
-                  title: Text(
-                    _titles[index],
-                    style: const TextStyle(fontSize: 13),
-                  ),
-                  selected: _page == index,
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  onTap: () => setState(() => _page = index),
-                ),
-              ),
-            ),
-            const Spacer(),
-            const Divider(height: 1),
-            Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Icon(
-                        Icons.circle,
-                        size: 9,
-                        color: latencyColor(
-                          context,
-                          _status['phase'] == 'running' ? 20 : 180,
-                        ),
-                      ),
-                      const SizedBox(width: 7),
-                      Expanded(
-                        child: Text(
-                          _phase,
-                          style: const TextStyle(fontSize: 12),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 5),
-                  Text(
-                    '${_status['virtual_ipv4'] ?? '未分配虚拟 IP'}',
-                    style: tabular.copyWith(fontSize: 11),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _offline() => Center(
-    child: Padding(
-      padding: const EdgeInsets.all(20),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          const Icon(Icons.wifi_off_outlined, size: 44),
-          const SizedBox(height: 12),
-          const Text(
-            '无法连接本机服务',
-            style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
-          ),
-          const SizedBox(height: 5),
-          Text(_loadError ?? '', textAlign: TextAlign.center),
-          const SizedBox(height: 15),
-          Wrap(
-            spacing: 8,
-            children: [
-              OutlinedButton(onPressed: _refresh, child: const Text('重试')),
-              if (widget.demoClient != null)
-                FilledButton(
-                  onPressed: () => _switchDemo(true),
-                  child: const Text('体验演示'),
-                ),
-            ],
-          ),
-        ],
-      ),
-    ),
-  );
-
-  Widget _section(String title, Widget body, {Widget? action}) => Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    children: [
-      Row(
-        children: [
-          Expanded(
-            child: Text(
-              title,
-              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
-            ),
-          ),
-          ?action,
-        ],
-      ),
-      const SizedBox(height: 10),
-      body,
-      const SizedBox(height: 20),
-    ],
-  );
-
-  Widget _card(Widget child, {EdgeInsets padding = const EdgeInsets.all(16)}) =>
-      Card(
-        child: Padding(padding: padding, child: child),
-      );
-
-  Widget _pill(String text, Color color) => Container(
-    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
-    decoration: BoxDecoration(
-      color: color.withValues(alpha: 0.12),
-      borderRadius: BorderRadius.circular(50),
-    ),
-    child: Text(
-      text,
-      style: TextStyle(color: color, fontSize: 11, fontWeight: FontWeight.w600),
-    ),
-  );
-
-  /// 主控台顶部状态行；`trailing` 通常是接管开关。
-  Widget _consoleStatus({required int peerCount, Widget? trailing}) {
-    final color = _status['phase'] == 'running'
-        ? Colors.green
-        : latencyColor(context, 180);
-    return Row(
-      children: [
-        Icon(Icons.circle, size: 11, color: color),
-        const SizedBox(width: 10),
-        _pill(_phase, color),
-        const SizedBox(width: 10),
-        Expanded(
-          child: Text(
-            '${_status['virtual_ipv4'] ?? '未分配虚拟 IP'} · $peerCount 台设备',
-            overflow: TextOverflow.ellipsis,
-            style: tabular.copyWith(fontSize: 12),
-          ),
-        ),
-        if (trailing != null) ...[const SizedBox(width: 8), trailing],
-      ],
-    );
-  }
-
-  Widget _takeoverToggle(ThemeData theme) => Row(
-    mainAxisSize: MainAxisSize.min,
-    children: [
-      Text(
-        '系统接管',
-        style: TextStyle(
-          fontSize: 12,
-          color: theme.colorScheme.onSurfaceVariant,
-        ),
-      ),
-      Switch(
-        key: const Key('takeover-switch'),
-        value: _takeoverOn,
-        onChanged: _busy ? null : _toggleTakeover,
-      ),
-    ],
-  );
-
-  Widget _console(bool desktop) {
-    final theme = Theme.of(context);
-    final peers = DaemonProtocol.objects(_status['peers'] ?? []);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        _card(
-          LayoutBuilder(
-            builder: (context, size) {
-              if (!_showTakeoverSwitch) return _consoleStatus(peerCount: peers.length);
-              final toggle = _takeoverToggle(theme);
-              // 窄屏放不下一行时把开关换到第二行，避免挤压 / 溢出。
-              if (size.maxWidth < 420) {
-                return Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    _consoleStatus(peerCount: peers.length),
-                    Align(
-                      alignment: Alignment.centerRight,
-                      child: toggle,
-                    ),
-                  ],
-                );
-              }
-              return _consoleStatus(peerCount: peers.length, trailing: toggle);
-            },
-          ),
-        ),
-        const SizedBox(height: 20),
-        _section(
-          '快捷场景',
-          LayoutBuilder(
-            builder: (context, size) {
-              final columns = size.maxWidth >= 470 ? 2 : 1;
-              final gap = 10.0;
-              return Wrap(
-                spacing: gap,
-                runSpacing: gap,
-                children: _scenes
-                    .map(
-                      (scene) => SizedBox(
-                        width: (size.maxWidth - gap * (columns - 1)) / columns,
-                        child: _sceneCard(scene),
-                      ),
-                    )
-                    .toList(),
-              );
-            },
-          ),
-          action: TextButton.icon(
-            key: const Key('add-scene'),
-            onPressed: _busy ? null : () => _openEditor(null),
-            icon: const Icon(Icons.add, size: 18),
-            label: const Text('新增场景'),
-          ),
-        ),
-        _section(
-          '默认出口与测速',
-          _card(
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  child: Row(
-                    children: _outbounds
-                        .map(
-                          (name) => Padding(
-                            padding: const EdgeInsets.only(right: 8),
-                            child: ChoiceChip(
-                              key: Key('exit-$name'),
-                              label: Text(name, style: tabular),
-                              selected: _status['exit'] == name,
-                              onSelected: _busy
-                                  ? null
-                                  : (_) => _action(
-                                      () => _client.exitSet(name),
-                                      (_) => '默认出口已切换为 $name',
-                                    ),
-                            ),
-                          ),
-                        )
-                        .toList(),
-                  ),
-                ),
-                const SizedBox(height: 8),
-                ..._lines.map(
-                  (line) => ListTile(
-                    dense: true,
-                    contentPadding: EdgeInsets.zero,
-                    title: Text('${line['name']}'),
-                    subtitle: Text(_lineSummary(line)),
-                    trailing: _isBuiltinLine(line)
-                        ? null
-                        : IconButton(
-                            key: Key('delete-outbound-${line['name']}'),
-                            tooltip: '删除线路',
-                            onPressed: _busy
-                                ? null
-                                : () => _action(
-                                    () => _client.deleteOutbound(
-                                      '${line['name']}',
-                                    ),
-                                    (_) => '已删除线路「${line['name']}」',
-                                  ),
-                            icon: const Icon(Icons.delete_outline),
-                          ),
-                  ),
-                ),
-                const SizedBox(height: 12),
-                Divider(color: theme.dividerColor),
-                Row(
-                  children: [
-                    const Expanded(
-                      child: Text(
-                        'URLTest 节点延迟',
-                        style: TextStyle(fontWeight: FontWeight.w600),
-                      ),
-                    ),
-                    TextButton.icon(
-                      key: const Key('urltest-button'),
-                      onPressed: _busy ? null : _runTest,
-                      icon: _testing
-                          ? const SizedBox(
-                              width: 16,
-                              height: 16,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            )
-                          : const Icon(Icons.refresh, size: 18),
-                      label: const Text('一键测速'),
-                    ),
-                  ],
-                ),
-                if (_groups.isEmpty) const Text('点击一键测速查看节点延迟'),
-                ..._groups.expand(
-                  (group) => [
-                    Text(
-                      '${group['name']} · 最快 ${group['fastest'] ?? '暂无'}',
-                      style: const TextStyle(fontSize: 12),
-                    ),
-                    const SizedBox(height: 6),
-                    ...DaemonProtocol.objects(group['nodes'] ?? []).map((node) {
-                      final ms = node['available'] == false
-                          ? null
-                          : node['latency_ms'];
-                      return Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 4),
-                        child: Row(
-                          children: [
-                            SizedBox(
-                              width: desktop ? 160 : 112,
-                              child: Text(
-                                '${node['name']}',
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(fontSize: 12),
-                              ),
-                            ),
-                            Expanded(
-                              child: LinearProgressIndicator(
-                                value: ms is num
-                                    ? (1 - ms / 300).clamp(0.08, 1.0)
-                                    : 0.02,
-                                minHeight: 5,
-                                backgroundColor: theme.dividerColor,
-                                color: latencyColor(context, ms),
-                                borderRadius: BorderRadius.circular(4),
-                              ),
-                            ),
-                            SizedBox(
-                              width: 70,
-                              child: Text(
-                                ms == null ? '不可用' : '$ms ms',
-                                textAlign: TextAlign.right,
-                                style: tabular.copyWith(
-                                  color: latencyColor(context, ms),
-                                  fontSize: 12,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      );
-                    }),
-                  ],
-                ),
-              ],
-            ),
-          ),
-          action: TextButton.icon(
-            key: const Key('add-outbound'),
-            onPressed: _busy ? null : _openOutboundDialog,
-            icon: const Icon(Icons.add, size: 18),
-            label: const Text('新增线路'),
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _sceneCard(Map<String, dynamic> scene) {
-    final enabled = scene['enabled'] == true;
-    final active = _conns.where((conn) => conn['scene'] == scene['id']).length;
-    final theme = Theme.of(context);
-    return Card(
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(12),
-        side: BorderSide(
-          color: enabled
-              ? theme.colorScheme.primary.withValues(alpha: 0.55)
-              : theme.dividerColor,
-        ),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.all(15),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Icon(
-                  Icons.circle,
-                  size: 8,
-                  color: enabled
-                      ? theme.colorScheme.primary
-                      : theme.disabledColor,
-                ),
-                const SizedBox(width: 7),
-                Expanded(
-                  child: Text(
-                    '${scene['name']}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontWeight: FontWeight.w700),
-                  ),
-                ),
-                Switch(
-                  key: Key('scene-${scene['id']}'),
-                  value: enabled,
-                  onChanged: _busy
-                      ? null
-                      : (value) => _action(
-                          () => _client.sceneToggle(
-                            '${scene['id']}',
-                            enabled: value,
-                          ),
-                          (result) =>
-                              '已${value ? '开启' : '关闭'}「${scene['name']}」，断开 ${result['connections_cancelled'] ?? 0} 条旧连接',
-                        ),
-                ),
-              ],
-            ),
-            Text(
-              '线路：${scene['outbound']}',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: tabular.copyWith(fontSize: 12),
-            ),
-            const SizedBox(height: 10),
-            Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    '${(scene['rules'] as List?)?.length ?? 0} 条规则 · $active 条活跃连接',
-                    style: tabular.copyWith(
-                      fontSize: 11,
-                      color: theme.colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-                ),
-                TextButton(
-                  key: Key('edit-${scene['id']}'),
-                  onPressed: () => _openEditor(scene),
-                  child: const Text('编辑 ›'),
-                ),
-              ],
-            ),
-          ],
-        ),
-      ),
-    );
-  }
+  // ---------------------------------------------------------------- 编辑抽屉
 
   void _openEditor(Map<String, dynamic>? scene) {
     setState(() {
@@ -1035,10 +1789,11 @@ class _DashboardState extends State<Dashboard> {
   }
 
   Widget _editDrawer() {
+    final palette = ZnetColors.of(context);
     final scene = _editing!;
     final options = <String>{_draftOutbound, ..._outbounds}.toList();
     return Material(
-      color: Theme.of(context).colorScheme.surface,
+      color: palette.surface,
       child: SafeArea(
         child: Padding(
           padding: const EdgeInsets.all(20),
@@ -1050,19 +1805,24 @@ class _DashboardState extends State<Dashboard> {
                   Expanded(
                     child: Text(
                       scene.isEmpty ? '新增场景' : '编辑「${scene['name']}」',
-                      style: const TextStyle(
-                        fontSize: 19,
-                        fontWeight: FontWeight.w700,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                        letterSpacing: -0.2,
+                        color: palette.textPrimary,
                       ),
                     ),
                   ),
                   IconButton(
                     onPressed: () => Navigator.pop(context),
-                    icon: const Icon(Icons.close),
+                    iconSize: 18,
+                    icon: const Icon(Icons.close_rounded),
                   ),
                 ],
               ),
-              const SizedBox(height: 20),
+              const SizedBox(height: 16),
               TextFormField(
                 key: const Key('scene-id'),
                 initialValue: _draftId,
@@ -1070,19 +1830,42 @@ class _DashboardState extends State<Dashboard> {
                 decoration: const InputDecoration(labelText: '场景 ID'),
                 onChanged: (value) => _draftId = value,
               ),
+              const SizedBox(height: 10),
               TextFormField(
                 key: const Key('scene-name'),
                 initialValue: _draftName,
                 decoration: const InputDecoration(labelText: '场景名称'),
                 onChanged: (value) => _draftName = value,
               ),
-              SwitchListTile(
-                title: const Text('启用场景'),
-                value: _draftEnabled,
-                onChanged: (value) => setState(() => _draftEnabled = value),
+              const SizedBox(height: 6),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      '启用场景',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: palette.textSecondary,
+                      ),
+                    ),
+                  ),
+                  ZnetSwitch(
+                    value: _draftEnabled,
+                    onChanged: (value) =>
+                        setState(() => _draftEnabled = value),
+                  ),
+                ],
               ),
-              const Text('目标线路'),
-              const SizedBox(height: 8),
+              const SizedBox(height: 12),
+              Text(
+                '目标线路',
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                  color: palette.textSecondary,
+                ),
+              ),
+              const SizedBox(height: 6),
               DropdownButtonFormField<String>(
                 key: const Key('edit-outbound'),
                 initialValue: _draftOutbound,
@@ -1095,32 +1878,63 @@ class _DashboardState extends State<Dashboard> {
                 onChanged: (value) =>
                     setState(() => _draftOutbound = value ?? _draftOutbound),
               ),
-              const SizedBox(height: 20),
-              const Text('域名后缀 / 进程名 / 规则'),
-              const SizedBox(height: 8),
+              const SizedBox(height: 14),
+              Text(
+                '域名后缀 / 进程名 / 规则',
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                  color: palette.textSecondary,
+                ),
+              ),
+              const SizedBox(height: 6),
               Expanded(
                 child: ListView(
                   children: _draftRules
                       .asMap()
                       .entries
                       .map(
-                        (entry) => ListTile(
-                          contentPadding: EdgeInsets.zero,
-                          title: Text(
-                            entry.value,
-                            style: const TextStyle(fontSize: 13),
+                        (entry) => Container(
+                          margin: const EdgeInsets.only(bottom: 4),
+                          padding: const EdgeInsets.fromLTRB(8, 2, 2, 2),
+                          decoration: BoxDecoration(
+                            color: palette.surfaceHover,
+                            borderRadius: BorderRadius.circular(6),
+                            border: Border.all(color: palette.border),
                           ),
-                          trailing: IconButton(
-                            tooltip: '删除规则',
-                            onPressed: () =>
-                                setState(() => _draftRules.removeAt(entry.key)),
-                            icon: const Icon(Icons.close, size: 18),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  entry.value,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: monoStyle(
+                                    fontSize: 11,
+                                    color: palette.textPrimary,
+                                  ),
+                                ),
+                              ),
+                              IconButton(
+                                tooltip: '删除规则',
+                                padding: EdgeInsets.zero,
+                                constraints: const BoxConstraints(
+                                  minWidth: 26,
+                                  minHeight: 26,
+                                ),
+                                iconSize: 14,
+                                onPressed: () =>
+                                    setState(() => _draftRules.removeAt(entry.key)),
+                                icon: const Icon(Icons.close_rounded),
+                              ),
+                            ],
                           ),
                         ),
                       )
                       .toList(),
                 ),
               ),
+              const SizedBox(height: 6),
               Row(
                 children: [
                   SizedBox(
@@ -1164,6 +1978,7 @@ class _DashboardState extends State<Dashboard> {
                       ),
                     ),
                   ),
+                  const SizedBox(width: 4),
                   IconButton(
                     key: const Key('add-rule'),
                     onPressed: () {
@@ -1178,11 +1993,11 @@ class _DashboardState extends State<Dashboard> {
                         _ruleInput.clear();
                       });
                     },
-                    icon: const Icon(Icons.add),
+                    icon: const Icon(Icons.add_rounded, size: 18),
                   ),
                 ],
               ),
-              const SizedBox(height: 12),
+              const SizedBox(height: 10),
               SizedBox(
                 width: double.infinity,
                 child: FilledButton(
@@ -1192,21 +2007,27 @@ class _DashboardState extends State<Dashboard> {
                 ),
               ),
               if (scene.isNotEmpty)
-                TextButton.icon(
-                  key: const Key('delete-scene'),
-                  onPressed: _busy
-                      ? null
-                      : () async {
-                          final id = '${scene['id']}';
-                          Navigator.pop(context);
-                          setState(() => _editing = null);
-                          await _action(
-                            () => _client.deleteScene(id),
-                            (_) => '已删除场景「${scene['name']}」',
-                          );
-                        },
-                  icon: const Icon(Icons.delete_outline),
-                  label: const Text('删除场景'),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton.icon(
+                    key: const Key('delete-scene'),
+                    onPressed: _busy
+                        ? null
+                        : () async {
+                            final id = '${scene['id']}';
+                            Navigator.pop(context);
+                            setState(() => _editing = null);
+                            await _action(
+                              () => _client.deleteScene(id),
+                              (_) => '已删除场景「${scene['name']}」',
+                            );
+                          },
+                    icon: const Icon(Icons.delete_outline_rounded, size: 16),
+                    label: const Text('删除场景'),
+                    style: TextButton.styleFrom(
+                      foregroundColor: const Color(0xFFF87171),
+                    ),
+                  ),
                 ),
             ],
           ),
@@ -1240,7 +2061,10 @@ class _DashboardState extends State<Dashboard> {
     );
   }
 
+  // ------------------------------------------------------------ 组网与设备
+
   Widget _network() {
+    final palette = ZnetColors.of(context);
     final peers = DaemonProtocol.objects(_status['peers'] ?? []);
     final homes = _routes
         .where((route) => route['kind'] == 'home-subnet')
@@ -1251,106 +2075,199 @@ class _DashboardState extends State<Dashboard> {
         _section(
           '本机虚拟 IP',
           _card(
-            Text(
-              '${_status['virtual_ipv4'] ?? '未分配'}',
-              style: tabular.copyWith(
-                fontSize: 22,
-                fontWeight: FontWeight.w700,
-              ),
+            Row(
+              children: [
+                Container(
+                  width: 36,
+                  height: 36,
+                  decoration: BoxDecoration(
+                    color: palette.accentSoft,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: palette.accentBorder),
+                  ),
+                  child: Icon(
+                    Icons.lan_outlined,
+                    size: 17,
+                    color: palette.accent,
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        '${_status['virtual_ipv4'] ?? '未分配'}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: monoStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w600,
+                          color: palette.textPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        'znet0 · ${_status['overlay_wired'] == true ? 'overlay 已联通' : 'overlay 未联通'}',
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          color: palette.textMuted,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                _pill(_phaseShort, _phaseColor(palette)),
+              ],
             ),
           ),
         ),
         _section(
           '对端设备',
           peers.isEmpty
-              ? _card(const Text('暂无对端设备'))
-              : Column(
-                  children: peers
-                      .map(
-                        (peer) => Padding(
-                          padding: const EdgeInsets.only(bottom: 8),
-                          child: _card(
-                            Row(
-                              children: [
-                                const Icon(Icons.devices_outlined),
-                                const SizedBox(width: 12),
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
-                                        '${peer['hostname']}',
-                                        style: const TextStyle(
-                                          fontWeight: FontWeight.w600,
-                                        ),
-                                      ),
-                                      Text(
-                                        '${peer['vip'] ?? '无虚拟 IP'}',
-                                        style: tabular.copyWith(fontSize: 12),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                                _pill(
-                                  peer['cost'] == 'relay' ? '经中继' : 'P2P 直连',
-                                  latencyColor(
-                                    context,
-                                    peer['cost'] == 'relay' ? 180 : 20,
-                                  ),
-                                ),
-                                const SizedBox(width: 10),
-                                Text(
-                                  peer['latency_ms'] == null
-                                      ? '—'
-                                      : '${peer['latency_ms']} ms',
-                                  style: tabular.copyWith(fontSize: 12),
-                                ),
-                              ],
-                            ),
-                          ),
+              ? _card(
+                  Text(
+                    '暂无对端设备',
+                    style: TextStyle(fontSize: 11.5, color: palette.textMuted),
+                  ),
+                )
+              : _card(
+                  Column(
+                    children: peers.asMap().entries.map((entry) {
+                      final peer = entry.value;
+                      final relay = peer['cost'] == 'relay';
+                      final ms = peer['latency_ms'];
+                      return Container(
+                        padding: const EdgeInsets.fromLTRB(14, 11, 14, 11),
+                        decoration: BoxDecoration(
+                          border: entry.key == 0
+                              ? null
+                              : Border(top: BorderSide(color: palette.border)),
                         ),
-                      )
-                      .toList(),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.devices_rounded,
+                              size: 16,
+                              color: palette.textSecondary,
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    '${peer['hostname']}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: palette.textPrimary,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    '${peer['vip'] ?? '无虚拟 IP'}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: monoStyle(
+                                      fontSize: 10,
+                                      color: palette.textMuted,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            _pill(
+                              relay ? '经中继' : 'P2P 直连',
+                              relay ? palette.amber : palette.accent,
+                            ),
+                            const SizedBox(width: 10),
+                            SizedBox(
+                              width: 54,
+                              child: Text(
+                                ms == null ? '—' : '$ms ms',
+                                textAlign: TextAlign.right,
+                                style: monoStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: latencyColor(context, ms),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      );
+                    }).toList(),
+                  ),
+                  padding: EdgeInsets.zero,
                 ),
         ),
         _section(
           '家庭子网',
           homes.isEmpty
-              ? _card(const Text('暂无家庭子网'))
-              : Column(
-                  children: homes
-                      .map(
-                        (route) => Padding(
-                          padding: const EdgeInsets.only(bottom: 8),
-                          child: _card(
-                            Row(
-                              children: [
-                                const Icon(Icons.home_outlined),
-                                const SizedBox(width: 12),
-                                Expanded(
-                                  child: Text(
-                                    '${route['cidr']}',
-                                    style: tabular,
-                                  ),
-                                ),
-                                Text(
-                                  '经 ${route['via_vip'] ?? route['via_peer']}',
-                                  style: tabular.copyWith(fontSize: 12),
-                                ),
-                              ],
-                            ),
-                          ),
+              ? _card(
+                  Text(
+                    '暂无家庭子网',
+                    style: TextStyle(fontSize: 11.5, color: palette.textMuted),
+                  ),
+                )
+              : _card(
+                  Column(
+                    children: homes.asMap().entries.map((entry) {
+                      final route = entry.value;
+                      return Container(
+                        padding: const EdgeInsets.fromLTRB(14, 11, 14, 11),
+                        decoration: BoxDecoration(
+                          border: entry.key == 0
+                              ? null
+                              : Border(top: BorderSide(color: palette.border)),
                         ),
-                      )
-                      .toList(),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.home_outlined,
+                              size: 16,
+                              color: palette.textSecondary,
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Text(
+                                '${route['cidr']}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: monoStyle(
+                                  fontSize: 12,
+                                  color: palette.textPrimary,
+                                ),
+                              ),
+                            ),
+                            Text(
+                              '经 ${route['via_vip'] ?? route['via_peer']}',
+                              style: monoStyle(
+                                fontSize: 10,
+                                color: palette.textMuted,
+                              ),
+                            ),
+                          ],
+                        ),
+                      );
+                    }).toList(),
+                  ),
                 ),
         ),
       ],
     );
   }
 
+  // ---------------------------------------------------------------- 实时连接
+
   Widget _connections(bool desktop) {
+    final palette = ZnetColors.of(context);
     final query = _query.toLowerCase();
     final visible = _conns
         .where(
@@ -1364,74 +2281,125 @@ class _DashboardState extends State<Dashboard> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        TextField(
-          key: const Key('connection-search'),
-          decoration: const InputDecoration(
-            prefixIcon: Icon(Icons.search),
-            hintText: '搜索目标或线路',
-          ),
-          onChanged: (value) => setState(() => _query = value),
+        Row(
+          children: [
+            Expanded(
+              child: TextField(
+                key: const Key('connection-search'),
+                style: const TextStyle(fontSize: 12.5),
+                decoration: InputDecoration(
+                  prefixIcon: Icon(
+                    Icons.search_rounded,
+                    size: 17,
+                    color: palette.textMuted,
+                  ),
+                  prefixIconConstraints: const BoxConstraints(
+                    minWidth: 36,
+                    minHeight: 32,
+                  ),
+                  hintText: '搜索目标或线路',
+                ),
+                onChanged: (value) => setState(() => _query = value),
+              ),
+            ),
+          ],
         ),
         const SizedBox(height: 10),
         SingleChildScrollView(
           scrollDirection: Axis.horizontal,
           child: Row(
             children: [
-              _filterChip('all', '全部场景'),
+              _filterPill('all', '全部场景'),
               ..._scenes.map(
-                (scene) => _filterChip('${scene['id']}', '${scene['name']}'),
+                (scene) => _filterPill('${scene['id']}', '${scene['name']}'),
               ),
             ],
           ),
         ),
         const SizedBox(height: 12),
-        Text('${visible.length} 条活跃连接', style: tabular.copyWith(fontSize: 12)),
-        const SizedBox(height: 10),
-        if (visible.isEmpty) _card(const Text('没有符合条件的连接')),
+        Text(
+          '${visible.length} 条活跃连接',
+          style: monoStyle(fontSize: 10.5, color: palette.textMuted),
+        ),
+        const SizedBox(height: 8),
+        if (visible.isEmpty)
+          _card(
+            Text(
+              '没有符合条件的连接',
+              style: TextStyle(fontSize: 11.5, color: palette.textMuted),
+            ),
+          ),
         if (desktop && visible.isNotEmpty)
           _card(
             Column(
               children: [
-                const Row(
-                  children: [
-                    Expanded(flex: 4, child: Text('目标')),
-                    Expanded(flex: 2, child: Text('场景')),
-                    Expanded(flex: 2, child: Text('实际线路')),
-                  ],
+                Container(
+                  padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
+                  decoration: BoxDecoration(
+                    color: palette.surfaceHover,
+                    borderRadius: const BorderRadius.vertical(
+                      top: Radius.circular(16),
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Expanded(flex: 4, child: _columnLabel('目标', palette)),
+                      Expanded(flex: 2, child: _columnLabel('场景', palette)),
+                      Expanded(flex: 2, child: _columnLabel('实际线路', palette)),
+                    ],
+                  ),
                 ),
-                const Divider(),
-                ...visible.map(
-                  (conn) => Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 8),
+                ...visible.map((conn) {
+                  return Container(
+                    padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
+                    decoration: BoxDecoration(
+                      border: Border(top: BorderSide(color: palette.border)),
+                    ),
                     child: Row(
                       children: [
                         Expanded(
                           flex: 4,
                           child: Text(
                             '${conn['target']}',
-                            style: tabular.copyWith(fontSize: 12),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: monoStyle(
+                              fontSize: 11.5,
+                              color: palette.textPrimary,
+                            ),
                           ),
                         ),
                         Expanded(
                           flex: 2,
                           child: Text(
                             _sceneName(conn['scene']),
-                            style: const TextStyle(fontSize: 12),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: palette.textSecondary,
+                            ),
                           ),
                         ),
                         Expanded(
                           flex: 2,
                           child: Text(
                             '${conn['outbound'] ?? '默认'}',
-                            style: tabular.copyWith(fontSize: 12),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: monoStyle(
+                              fontSize: 11,
+                              color: palette.accent,
+                            ),
                           ),
                         ),
                       ],
                     ),
-                  ),
-                ),
+                  );
+                }),
               ],
             ),
+            padding: EdgeInsets.zero,
           ),
         if (!desktop)
           ...visible.map(
@@ -1443,20 +2411,29 @@ class _DashboardState extends State<Dashboard> {
                   children: [
                     Text(
                       '${conn['target']}',
-                      style: tabular.copyWith(fontWeight: FontWeight.w600),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: monoStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: palette.textPrimary,
+                      ),
                     ),
                     const SizedBox(height: 7),
                     Row(
                       children: [
-                        _pill(
-                          _sceneName(conn['scene']),
-                          Theme.of(context).colorScheme.primary,
-                        ),
+                        _pill(_sceneName(conn['scene']), palette.accent),
                         const SizedBox(width: 8),
                         Expanded(
                           child: Text(
                             '线路 ${conn['outbound'] ?? '默认'}',
-                            style: tabular.copyWith(fontSize: 12),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            textAlign: TextAlign.right,
+                            style: monoStyle(
+                              fontSize: 10,
+                              color: palette.textMuted,
+                            ),
                           ),
                         ),
                       ],
@@ -1470,15 +2447,51 @@ class _DashboardState extends State<Dashboard> {
     );
   }
 
-  Widget _filterChip(String id, String label) => Padding(
-    padding: const EdgeInsets.only(right: 8),
-    child: ChoiceChip(
-      key: Key('filter-$id'),
-      label: Text(label),
-      selected: _filter == id,
-      onSelected: (_) => setState(() => _filter = id),
+  Widget _columnLabel(String text, ZnetPalette palette) => Text(
+    text,
+    style: TextStyle(
+      fontSize: 10,
+      fontWeight: FontWeight.w600,
+      letterSpacing: 0.3,
+      color: palette.textMuted,
     ),
   );
+
+  Widget _filterPill(String id, String label) {
+    final palette = ZnetColors.of(context);
+    final selected = _filter == id;
+    return Padding(
+      padding: const EdgeInsets.only(right: 6),
+      child: Material(
+        color: Colors.transparent,
+        borderRadius: BorderRadius.circular(20),
+        child: InkWell(
+          key: Key('filter-$id'),
+          borderRadius: BorderRadius.circular(20),
+          onTap: () => setState(() => _filter = id),
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 150),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+            decoration: BoxDecoration(
+              color: selected ? palette.accentSoft : palette.surface,
+              borderRadius: BorderRadius.circular(20),
+              border: Border.all(
+                color: selected ? palette.accentBorder : palette.border,
+              ),
+            ),
+            child: Text(
+              label,
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                color: selected ? palette.accent : palette.textSecondary,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 
   String _sceneName(Object? id) {
     for (final scene in _scenes) {
@@ -1486,6 +2499,8 @@ class _DashboardState extends State<Dashboard> {
     }
     return id?.toString() ?? '默认';
   }
+
+  // ------------------------------------------------------------- 同步与设置
 
   Future<void> _export() async {
     try {
@@ -1499,13 +2514,17 @@ class _DashboardState extends State<Dashboard> {
   }
 
   Future<void> _showImport() async {
+    final palette = ZnetColors.of(context);
     String raw = '';
     bool replace = false;
     await showDialog<void>(
       context: context,
       builder: (dialogContext) => StatefulBuilder(
         builder: (context, setDialogState) => AlertDialog(
-          title: const Text('导入配置快照'),
+          title: const Text(
+            '导入配置快照',
+            style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+          ),
           content: SizedBox(
             width: 500,
             child: Column(
@@ -1516,13 +2535,27 @@ class _DashboardState extends State<Dashboard> {
                   onChanged: (value) => raw = value,
                   minLines: 6,
                   maxLines: 12,
+                  style: monoStyle(fontSize: 11.5),
                   decoration: const InputDecoration(hintText: '粘贴脱敏 JSON 快照'),
                 ),
-                CheckboxListTile(
-                  title: const Text('替换现有可同步配置'),
-                  value: replace,
-                  onChanged: (value) =>
-                      setDialogState(() => replace = value ?? false),
+                const SizedBox(height: 6),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '替换现有可同步配置',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          color: palette.textSecondary,
+                        ),
+                      ),
+                    ),
+                    ZnetSwitch(
+                      value: replace,
+                      onChanged: (value) =>
+                          setDialogState(() => replace = value),
+                    ),
+                  ],
                 ),
               ],
             ),
@@ -1558,6 +2591,7 @@ class _DashboardState extends State<Dashboard> {
   }
 
   Widget _settings() {
+    final palette = ZnetColors.of(context);
     final json = _snapshot == null
         ? null
         : const JsonEncoder.withIndent('  ').convert(_snapshot);
@@ -1577,13 +2611,13 @@ class _DashboardState extends State<Dashboard> {
                     FilledButton.icon(
                       key: const Key('export-snapshot'),
                       onPressed: _export,
-                      icon: const Icon(Icons.ios_share),
+                      icon: const Icon(Icons.ios_share_rounded, size: 16),
                       label: const Text('导出配置快照'),
                     ),
                     OutlinedButton.icon(
                       key: const Key('import-snapshot'),
                       onPressed: _showImport,
-                      icon: const Icon(Icons.download),
+                      icon: const Icon(Icons.download_rounded, size: 16),
                       label: const Text('导入快照'),
                     ),
                     if (json != null)
@@ -1593,7 +2627,7 @@ class _DashboardState extends State<Dashboard> {
                           await Clipboard.setData(ClipboardData(text: json));
                           _toast('已复制快照 JSON');
                         },
-                        icon: const Icon(Icons.copy),
+                        icon: const Icon(Icons.copy_rounded, size: 16),
                         label: const Text('复制 JSON'),
                       ),
                   ],
@@ -1603,16 +2637,21 @@ class _DashboardState extends State<Dashboard> {
                   Container(
                     constraints: const BoxConstraints(maxHeight: 250),
                     width: double.infinity,
-                    padding: const EdgeInsets.all(10),
+                    padding: const EdgeInsets.all(12),
                     decoration: BoxDecoration(
-                      color: Theme.of(context).scaffoldBackgroundColor,
-                      borderRadius: BorderRadius.circular(8),
+                      color: palette.surfaceHover,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: palette.border),
                     ),
                     child: SingleChildScrollView(
                       child: SelectableText(
                         json,
                         key: const Key('snapshot-json'),
-                        style: tabular.copyWith(fontSize: 11),
+                        style: monoStyle(
+                          fontSize: 10.5,
+                          color: palette.textSecondary,
+                          height: 1.5,
+                        ),
                       ),
                     ),
                   ),
@@ -1625,28 +2664,62 @@ class _DashboardState extends State<Dashboard> {
           '外观与模式',
           _card(
             Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                const Align(
-                  alignment: Alignment.centerLeft,
-                  child: Text('主题模式'),
+                Text(
+                  '主题模式',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: palette.textPrimary,
+                  ),
                 ),
                 const SizedBox(height: 8),
-                Wrap(
-                  spacing: 8,
+                Row(
                   children: [
-                    _themeChip(ThemeMode.system, '跟随系统'),
-                    _themeChip(ThemeMode.light, '浅色'),
-                    _themeChip(ThemeMode.dark, '深色'),
+                    _themeSegment(ThemeMode.system, '跟随系统'),
+                    const SizedBox(width: 6),
+                    _themeSegment(ThemeMode.light, '浅色'),
+                    const SizedBox(width: 6),
+                    _themeSegment(ThemeMode.dark, '深色'),
                   ],
                 ),
-                const Divider(),
-                SwitchListTile(
-                  key: const Key('demo-switch'),
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('演示模式'),
-                  subtitle: const Text('使用本地示例数据体验界面'),
-                  value: _demo,
-                  onChanged: widget.demoClient == null ? null : _switchDemo,
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 12),
+                  child: Container(height: 1, color: palette.border),
+                ),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            '演示模式',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                              color: palette.textPrimary,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            '使用本地示例数据体验界面',
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              color: palette.textMuted,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    ZnetSwitch(
+                      key: const Key('demo-switch'),
+                      value: _demo,
+                      onChanged: widget.demoClient == null ? null : _switchDemo,
+                    ),
+                  ],
                 ),
               ],
             ),
@@ -1656,17 +2729,24 @@ class _DashboardState extends State<Dashboard> {
           '诊断信息',
           _card(
             Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Text('状态：$_phase'),
-                Text('平台：${_status['platform'] ?? '未知'}'),
-                Text('虚拟接口：${_status['tun'] ?? '无'}', style: tabular),
-                Text(
-                  '本机虚拟 IP：${_status['virtual_ipv4'] ?? '未分配'}',
-                  style: tabular,
+                _diagRow('状态', _phase, palette, mono: false),
+                _diagRow('平台', '${_status['platform'] ?? '未知'}', palette),
+                _diagRow('虚拟接口', '${_status['tun'] ?? '无'}', palette),
+                _diagRow(
+                  '本机虚拟 IP',
+                  '${_status['virtual_ipv4'] ?? '未分配'}',
+                  palette,
                 ),
-                Text('活跃连接：${_status['connections'] ?? 0}', style: tabular),
-                Text('旁路：${_status['tun_available'] == true ? '可用' : '不可用'}'),
+                _diagRow('活跃连接', '${_status['connections'] ?? 0}', palette),
+                _diagRow(
+                  '旁路',
+                  _status['tun_available'] == true ? '可用' : '不可用',
+                  palette,
+                  last: true,
+                  mono: false,
+                ),
               ],
             ),
           ),
@@ -1675,13 +2755,76 @@ class _DashboardState extends State<Dashboard> {
     );
   }
 
-  Widget _themeChip(ThemeMode mode, String label) => ChoiceChip(
-    key: Key('theme-${mode.name}'),
-    label: Text(label),
-    selected: widget.themeMode == mode,
-    onSelected: (_) {
-      widget.onThemeChanged?.call(mode);
-      _toast('已切换为$label主题');
-    },
+  Widget _diagRow(
+    String label,
+    String value,
+    ZnetPalette palette, {
+    bool last = false,
+    bool mono = true,
+  }) => Container(
+    padding: const EdgeInsets.symmetric(vertical: 7),
+    decoration: BoxDecoration(
+      border: last ? null : Border(bottom: BorderSide(color: palette.border)),
+    ),
+    child: Row(
+      children: [
+        Expanded(
+          child: Text(
+            label,
+            style: TextStyle(fontSize: 11.5, color: palette.textSecondary),
+          ),
+        ),
+        Flexible(
+          child: Text(
+            value,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            textAlign: TextAlign.right,
+            style: mono
+                ? monoStyle(fontSize: 11, color: palette.textPrimary)
+                : TextStyle(fontSize: 11.5, color: palette.textPrimary),
+          ),
+        ),
+      ],
+    ),
   );
+
+  Widget _themeSegment(ThemeMode mode, String label) {
+    final palette = ZnetColors.of(context);
+    final selected = widget.themeMode == mode;
+    return Expanded(
+      child: Material(
+        color: Colors.transparent,
+        borderRadius: BorderRadius.circular(8),
+        child: InkWell(
+          key: Key('theme-${mode.name}'),
+          borderRadius: BorderRadius.circular(8),
+          onTap: () {
+            widget.onThemeChanged?.call(mode);
+            _toast('已切换为$label主题');
+          },
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 160),
+            padding: const EdgeInsets.symmetric(vertical: 8),
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: selected ? palette.accentSoft : palette.surfaceHover,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(
+                color: selected ? palette.accentBorder : palette.border,
+              ),
+            ),
+            child: Text(
+              label,
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                color: selected ? palette.accent : palette.textSecondary,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }
