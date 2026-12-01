@@ -101,10 +101,11 @@ pub(super) async fn real_mode(
     let mut outcome = Ok(());
     while state.phase() != Phase::Stopping {
         if state.takeover_desired() {
+            let current_runtime = state.runtime().unwrap_or_else(|| Arc::clone(&runtime));
             if let Err(err) = takeover_cycle(
                 &config,
                 Arc::clone(&transport),
-                Arc::clone(&runtime),
+                current_runtime,
                 Arc::clone(&state),
                 overlay.as_ref(),
                 &mut runner,
