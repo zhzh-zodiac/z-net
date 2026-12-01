@@ -75,6 +75,47 @@ fn adapter_snapshot(
     ))
 }
 
+/// 读取物理网卡自己的 IPv4 DNS 服务器（接管前调用）。
+///
+/// 公司内网域名往往只在园区/公司 DNS 上可达，公共 DNS 一律 NXDOMAIN，
+/// 所以 `Line::Direct` 与 bypass DNS 都必须优先问它。回环与 fake-ip 网段
+/// （198.18.0.0/15）是虚拟适配器自己的地址，必须过滤掉。
+pub(super) fn physical_dns_upstreams(index: u32) -> Vec<SocketAddr> {
+    let fallback = SocketAddr::from(([223, 5, 5, 5], 53));
+    let script = format!(
+        "$i={index}; @(Get-DnsClientServerAddress -InterfaceIndex $i -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses"
+    );
+    let mut servers: Vec<SocketAddr> = Vec::new();
+    if let Ok(output) = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()
+    {
+        if output.status.success() {
+            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                let Ok(ip) = line.trim().parse::<IpAddr>() else {
+                    continue;
+                };
+                let IpAddr::V4(v4) = ip else { continue };
+                if v4.is_loopback()
+                    || v4.is_unspecified()
+                    || (v4.octets()[0] == 198 && (v4.octets()[1] & 0xfe) == 18)
+                {
+                    continue;
+                }
+                let addr = SocketAddr::new(ip, 53);
+                if !servers.contains(&addr) {
+                    servers.push(addr);
+                }
+            }
+        }
+    }
+    // 兜底：内网 DNS 拿不到（无 DNS 配置 / PowerShell 失败）时仍要能解析。
+    if !servers.contains(&fallback) {
+        servers.push(fallback);
+    }
+    servers
+}
+
 pub(super) async fn real_mode(
     config: ZnetConfig,
     transport: Arc<dyn Transport>,
@@ -82,6 +123,7 @@ pub(super) async fn real_mode(
     state: Arc<DaemonState>,
     socket: PathBuf,
     overlay: Option<OverlaySession>,
+    direct_dns: Vec<SocketAddr>,
 ) -> Result<(), String> {
     let dll = std::env::current_exe()
         .map_err(|e| e.to_string())?
@@ -109,6 +151,7 @@ pub(super) async fn real_mode(
                 Arc::clone(&state),
                 overlay.as_ref(),
                 &mut runner,
+                &direct_dns,
             )
             .await
             {
@@ -141,6 +184,7 @@ async fn takeover_cycle(
     state: Arc<DaemonState>,
     overlay: Option<&OverlaySession>,
     runner: &mut SystemRunner,
+    direct_dns: &[SocketAddr],
 ) -> Result<(), String> {
     let tun = Arc::new(
         WintunDevice::open("znet0", "z-net", None)
@@ -189,7 +233,16 @@ async fn takeover_cycle(
     state.set_takeover_active(true);
     state.set_phase(Phase::Running);
     println!("tun          znet0 (index {index})");
-    let outcome = data_loop(config, transport, runtime, Arc::clone(&state), &tun, overlay).await;
+    let outcome = data_loop(
+        config,
+        transport,
+        runtime,
+        Arc::clone(&state),
+        &tun,
+        overlay,
+        direct_dns,
+    )
+    .await;
     // 先通知读取线程退出，趁 znet0 适配器仍在时执行路由与 NRPT 还原，
     // 最后 drop(tun) 销毁 Wintun 适配器与会话。
     tun.close();
@@ -211,23 +264,31 @@ async fn takeover_cycle(
 async fn bypass_dns(
     transport: &Arc<dyn Transport>,
     packet: &znet_stack::UdpDatagram,
+    upstreams: &[SocketAddr],
 ) -> Result<Vec<u8>, String> {
-    let upstream = SocketAddr::from(([223, 5, 5, 5], 53));
     let local = SocketAddr::from(([0, 0, 0, 0], 0));
-    let mut socket = transport
-        .bind_udp(Endpoint::direct(local))
-        .await
-        .map_err(|e| e.to_string())?;
-    socket
-        .send_to(&packet.payload, Endpoint::direct(upstream))
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut answer = vec![0u8; 4096];
-    let (size, _) = tokio::time::timeout(Duration::from_secs(3), socket.recv_from(&mut answer))
-        .await
-        .map_err(|_| "upstream DNS timed out".to_owned())?
-        .map_err(|e| e.to_string())?;
-    build_udp(packet.dst, packet.src, &answer[..size]).map_err(|e| e.to_string())
+    let mut last_error = "no DNS upstream configured".to_owned();
+    // 物理网卡 DNS（公司内网）优先，公共 DNS 只做兜底。
+    for upstream in upstreams {
+        let mut socket = transport
+            .bind_udp(Endpoint::direct(local))
+            .await
+            .map_err(|e| e.to_string())?;
+        socket
+            .send_to(&packet.payload, Endpoint::direct(*upstream))
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut answer = vec![0u8; 4096];
+        match tokio::time::timeout(Duration::from_secs(3), socket.recv_from(&mut answer)).await {
+            Ok(Ok((size, _))) => {
+                return build_udp(packet.dst, packet.src, &answer[..size])
+                    .map_err(|e| e.to_string());
+            }
+            Ok(Err(err)) => last_error = err.to_string(),
+            Err(_) => last_error = format!("upstream DNS {upstream} timed out"),
+        }
+    }
+    Err(last_error)
 }
 
 fn is_tcp(packet: &[u8]) -> bool {
@@ -245,7 +306,9 @@ async fn data_loop(
     state: Arc<DaemonState>,
     tun: &Arc<WintunDevice>,
     _overlay: Option<&OverlaySession>,
+    direct_dns: &[SocketAddr],
 ) -> Result<(), String> {
+    let direct_dns = direct_dns.to_vec();
     let mut tcp = TcpRelay::new(Arc::clone(runtime.router()), Arc::clone(state.registry()))
         .with_scene_router(Arc::new(runtime.scene_router()));
     let mut dns = runtime.dns_interceptor();
@@ -307,8 +370,11 @@ async fn data_loop(
                         // PassThrough on UDP:53 is a fake-ip-filter hit (or an unsupported query).
                         let transport = Arc::clone(&transport);
                         let replies = reply_tx.clone();
+                        let upstreams = direct_dns.clone();
                         tokio::spawn(async move {
-                            if let Ok(reply) = bypass_dns(&transport, &datagram).await {
+                            if let Ok(reply) =
+                                bypass_dns(&transport, &datagram, &upstreams).await
+                            {
                                 let _ = replies.send(reply).await;
                             }
                         });

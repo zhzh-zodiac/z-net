@@ -152,7 +152,11 @@ pub enum Line {
     /// 直连（物理网卡 / 回环）。
     Direct {
         transport: Arc<dyn Transport>,
-        dns_upstream: Option<SocketAddr>,
+        /// 按顺序尝试的 DNS 上游；为空表示不支持域名拨号。
+        ///
+        /// 真实模式会先填入物理网卡自己的 DNS（公司内网域名只有它能解析），
+        /// 再追加公共 DNS 作为兜底。
+        dns_upstreams: Vec<SocketAddr>,
     },
     /// SOCKS5 出口（本机 `docker-atrust`、对端共享端口）。
     Socks5 {
@@ -180,18 +184,22 @@ impl Line {
     pub fn overlay_direct(transport: Arc<dyn Transport>) -> Self {
         Self::OverlayDirect { transport }
     }
-    /// 直连线路。
+    /// 直连线路（不解析域名）。
     pub fn direct(transport: Arc<dyn Transport>) -> Self {
         Line::Direct {
             transport,
-            dns_upstream: None,
+            dns_upstreams: Vec::new(),
         }
     }
 
     pub fn direct_with_dns(transport: Arc<dyn Transport>, upstream: SocketAddr) -> Self {
+        Self::direct_with_dns_list(transport, vec![upstream])
+    }
+
+    pub fn direct_with_dns_list(transport: Arc<dyn Transport>, upstreams: Vec<SocketAddr>) -> Self {
         Line::Direct {
             transport,
-            dns_upstream: Some(upstream),
+            dns_upstreams: upstreams,
         }
     }
 
@@ -242,10 +250,21 @@ impl Line {
     /// 覆盖网端点已经编码在 `Endpoint::Overlay` 里，具体走哪个 `Transport`
     /// 由调用方注入（`OsTransport` / `OverlayTransport`），本层不再判断。
     pub fn from_outbound(transport: Arc<dyn Transport>, outbound: &Outbound) -> NetResult<Self> {
+        Self::from_outbound_with_dns(
+            transport,
+            outbound,
+            vec![SocketAddr::from(([223, 5, 5, 5], 53))],
+        )
+    }
+
+    /// 与 [`Line::from_outbound`] 相同，但直连线路使用指定的 DNS 上游列表。
+    pub fn from_outbound_with_dns(
+        transport: Arc<dyn Transport>,
+        outbound: &Outbound,
+        direct_dns: Vec<SocketAddr>,
+    ) -> NetResult<Self> {
         Ok(match outbound {
-            Outbound::Direct(_) => {
-                Line::direct_with_dns(transport, SocketAddr::from(([223, 5, 5, 5], 53)))
-            }
+            Outbound::Direct(_) => Line::direct_with_dns_list(transport, direct_dns),
             Outbound::Socks5(o) => Line::Socks5 {
                 transport,
                 proxy: o.server,
@@ -302,19 +321,30 @@ impl Line {
             },
             Line::Direct {
                 transport,
-                dns_upstream,
+                dns_upstreams,
             } => match target {
                 Target::Ip(addr) => transport.dial(Endpoint::direct(*addr)).await,
                 Target::Domain { host, port } => {
-                    let Some(upstream) = dns_upstream else {
+                    if dns_upstreams.is_empty() {
                         return Err(NetError::Unsupported(format!(
                             "direct line cannot dial domain {host}:{port} without resolution"
                         )));
-                    };
-                    let ip = resolve_direct_ipv4(transport, host, *upstream).await?;
-                    transport
-                        .dial(Endpoint::direct(SocketAddr::new(IpAddr::V4(ip), *port)))
-                        .await
+                    }
+                    // 按顺序尝试：物理网卡 DNS（公司内网）优先，公共 DNS 兜底。
+                    let mut last_err = None;
+                    for upstream in dns_upstreams {
+                        match resolve_direct_ipv4(transport, host, *upstream).await {
+                            Ok(ip) => {
+                                return transport
+                                    .dial(Endpoint::direct(SocketAddr::new(IpAddr::V4(ip), *port)))
+                                    .await;
+                            }
+                            Err(err) => last_err = Some(err),
+                        }
+                    }
+                    Err(last_err.unwrap_or_else(|| {
+                        NetError::Dns(format!("no DNS upstream resolved {host}"))
+                    }))
                 }
             },
             Line::Socks5 {
@@ -651,6 +681,11 @@ struct Session {
     upstream_tx: mpsc::Sender<Vec<u8>>,
     /// 上游 -> TUN。
     inbound_rx: mpsc::Receiver<Vec<u8>>,
+    /// 已经取到但还没写进 smoltcp 发送窗口的下行数据：(缓冲区, 已写入字节数)。
+    ///
+    /// smoltcp 的发送窗口只有 64KB，`send_to` 可能只写入一部分；剩下的部分
+    /// 必须留到下一次 `drain_inbound` 继续写，否则 TLS/HTTPS 流会被截断。
+    pending_inbound: Option<(Vec<u8>, usize)>,
 }
 
 /// TCP 侧数据面：`TcpTerminator` + 线路拨号 + 双向转发。
@@ -831,6 +866,7 @@ impl TcpRelay {
                 cancellation: Arc::clone(&cancellation),
                 upstream_tx,
                 inbound_rx,
+                pending_inbound: None,
             },
         );
 
@@ -880,17 +916,33 @@ impl TcpRelay {
                 continue;
             };
             loop {
+                // 先把上一次没写完的残余推完，再继续 `try_recv`。
+                if let Some((buf, offset)) = session.pending_inbound.take() {
+                    let n = self.terminator.send_to(handle, &buf[offset..]);
+                    self.stats.bytes_down += n as u64;
+                    if offset + n < buf.len() {
+                        // 发送窗口仍然满：保留剩余字节，本轮不再读取新数据。
+                        session.pending_inbound = Some((buf, offset + n));
+                        break;
+                    }
+                }
                 match session.inbound_rx.try_recv() {
                     Ok(chunk) => {
-                        self.stats.bytes_down += chunk.len() as u64;
-                        // `send_to` 返回 0 表示 smoltcp 发送窗口满；剩下的数据
-                        // 留在上游 socket 里由下一次读取继续推进（TCP 背压）。
-                        if self.terminator.send_to(handle, &chunk) == 0 {
+                        let n = self.terminator.send_to(handle, &chunk);
+                        self.stats.bytes_down += n as u64;
+                        if n < chunk.len() {
+                            // smoltcp 发送窗口只有 64KB，未写入的部分必须留到下一轮，
+                            // 静默丢弃会直接截断 TLS 流。
+                            session.pending_inbound = Some((chunk, n));
                             break;
                         }
                     }
                     Err(mpsc::error::TryRecvError::Empty) => break,
                     Err(mpsc::error::TryRecvError::Disconnected) => {
+                        // 上游已经关闭；仍有残余数据时先冲干净再 FIN。
+                        if session.pending_inbound.is_some() {
+                            break;
+                        }
                         self.terminator.close(handle);
                         dead.push(handle);
                         break;
@@ -1387,6 +1439,102 @@ mod tests {
         }
         assert_eq!(relay.active(), 0, "被收敛的连接必须从活跃表里消失");
         assert_eq!(relay.stats().closed, 1);
+    }
+
+    #[tokio::test]
+    async fn tcp_relay_keeps_every_inbound_byte_across_socket_buffer_boundary() {
+        let transport = transport();
+        let server: SocketAddr = "1.2.3.4:443".parse().unwrap();
+        // 远超 smoltcp 的 64KB 发送缓冲区：必然产生部分写入。
+        let total = 160 * 1024 + 517;
+        let payload: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        let mut acceptor = transport
+            .listen(Endpoint::direct(server))
+            .await
+            .expect("bind blaster");
+        let body = payload.clone();
+        tokio::spawn(async move {
+            while let Ok((mut conn, _peer)) = acceptor.accept().await {
+                let body = body.clone();
+                tokio::spawn(async move {
+                    if conn.write_all(&body).await.is_err() {
+                        return;
+                    }
+                    // 写完后继续读，保持连接敞开，让下行只受 smoltcp 窗口约束。
+                    let mut sink = [0u8; 4096];
+                    while let Ok(n) = conn.read(&mut sink).await {
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut router = LineRouter::new();
+        router.insert("direct", Line::direct(Arc::clone(&transport)));
+        router.set_default("direct");
+        let (registry, _purge) = registry();
+        let mut relay = TcpRelay::new(Arc::new(router), registry);
+
+        // 1) SYN / ACK 握手
+        let client_port = 43_000u16;
+        let syn = build_tcp(
+            CLIENT,
+            SERVER,
+            client_port,
+            SERVER_PORT,
+            1000,
+            None,
+            TcpControl::Syn,
+            &[],
+        );
+        let outgoing = relay.on_packet(syn, 1).await.unwrap();
+        let (_, server_seq) = syn_ack_of(&outgoing[0]);
+        let data_seq = server_seq.wrapping_add(1);
+        let ack = build_tcp(
+            CLIENT,
+            SERVER,
+            client_port,
+            SERVER_PORT,
+            1001,
+            Some(data_seq),
+            TcpControl::None,
+            &[],
+        );
+        relay.on_packet(ack, 2).await.unwrap();
+
+        // 2) 模拟 TUN 侧客户端：不断确认已收到的下行，腾出 smoltcp 发送窗口。
+        let mut received = Vec::with_capacity(total);
+        let mut now = 3i64;
+        for _ in 0..20_000 {
+            let outgoing = if received.is_empty() {
+                relay.pump(now).await.unwrap()
+            } else {
+                let ack = build_tcp(
+                    CLIENT,
+                    SERVER,
+                    client_port,
+                    SERVER_PORT,
+                    1001,
+                    Some(data_seq.wrapping_add(received.len() as u32)),
+                    TcpControl::None,
+                    &[],
+                );
+                relay.on_packet(ack, now).await.unwrap()
+            };
+            for chunk in payloads(&outgoing) {
+                received.extend_from_slice(&chunk);
+            }
+            if received.len() >= total {
+                break;
+            }
+            now += 5;
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+
+        assert_eq!(received.len(), total, "下行必须逐字节完整送达，不允许丢弃尾部");
+        assert_eq!(received, payload, "下行字节顺序必须与上游一致");
     }
 
     #[tokio::test]

@@ -2221,6 +2221,7 @@ class _DashboardState extends State<Dashboard> {
             required Key key,
             required TextEditingController controller,
             required String label,
+            required String tooltip,
             String? hint,
             int minLines = 1,
             int maxLines = 1,
@@ -2230,13 +2231,29 @@ class _DashboardState extends State<Dashboard> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  label,
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w600,
-                    color: palette.textSecondary,
-                  ),
+                Row(
+                  children: [
+                    Flexible(
+                      child: Text(
+                        label,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          color: palette.textSecondary,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    Tooltip(
+                      message: tooltip,
+                      waitDuration: const Duration(milliseconds: 150),
+                      child: Icon(
+                        Icons.help_outline_rounded,
+                        size: 14,
+                        color: palette.textMuted,
+                      ),
+                    ),
+                  ],
                 ),
                 const SizedBox(height: 6),
                 TextField(
@@ -2356,6 +2373,8 @@ class _DashboardState extends State<Dashboard> {
                                 controller: nameController,
                                 label: '网络名称',
                                 hint: 'rea-home',
+                                tooltip: '同一虚拟内网的标识，网络名称与密钥一致的节点才会互相发现。'
+                                    '示例：rea-home（公司内所有电脑 / 服务器填写相同名称）。',
                               ),
                               field(
                                 key: const Key('mesh-network-secret'),
@@ -2363,20 +2382,27 @@ class _DashboardState extends State<Dashboard> {
                                 label: '网络密钥（留空保持不变）',
                                 hint: '••••••',
                                 obscure: true,
+                                tooltip: '节点入网校验口令，必须与网络内其它节点完全一致。'
+                                    '留空表示沿用当前密钥；示例：n3t-2024-secret。',
                               ),
                               field(
                                 key: const Key('mesh-virtual-ip'),
                                 controller: ipController,
                                 label: '本机虚拟 IP/CIDR',
                                 hint: '10.144.0.3/24',
+                                tooltip: '本机在虚拟内网中的地址与前缀长度，需在同一网段内唯一。'
+                                    '示例：10.144.0.3/24（/24 表示 10.144.0.x 同网段）。',
                               ),
                               field(
                                 key: const Key('mesh-peers'),
                                 controller: peersController,
-                                label: '对端节点 URI（每行一个）',
+                                label: '连接节点（中继 / 入口服务器）',
                                 hint: 'tcp://public.easytier.top:11010',
                                 minLines: 3,
                                 maxLines: 6,
+                                tooltip: '用于发现其它节点的中继 / 入口服务器地址，每行一个。'
+                                    '公网节点直接填公共中继，纯内网组网填公司服务器地址。'
+                                    '示例：tcp://public.easytier.top:11010 或 tcp://172.20.63.125:11010。',
                               ),
                               field(
                                 key: const Key('mesh-subnets'),
@@ -2385,6 +2411,8 @@ class _DashboardState extends State<Dashboard> {
                                 hint: '192.168.1.0/24',
                                 minLines: 2,
                                 maxLines: 4,
+                                tooltip: '把本机所在的真实局域网共享给其它节点访问，填写本地网段即可。'
+                                    '示例：192.168.1.0/24（对端可直接访问 192.168.1.x 设备）。',
                               ),
                               if (error != null)
                                 Padding(

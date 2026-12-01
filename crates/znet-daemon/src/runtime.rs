@@ -47,6 +47,8 @@ pub struct UrlTestNodeView {
 pub struct Runtime {
     config: ZnetConfig,
     transport: Arc<dyn Transport>,
+    /// 直连线路使用的 DNS 上游（Windows 真实模式来自物理网卡）。
+    direct_dns: Vec<SocketAddr>,
     dns: Arc<SharedDns>,
     rules: Arc<RuleEngine>,
     process: Arc<dyn ProcessResolver>,
@@ -62,12 +64,45 @@ impl Runtime {
         physical: Arc<dyn Transport>,
         overlay: Option<Arc<dyn Transport>>,
     ) -> NetResult<Self> {
-        Self::build(config, Arc::new(RoutedTransport { physical, overlay }))
+        Self::build_with_overlay_and_dns(config, physical, overlay, Vec::new())
     }
+
+    /// 同 [`Runtime::build_with_overlay`]，但显式指定直连线路的 DNS 上游。
+    ///
+    /// `direct_dns` 为空时退回配置里的 `dns.upstreams`（再退回 223.5.5.5）。
+    pub fn build_with_overlay_and_dns(
+        config: ZnetConfig,
+        physical: Arc<dyn Transport>,
+        overlay: Option<Arc<dyn Transport>>,
+        direct_dns: Vec<SocketAddr>,
+    ) -> NetResult<Self> {
+        Self::build_with_dns(
+            config,
+            Arc::new(RoutedTransport { physical, overlay }),
+            direct_dns,
+        )
+    }
+
     /// 按配置装配；`transport` 是物理 / 覆盖网传输的唯一入口。
     pub fn build(config: ZnetConfig, transport: Arc<dyn Transport>) -> NetResult<Self> {
+        Self::build_with_dns(config, transport, Vec::new())
+    }
+
+    /// 同 [`Runtime::build`]，但显式指定直连线路的 DNS 上游列表。
+    pub fn build_with_dns(
+        config: ZnetConfig,
+        transport: Arc<dyn Transport>,
+        direct_dns: Vec<SocketAddr>,
+    ) -> NetResult<Self> {
         config.validate()?;
         let outbounds = config.outbounds()?;
+        let direct_dns = if direct_dns.is_empty() {
+            config.dns.upstream_addrs().unwrap_or_else(|_| {
+                vec![SocketAddr::from(([223, 5, 5, 5], 53))]
+            })
+        } else {
+            direct_dns
+        };
         let scenes = config.scenes();
         let default_exit = config.default_exit();
         if let Some(name) = &default_exit {
@@ -82,7 +117,11 @@ impl Runtime {
         for outbound in &outbounds {
             router.insert(
                 outbound.name().to_owned(),
-                Line::from_outbound(Arc::clone(&transport), outbound)?,
+                Line::from_outbound_with_dns(
+                    Arc::clone(&transport),
+                    outbound,
+                    direct_dns.clone(),
+                )?,
             );
         }
         let direct_probe: SocketAddr = DIRECT_PROBE
@@ -136,6 +175,7 @@ impl Runtime {
         Ok(Self {
             config,
             transport,
+            direct_dns: direct_dns.clone(),
             dns,
             rules,
             process,
@@ -147,7 +187,8 @@ impl Runtime {
 
     /// 用新配置重建（`reload` 用）；任何校验失败都保留旧运行期。
     pub fn rebuild(&self, config: ZnetConfig) -> NetResult<Self> {
-        Self::build(config, Arc::clone(&self.transport))
+        // 直连 DNS 来自物理网卡（或启动配置），重建时必须延续而不是退回公共 DNS。
+        Self::build_with_dns(config, Arc::clone(&self.transport), self.direct_dns.clone())
     }
 
     /// 原始配置。

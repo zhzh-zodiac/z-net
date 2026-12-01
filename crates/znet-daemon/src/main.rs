@@ -157,8 +157,9 @@ async fn run(args: Args) -> Result<(), String> {
     );
 
     #[cfg(windows)]
-    let transport: Arc<dyn Transport> = if args.dry_run {
-        Arc::new(OsTransport::new())
+    let (transport, direct_dns): (Arc<dyn Transport>, Vec<std::net::SocketAddr>) = if args.dry_run
+    {
+        (Arc::new(OsTransport::new()), Vec::new())
     } else {
         let source = Arc::new(znet_platform::windows::SystemInterfaceSource);
         let monitor = znet_platform::windows::WindowsNetworkMonitor::new(source);
@@ -170,10 +171,23 @@ async fn run(args: Args) -> Result<(), String> {
         let index =
             std::num::NonZeroU32::new(interface.index).ok_or("physical interface index is zero")?;
         println!("physical     {} (index {})", interface.name, index);
-        Arc::new(OsTransport::with_interface_index(index))
+        // 接管前先抓住物理网卡的 DNS：公司内网域名只有它能解析。
+        let dns = windows_mode::physical_dns_upstreams(index.get());
+        println!(
+            "direct dns   {}",
+            dns.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" -> ")
+        );
+        (
+            Arc::new(OsTransport::with_interface_index(index)),
+            dns,
+        )
     };
     #[cfg(not(windows))]
-    let transport: Arc<dyn Transport> = Arc::new(OsTransport::new());
+    let (transport, direct_dns): (Arc<dyn Transport>, Vec<std::net::SocketAddr>) =
+        (Arc::new(OsTransport::new()), Vec::new());
 
     // 真实模式总是构造 provider：是否真正启动由「配置里有对端」与后台 supervisor 决定。
     // 这样 `net join` 之后可以复用同一个数据面对象（SOCKS5 门户端口不变）。
@@ -217,8 +231,13 @@ async fn run(args: Args) -> Result<(), String> {
         .transpose()
         .map_err(|e| e.to_string())?;
     let runtime = Arc::new(
-        Runtime::build_with_overlay(config.clone(), Arc::clone(&transport), overlay_transport)
-            .map_err(|err| format!("runtime assembly failed: {err}"))?,
+        Runtime::build_with_overlay_and_dns(
+            config.clone(),
+            Arc::clone(&transport),
+            overlay_transport,
+            direct_dns.clone(),
+        )
+        .map_err(|err| format!("runtime assembly failed: {err}"))?,
     );
 
     let socket = args
@@ -290,7 +309,16 @@ async fn run(args: Args) -> Result<(), String> {
     let supervisor = spawn_overlay_supervisor(Arc::clone(&state), provider.clone());
     let shutdown_provider = provider;
     #[cfg(windows)]
-    let outcome = windows_mode::real_mode(config, transport, runtime, state, socket, overlay).await;
+    let outcome = windows_mode::real_mode(
+        config,
+        transport,
+        runtime,
+        state,
+        socket,
+        overlay,
+        direct_dns,
+    )
+    .await;
     #[cfg(not(windows))]
     let outcome = real_mode(config, transport, runtime, state, socket, overlay).await;
     supervisor.abort();
