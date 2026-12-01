@@ -1,10 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ui' show AppExitResponse;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'daemon_client.dart';
+import 'daemon_launcher.dart';
 import 'theme.dart';
 
 class ZnetApp extends StatefulWidget {
@@ -12,11 +14,13 @@ class ZnetApp extends StatefulWidget {
     super.key,
     required this.client,
     this.demoClient,
+    this.launcher,
     this.onEnsureDaemon,
     this.onDisposeDaemon,
   });
   final DaemonClient client;
   final DaemonClient? demoClient;
+  final DaemonLauncher? launcher;
   final Future<void> Function()? onEnsureDaemon;
   final VoidCallback? onDisposeDaemon;
 
@@ -26,9 +30,26 @@ class ZnetApp extends StatefulWidget {
 
 class _ZnetAppState extends State<ZnetApp> {
   ThemeMode mode = ThemeMode.system;
+  AppLifecycleListener? _lifecycle;
+
+  @override
+  void initState() {
+    super.initState();
+    final launcher = widget.launcher;
+    if (launcher != null) {
+      _lifecycle = AppLifecycleListener(
+        onExitRequested: () async {
+          await launcher.shutdownGracefully();
+          return AppExitResponse.exit;
+        },
+      );
+    }
+  }
 
   @override
   void dispose() {
+    _lifecycle?.dispose();
+    _lifecycle = null;
     widget.onDisposeDaemon?.call();
     super.dispose();
   }
@@ -228,7 +249,9 @@ class _DashboardState extends State<Dashboard> {
   }
 
   String get _phase => switch (_status['phase']) {
-    'running' => '已接管 · Wintun / utun',
+    'running' => '${_status['platform']}' == 'windows-wintun'
+        ? '单 TUN 已接管'
+        : '已接管 · Wintun / utun',
     'degraded' => '仅控制面（空跑）',
     'starting' => '正在连接',
     'stopping' => '正在停止',

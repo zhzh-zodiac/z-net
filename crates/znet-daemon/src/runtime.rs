@@ -9,7 +9,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use znet_core::{Endpoint, NetError, NetResult, Outbound};
-use znet_platform::{MacProcessResolver, MockProcessResolver, ProcessResolver};
+#[cfg(not(target_os = "windows"))]
+use znet_platform::MacProcessResolver;
+use znet_platform::{MockProcessResolver, ProcessResolver};
 use znet_proxy::exit::ExitProtocol;
 use znet_proxy::rules::{RuleEngine, RuleTable};
 use znet_proxy::urltest::{TransportProber, UrlTest, UrlTestConfig};
@@ -117,7 +119,15 @@ impl Runtime {
         // 场景组自带的 `fake_ip_filter` 只有启用时才生效；启动时并入 DNS 白名单。
         dns.extend_filter(&rules.snapshot().active_fake_ip_filter());
         let process: Arc<dyn ProcessResolver> = if config.daemon.process_matching {
-            Arc::new(MacProcessResolver::new())
+            #[cfg(target_os = "windows")]
+            let resolver: Arc<dyn ProcessResolver> = Arc::new(
+                znet_platform::windows::WindowsProcessResolver::new(Arc::new(
+                    znet_platform::windows::SystemIpHelper,
+                )),
+            );
+            #[cfg(not(target_os = "windows"))]
+            let resolver: Arc<dyn ProcessResolver> = Arc::new(MacProcessResolver::new());
+            resolver
         } else {
             Arc::new(MockProcessResolver::new())
         };

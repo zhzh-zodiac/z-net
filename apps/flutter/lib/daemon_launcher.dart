@@ -134,7 +134,15 @@ default_exit = "direct"
   }
 
   /// Stops the daemon process only if it was spawned by this app instance.
-  void dispose() {
+  void dispose() => unawaited(shutdownGracefully());
+
+  /// Gracefully stops the daemon spawned by this app before the app exits.
+  ///
+  /// On a TCP endpoint the daemon is asked to shut down over the control
+  /// socket and we wait for it to exit, so `znetd` can restore Windows routes
+  /// and NRPT rules before Flutter tears down. Other endpoints, or a daemon
+  /// that ignores the request, are killed.
+  Future<void> shutdownGracefully() async {
     final process = _ownedProcess;
     _ownedProcess = null;
     if (process == null) return;
@@ -143,10 +151,6 @@ default_exit = "direct"
       process.kill();
       return;
     }
-    unawaited(_shutdownTcp(process, uri));
-  }
-
-  Future<void> _shutdownTcp(Process process, Uri uri) async {
     Socket? socket;
     try {
       socket = await Socket.connect(
@@ -156,6 +160,9 @@ default_exit = "direct"
       );
       socket.write('{"cmd":"shutdown"}\n');
       await socket.flush().timeout(const Duration(seconds: 1));
+      socket.destroy();
+      socket = null;
+      await process.exitCode.timeout(const Duration(seconds: 6));
     } catch (_) {
       process.kill();
     } finally {

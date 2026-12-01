@@ -41,6 +41,7 @@ Future<void> main() async {
     ZnetApp(
       client: client,
       demoClient: MockDaemonClient(),
+      launcher: launcher,
       onEnsureDaemon: launcher == null
           ? null
           : () => launcher.ensureRunning(client),
