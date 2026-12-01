@@ -50,12 +50,13 @@ rules = ["DOMAIN-SUFFIX,corp.internal"]
 [[scenes]]
 id = "home-lan"
 name = "家庭网段"
-enabled = true
+enabled = false
 outbound = "direct"
 rules = ["IP-CIDR,192.168.50.0/24,no-resolve"]
 
 [daemon]
 default_exit = "direct"
+auto_takeover = false
 ''';
 
   /// Ensures `znetd` is reachable on [endpoint]. If it is already running, does

@@ -1200,6 +1200,9 @@ pub struct DaemonConfig {
     /// macOS DNS 服务名（`Wi-Fi` / `Ethernet`）。
     #[serde(default = "default_dns_service")]
     pub dns_service: String,
+    /// 首次启动是否自动接管系统（默认 `false`，由用户显式打开总开关）。
+    #[serde(default)]
+    pub auto_takeover: bool,
 }
 
 impl Default for DaemonConfig {
@@ -1214,6 +1217,7 @@ impl Default for DaemonConfig {
             recovery_poll_millis: default_recovery_poll(),
             mtu: default_mtu(),
             dns_service: default_dns_service(),
+            auto_takeover: false,
         }
     }
 }

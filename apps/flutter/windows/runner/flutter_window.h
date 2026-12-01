@@ -23,6 +23,14 @@ class FlutterWindow : public Win32Window {
                          LPARAM const lparam) noexcept override;
 
  private:
+  // Restores the saved window bounds, or centers the window on the primary
+  // monitor's work area when nothing valid is saved.
+  void RestoreWindowPlacement();
+
+  // Persists the window's normal desktop bounds so a minimized / maximized
+  // window still remembers where to come back to.
+  void SaveWindowPlacement();
+
   // The project to run.
   flutter::DartProject project_;
 

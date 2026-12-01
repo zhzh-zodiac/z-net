@@ -339,6 +339,15 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
         Request::Ping => Response::ok(json!({ "pong": true })),
         Request::SetTakeover { enabled } => {
             state.set_takeover_desired(*enabled);
+            // 持久化总开关，重启后仍然停留在用户选择的状态。
+            if state.runtime().is_some() {
+                if let Err(err) = state.update_config(None, |config| {
+                    config.daemon.auto_takeover = *enabled;
+                    Ok(())
+                }) {
+                    return Response::err(err.to_string());
+                }
+            }
             Response::ok(json!({ "enabled": enabled, "phase": state.phase().as_str() }))
         }
         Request::Shutdown => {
@@ -1329,6 +1338,60 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
             encode_request(&Request::SetTakeover { enabled: false }).unwrap(),
             "{\"cmd\":\"set-takeover\",\"enabled\":false}\n"
         );
+    }
+
+    #[test]
+    fn takeover_master_switch_is_persisted_alongside_exit_and_scene_toggles() {
+        let path = std::env::temp_dir().join(format!(
+            "znet-api-takeover-{}-{}.toml",
+            std::process::id(),
+            std::thread::current()
+                .name()
+                .unwrap_or("test")
+                .replace(':', "_")
+        ));
+        let state = configured_state(path.clone());
+        let persisted_takeover = || {
+            ZnetConfig::load_validated(&path)
+                .unwrap()
+                .daemon
+                .auto_takeover
+        };
+
+        // 首次启动：配置缺省 -> 不接管。
+        assert!(!persisted_takeover());
+
+        let response = handle(&state, &Request::SetTakeover { enabled: true });
+        assert!(response.is_ok(), "{:?}", response.error);
+        assert!(state.takeover_desired());
+        assert!(persisted_takeover());
+
+        // 与出口 / 场景的持久化互不覆盖。
+        assert!(handle(
+            &state,
+            &Request::ExitSet {
+                outbound: "direct".into()
+            }
+        )
+        .is_ok());
+        assert!(handle(
+            &state,
+            &Request::SceneToggle {
+                id: "work".into(),
+                enabled: Some(false),
+            }
+        )
+        .is_ok());
+        let reloaded = ZnetConfig::load_validated(&path).unwrap();
+        assert_eq!(reloaded.daemon.default_exit.as_deref(), Some("direct"));
+        assert!(!reloaded.scenes[0].enabled);
+        assert!(reloaded.daemon.auto_takeover);
+
+        let response = handle(&state, &Request::SetTakeover { enabled: false });
+        assert!(response.is_ok(), "{:?}", response.error);
+        assert!(!state.takeover_desired());
+        assert!(!persisted_takeover());
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

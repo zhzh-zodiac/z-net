@@ -239,6 +239,9 @@ async fn run(args: Args) -> Result<(), String> {
         .with_registry(registry)
         .with_outbounds(outbounds)
         .with_scenes(config.scenes());
+    // 首次启动默认不接管：只有配置里显式写 `auto_takeover = true`（用户上次
+    // 打开过总开关）才进入接管循环，否则 daemon 停在 Paused 等用户操作。
+    state.set_takeover_desired(config.daemon.auto_takeover);
     if let Some(default_exit) = config.default_exit() {
         state
             .set_exit(&default_exit)
