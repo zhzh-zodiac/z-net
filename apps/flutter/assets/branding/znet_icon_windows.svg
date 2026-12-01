@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bodyGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1D2432"/>
+      <stop offset="50%" stop-color="#121722"/>
+      <stop offset="100%" stop-color="#090C12"/>
+    </linearGradient>
+
+    <linearGradient id="rimGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#E5EBF3" stop-opacity="0.72"/>
+      <stop offset="18%" stop-color="#8B96A8" stop-opacity="0.34"/>
+      <stop offset="55%" stop-color="#2B3445" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#06080D" stop-opacity="0.85"/>
+    </linearGradient>
+
+    <linearGradient id="railGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F8FAFC"/>
+      <stop offset="100%" stop-color="#E6EDF5"/>
+    </linearGradient>
+
+    <linearGradient id="emeraldGrad" x1="0.8" y1="0.1" x2="0.2" y2="0.9">
+      <stop offset="0%" stop-color="#1AD196"/>
+      <stop offset="50%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#089E6E"/>
+    </linearGradient>
+
+    <filter id="beamGlow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="24" result="blur"/>
+      <feColorMatrix in="blur" type="matrix"
+        values="0 0 0 0 0.06
+                0 0 0 0 0.78
+                0 0 0 0 0.52
+                0 0 0 0.40 0"/>
+    </filter>
+
+    <mask id="topRailMask">
+      <rect x="0" y="0" width="1024" height="1024" fill="white"/>
+      <circle cx="676" cy="346" r="88" fill="black"/>
+    </mask>
+    <mask id="bottomRailMask">
+      <rect x="0" y="0" width="1024" height="1024" fill="white"/>
+      <circle cx="348" cy="678" r="88" fill="black"/>
+    </mask>
+    <mask id="emeraldNodeMask">
+      <rect x="0" y="0" width="1024" height="1024" fill="white"/>
+      <circle cx="676" cy="346" r="39" fill="black"/>
+      <circle cx="348" cy="678" r="39" fill="black"/>
+    </mask>
+  </defs>
+
+  <!-- Tighter 944x944 rounded square for crisp Windows taskbar & Explorer legibility -->
+  <rect x="40" y="40" width="944" height="944" rx="212" ry="212" fill="url(#bodyGrad)"/>
+  <rect x="45" y="45" width="934" height="934" rx="207" ry="207" fill="none" stroke="url(#rimGrad)" stroke-width="10"/>
+
+  <!-- Scaled 1.12x for crisp 16px/32px taskbar presence -->
+  <g transform="translate(512 512) scale(1.12) translate(-512 -512)">
+    <g filter="url(#beamGlow)">
+      <line x1="348" y1="678" x2="676" y2="346" stroke="#10B981" stroke-width="64" stroke-linecap="round"/>
+      <circle cx="676" cy="346" r="68" fill="#10B981"/>
+      <circle cx="348" cy="678" r="68" fill="#10B981"/>
+    </g>
+
+    <path d="M 314 300
+             L 630 300
+             L 630 392
+             L 286 392
+             Q 278 392 278 384
+             L 278 336
+             Q 278 331 282 327
+             L 305 304
+             Q 309 300 314 300 Z"
+          fill="url(#railGrad)"
+          mask="url(#topRailMask)"/>
+
+    <path d="M 710 724
+             L 394 724
+             L 394 632
+             L 738 632
+             Q 746 632 746 640
+             L 746 688
+             Q 746 693 742 697
+             L 719 720
+             Q 715 724 710 724 Z"
+          fill="url(#railGrad)"
+          mask="url(#bottomRailMask)"/>
+
+    <g mask="url(#emeraldNodeMask)">
+      <line x1="348" y1="678" x2="676" y2="346" stroke="url(#emeraldGrad)" stroke-width="66" stroke-linecap="round"/>
+      <circle cx="676" cy="346" r="70" fill="url(#emeraldGrad)"/>
+      <circle cx="348" cy="678" r="70" fill="url(#emeraldGrad)"/>
+    </g>
+  </g>
+</svg>

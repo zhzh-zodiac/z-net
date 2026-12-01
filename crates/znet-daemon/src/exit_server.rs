@@ -5,7 +5,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use crate::forward::LineRouter;
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use znet_core::DEFAULT_EXIT_DISCOVERY_PORT;
 use znet_core::{Endpoint, Target};
 use znet_transport::{BoxStreamAcceptor, BoxStreamConn, Transport};
 
@@ -201,10 +205,269 @@ pub async fn serve(
     }
 }
 
+/// Serve one SOCKS5 connection through the selected named outbound.
+pub async fn serve_routed_connection(
+    mut client: BoxStreamConn,
+    router: Arc<LineRouter>,
+    outbound: String,
+) -> io::Result<()> {
+    let mut hello = [0; 2];
+    read_exact(&mut client, &mut hello).await?;
+    if hello[0] != 5 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut methods = vec![0; hello[1] as usize];
+    read_exact(&mut client, &mut methods).await?;
+    if !methods.contains(&0) {
+        client.write_all(&[5, 0xff]).await?;
+        return Ok(());
+    }
+    client.write_all(&[5, 0]).await?;
+    let target = target(&mut client).await?;
+    let upstream = match router.dial(Some(&outbound), &target).await {
+        Ok((_, conn)) => conn,
+        Err(err) => {
+            reply(&mut client, 5).await?;
+            return Err(io::Error::other(err.to_string()));
+        }
+    };
+    reply(&mut client, 0).await?;
+    let (client_read, client_write) = client.into_split().ok_or(io::ErrorKind::Unsupported)?;
+    let (upstream_read, upstream_write) =
+        upstream.into_split().ok_or(io::ErrorKind::Unsupported)?;
+    let mut client = Duplex {
+        read: client_read,
+        write: client_write,
+    };
+    let mut upstream = Duplex {
+        read: upstream_read,
+        write: upstream_write,
+    };
+    tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
+    Ok(())
+}
+
+pub async fn serve_routed(
+    mut listener: BoxStreamAcceptor,
+    router: Arc<LineRouter>,
+    outbound: String,
+    allowed_peers: Vec<IpAddr>,
+) -> io::Result<()> {
+    let mut connections = tokio::task::JoinSet::new();
+    loop {
+        let (client, peer_addr) = listener.accept().await?;
+        if !allowed_peers.is_empty()
+            && !matches!(peer_addr, Target::Ip(addr) if allowed_peers.contains(&addr.ip()))
+        {
+            continue;
+        }
+        while connections.try_join_next().is_some() {}
+        let router = Arc::clone(&router);
+        let outbound = outbound.clone();
+        connections.spawn(async move {
+            if let Err(err) = serve_routed_connection(client, router, outbound).await {
+                eprintln!("znetd: shared exit connection: {err}");
+            }
+        });
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredPeerExit {
+    pub id: String,
+    pub name: String,
+    pub outbound: String,
+    pub port: u16,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ExitCatalog {
+    hostname: String,
+    exits: Vec<DiscoveredPeerExit>,
+}
+
+pub async fn serve_discovery(
+    mut listener: BoxStreamAcceptor,
+    hostname: String,
+    exits: Vec<DiscoveredPeerExit>,
+) -> io::Result<()> {
+    let catalog = serde_json::to_vec(&ExitCatalog { hostname, exits }).map_err(io::Error::other)?;
+    if catalog.len() > 16 * 1024 {
+        return Err(io::Error::other("exit catalog too large"));
+    }
+    let mut line = catalog;
+    line.push(b'\n');
+    loop {
+        let (mut conn, _) = listener.accept().await?;
+        let line = line.clone();
+        tokio::spawn(async move {
+            let _ = conn.write_all(&line).await;
+        });
+    }
+}
+
+pub async fn discover_peer_exits(
+    transport: &dyn Transport,
+    peer_vip: IpAddr,
+    timeout: Duration,
+) -> io::Result<Vec<DiscoveredPeerExit>> {
+    tokio::time::timeout(timeout, async {
+        let mut conn = transport
+            .dial(Endpoint::overlay(peer_vip, DEFAULT_EXIT_DISCOVERY_PORT))
+            .await
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        let mut bytes = Vec::new();
+        loop {
+            let mut byte = [0];
+            read_exact(&mut conn, &mut byte).await?;
+            if byte[0] == b'\n' {
+                break;
+            }
+            if bytes.len() >= 16 * 1024 {
+                return Err(io::Error::other("exit catalog too large"));
+            }
+            bytes.push(byte[0]);
+        }
+        let catalog: ExitCatalog = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        Ok(catalog.exits)
+    })
+    .await
+    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use znet_transport::MockTransport;
+    use znet_transport::{BoxFuture, Datagram, MockTransport};
+
+    #[derive(Clone)]
+    struct MeshMock(MockTransport);
+    impl Transport for MeshMock {
+        fn name(&self) -> &str {
+            "mesh-mock"
+        }
+        fn dial(&self, dst: Endpoint) -> BoxFuture<'_, znet_core::NetResult<BoxStreamConn>> {
+            let addr = dst.as_socket_addr().unwrap_or_else(|| match dst {
+                Endpoint::Overlay { ip, port } => SocketAddr::new(ip, port),
+                _ => unreachable!(),
+            });
+            self.0.dial_addr(addr)
+        }
+        fn listen(
+            &self,
+            local: Endpoint,
+        ) -> BoxFuture<'_, znet_core::NetResult<BoxStreamAcceptor>> {
+            self.0.listen_addr(local.as_socket_addr().unwrap())
+        }
+        fn bind_udp(
+            &self,
+            local: Endpoint,
+        ) -> BoxFuture<'_, znet_core::NetResult<Box<dyn Datagram>>> {
+            self.0.bind_udp_addr(local.as_socket_addr().unwrap())
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_round_trip() {
+        let mesh = MeshMock(MockTransport::new());
+        let vip: IpAddr = "10.144.0.2".parse().unwrap();
+        let listener = mesh
+            .0
+            .listen_addr(SocketAddr::new(vip, DEFAULT_EXIT_DISCOVERY_PORT))
+            .await
+            .unwrap();
+        let exits = vec![DiscoveredPeerExit {
+            id: "atrust".into(),
+            name: "Office".into(),
+            outbound: "atrust".into(),
+            port: 10802,
+        }];
+        let expected = exits.clone();
+        let task = tokio::spawn(serve_discovery(listener, "node".into(), exits));
+        assert_eq!(
+            discover_peer_exits(&mesh, vip, Duration::from_secs(2))
+                .await
+                .unwrap(),
+            expected
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn routed_socks5_and_peer_acl() {
+        let mock = MockTransport::new();
+        let echo_addr: SocketAddr = "127.0.0.1:34569".parse().unwrap();
+        let proxy_addr: SocketAddr = "127.0.0.1:34568".parse().unwrap();
+        let exit_addr: SocketAddr = "127.0.0.1:10802".parse().unwrap();
+        let mut echo = mock.listen_addr(echo_addr).await.unwrap();
+        let echo_task = tokio::spawn(async move {
+            loop {
+                let (mut conn, _) = echo.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = [0; 128];
+                    while let Ok(n) = conn.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        conn.write_all(&buf[..n]).await.unwrap();
+                    }
+                });
+            }
+        });
+        let proxy_listener = mock.listen_addr(proxy_addr).await.unwrap();
+        let transport: Arc<dyn Transport> = Arc::new(mock.clone());
+        let proxy_task = tokio::spawn(serve(proxy_listener, Arc::clone(&transport), Vec::new()));
+        let mut router = LineRouter::new();
+        router.insert(
+            "atrust",
+            Line::socks5(Arc::clone(&transport), Endpoint::direct(proxy_addr)),
+        );
+        let exit_listener = mock.listen_addr(exit_addr).await.unwrap();
+        let denied = tokio::spawn(serve_routed(
+            exit_listener,
+            Arc::new(router.clone()),
+            "atrust".into(),
+            vec!["10.144.0.99".parse().unwrap()],
+        ));
+        let mut client = mock.dial_addr(exit_addr).await.unwrap();
+        client.write_all(&[5, 1, 0]).await.unwrap();
+        let mut response = [0; 2];
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), client.read(&mut response))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        denied.abort();
+        let _ = denied.await;
+        let exit_addr: SocketAddr = "127.0.0.1:10803".parse().unwrap();
+        let exit_listener = mock.listen_addr(exit_addr).await.unwrap();
+        let allowed = tokio::spawn(serve_routed(
+            exit_listener,
+            Arc::new(router),
+            "atrust".into(),
+            vec!["127.0.0.1".parse().unwrap()],
+        ));
+        let mut client = mock.dial_addr(exit_addr).await.unwrap();
+        client.write_all(&[5, 1, 0]).await.unwrap();
+        read_exact(&mut client, &mut response).await.unwrap();
+        assert_eq!(response, [5, 0]);
+        client
+            .write_all(&[5, 1, 0, 1, 127, 0, 0, 1, 135, 9])
+            .await
+            .unwrap();
+        let mut reply_bytes = [0; 10];
+        read_exact(&mut client, &mut reply_bytes).await.unwrap();
+        assert_eq!(reply_bytes[1], 0);
+        client.write_all(b"hello").await.unwrap();
+        let mut echoed = [0; 5];
+        read_exact(&mut client, &mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"hello");
+        allowed.abort();
+        proxy_task.abort();
+        echo_task.abort();
+    }
 
     #[tokio::test]
     async fn socks5_ipv4_and_domain_connect_echo() {

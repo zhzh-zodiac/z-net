@@ -97,9 +97,10 @@ impl Runtime {
         config.validate()?;
         let outbounds = config.outbounds()?;
         let direct_dns = if direct_dns.is_empty() {
-            config.dns.upstream_addrs().unwrap_or_else(|_| {
-                vec![SocketAddr::from(([223, 5, 5, 5], 53))]
-            })
+            config
+                .dns
+                .upstream_addrs()
+                .unwrap_or_else(|_| vec![SocketAddr::from(([223, 5, 5, 5], 53))])
         } else {
             direct_dns
         };
@@ -117,11 +118,7 @@ impl Runtime {
         for outbound in &outbounds {
             router.insert(
                 outbound.name().to_owned(),
-                Line::from_outbound_with_dns(
-                    Arc::clone(&transport),
-                    outbound,
-                    direct_dns.clone(),
-                )?,
+                Line::from_outbound_with_dns(Arc::clone(&transport), outbound, direct_dns.clone())?,
             );
         }
         let direct_probe: SocketAddr = DIRECT_PROBE
@@ -159,11 +156,10 @@ impl Runtime {
         dns.extend_filter(&rules.snapshot().active_fake_ip_filter());
         let process: Arc<dyn ProcessResolver> = if config.daemon.process_matching {
             #[cfg(target_os = "windows")]
-            let resolver: Arc<dyn ProcessResolver> = Arc::new(
-                znet_platform::windows::WindowsProcessResolver::new(Arc::new(
-                    znet_platform::windows::SystemIpHelper,
-                )),
-            );
+            let resolver: Arc<dyn ProcessResolver> =
+                Arc::new(znet_platform::windows::WindowsProcessResolver::new(
+                    Arc::new(znet_platform::windows::SystemIpHelper),
+                ));
             #[cfg(not(target_os = "windows"))]
             let resolver: Arc<dyn ProcessResolver> = Arc::new(MacProcessResolver::new());
             resolver
@@ -281,8 +277,9 @@ impl Runtime {
                 .filter(|name| !covered.contains(name.as_str()))
                 .collect();
             if !uncovered.is_empty() {
-                let direct_probe: SocketAddr =
-                    DIRECT_PROBE.parse().expect("static direct probe address is valid");
+                let direct_probe: SocketAddr = DIRECT_PROBE
+                    .parse()
+                    .expect("static direct probe address is valid");
                 let prober = Arc::new(TransportProber::new(
                     Arc::clone(&self.transport),
                     self.config.outbounds()?,
@@ -541,7 +538,11 @@ server = "127.0.0.1:1080"
         let views = block_on(runtime.run_urltest(None)).unwrap();
         assert_eq!(views.len(), 1);
         assert_eq!(views[0].name, "outbounds");
-        let mut names: Vec<&str> = views[0].nodes.iter().map(|node| node.name.as_str()).collect();
+        let mut names: Vec<&str> = views[0]
+            .nodes
+            .iter()
+            .map(|node| node.name.as_str())
+            .collect();
         names.sort();
         assert_eq!(names, vec!["atrust", "direct"]);
         assert!(views[0]

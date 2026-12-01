@@ -364,12 +364,7 @@ mod tests {
             Arc::new(Self {
                 delays: pairs
                     .iter()
-                    .map(|(name, millis)| {
-                        (
-                            (*name).to_string(),
-                            millis.map(Duration::from_millis),
-                        )
-                    })
+                    .map(|(name, millis)| ((*name).to_string(), millis.map(Duration::from_millis)))
                     .collect(),
                 calls: RwLock::new(Vec::new()),
             })
@@ -400,11 +395,7 @@ mod tests {
     #[tokio::test]
     async fn fastest_node_is_the_lowest_latency_success() {
         let prober = FakeProber::new(&[("a", Some(120)), ("b", Some(30)), ("c", Some(80))]);
-        let test = UrlTest::new(
-            nodes(&["a", "b", "c"]),
-            prober,
-            UrlTestConfig::default(),
-        );
+        let test = UrlTest::new(nodes(&["a", "b", "c"]), prober, UrlTestConfig::default());
         let snapshot = test.run_once().await;
         assert_eq!(snapshot.fastest.as_deref(), Some("b"));
         assert_eq!(snapshot.available().len(), 3);
@@ -413,17 +404,16 @@ mod tests {
 
     #[tokio::test]
     async fn probes_run_concurrently() {
-        let prober = FakeProber::new(&[
-            ("a", Some(150)),
-            ("b", Some(150)),
-            ("c", Some(150)),
-        ]);
+        let prober = FakeProber::new(&[("a", Some(150)), ("b", Some(150)), ("c", Some(150))]);
         let test = UrlTest::new(nodes(&["a", "b", "c"]), prober, UrlTestConfig::default());
         let started = Instant::now();
         test.run_once().await;
         let elapsed = started.elapsed();
         // 串行需要 ≥450ms；并发应远低于此（留足 CI 抖动余量）。
-        assert!(elapsed < Duration::from_millis(400), "探测没有并发: {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "探测没有并发: {elapsed:?}"
+        );
     }
 
     #[tokio::test]
@@ -445,7 +435,11 @@ mod tests {
             max_failures: 2,
             ..UrlTestConfig::default()
         };
-        let test = UrlTest::new(nodes(&["a", "b"]), Arc::clone(&prober) as Arc<dyn Prober>, config);
+        let test = UrlTest::new(
+            nodes(&["a", "b"]),
+            Arc::clone(&prober) as Arc<dyn Prober>,
+            config,
+        );
 
         test.run_once().await;
         assert!(test.snapshot().node("a").unwrap().failures == 1);
@@ -463,7 +457,11 @@ mod tests {
     #[tokio::test]
     async fn snapshot_is_cached_without_reprobing() {
         let prober = FakeProber::new(&[("a", Some(10)), ("b", Some(20))]);
-        let test = UrlTest::new(nodes(&["a", "b"]), Arc::clone(&prober) as Arc<dyn Prober>, UrlTestConfig::default());
+        let test = UrlTest::new(
+            nodes(&["a", "b"]),
+            Arc::clone(&prober) as Arc<dyn Prober>,
+            UrlTestConfig::default(),
+        );
         test.run_once().await;
         assert_eq!(prober.calls().len(), 2);
 
@@ -564,11 +562,7 @@ mod tests {
     #[tokio::test]
     async fn transport_prober_rejects_unknown_outbound() {
         let transport: Arc<dyn Transport> = Arc::new(znet_transport::OsTransport::new());
-        let prober = TransportProber::new(
-            transport,
-            Vec::new(),
-            "127.0.0.1:9".parse().unwrap(),
-        );
+        let prober = TransportProber::new(transport, Vec::new(), "127.0.0.1:9".parse().unwrap());
         let err = prober.probe("ghost").await.unwrap_err();
         assert!(matches!(err, NetError::Config(_)));
     }

@@ -324,12 +324,10 @@ impl Rule {
 fn normalize_value(kind: RuleKind, value: &str) -> String {
     match kind {
         // 域名类与进程名类按大小写不敏感比较，统一存小写。
-        RuleKind::Domain | RuleKind::DomainSuffix | RuleKind::DomainKeyword | RuleKind::ProcessName => {
-            value
-                .trim()
-                .trim_end_matches('.')
-                .to_ascii_lowercase()
-        }
+        RuleKind::Domain
+        | RuleKind::DomainSuffix
+        | RuleKind::DomainKeyword
+        | RuleKind::ProcessName => value.trim().trim_end_matches('.').to_ascii_lowercase(),
         _ => value.to_string(),
     }
 }
@@ -379,9 +377,8 @@ impl RuleTable {
                 if line.is_empty() || line.starts_with('#') {
                     continue;
                 }
-                let rule = Rule::parse(line).map_err(|err| {
-                    NetError::Config(format!("group {}: {err}", group.id))
-                })?;
+                let rule = Rule::parse(line)
+                    .map_err(|err| NetError::Config(format!("group {}: {err}", group.id)))?;
                 rules.push(rule);
             }
             compiled.push(CompiledGroup {
@@ -427,11 +424,13 @@ impl RuleTable {
                 }
             }
         }
-        self.default_outbound.as_ref().map(|outbound| RouteDecision {
-            outbound: outbound.clone(),
-            group_id: None,
-            rule: None,
-        })
+        self.default_outbound
+            .as_ref()
+            .map(|outbound| RouteDecision {
+                outbound: outbound.clone(),
+                group_id: None,
+                rule: None,
+            })
     }
 
     /// 当前生效组（`enabled == true`）的 `fake-ip-filter` 附加白名单并集。
@@ -585,10 +584,12 @@ mod tests {
     fn process_path_regex_matches_the_full_path() {
         let rule = Rule::parse(r"PROCESS-PATH-REGEX,.*/ChatGPT\.app/.*").unwrap();
         assert!(rule.matches(
-            &MatchContext::default().with_process_path("/Applications/ChatGPT.app/Contents/MacOS/ChatGPT")
+            &MatchContext::default()
+                .with_process_path("/Applications/ChatGPT.app/Contents/MacOS/ChatGPT")
         ));
         assert!(!rule.matches(
-            &MatchContext::default().with_process_path("/Applications/Gemini.app/Contents/MacOS/Gemini")
+            &MatchContext::default()
+                .with_process_path("/Applications/Gemini.app/Contents/MacOS/Gemini")
         ));
         assert!(!rule.matches(&MatchContext::default()));
     }
@@ -605,12 +606,15 @@ mod tests {
 
     #[test]
     fn groups_are_evaluated_in_order_and_first_hit_wins() {
-        let engine = RuleEngine::new(
-            table(&[
-                group("company", true, "docker-atrust", &["DOMAIN-SUFFIX,corp.example"]),
-                group("global", true, "anytls", &["DOMAIN-SUFFIX,example"]),
-            ]),
-        );
+        let engine = RuleEngine::new(table(&[
+            group(
+                "company",
+                true,
+                "docker-atrust",
+                &["DOMAIN-SUFFIX,corp.example"],
+            ),
+            group("global", true, "anytls", &["DOMAIN-SUFFIX,example"]),
+        ]));
         let decision = engine
             .evaluate(&MatchContext::domain("vpn.corp.example"))
             .unwrap();
@@ -625,12 +629,15 @@ mod tests {
 
     #[test]
     fn disabled_group_is_skipped_not_treated_as_default() {
-        let engine = RuleEngine::new(
-            table(&[
-                group("company", false, "docker-atrust", &["DOMAIN-SUFFIX,corp.example"]),
-                group("global", true, "anytls", &["DOMAIN-SUFFIX,example"]),
-            ]),
-        );
+        let engine = RuleEngine::new(table(&[
+            group(
+                "company",
+                false,
+                "docker-atrust",
+                &["DOMAIN-SUFFIX,corp.example"],
+            ),
+            group("global", true, "anytls", &["DOMAIN-SUFFIX,example"]),
+        ]));
         // 关闭「公司内网」后，同一个域名应落到后面的组，而不是默认出口。
         let decision = engine
             .evaluate(&MatchContext::domain("vpn.corp.example"))
@@ -643,7 +650,12 @@ mod tests {
     fn default_outbound_is_used_when_no_group_matches() {
         let engine = RuleEngine::new(
             RuleTable::compile(
-                &[group("global", true, "anytls", &["DOMAIN-SUFFIX,example.com"])],
+                &[group(
+                    "global",
+                    true,
+                    "anytls",
+                    &["DOMAIN-SUFFIX,example.com"],
+                )],
                 Some("direct".into()),
             )
             .unwrap(),
@@ -659,7 +671,9 @@ mod tests {
     #[test]
     fn no_match_and_no_default_returns_none() {
         let engine = RuleEngine::empty();
-        assert!(engine.evaluate(&MatchContext::domain("example.com")).is_none());
+        assert!(engine
+            .evaluate(&MatchContext::domain("example.com"))
+            .is_none());
     }
 
     #[test]
@@ -674,7 +688,12 @@ mod tests {
 
         engine
             .reload(
-                &[group("global", true, "http-openclash", &["DOMAIN-SUFFIX,example.com"])],
+                &[group(
+                    "global",
+                    true,
+                    "http-openclash",
+                    &["DOMAIN-SUFFIX,example.com"],
+                )],
                 None,
             )
             .unwrap();
@@ -720,7 +739,12 @@ mod tests {
     #[test]
     fn enabled_state_can_be_hot_switched_via_reload() {
         let groups = [
-            group("company", true, "docker-atrust", &["DOMAIN-SUFFIX,corp.example"]),
+            group(
+                "company",
+                true,
+                "docker-atrust",
+                &["DOMAIN-SUFFIX,corp.example"],
+            ),
             group("global", true, "anytls", &["DOMAIN-SUFFIX,example"]),
         ];
         let engine = RuleEngine::new(table(&groups));
@@ -746,7 +770,12 @@ mod tests {
 
     #[test]
     fn active_fake_ip_filter_unions_only_enabled_groups() {
-        let mut on = group("company", true, "docker-atrust", &["DOMAIN-SUFFIX,corp.example"]);
+        let mut on = group(
+            "company",
+            true,
+            "docker-atrust",
+            &["DOMAIN-SUFFIX,corp.example"],
+        );
         on.fake_ip_filter = vec!["+corp.example".into(), "*.sso.corp".into()];
         let mut off = group("ai", false, "anytls", &["DOMAIN-SUFFIX,openai.com"]);
         off.fake_ip_filter = vec!["*.unused.example".into()];
@@ -780,7 +809,10 @@ mod tests {
         )]));
         engine.set_default_outbound(Some("direct".into()));
         assert_eq!(
-            engine.evaluate(&MatchContext::domain("x.invalid")).unwrap().outbound,
+            engine
+                .evaluate(&MatchContext::domain("x.invalid"))
+                .unwrap()
+                .outbound,
             "direct"
         );
         assert_eq!(engine.snapshot().groups().len(), 1);
@@ -788,7 +820,9 @@ mod tests {
 
     #[test]
     fn ipv4_and_ipv6_cidr_edges() {
-        assert!(IpCidr::parse("0.0.0.0/0").unwrap().contains(Ipv4Addr::new(1, 2, 3, 4).into()));
+        assert!(IpCidr::parse("0.0.0.0/0")
+            .unwrap()
+            .contains(Ipv4Addr::new(1, 2, 3, 4).into()));
         assert!(IpCidr::parse("::/0")
             .unwrap()
             .contains(Ipv6Addr::LOCALHOST.into()));

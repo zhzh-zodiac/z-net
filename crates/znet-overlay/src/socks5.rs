@@ -106,7 +106,8 @@ impl SocksAddr {
             ATYP_DOMAIN => {
                 let len = *buf
                     .get(1)
-                    .ok_or_else(|| invalid("truncated socks5 domain length"))? as usize;
+                    .ok_or_else(|| invalid("truncated socks5 domain length"))?
+                    as usize;
                 let host = buf
                     .get(2..2 + len)
                     .ok_or_else(|| invalid("truncated socks5 domain"))?;
@@ -241,9 +242,14 @@ pub(crate) async fn negotiate(
     let (bound, _) = SocksAddr::decode(&full)?;
     Ok(match bound.as_socket_addr() {
         // 上游常在 `UDP ASSOCIATE` 里回 `0.0.0.0:0`，表示「就在你连过来的这个地址上」。
-        Some(addr) if addr.ip().is_unspecified() || addr.port() == 0 => {
-            SocketAddr::new(proxy.ip(), if addr.port() == 0 { proxy.port() } else { addr.port() })
-        }
+        Some(addr) if addr.ip().is_unspecified() || addr.port() == 0 => SocketAddr::new(
+            proxy.ip(),
+            if addr.port() == 0 {
+                proxy.port()
+            } else {
+                addr.port()
+            },
+        ),
         Some(addr) => addr,
         None => proxy,
     })
@@ -428,11 +434,7 @@ impl Socks5Datagram {
 }
 
 impl Datagram for Socks5Datagram {
-    fn send_to<'a>(
-        &'a mut self,
-        buf: &'a [u8],
-        dst: Endpoint,
-    ) -> BoxFuture<'a, io::Result<usize>> {
+    fn send_to<'a>(&'a mut self, buf: &'a [u8], dst: Endpoint) -> BoxFuture<'a, io::Result<usize>> {
         Box::pin(async move {
             // SOCKS5 UDP 报头必须带解析后的地址。覆盖网目标（VIP）就是这里的正常输入：
             // 它转成 SocketAddr 只是为了按 RFC 1928 编码，并不交给内核路由。
@@ -509,7 +511,10 @@ mod tests {
     #[test]
     fn tcp_stream_conn_splits() {
         // 仅仅验证包装类型走的是「可拆」路径，真正的双向转发由集成测试覆盖。
-        assert_eq!(std::mem::size_of::<TcpStreamConn>(), std::mem::size_of::<TcpStream>());
+        assert_eq!(
+            std::mem::size_of::<TcpStreamConn>(),
+            std::mem::size_of::<TcpStream>()
+        );
     }
 
     #[test]

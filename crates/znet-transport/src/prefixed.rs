@@ -61,7 +61,11 @@ impl StreamConn for PrefixedConn {
         let Self { prefix, pos, inner } = *self;
         let (read, write) = inner.split_conn()?;
         Some((
-            Box::new(PrefixedRead { prefix, pos, inner: read }),
+            Box::new(PrefixedRead {
+                prefix,
+                pos,
+                inner: read,
+            }),
             write,
         ))
     }
@@ -180,10 +184,7 @@ mod tests {
         assert_eq!(&buf[..n], b"head-");
 
         write.write_all(b"ignored").await.unwrap();
-        assert!(read
-            .write_all(b"nope")
-            .await
-            .is_err());
+        assert!(read.write_all(b"nope").await.is_err());
     }
 
     #[tokio::test]

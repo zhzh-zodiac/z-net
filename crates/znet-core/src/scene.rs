@@ -32,7 +32,11 @@ impl SceneRuleGroup {
     /// 构造一个**默认关闭**的规则组。
     ///
     /// 默认关闭是刻意的：新增场景不应因为配置落盘就被动接管流量。
-    pub fn new(id: impl Into<String>, name: impl Into<String>, outbound: impl Into<String>) -> Self {
+    pub fn new(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        outbound: impl Into<String>,
+    ) -> Self {
         Self {
             id: id.into(),
             name: name.into(),
@@ -44,7 +48,11 @@ impl SceneRuleGroup {
     }
 
     /// 构造一个已启用的规则组（配置里显式 `enabled: true` 时使用）。
-    pub fn enabled(id: impl Into<String>, name: impl Into<String>, outbound: impl Into<String>) -> Self {
+    pub fn enabled(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        outbound: impl Into<String>,
+    ) -> Self {
         Self {
             enabled: true,
             ..Self::new(id, name, outbound)

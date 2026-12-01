@@ -35,6 +35,4 @@ mod util;
 pub use exit::{ExitDispatcher, ExitProtocol, ExitRoute};
 pub use http::{HttpConnectClient, HttpConnectServer, ProxyAuth};
 pub use relay::relay_bidirectional;
-pub use socks5::{
-    Auth, Socks5Client, Socks5Request, Socks5Server, Socks5UdpAssociation,
-};
+pub use socks5::{Auth, Socks5Client, Socks5Request, Socks5Server, Socks5UdpAssociation};

@@ -62,6 +62,62 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  testWidgets('adds, toggles and deletes a local shared exit', (tester) async {
+    size(tester);
+    final client = MockDaemonClient();
+    await tester.pumpWidget(ZnetApp(client: client));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('组网与设备'));
+    await tester.pumpAndSettle();
+    final add = find.byKey(const Key('add-shared-exit'));
+    await tester.ensureVisible(add);
+    await tester.tap(add);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('shared-exit-dialog')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('shared-exit-outbound')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('docker-atrust').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('save-shared-exit')));
+    await tester.pumpAndSettle();
+    expect((await client.status())['shared_exits'], isNotEmpty);
+    expect(find.textContaining(':10802'), findsWidgets);
+    await tester.tap(
+      find.byKey(const Key('shared-exit-toggle-docker-atrust-10802')),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      ((await client.status())['shared_exits'] as List).first['enabled'],
+      false,
+    );
+    await tester.tap(
+      find.byKey(const Key('shared-exit-delete-docker-atrust-10802')),
+    );
+    await tester.pumpAndSettle();
+    expect((await client.status())['shared_exits'], isEmpty);
+  });
+
+  testWidgets('PeerExit discovers and selects a shared port', (tester) async {
+    size(tester);
+    final client = PeerExitClient([
+      {'hostname': 'office-mac', 'vip': '10.144.0.2', 'cost': 'p2p'},
+    ]);
+    await tester.pumpWidget(ZnetApp(client: client));
+    await tester.pumpAndSettle();
+    await openPeerExit(tester);
+    await tester.tap(find.byKey(const Key('peer-exit-pick-10.144.0.2')));
+    await tester.pumpAndSettle();
+    final chip = find.byKey(const Key('peer-exit-discovered-10802'));
+    expect(chip, findsOneWidget);
+    await tester.ensureVisible(chip);
+    await tester.tap(chip);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('outbound-port')), findsNothing);
+    await tester.tap(find.byKey(const Key('save-outbound')));
+    await tester.pumpAndSettle();
+    expect(client.submittedOutbound, containsPair('port', 10802));
+  });
+
   testWidgets('PeerExit lists VIP peers and submits the picked peer', (
     tester,
   ) async {

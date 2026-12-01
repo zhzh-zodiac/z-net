@@ -59,7 +59,11 @@ pub struct Socks5UdpAssociation {
 }
 
 impl Socks5UdpAssociation {
-    pub(crate) fn new(control: BoxStreamConn, datagram: Box<dyn Datagram>, relay: Endpoint) -> Self {
+    pub(crate) fn new(
+        control: BoxStreamConn,
+        datagram: Box<dyn Datagram>,
+        relay: Endpoint,
+    ) -> Self {
         Self {
             control,
             datagram,
@@ -90,7 +94,11 @@ impl Socks5UdpAssociation {
     /// 接收一个数据报，返回 `(来源目标, 载荷长度)`。
     pub async fn recv_from(&mut self, buf: &mut [u8]) -> NetResult<(Target, usize)> {
         let mut packet = vec![0u8; 65536];
-        let (len, _from) = self.datagram.recv_from(&mut packet).await.map_err(NetError::Io)?;
+        let (len, _from) = self
+            .datagram
+            .recv_from(&mut packet)
+            .await
+            .map_err(NetError::Io)?;
         let (target, payload) = decode_datagram(&packet[..len])?;
         if payload.len() > buf.len() {
             return Err(NetError::Protocol(format!(

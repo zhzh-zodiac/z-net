@@ -55,7 +55,11 @@ pub struct AnyTlsClient {
 
 impl AnyTlsClient {
     /// 以服务端 IP 作为 SNI。
-    pub fn new(transport: Arc<dyn Transport>, server: Endpoint, password: impl Into<String>) -> Self {
+    pub fn new(
+        transport: Arc<dyn Transport>,
+        server: Endpoint,
+        password: impl Into<String>,
+    ) -> Self {
         let sni = server.ip().to_string();
         Self {
             transport,
@@ -125,9 +129,7 @@ impl AnyTlsClient {
         let mut writer = SessionWriter::new(write, Arc::clone(&scheme));
         // SETTINGS / SYN / 目标地址合并为第一个包，再交给填充整形。
         writer
-            .queue(
-                Frame::new(CMD_SETTINGS, 0, client_settings(&scheme_md5).into_bytes()).encode(),
-            )
+            .queue(Frame::new(CMD_SETTINGS, 0, client_settings(&scheme_md5).into_bytes()).encode())
             .await
             .map_err(NetError::Io)?;
         writer
@@ -281,9 +283,7 @@ fn insecure_config(provider: Arc<rustls::crypto::CryptoProvider>) -> rustls::Cli
 }
 
 /// 使用系统根证书的配置。
-fn secure_config(
-    provider: Arc<rustls::crypto::CryptoProvider>,
-) -> NetResult<rustls::ClientConfig> {
+fn secure_config(provider: Arc<rustls::crypto::CryptoProvider>) -> NetResult<rustls::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
     let native = rustls_native_certs::load_native_certs();
     for cert in native.certs {
@@ -385,8 +385,7 @@ mod tests {
     #[test]
     fn outbound_configuration_is_honoured() {
         let transport: Arc<dyn Transport> = Arc::new(znet_transport::MockTransport::new());
-        let mut outbound =
-            AnyTlsOutbound::new("node", Endpoint::loopback(8443), "secret");
+        let mut outbound = AnyTlsOutbound::new("node", Endpoint::loopback(8443), "secret");
         outbound.sni = Some("node.example".into());
         outbound.skip_cert_verify = true;
         let client = AnyTlsClient::from_outbound(transport, &outbound);

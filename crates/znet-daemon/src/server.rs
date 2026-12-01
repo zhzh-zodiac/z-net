@@ -49,11 +49,19 @@ pub fn tcp_endpoint(path: &Path) -> std::io::Result<Option<SocketAddr>> {
 #[derive(Debug, Clone)]
 pub struct ControlServer {
     path: PathBuf,
+    allow_non_root: bool,
 }
 
 impl ControlServer {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            allow_non_root: false,
+        }
+    }
+    pub fn allow_non_root(mut self, allow: bool) -> Self {
+        self.allow_non_root = allow;
+        self
     }
     pub fn path(&self) -> &Path {
         &self.path
@@ -71,7 +79,12 @@ impl ControlServer {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(err),
         }
-        UnixListener::bind(&self.path)
+        let listener = UnixListener::bind(&self.path)?;
+        if self.allow_non_root {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o666))?;
+        }
+        Ok(listener)
     }
 
     pub async fn run_once(&self, state: Arc<DaemonState>) -> std::io::Result<()> {
@@ -171,6 +184,18 @@ mod tests {
                 .as_nanos()
         ));
         path
+    }
+
+    #[tokio::test]
+    async fn service_socket_allows_local_users() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = socket_path("permissions");
+        let server = ControlServer::new(&path).allow_non_root(true);
+        let listener = server.bind_unix().unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o666);
+        drop(listener);
+        std::fs::remove_file(path).unwrap();
     }
 
     fn state() -> Arc<DaemonState> {

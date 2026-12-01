@@ -2,6 +2,7 @@ import 'daemon_client.dart';
 
 /// Local demo with the same response shapes as api.rs and state.rs.
 class MockDaemonClient implements DaemonClient {
+  final List<Map<String, dynamic>> _sharedExits = [];
   final List<Map<String, dynamic>> _outbounds = [
     {'type': 'direct', 'name': 'Direct', 'no_resolve': false},
     {'type': 'socks5', 'name': 'docker-atrust', 'server': '127.0.0.1:1080'},
@@ -124,6 +125,9 @@ class MockDaemonClient implements DaemonClient {
     'overlay_wired': _overlayWired,
     'overlay_running': _peersConfig.isNotEmpty,
     'enable_exit_node': _enableExitNode,
+    'shared_exits': _sharedExits
+        .map((e) => Map<String, dynamic>.from(e))
+        .toList(),
     'overlay_error': _overlayError,
     'network_name': _networkName,
     'peers_config': List<String>.from(_peersConfig),
@@ -162,6 +166,57 @@ class MockDaemonClient implements DaemonClient {
               o['password'] != null,
         };
       }).toList();
+
+  @override
+  Future<Map<String, dynamic>> sharedExitUpsert(
+    Map<String, dynamic> exit,
+  ) async {
+    final port = exit['port'];
+    if (port is! int ||
+        port < 1 ||
+        port == 10800 ||
+        port == 10801 ||
+        _sharedExits.any(
+          (item) => item['id'] != exit['id'] && item['port'] == port,
+        ) ||
+        !_outbounds.any((item) => item['name'] == exit['outbound'])) {
+      throw DaemonException('invalid shared exit');
+    }
+    final index = _sharedExits.indexWhere((item) => item['id'] == exit['id']);
+    if (index < 0) {
+      _sharedExits.add(Map<String, dynamic>.from(exit));
+    } else {
+      _sharedExits[index] = Map<String, dynamic>.from(exit);
+    }
+    return {'id': exit['id']};
+  }
+
+  @override
+  Future<Map<String, dynamic>> sharedExitDelete(String id) async {
+    _sharedExits.removeWhere((item) => item['id'] == id);
+    return {'id': id};
+  }
+
+  @override
+  Future<Map<String, dynamic>> discoverPeerExits(String peerVip) async => {
+    'peer': peerVip,
+    'exits': peerVip == '10.144.0.2'
+        ? [
+            {
+              'id': 'default',
+              'name': '默认直连出口',
+              'outbound': 'direct',
+              'port': 10801,
+            },
+            {
+              'id': 'atrust',
+              'name': 'atrust',
+              'outbound': 'docker-atrust',
+              'port': 10802,
+            },
+          ]
+        : <Map<String, dynamic>>[],
+  };
 
   @override
   Future<Map<String, dynamic>> upsertOutbound(

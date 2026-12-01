@@ -107,7 +107,9 @@ fn relay_endpoint(proxy: Endpoint, bind: &Target) -> NetResult<Endpoint> {
         return Ok(Endpoint::direct(*addr));
     }
     Ok(match proxy {
-        Endpoint::Direct { addr: proxy } => Endpoint::direct(SocketAddr::new(proxy.ip(), addr.port())),
+        Endpoint::Direct { addr: proxy } => {
+            Endpoint::direct(SocketAddr::new(proxy.ip(), addr.port()))
+        }
         Endpoint::Overlay { ip, .. } => Endpoint::overlay(ip, addr.port()),
     })
 }

@@ -119,6 +119,8 @@ pub struct StatusReport {
     pub overlay_running: bool,
     #[serde(default)]
     pub enable_exit_node: bool,
+    #[serde(default)]
+    pub shared_exits: Vec<crate::config::SharedExitConfig>,
     /// 最近一次启动覆盖网失败的原因。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlay_error: Option<String>,
@@ -181,6 +183,7 @@ pub struct DaemonState {
     registry: Arc<ConnectionRegistry>,
     /// 运行期装配（规则引擎 / 线路 / URLTest / 共享）；`--dry-run` 也会挂一个。
     runtime: Mutex<Option<Arc<crate::runtime::Runtime>>>,
+    overlay_transport: Mutex<Option<Arc<dyn znet_transport::Transport>>>,
     config_path: Option<PathBuf>,
     mutation: Mutex<()>,
 }
@@ -217,6 +220,7 @@ impl DaemonState {
             }),
             registry: Arc::new(ConnectionRegistry::new()),
             runtime: Mutex::new(None),
+            overlay_transport: Mutex::new(None),
             config_path: None,
             mutation: Mutex::new(()),
         }
@@ -236,6 +240,14 @@ impl DaemonState {
     /// 当前运行期（未挂载时为 `None`）。
     pub fn runtime(&self) -> Option<Arc<crate::runtime::Runtime>> {
         self.runtime.lock().unwrap().clone()
+    }
+
+    pub fn set_overlay_transport(&self, transport: Option<Arc<dyn znet_transport::Transport>>) {
+        *self.overlay_transport.lock().unwrap() = transport;
+    }
+
+    pub fn overlay_transport(&self) -> Option<Arc<dyn znet_transport::Transport>> {
+        self.overlay_transport.lock().unwrap().clone()
     }
 
     /// 热重载配置：校验 -> 重建运行期 -> 收敛存量连接 -> 清 DNS 缓存。
@@ -721,6 +733,9 @@ impl DaemonState {
             enable_exit_node: self
                 .runtime()
                 .is_some_and(|runtime| runtime.config().network.enable_exit_node),
+            shared_exits: self.runtime().map_or_else(Vec::new, |runtime| {
+                runtime.config().daemon.shared_exits.clone()
+            }),
             overlay_error: inner.overlay_error.clone(),
         }
     }

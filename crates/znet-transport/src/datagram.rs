@@ -14,14 +14,13 @@ pub trait Datagram: Send {
     ///
     /// `dst` 允许是 [`Endpoint::Overlay`]（EasyTier 虚拟 Socket）或
     /// [`Endpoint::Direct`]（物理网卡 / 回环）。
-    fn send_to<'a>(
-        &'a mut self,
-        buf: &'a [u8],
-        dst: Endpoint,
-    ) -> BoxFuture<'a, io::Result<usize>>;
+    fn send_to<'a>(&'a mut self, buf: &'a [u8], dst: Endpoint) -> BoxFuture<'a, io::Result<usize>>;
 
     /// 接收一个数据报，返回 `(长度, 来源端点)`。
-    fn recv_from<'a>(&'a mut self, buf: &'a mut [u8]) -> BoxFuture<'a, io::Result<(usize, Endpoint)>>;
+    fn recv_from<'a>(
+        &'a mut self,
+        buf: &'a mut [u8],
+    ) -> BoxFuture<'a, io::Result<(usize, Endpoint)>>;
 
     /// 本地绑定端点；实现可返回 `None`。
     fn local_endpoint(&self) -> Option<Endpoint> {
@@ -43,11 +42,7 @@ pub fn require_endpoint(target: Target) -> io::Result<Endpoint> {
 }
 
 impl Datagram for Box<dyn Datagram> {
-    fn send_to<'a>(
-        &'a mut self,
-        buf: &'a [u8],
-        dst: Endpoint,
-    ) -> BoxFuture<'a, io::Result<usize>> {
+    fn send_to<'a>(&'a mut self, buf: &'a [u8], dst: Endpoint) -> BoxFuture<'a, io::Result<usize>> {
         (**self).send_to(buf, dst)
     }
 

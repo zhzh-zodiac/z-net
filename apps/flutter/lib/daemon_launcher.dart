@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'daemon_client.dart';
@@ -134,10 +135,10 @@ auto_takeover = false
     return false;
   }
 
-  /// Stops the daemon process only if it was spawned by this app instance.
+  /// Stops an owned daemon or pauses takeover on an external service.
   void dispose() => unawaited(shutdownGracefully());
 
-  /// Gracefully stops the daemon spawned by this app before the app exits.
+  /// Restores the network before the app exits.
   ///
   /// On a TCP endpoint the daemon is asked to shut down over the control
   /// socket and we wait for it to exit, so `znetd` can restore Windows routes
@@ -146,7 +147,41 @@ auto_takeover = false
   Future<void> shutdownGracefully() async {
     final process = _ownedProcess;
     _ownedProcess = null;
-    if (process == null) return;
+    if (process == null) {
+      Socket? socket;
+      try {
+        final uri = Uri.tryParse(endpoint);
+        socket =
+            uri != null &&
+                uri.scheme == 'tcp' &&
+                uri.host.isNotEmpty &&
+                uri.hasPort
+            ? await Socket.connect(
+                uri.host,
+                uri.port,
+                timeout: const Duration(seconds: 1),
+              )
+            : await Socket.connect(
+                InternetAddress(endpoint, type: InternetAddressType.unix),
+                0,
+                timeout: const Duration(seconds: 1),
+              );
+        final reply = socket
+            .cast<List<int>>()
+            .transform(utf8.decoder)
+            .transform(const LineSplitter())
+            .first
+            .timeout(const Duration(seconds: 2));
+        socket.write('{"cmd":"set-takeover","enabled":false}\n');
+        await socket.flush().timeout(const Duration(seconds: 1));
+        DaemonProtocol.decode(await reply);
+      } catch (_) {
+        // The external service may already be stopped.
+      } finally {
+        socket?.destroy();
+      }
+      return;
+    }
     final uri = Uri.tryParse(endpoint);
     if (uri?.scheme != 'tcp' || uri!.host.isEmpty || !uri.hasPort) {
       process.kill();

@@ -228,8 +228,8 @@ async fn takeover_cycle(
         None
     };
     pairs.extend(WindowsTakeoverPlan::new(routes, dns).pairs());
-    let mut takeover = Takeover::apply(&pairs, runner)
-        .map_err(|err| format!("Windows takeover: {err}"))?;
+    let mut takeover =
+        Takeover::apply(&pairs, runner).map_err(|err| format!("Windows takeover: {err}"))?;
     state.set_takeover_active(true);
     state.set_phase(Phase::Running);
     println!("tun          znet0 (index {index})");

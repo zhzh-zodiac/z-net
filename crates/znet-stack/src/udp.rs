@@ -120,17 +120,8 @@ pub fn build_udp(src: SocketAddr, dst: SocketAddr, payload: &[u8]) -> Result<Vec
     }
 }
 
-fn build_v4(
-    src: Ipv4Addr,
-    dst: Ipv4Addr,
-    src_port: u16,
-    dst_port: u16,
-    payload: &[u8],
-) -> Vec<u8> {
-    let udp_repr = UdpRepr {
-        src_port,
-        dst_port,
-    };
+fn build_v4(src: Ipv4Addr, dst: Ipv4Addr, src_port: u16, dst_port: u16, payload: &[u8]) -> Vec<u8> {
+    let udp_repr = UdpRepr { src_port, dst_port };
     let ip_repr = Ipv4Repr {
         src_addr: src,
         dst_addr: dst,
@@ -156,17 +147,8 @@ fn build_v4(
     buf
 }
 
-fn build_v6(
-    src: Ipv6Addr,
-    dst: Ipv6Addr,
-    src_port: u16,
-    dst_port: u16,
-    payload: &[u8],
-) -> Vec<u8> {
-    let udp_repr = UdpRepr {
-        src_port,
-        dst_port,
-    };
+fn build_v6(src: Ipv6Addr, dst: Ipv6Addr, src_port: u16, dst_port: u16, payload: &[u8]) -> Vec<u8> {
+    let udp_repr = UdpRepr { src_port, dst_port };
     let ip_repr = Ipv6Repr {
         src_addr: src,
         dst_addr: dst,
@@ -228,10 +210,7 @@ mod tests {
         let packet = v4("10.0.0.2:1", "1.1.1.1:53", b"x");
         let ip = Ipv4Packet::new_checked(&packet).expect("ipv4 checksum");
         let udp = UdpPacket::new_checked(ip.payload()).expect("udp header");
-        assert!(udp.verify_checksum(
-            &IpAddress::v4(10, 0, 0, 2),
-            &IpAddress::v4(1, 1, 1, 1)
-        ));
+        assert!(udp.verify_checksum(&IpAddress::v4(10, 0, 0, 2), &IpAddress::v4(1, 1, 1, 1)));
 
         let packet = build_udp(
             "[fd00::1]:1".parse().unwrap(),
@@ -259,8 +238,12 @@ mod tests {
     #[test]
     fn oversized_payload_is_explicit_error() {
         let payload = vec![0u8; UDP_MTU + 1];
-        let err = build_udp("10.0.0.2:1".parse().unwrap(), "1.1.1.1:2".parse().unwrap(), &payload)
-            .unwrap_err();
+        let err = build_udp(
+            "10.0.0.2:1".parse().unwrap(),
+            "1.1.1.1:2".parse().unwrap(),
+            &payload,
+        )
+        .unwrap_err();
         assert!(matches!(
             err,
             StackError::DatagramTooLarge {
@@ -274,10 +257,7 @@ mod tests {
     fn tcp_packet_is_rejected() {
         let mut packet = v4("10.0.0.2:1", "1.1.1.1:2", b"x");
         packet[9] = 6; // TCP
-        assert!(matches!(
-            parse_udp(&packet),
-            Err(StackError::Malformed(_))
-        ));
+        assert!(matches!(parse_udp(&packet), Err(StackError::Malformed(_))));
     }
 
     #[test]

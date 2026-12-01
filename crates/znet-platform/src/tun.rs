@@ -30,9 +30,7 @@ mod macos {
     use libc;
 
     use crate::error::PlatformError;
-    use crate::frame::{
-        decode_frame, FrameError, IpFamily, FRAME_HEADER_LEN, MAX_PACKET_LEN,
-    };
+    use crate::frame::{decode_frame, FrameError, IpFamily, FRAME_HEADER_LEN, MAX_PACKET_LEN};
 
     /// utun 内核控制名。
     const UTUN_CONTROL_NAME: &str = "com.apple.net.utun_control";
@@ -200,9 +198,9 @@ mod macos {
                 io::ErrorKind::ConnectionReset
                 | io::ErrorKind::ConnectionAborted
                 | io::ErrorKind::NotConnected
-                | io::ErrorKind::BrokenPipe => Err(PlatformError::Tun(format!(
-                    "utun closed: {error}"
-                ))),
+                | io::ErrorKind::BrokenPipe => {
+                    Err(PlatformError::Tun(format!("utun closed: {error}")))
+                }
                 _ => Err(PlatformError::Io(error)),
             }
         }
@@ -341,7 +339,10 @@ mod macos {
             peer.send(&[0, 0, 0, 7, 0x45, 0]).unwrap();
             let mut buf = read_buf();
             let err = device.read_frame(&mut buf).unwrap_err();
-            assert!(matches!(err, PlatformError::Frame(FrameError::UnknownFamily(_))));
+            assert!(matches!(
+                err,
+                PlatformError::Frame(FrameError::UnknownFamily(_))
+            ));
         }
 
         #[test]
@@ -407,7 +408,9 @@ mod other {
 
     impl std::fmt::Debug for TunDevice {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.debug_struct("TunDevice").field("name", &self.name).finish()
+            f.debug_struct("TunDevice")
+                .field("name", &self.name)
+                .finish()
         }
     }
 

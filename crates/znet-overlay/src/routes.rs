@@ -178,9 +178,7 @@ pub fn parse_cidr(input: &str) -> NetResult<IpNet> {
             IpNet::new(ip, prefix)
                 .map_err(|e| znet_core::NetError::Config(format!("bad cidr {input:?}: {e}")))
         }
-        Err(_) => Err(znet_core::NetError::Config(format!(
-            "bad cidr {input:?}"
-        ))),
+        Err(_) => Err(znet_core::NetError::Config(format!("bad cidr {input:?}"))),
     }
 }
 
@@ -308,8 +306,6 @@ impl OverlayRoutes {
     }
 }
 
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -352,8 +348,18 @@ mod tests {
 
     #[test]
     fn parse_spec_rejects_junk() {
-        for bad in ["", "  ", "10.0.0.0/24@", "10.0.0.0/24@nope", "not-a-cidr", "10.0.0.0/99"] {
-            assert!(SubnetRoute::parse_spec(bad).is_err(), "should reject {bad:?}");
+        for bad in [
+            "",
+            "  ",
+            "10.0.0.0/24@",
+            "10.0.0.0/24@nope",
+            "not-a-cidr",
+            "10.0.0.0/99",
+        ] {
+            assert!(
+                SubnetRoute::parse_spec(bad).is_err(),
+                "should reject {bad:?}"
+            );
         }
     }
 
@@ -373,7 +379,9 @@ mod tests {
     #[test]
     fn longest_prefix_wins() {
         let mut table = OverlayRoutes::new(Some(net("10.144.0.0/24")));
-        table.extend_specs(["10.0.0.0/8@1", "10.1.2.0/24@2"]).unwrap();
+        table
+            .extend_specs(["10.0.0.0/8@1", "10.1.2.0/24@2"])
+            .unwrap();
 
         assert_eq!(table.lookup(ip("10.1.2.9")).unwrap().via_peer, 2);
         assert_eq!(table.lookup(ip("10.9.9.9")).unwrap().via_peer, 1);
@@ -417,9 +425,14 @@ mod tests {
         let table = OverlayRoutes::from_peers(&peers, Some(net("10.144.0.0/24")));
         let sorted = table.sorted();
         let kinds: Vec<_> = sorted.iter().map(|r| r.kind).collect();
-        let first_capture = kinds.iter().position(|k| *k == RouteKind::ExitNode).unwrap();
+        let first_capture = kinds
+            .iter()
+            .position(|k| *k == RouteKind::ExitNode)
+            .unwrap();
         assert!(
-            kinds[..first_capture].iter().all(|k| *k != RouteKind::ExitNode),
+            kinds[..first_capture]
+                .iter()
+                .all(|k| *k != RouteKind::ExitNode),
             "capture routes must sort last: {kinds:?}"
         );
         // /24 比 /8 更具体，排在前面

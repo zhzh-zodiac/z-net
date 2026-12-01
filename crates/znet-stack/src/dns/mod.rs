@@ -228,7 +228,10 @@ mod tests {
             panic!("A 查询必须返回假 IP，实际 {decision:?}");
         };
         assert_eq!(ip.octets()[0..2], [198, 18]);
-        assert_eq!(dns.lookup_domain(IpAddr::V4(ip)), Some("intranet.corp.example"));
+        assert_eq!(
+            dns.lookup_domain(IpAddr::V4(ip)),
+            Some("intranet.corp.example")
+        );
 
         let parsed = parse_query(&response[..]).err();
         // 响应不是查询，parse_query 必然报错；直接从字节验证答案。
@@ -338,8 +341,16 @@ mod tests {
     #[test]
     fn lru_capacity_is_enforced_through_the_public_api() {
         let mut dns = FakeIpDns::with_filter(FakeIpFilter::defaults(), 2);
-        let a = dns.handle_query(&build_a_query(1, "a.example"), 0).unwrap().fake_ip().unwrap();
-        let b = dns.handle_query(&build_a_query(2, "b.example"), 0).unwrap().fake_ip().unwrap();
+        let a = dns
+            .handle_query(&build_a_query(1, "a.example"), 0)
+            .unwrap()
+            .fake_ip()
+            .unwrap();
+        let b = dns
+            .handle_query(&build_a_query(2, "b.example"), 0)
+            .unwrap()
+            .fake_ip()
+            .unwrap();
         // 触碰 a 后再插入 c，b 应被淘汰。
         assert_eq!(
             dns.handle_query(&build_a_query(3, "a.example"), 1)
@@ -348,14 +359,15 @@ mod tests {
                 .unwrap(),
             a
         );
-        let c = dns.handle_query(&build_a_query(4, "c.example"), 2).unwrap().fake_ip().unwrap();
+        let c = dns
+            .handle_query(&build_a_query(4, "c.example"), 2)
+            .unwrap()
+            .fake_ip()
+            .unwrap();
 
         assert_eq!(dns.pool().len(), 2);
         assert_eq!(dns.lookup_domain(IpAddr::V4(a)), Some("a.example"));
-        assert!(
-            dns.lookup_ip("b.example", 2).is_none(),
-            "b 应为 LRU 被淘汰"
-        );
+        assert!(dns.lookup_ip("b.example", 2).is_none(), "b 应为 LRU 被淘汰");
         assert_eq!(dns.lookup_domain(IpAddr::V4(c)), Some("c.example"));
         let _ = b;
     }

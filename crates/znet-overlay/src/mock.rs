@@ -15,8 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use znet_core::{Endpoint, NetResult, Target};
 use znet_transport::{
-    BoxDatagram, BoxFuture, BoxStreamAcceptor, BoxStreamConn, Datagram, StreamAcceptor,
-    StreamConn,
+    BoxDatagram, BoxFuture, BoxStreamAcceptor, BoxStreamConn, Datagram, StreamAcceptor, StreamConn,
 };
 
 use crate::config::EasyTierConfig;
@@ -240,18 +239,28 @@ impl OverlayDataPlane for MockDataPlane {
 
     fn listen_tcp(&self, local: SocketAddr) -> BoxFuture<'_, io::Result<BoxStreamAcceptor>> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        self.inner.lock().unwrap().listeners.insert(local.port(), tx);
-        Box::pin(async move {
-            Ok(Box::new(MockAcceptor { rx, local }) as BoxStreamAcceptor)
-        })
+        self.inner
+            .lock()
+            .unwrap()
+            .listeners
+            .insert(local.port(), tx);
+        Box::pin(async move { Ok(Box::new(MockAcceptor { rx, local }) as BoxStreamAcceptor) })
     }
 
     fn bind_udp(&self, local: SocketAddr) -> BoxFuture<'_, io::Result<BoxDatagram>> {
         let inbox = Arc::new(UdpInbox::default());
-        self.inner.lock().unwrap().udp.insert(local.port(), Arc::clone(&inbox));
+        self.inner
+            .lock()
+            .unwrap()
+            .udp
+            .insert(local.port(), Arc::clone(&inbox));
         let plane = Arc::clone(&self.inner);
         Box::pin(async move {
-            Ok(Box::new(MockDatagram { local, inbox, plane }) as BoxDatagram)
+            Ok(Box::new(MockDatagram {
+                local,
+                inbox,
+                plane,
+            }) as BoxDatagram)
         })
     }
 }
@@ -319,7 +328,10 @@ impl StreamConn for MockStream {
         let closed = self.closed.load(Ordering::SeqCst);
         Box::pin(async move {
             if closed {
-                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "mock stream closed"));
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "mock stream closed",
+                ));
             }
             self.buf.lock().unwrap().extend(buf.iter().copied());
             Ok(())
@@ -373,11 +385,7 @@ struct MockDatagram {
 }
 
 impl Datagram for MockDatagram {
-    fn send_to<'a>(
-        &'a mut self,
-        buf: &'a [u8],
-        dst: Endpoint,
-    ) -> BoxFuture<'a, io::Result<usize>> {
+    fn send_to<'a>(&'a mut self, buf: &'a [u8], dst: Endpoint) -> BoxFuture<'a, io::Result<usize>> {
         let local = self.local;
         let target = match dst {
             Endpoint::Overlay { ip, port } => Some(SocketAddr::new(ip, port)),

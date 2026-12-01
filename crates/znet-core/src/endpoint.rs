@@ -29,9 +29,7 @@ impl Endpoint {
 
     /// 构造直连端点。
     pub fn direct(addr: impl Into<SocketAddr>) -> Self {
-        Endpoint::Direct {
-            addr: addr.into(),
-        }
+        Endpoint::Direct { addr: addr.into() }
     }
 
     /// 本机回环端点，常用于 `127.0.0.1:1080` 这类本地服务出口。

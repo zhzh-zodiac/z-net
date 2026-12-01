@@ -675,20 +675,26 @@ class _DashboardState extends State<Dashboard> {
     height: 28,
     decoration: BoxDecoration(
       borderRadius: BorderRadius.circular(8),
-      gradient: LinearGradient(
-        begin: Alignment.topLeft,
-        end: Alignment.bottomRight,
-        colors: [palette.accent, const Color(0xFF38BDF8)],
+      gradient: const LinearGradient(
+        begin: Alignment.topCenter,
+        end: Alignment.bottomCenter,
+        colors: [Color(0xFF1D2432), Color(0xFF0A0D13)],
+      ),
+      border: Border.all(
+        color: palette.isDark
+            ? Colors.white.withValues(alpha: 0.14)
+            : const Color(0xFF0F172A).withValues(alpha: 0.18),
+        width: 1,
       ),
       boxShadow: [
         BoxShadow(
-          color: palette.accent.withValues(alpha: 0.28),
-          blurRadius: 10,
+          color: palette.accent.withValues(alpha: 0.22),
+          blurRadius: 8,
           offset: const Offset(0, 2),
         ),
       ],
     ),
-    child: const Icon(Icons.hub_rounded, size: 15, color: Colors.white),
+    child: CustomPaint(painter: _ZnetLogoMarkPainter(accent: palette.accent)),
   );
 
   Widget _navItem(int index, ZnetPalette palette, int? count) {
@@ -1780,6 +1786,9 @@ class _DashboardState extends State<Dashboard> {
     var sni = '';
     var skipVerify = false;
     var peerExitAdvanced = false;
+    var discoveryLoading = false;
+    var discoveredExits = <Map<String, dynamic>>[];
+    var selectedPeerName = '';
     final peers = DaemonProtocol.objects(_status['peers'] ?? const []).where((
       peer,
     ) {
@@ -1873,19 +1882,52 @@ class _DashboardState extends State<Dashboard> {
                             child: InkWell(
                               key: Key('peer-exit-pick-$vip'),
                               borderRadius: BorderRadius.circular(8),
-                              onTap: () => update(() {
-                                final defaultName = hostname.isEmpty
-                                    ? 'peer-$vip'
-                                    : hostname.toLowerCase();
-                                if (nameController.text.trim().isEmpty ||
-                                    nameController.text.trim() ==
-                                        autoFilledName) {
-                                  nameController.text = defaultName;
-                                  autoFilledName = defaultName;
-                                }
-                                hostController.text = vip;
-                                host = vip;
-                              }),
+                              onTap: () {
+                                update(() {
+                                  discoveryLoading = true;
+                                  discoveredExits = [];
+                                  port = '';
+                                  selectedPeerName = hostname.isEmpty
+                                      ? 'peer-$vip'
+                                      : hostname.toLowerCase();
+                                });
+                                _client
+                                    .discoverPeerExits(vip)
+                                    .then((result) {
+                                      if (!dialogContext.mounted ||
+                                          hostController.text.trim() != vip) {
+                                        return;
+                                      }
+                                      update(() {
+                                        discoveredExits =
+                                            DaemonProtocol.objects(
+                                              result['exits'] ?? [],
+                                            );
+                                        discoveryLoading = false;
+                                      });
+                                    })
+                                    .catchError((Object _) {
+                                      if (dialogContext.mounted) {
+                                        update(() {
+                                          discoveryLoading = false;
+                                          discoveredExits = [];
+                                        });
+                                      }
+                                    });
+                                update(() {
+                                  final defaultName = hostname.isEmpty
+                                      ? 'peer-$vip'
+                                      : hostname.toLowerCase();
+                                  if (nameController.text.trim().isEmpty ||
+                                      nameController.text.trim() ==
+                                          autoFilledName) {
+                                    nameController.text = defaultName;
+                                    autoFilledName = defaultName;
+                                  }
+                                  hostController.text = vip;
+                                  host = vip;
+                                });
+                              },
                               child: Container(
                                 width: double.infinity,
                                 padding: const EdgeInsets.symmetric(
@@ -1951,6 +1993,40 @@ class _DashboardState extends State<Dashboard> {
                           );
                         }),
                     ],
+                    if (type == 'peer-exit' && discoveryLoading)
+                      const Padding(
+                        padding: EdgeInsets.all(6),
+                        child: Text('正在探测该设备的共享出口...'),
+                      ),
+                    if (type == 'peer-exit' && discoveredExits.isNotEmpty)
+                      Wrap(
+                        spacing: 6,
+                        children: discoveredExits
+                            .map(
+                              (exit) => ActionChip(
+                                key: Key(
+                                  'peer-exit-discovered-${exit['port']}',
+                                ),
+                                label: Text(
+                                  '${exit['name']} (${exit['port']})',
+                                ),
+                                onPressed: () => update(() {
+                                  port = '${exit['port']}';
+                                  final suffix = exit['id'] == 'default'
+                                      ? ''
+                                      : '-${exit['id']}';
+                                  final nextName = '$selectedPeerName$suffix';
+                                  if (nameController.text.trim().isEmpty ||
+                                      nameController.text.trim() ==
+                                          autoFilledName) {
+                                    nameController.text = nextName;
+                                    autoFilledName = nextName;
+                                  }
+                                }),
+                              ),
+                            )
+                            .toList(),
+                      ),
                     const SizedBox(height: 10),
                     TextField(
                       key: const Key('outbound-name'),
@@ -2762,6 +2838,192 @@ class _DashboardState extends State<Dashboard> {
     }
   }
 
+  Future<void> _openSharedExitDialog() async {
+    final choices = _lines
+        .where((line) => line['type'] != 'peer-exit')
+        .toList();
+    if (choices.isEmpty) return;
+    var outbound = '${choices.first['name']}';
+    var name = outbound;
+    final used = DaemonProtocol.objects(_status['shared_exits'] ?? []);
+    var nextPort = 10802;
+    while (used.any((item) => item['port'] == nextPort)) {
+      nextPort++;
+    }
+    var port = '$nextPort';
+    var allowed = '';
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, update) => AlertDialog(
+          key: const Key('shared-exit-dialog'),
+          title: const Text('新增共享出口'),
+          content: SizedBox(
+            width: 400,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                DropdownButtonFormField<String>(
+                  key: const Key('shared-exit-outbound'),
+                  initialValue: outbound,
+                  decoration: const InputDecoration(labelText: '本机线路'),
+                  items: choices
+                      .map(
+                        (line) => DropdownMenuItem<String>(
+                          value: '${line['name']}',
+                          child: Text('${line['name']}'),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: (value) => update(() {
+                    if (value != null) {
+                      outbound = value;
+                      name = value;
+                    }
+                  }),
+                ),
+                TextFormField(
+                  key: ValueKey('shared-exit-name-$outbound'),
+                  initialValue: name,
+                  decoration: const InputDecoration(labelText: '共享名称'),
+                  onChanged: (value) => name = value,
+                ),
+                TextFormField(
+                  key: const Key('shared-exit-port'),
+                  initialValue: port,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(labelText: '组网端口'),
+                  onChanged: (value) => port = value,
+                ),
+                TextFormField(
+                  key: const Key('shared-exit-peers'),
+                  decoration: const InputDecoration(
+                    labelText: '允许访问的对端 VIP（可选，留空允许同组网所有设备）',
+                  ),
+                  onChanged: (value) => allowed = value,
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              key: const Key('save-shared-exit'),
+              onPressed: () async {
+                final selectedPort = int.tryParse(port.trim());
+                final peers = allowed
+                    .split(RegExp(r'[,\s]+'))
+                    .where((value) => value.isNotEmpty)
+                    .toList();
+                if (name.trim().isEmpty ||
+                    selectedPort == null ||
+                    selectedPort < 1 ||
+                    selectedPort > 65535 ||
+                    selectedPort == 10800 ||
+                    selectedPort == 10801 ||
+                    peers.any(
+                      (value) => InternetAddress.tryParse(value) == null,
+                    )) {
+                  _toast('请填写有效的名称、端口和对端 VIP');
+                  return;
+                }
+                Navigator.pop(dialogContext);
+                await _action(
+                  () => _client.sharedExitUpsert({
+                    'id': '$outbound-$selectedPort',
+                    'name': name.trim(),
+                    'outbound': outbound,
+                    'port': selectedPort,
+                    'enabled': true,
+                    'allowed_peers': peers,
+                  }),
+                  (_) => '已新增共享出口',
+                );
+              },
+              child: const Text('保存并热生效'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _sharedExitsSection() {
+    final palette = ZnetColors.of(context);
+    final exits = DaemonProtocol.objects(_status['shared_exits'] ?? []);
+    return _section(
+      '本机共享出口',
+      _card(
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton.icon(
+                key: const Key('add-shared-exit'),
+                onPressed: _busy ? null : _openSharedExitDialog,
+                icon: const Icon(Icons.add, size: 16),
+                label: const Text('新增共享出口'),
+              ),
+            ),
+            if (exits.isEmpty)
+              Text('尚未共享出口', style: TextStyle(color: palette.textMuted)),
+            ...exits.map((exit) {
+              final peers = exit['allowed_peers'] is List
+                  ? exit['allowed_peers'] as List
+                  : const [];
+              return Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '${exit['name']}',
+                          style: TextStyle(
+                            color: palette.textPrimary,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        Text(
+                          '${exit['outbound']}  ·  :${exit['port']}  ·  ${peers.isEmpty ? '同组网全部设备' : '仅 ${peers.length} 台白名单设备'}',
+                          style: TextStyle(
+                            color: palette.textSecondary,
+                            fontSize: 11,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  ZnetSwitch(
+                    key: Key('shared-exit-toggle-${exit['id']}'),
+                    value: exit['enabled'] != false,
+                    onChanged: (value) => _action(
+                      () =>
+                          _client.sharedExitUpsert({...exit, 'enabled': value}),
+                      (_) => '共享出口已更新',
+                    ),
+                  ),
+                  IconButton(
+                    key: Key('shared-exit-delete-${exit['id']}'),
+                    icon: const Icon(Icons.delete_outline, size: 18),
+                    onPressed: () => _action(
+                      () => _client.sharedExitDelete('${exit['id']}'),
+                      (_) => '已删除共享出口',
+                    ),
+                  ),
+                ],
+              );
+            }),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _network() {
     final palette = ZnetColors.of(context);
     final peers = DaemonProtocol.objects(_status['peers'] ?? []);
@@ -2874,6 +3136,7 @@ class _DashboardState extends State<Dashboard> {
             ),
           ),
         ),
+        _sharedExitsSection(),
         _section(
           '对端设备',
           peers.isEmpty
@@ -3603,4 +3866,76 @@ class _DisposeOnUnmountState extends State<_DisposeOnUnmount> {
 
   @override
   Widget build(BuildContext context) => widget.child;
+}
+
+/// Precision geometric "Z" routing node mark matching the z-net app icon.
+class _ZnetLogoMarkPainter extends CustomPainter {
+  const _ZnetLogoMarkPainter({required this.accent});
+
+  final Color accent;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final w = size.width;
+    final h = size.height;
+
+    final railPaint = Paint()
+      ..color = const Color(0xFFF1F5F9)
+      ..style = PaintingStyle.fill
+      ..isAntiAlias = true;
+
+    final beamPaint = Paint()
+      ..color = accent
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = w * 0.115
+      ..strokeCap = StrokeCap.round
+      ..isAntiAlias = true;
+
+    final nodeRingPaint = Paint()
+      ..color = accent
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = w * 0.08
+      ..isAntiAlias = true;
+
+    final nodeCorePaint = Paint()
+      ..color = const Color(0xFF0E131D)
+      ..style = PaintingStyle.fill
+      ..isAntiAlias = true;
+
+    // Top horizontal rail (left-chamfered)
+    final topRail = RRect.fromLTRBR(
+      w * 0.22,
+      h * 0.24,
+      w * 0.56,
+      h * 0.37,
+      Radius.circular(w * 0.03),
+    );
+    canvas.drawRRect(topRail, railPaint);
+
+    // Bottom horizontal rail (180-degree symmetric)
+    final bottomRail = RRect.fromLTRBR(
+      w * 0.44,
+      h * 0.63,
+      w * 0.78,
+      h * 0.76,
+      Radius.circular(w * 0.03),
+    );
+    canvas.drawRRect(bottomRail, railPaint);
+
+    // Emerald diagonal routing beam
+    final topNode = Offset(w * 0.70, h * 0.305);
+    final bottomNode = Offset(w * 0.30, h * 0.695);
+    canvas.drawLine(bottomNode, topNode, beamPaint);
+
+    // Dual hollow circular node terminals
+    final nodeRadius = w * 0.095;
+    for (final center in [topNode, bottomNode]) {
+      canvas.drawCircle(center, nodeRadius, nodeCorePaint);
+      canvas.drawCircle(center, nodeRadius, nodeRingPaint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _ZnetLogoMarkPainter oldDelegate) =>
+      oldDelegate.accent != accent;
 }

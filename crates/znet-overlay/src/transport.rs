@@ -14,9 +14,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use znet_core::{Endpoint, NetError, NetResult};
-use znet_transport::{
-    BoxDatagram, BoxFuture, BoxStreamAcceptor, BoxStreamConn, Transport,
-};
+use znet_transport::{BoxDatagram, BoxFuture, BoxStreamAcceptor, BoxStreamConn, Transport};
 
 use crate::provider::{EasyTierProvider, OverlayDataPlane};
 
@@ -203,7 +201,10 @@ mod tests {
         let (n, src) = b.recv_from(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"ping");
         assert_eq!(src, Endpoint::overlay(ip("10.144.0.3"), 5001));
-        assert_eq!(a.local_endpoint(), Some(Endpoint::overlay(ip("10.144.0.3"), 5001)));
+        assert_eq!(
+            a.local_endpoint(),
+            Some(Endpoint::overlay(ip("10.144.0.3"), 5001))
+        );
     }
 
     #[tokio::test]
@@ -215,11 +216,8 @@ mod tests {
 
     #[test]
     fn overlay_addr_helpers() {
-        let addr = OverlayTransport::overlay_addr(
-            Endpoint::overlay(ip("10.144.0.9"), 443),
-            "dial",
-        )
-        .unwrap();
+        let addr = OverlayTransport::overlay_addr(Endpoint::overlay(ip("10.144.0.9"), 443), "dial")
+            .unwrap();
         assert_eq!(addr, SocketAddr::new(ip("10.144.0.9"), 443));
 
         let v6 = OverlayTransport::overlay_addr(

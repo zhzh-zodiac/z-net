@@ -125,7 +125,11 @@ impl ExitAcl {
     }
 
     /// 可选凭据。
-    pub fn with_credential(mut self, username: impl Into<String>, password: impl Into<String>) -> Self {
+    pub fn with_credential(
+        mut self,
+        username: impl Into<String>,
+        password: impl Into<String>,
+    ) -> Self {
         self.credential = Some(ExitCredential::new(username, password));
         self
     }
@@ -256,7 +260,9 @@ struct AclAcceptor {
 }
 
 impl StreamAcceptor for AclAcceptor {
-    fn accept(&mut self) -> znet_transport::BoxFuture<'_, std::io::Result<(BoxStreamConn, Target)>> {
+    fn accept(
+        &mut self,
+    ) -> znet_transport::BoxFuture<'_, std::io::Result<(BoxStreamConn, Target)>> {
         Box::pin(async move {
             loop {
                 let (conn, peer) = self.inner.accept().await?;
@@ -291,7 +297,11 @@ impl ExitDispatcher {
     /// 登记一条出口线路。同一个端口只能登记一次。
     pub fn register(&mut self, route: ExitRoute) -> NetResult<()> {
         let port = route.listen.port();
-        if self.routes.iter().any(|existing| existing.listen.port() == port) {
+        if self
+            .routes
+            .iter()
+            .any(|existing| existing.listen.port() == port)
+        {
             return Err(NetError::Config(format!(
                 "exit port {port} is already registered"
             )));
@@ -534,9 +544,7 @@ mod tests {
 
     #[test]
     fn ipv6_loopback_and_whitelist_work() {
-        let acl = ExitAcl::deny_all()
-            .with_peers(["fd00::/64"])
-            .unwrap();
+        let acl = ExitAcl::deny_all().with_peers(["fd00::/64"]).unwrap();
         assert!(acl.allows_ip(Ipv6Addr::LOCALHOST.into()) == false);
         assert!(acl.allows_ip(ip("fd00::abcd")));
     }

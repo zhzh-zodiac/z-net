@@ -5,8 +5,8 @@
 //! 先撤 DNS 再删路由，原因相同。
 
 use crate::dns::DnsPlan;
-use crate::restore::{CommandPair, CommandRunner, Takeover};
 use crate::error::PlatformError;
+use crate::restore::{CommandPair, CommandRunner, Takeover};
 use crate::route::RoutePlan;
 
 /// 一次完整的系统接管计划。
@@ -26,10 +26,7 @@ impl TakeoverPlan {
 
     /// 只接管路由。
     pub fn routes_only(routes: RoutePlan) -> Self {
-        Self {
-            routes,
-            dns: None,
-        }
+        Self { routes, dns: None }
     }
 
     /// 全部命令对：路由在前，DNS 在后。
@@ -112,7 +109,9 @@ mod tests {
             .position(|line| line.starts_with("networksetup"))
             .unwrap();
         assert!(
-            preview[..first_dns].iter().all(|line| line.starts_with("route")),
+            preview[..first_dns]
+                .iter()
+                .all(|line| line.starts_with("route")),
             "all route commands must precede dns takeover: {preview:?}"
         );
         assert!(preview.len() >= 4 + 1);
@@ -168,10 +167,14 @@ mod tests {
 
     #[test]
     fn routes_only_plan_has_no_dns_commands() {
-        let routes = RoutePlan::build("utun2", [net("10.144.0.0/24")], [] as [IpNet; 0], false).unwrap();
+        let routes =
+            RoutePlan::build("utun2", [net("10.144.0.0/24")], [] as [IpNet; 0], false).unwrap();
         let plan = TakeoverPlan::routes_only(routes);
         assert!(!plan.is_empty());
-        assert!(!plan.preview().iter().any(|line| line.starts_with("networksetup")));
+        assert!(!plan
+            .preview()
+            .iter()
+            .any(|line| line.starts_with("networksetup")));
     }
 
     #[test]
@@ -190,7 +193,13 @@ mod tests {
         assert!(err.to_string().contains("rolled back"), "{err}");
 
         let lines = runner.executed_lines();
-        let deletes = lines.iter().filter(|line| line.contains(" delete ")).count();
-        assert_eq!(deletes, 4, "every applied route must be deleted again: {lines:?}");
+        let deletes = lines
+            .iter()
+            .filter(|line| line.contains(" delete "))
+            .count();
+        assert_eq!(
+            deletes, 4,
+            "every applied route must be deleted again: {lines:?}"
+        );
     }
 }

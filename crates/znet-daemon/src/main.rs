@@ -3,7 +3,7 @@
 //! 用法：
 //!
 //! ```text
-//! znetd --config <path> [--dry-run] [--socket <path>]
+//! znetd --config <path> [--dry-run] [--service] [--socket <path>]
 //! ```
 //!
 //! - **默认（真实模式）**：打开 macOS `utun`、下发路由与 DNS、跑单 TUN 数据面，
@@ -17,9 +17,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 #[cfg(windows)]
 mod windows_mode;
+#[cfg(windows)]
+mod windows_service;
 use std::time::Duration;
 
-use znet_core::{Endpoint, DEFAULT_PEER_EXIT_PORT};
+use znet_core::{Endpoint, DEFAULT_EXIT_DISCOVERY_PORT, DEFAULT_PEER_EXIT_PORT};
 #[cfg(not(windows))]
 use znet_daemon::bypass::BypassList;
 use znet_daemon::config::ZnetConfig;
@@ -54,11 +56,12 @@ const USAGE: &str = "\
 znetd - z-net 常驻守护进程
 
 用法:
-  znetd --config <path> [--dry-run] [--socket <path>]
+  znetd --config <path> [--dry-run] [--service] [--socket <path>]
 
 选项:
   --config <path>   配置文件名（TOML）
   --dry-run         只做配置校验与运行期装配，不需要 root，不改系统路由 / DNS
+  --service         作为系统服务运行
   --socket <path>   覆盖本地控制地址（Unix socket 或 tcp://127.0.0.1:port）
   -h, --help        显示本帮助
 ";
@@ -68,6 +71,7 @@ znetd - z-net 常驻守护进程
 struct Args {
     config: PathBuf,
     dry_run: bool,
+    service: bool,
     socket: Option<PathBuf>,
 }
 
@@ -85,21 +89,26 @@ fn main() {
         }
     };
 
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(err) => {
-            eprintln!("znetd: cannot create tokio runtime: {err}");
+    #[cfg(windows)]
+    if args.service {
+        if let Err(err) = windows_service::run(args) {
+            eprintln!("znetd: {err}");
             std::process::exit(1);
         }
-    };
-
-    if let Err(err) = runtime.block_on(run(args)) {
+        return;
+    }
+    if let Err(err) = run_with_runtime(args) {
         eprintln!("znetd: {err}");
         std::process::exit(1);
     }
+}
+
+fn run_with_runtime(args: Args) -> Result<(), String> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| format!("cannot create tokio runtime: {err}"))?;
+    runtime.block_on(run(args))
 }
 
 fn parse_args<I, S>(args: I) -> Result<Option<Args>, String>
@@ -110,6 +119,7 @@ where
     let args: Vec<String> = args.into_iter().map(Into::into).collect();
     let mut config = None;
     let mut dry_run = false;
+    let mut service = false;
     let mut socket = None;
     let mut index = 0;
     while index < args.len() {
@@ -132,6 +142,10 @@ where
                 dry_run = true;
                 index += 1;
             }
+            "--service" => {
+                service = true;
+                index += 1;
+            }
             "-h" | "--help" => return Ok(None),
             other => return Err(format!("unknown argument {other:?}")),
         }
@@ -140,6 +154,7 @@ where
     Ok(Some(Args {
         config,
         dry_run,
+        service,
         socket,
     }))
 }
@@ -318,7 +333,7 @@ async fn run(args: Args) -> Result<(), String> {
     }
 
     if args.dry_run {
-        return dry_run(config, runtime, state, socket).await;
+        return dry_run(config, runtime, state, socket, args.service).await;
     }
     // 后台覆盖网监督：配置世代变化时热重启 EasyTier，并每 3 秒同步实时对端 / 子网。
     let supervisor = spawn_overlay_supervisor(
@@ -334,7 +349,16 @@ async fn run(args: Args) -> Result<(), String> {
     )
     .await;
     #[cfg(not(windows))]
-    let outcome = real_mode(config, transport, runtime, state, socket, overlay).await;
+    let outcome = real_mode(
+        config,
+        transport,
+        runtime,
+        state,
+        socket,
+        overlay,
+        args.service,
+    )
+    .await;
     supervisor.abort();
     if let Some(provider) = shutdown_provider {
         let _ = tokio::task::spawn_blocking(move || provider.stop()).await;
@@ -376,11 +400,15 @@ async fn supervise_overlay(
     // 启动期已经按配置同步拉起过（见 `run`），这里把当前世代视为「已应用」。
     let mut applied = state.overlay_generation();
     let mut running = state.status().overlay_running;
+    if running {
+        refresh_overlay_transport(&state, &provider);
+    }
     let mut exit_server = if running {
-        start_exit_server(&state, &provider, &transport, &dns).await
+        start_exit_servers(&state, &provider, &transport, &dns).await
     } else {
         None
     };
+    let mut applied_exit_runtime = state.runtime();
     let mut last_poll = std::time::Instant::now();
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     loop {
@@ -392,10 +420,8 @@ async fn supervise_overlay(
         let generation = state.overlay_generation();
         if generation != applied {
             applied = generation;
-            if let Some(mut task) = exit_server.take() {
-                task.0.abort();
-                let _ = (&mut task.0).await;
-            }
+            stop_exit_servers(&mut exit_server).await;
+            state.set_overlay_transport(None);
             if running {
                 if let Err(err) = stop_overlay(&provider).await {
                     eprintln!("znetd: warning: EasyTier stop failed: {err}");
@@ -420,7 +446,9 @@ async fn supervise_overlay(
                 Ok(()) => {
                     running = true;
                     state.set_overlay_status(true, None);
-                    exit_server = start_exit_server(&state, &provider, &transport, &dns).await;
+                    refresh_overlay_transport(&state, &provider);
+                    exit_server = start_exit_servers(&state, &provider, &transport, &dns).await;
+                    applied_exit_runtime = state.runtime();
                 }
                 Err(err) => {
                     // 起不来不是致命错误：控制面继续活着，用户还能改配置重试。
@@ -430,6 +458,20 @@ async fn supervise_overlay(
             }
             last_poll = std::time::Instant::now();
             continue;
+        }
+
+        if running {
+            let current = state.runtime();
+            let changed = match (&current, &applied_exit_runtime) {
+                (Some(new), Some(old)) => !Arc::ptr_eq(new, old),
+                (None, None) => false,
+                _ => true,
+            };
+            if changed {
+                stop_exit_servers(&mut exit_server).await;
+                exit_server = start_exit_servers(&state, &provider, &transport, &dns).await;
+                applied_exit_runtime = current;
+            }
         }
 
         if running && last_poll.elapsed() >= Duration::from_secs(3) {
@@ -443,43 +485,124 @@ async fn supervise_overlay(
         }
     }
 
-    if let Some(mut task) = exit_server.take() {
-        task.0.abort();
-        let _ = (&mut task.0).await;
-    }
+    stop_exit_servers(&mut exit_server).await;
+    state.set_overlay_transport(None);
     stop_overlay(&provider).await?;
     state.set_overlay_status(false, None);
     Ok(())
 }
 
-async fn start_exit_server(
+fn refresh_overlay_transport(state: &DaemonState, provider: &Arc<dyn EasyTierProvider>) {
+    state.set_overlay_transport(
+        provider
+            .data_plane()
+            .map(|plane| Arc::new(OverlayTransport::new(plane)) as Arc<dyn Transport>),
+    );
+}
+
+async fn stop_exit_servers(tasks: &mut Option<Vec<ExitServerTask>>) {
+    if let Some(tasks) = tasks.take() {
+        for task in &tasks {
+            task.0.abort();
+        }
+        for mut task in tasks {
+            let _ = (&mut task.0).await;
+        }
+    }
+}
+
+async fn start_exit_servers(
     state: &DaemonState,
     provider: &Arc<dyn EasyTierProvider>,
     transport: &Arc<dyn Transport>,
     dns: &[std::net::SocketAddr],
-) -> Option<ExitServerTask> {
+) -> Option<Vec<ExitServerTask>> {
     let runtime = state.runtime()?;
     let network = &runtime.config().network;
-    if !network.enable_exit_node {
-        return None;
-    }
     let plane = provider.data_plane()?;
-    let local = std::net::SocketAddr::new(network.virtual_ipv4.addr(), DEFAULT_PEER_EXIT_PORT);
-    match plane.listen_tcp(local).await {
-        Ok(listener) => {
-            let transport = Arc::clone(transport);
-            let dns = dns.to_vec();
-            Some(ExitServerTask(tokio::spawn(async move {
-                if let Err(err) = znet_daemon::exit_server::serve(listener, transport, dns).await {
-                    eprintln!("znetd: warning: peer exit listener stopped: {err}");
-                }
-            })))
-        }
-        Err(err) => {
-            eprintln!("znetd: warning: peer exit unavailable on overlay: {err}");
-            None
+    let vip = network.virtual_ipv4.addr();
+    let mut tasks = Vec::new();
+    let mut exits = Vec::new();
+    let mut listeners = Vec::new();
+    let mut router = runtime.router().as_ref().clone();
+    if network.enable_exit_node {
+        let direct_name = runtime
+            .config()
+            .outbounds
+            .iter()
+            .find(|outbound| matches!(outbound, znet_daemon::config::OutboundConfig::Direct { .. }))
+            .map(|outbound| outbound.name().to_owned())
+            .unwrap_or_else(|| {
+                router.insert(
+                    "__builtin-direct",
+                    znet_daemon::forward::Line::direct_with_dns_list(
+                        Arc::clone(transport),
+                        dns.to_vec(),
+                    ),
+                );
+                "__builtin-direct".into()
+            });
+        exits.push(znet_daemon::exit_server::DiscoveredPeerExit {
+            id: "default".into(),
+            name: "默认直连出口".into(),
+            outbound: "direct".into(),
+            port: DEFAULT_PEER_EXIT_PORT,
+        });
+        listeners.push((DEFAULT_PEER_EXIT_PORT, direct_name, Vec::new()));
+    }
+    let router = Arc::new(router);
+    for exit in runtime
+        .config()
+        .daemon
+        .shared_exits
+        .iter()
+        .filter(|exit| exit.enabled)
+    {
+        exits.push(znet_daemon::exit_server::DiscoveredPeerExit {
+            id: exit.id.clone(),
+            name: exit.name.clone(),
+            outbound: exit.outbound.clone(),
+            port: exit.port,
+        });
+        listeners.push((exit.port, exit.outbound.clone(), exit.allowed_peers.clone()));
+    }
+    if exits.is_empty() {
+        return Some(tasks);
+    }
+    for (port, outbound, allowed) in listeners {
+        let local = std::net::SocketAddr::new(vip, port);
+        match plane.listen_tcp(local).await {
+            Ok(listener) => {
+                let router = Arc::clone(&router);
+                tasks.push(ExitServerTask(tokio::spawn(async move {
+                    if let Err(err) =
+                        znet_daemon::exit_server::serve_routed(listener, router, outbound, allowed)
+                            .await
+                    {
+                        eprintln!("znetd: warning: shared exit listener stopped: {err}");
+                    }
+                })));
+            }
+            Err(err) => eprintln!("znetd: warning: shared exit {port} unavailable: {err}"),
         }
     }
+    match plane
+        .listen_tcp(std::net::SocketAddr::new(vip, DEFAULT_EXIT_DISCOVERY_PORT))
+        .await
+    {
+        Ok(listener) => {
+            let hostname = network.instance_name.clone();
+            tasks.push(ExitServerTask(tokio::spawn(async move {
+                if let Err(err) =
+                    znet_daemon::exit_server::serve_discovery(listener, hostname, exits).await
+                {
+                    eprintln!("znetd: warning: exit discovery stopped: {err}");
+                }
+            })));
+        }
+        Err(err) => eprintln!("znetd: warning: exit discovery unavailable: {err}"),
+    }
+    Some(tasks)
 }
 
 async fn start_overlay(
@@ -603,6 +726,7 @@ async fn dry_run(
     runtime: Arc<Runtime>,
     state: Arc<DaemonState>,
     socket: PathBuf,
+    service: bool,
 ) -> Result<(), String> {
     // 预览接管命令（用假接口名，不执行）。
     let route_plan = RoutePlan::build(
@@ -649,7 +773,7 @@ async fn dry_run(
     );
 
     state.set_phase(Phase::Degraded);
-    let server = ControlServer::new(&socket);
+    let server = ControlServer::new(&socket).allow_non_root(service);
     eprintln!("znetd: dry-run ready (no root, no system changes); Ctrl-C to quit");
     tokio::select! {
         result = server.serve(Arc::clone(&state)) => {
@@ -671,6 +795,7 @@ async fn real_mode(
     state: Arc<DaemonState>,
     socket: PathBuf,
     overlay: Option<OverlaySession>,
+    service: bool,
 ) -> Result<(), String> {
     if !znet_platform::tun_available() {
         return Err("real TUN is not available on this platform; use --dry-run".into());
@@ -706,36 +831,75 @@ async fn real_mode(
     };
     let plan = TakeoverPlan::new(route_plan, dns_plan);
     let mut runner = SystemRunner;
-    let mut takeover = plan
-        .apply(&mut runner)
-        .map_err(|err| format!("system takeover failed: {err}"))?;
-    state.set_phase(Phase::Running);
-    println!("takeover     {} command(s) applied", plan.pairs().len());
-
-    let server = ControlServer::new(&socket);
+    let server = ControlServer::new(&socket).allow_non_root(service);
     let server_state = Arc::clone(&state);
     let server_task = tokio::spawn(async move { server.serve(server_state).await });
-
-    let outcome = data_loop(
-        &config,
-        transport,
-        runtime,
-        Arc::clone(&state),
-        &tun,
-        overlay.as_ref(),
-    )
-    .await;
-
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, String>>(256);
+    let reader = Arc::clone(&tun);
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; FRAME_HEADER_LEN + MAX_PACKET_LEN];
+        loop {
+            match reader.read_frame(&mut buf) {
+                Ok((_, len)) => {
+                    if tx
+                        .blocking_send(Ok(buf[FRAME_HEADER_LEN..FRAME_HEADER_LEN + len].to_vec()))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.blocking_send(Err(err.to_string()));
+                    break;
+                }
+            }
+        }
+    });
+    let mut outcome = Ok(());
+    while state.phase() != Phase::Stopping {
+        if !state.takeover_desired() {
+            state.set_phase(Phase::Paused);
+            tokio::select! {
+                _ = shutdown_signal() => state.set_phase(Phase::Stopping),
+                _ = tokio::time::sleep(Duration::from_millis(120)) => {}
+            }
+            continue;
+        }
+        let mut takeover = match plan.apply(&mut runner) {
+            Ok(takeover) => takeover,
+            Err(err) => {
+                outcome = Err(format!("system takeover failed: {err}"));
+                break;
+            }
+        };
+        state.set_phase(Phase::Running);
+        println!("takeover     {} command(s) applied", plan.pairs().len());
+        let cycle = data_loop(
+            &config,
+            Arc::clone(&transport),
+            Arc::clone(&runtime),
+            Arc::clone(&state),
+            &tun,
+            overlay.as_ref(),
+            &mut rx,
+        )
+        .await;
+        let restore = takeover
+            .restore(&mut runner)
+            .map_err(|err| format!("system restore failed: {err}"));
+        if let Err(err) = cycle {
+            outcome = Err(err);
+            break;
+        }
+        if let Err(err) = restore {
+            outcome = Err(err);
+            break;
+        }
+    }
     server_task.abort();
-    state.set_phase(Phase::Stopping);
-    let restore = takeover
-        .restore(&mut runner)
-        .map_err(|err| format!("system restore failed: {err}"));
     state.set_phase(Phase::Stopped);
-
     drop(overlay);
-    outcome?;
-    restore.map(|_| ())
+    outcome
 }
 
 #[cfg(not(windows))]
@@ -746,6 +910,7 @@ async fn data_loop(
     state: Arc<DaemonState>,
     tun: &Arc<TunDevice>,
     overlay: Option<&OverlaySession>,
+    rx: &mut tokio::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
 ) -> Result<(), String> {
     let mut bypass = BypassList::new();
     for cidr in config.bypass.effective_cidrs() {
@@ -772,31 +937,12 @@ async fn data_loop(
     let mut active_epoch = state.epoch();
     let mut capture_internet = config.daemon.capture_internet;
 
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, String>>(256);
-    let reader = Arc::clone(tun);
-    std::thread::spawn(move || {
-        let mut buf = vec![0u8; FRAME_HEADER_LEN + MAX_PACKET_LEN];
-        loop {
-            match reader.read_frame(&mut buf) {
-                Ok((_, len)) => {
-                    let packet = buf[FRAME_HEADER_LEN..FRAME_HEADER_LEN + len].to_vec();
-                    if tx.blocking_send(Ok(packet)).is_err() {
-                        break;
-                    }
-                }
-                Err(err) => {
-                    let _ = tx.blocking_send(Err(err.to_string()));
-                    break;
-                }
-            }
-        }
-    });
-
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     loop {
         tokio::select! {
-            _ = shutdown_signal() => return Ok(()),
+            _ = shutdown_signal() => { state.set_phase(Phase::Stopping); return Ok(()); },
             _ = tick.tick() => {
+                if state.phase() == Phase::Stopping || !state.takeover_desired() { return Ok(()); }
                 if state.epoch() != active_epoch {
                     if let Some(current) = state.runtime() {
                         tcp = TcpRelay::new(Arc::clone(current.router()), Arc::clone(state.registry())).with_scene_router(Arc::new(current.scene_router()));
@@ -909,9 +1055,16 @@ async fn shutdown_signal() {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+    if let Some(mut stop) = windows_service::subscribe() {
+        if *stop.borrow() {
+            return;
+        }
+        let _ = stop.changed().await;
+    } else {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 #[cfg(test)]
@@ -934,6 +1087,14 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(args.socket, Some(PathBuf::from("/tmp/x.sock")));
+    }
+
+    #[test]
+    fn service_flag_is_accepted() {
+        let args = parse_args(["--service", "--config", "/tmp/z.toml"])
+            .unwrap()
+            .unwrap();
+        assert!(args.service);
     }
 
     #[test]

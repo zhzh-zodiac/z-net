@@ -17,7 +17,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use znet_core::{Endpoint, Target};
-use znet_proxy::anytls::session::{FrameReader, Frame, CMD_PSH, CMD_SYN};
+use znet_proxy::anytls::session::{Frame, FrameReader, CMD_PSH, CMD_SYN};
 use znet_proxy::anytls::AnyTlsClient;
 use znet_transport::{BoxStreamConn, Datagram, OsTransport, StreamConn, Transport};
 
@@ -42,14 +42,13 @@ async fn start_server(mode: Mode, alpn: Vec<&'static str>) -> SocketAddr {
     let cert_der = CertificateDer::from(cert.cert.der().to_vec());
     let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()));
 
-    let mut config = ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("default protocol versions")
-    .with_no_client_auth()
-    .with_single_cert(vec![cert_der], key_der)
-    .expect("server certificate");
+    let mut config =
+        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("default protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .expect("server certificate");
     config.alpn_protocols = alpn.iter().map(|name| name.as_bytes().to_vec()).collect();
 
     let acceptor = TlsAcceptor::from(Arc::new(config));

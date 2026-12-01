@@ -474,10 +474,7 @@ mod tests {
     #[test]
     fn frame_encoding_is_cmd_sid_len_data() {
         let frame = Frame::new(CMD_PSH, 0x01020304, b"abc".to_vec());
-        assert_eq!(
-            frame.encode(),
-            vec![2, 1, 2, 3, 4, 0, 3, b'a', b'b', b'c']
-        );
+        assert_eq!(frame.encode(), vec![2, 1, 2, 3, 4, 0, 3, b'a', b'b', b'c']);
     }
 
     #[test]

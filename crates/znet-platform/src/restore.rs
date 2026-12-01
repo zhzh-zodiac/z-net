@@ -108,7 +108,10 @@ impl DryRun {
 
     /// 已执行命令的可读形式，便于断言与快照。
     pub fn executed_lines(&self) -> Vec<String> {
-        self.executed.iter().map(SystemCommand::display_line).collect()
+        self.executed
+            .iter()
+            .map(SystemCommand::display_line)
+            .collect()
     }
 }
 
@@ -139,11 +142,7 @@ impl CommandRunner for SystemRunner {
             .args(&command.args)
             .output()
             .map_err(|e| {
-                PlatformError::command(
-                    command.program.clone(),
-                    command.args.clone(),
-                    e.to_string(),
-                )
+                PlatformError::command(command.program.clone(), command.args.clone(), e.to_string())
             })?;
         if output.status.success() {
             return Ok(());
@@ -249,8 +248,14 @@ mod tests {
 
     fn pairs() -> Vec<CommandPair> {
         vec![
-            CommandPair::new(cmd("route -n add -net 10.144.0.0/24"), cmd("route -n delete -net 10.144.0.0/24")),
-            CommandPair::new(cmd("route -n add -net 192.168.1.0/24"), cmd("route -n delete -net 192.168.1.0/24")),
+            CommandPair::new(
+                cmd("route -n add -net 10.144.0.0/24"),
+                cmd("route -n delete -net 10.144.0.0/24"),
+            ),
+            CommandPair::new(
+                cmd("route -n add -net 192.168.1.0/24"),
+                cmd("route -n delete -net 192.168.1.0/24"),
+            ),
             CommandPair::one_shot(cmd("dscacheutil -flushcache")),
         ]
     }
@@ -304,10 +309,18 @@ mod tests {
             let mirrored: Vec<String> = restore
                 .args
                 .iter()
-                .map(|arg| if arg == "delete" { "add".to_owned() } else { arg.clone() })
+                .map(|arg| {
+                    if arg == "delete" {
+                        "add".to_owned()
+                    } else {
+                        arg.clone()
+                    }
+                })
                 .collect();
             assert!(
-                applied.iter().any(|apply| apply.program == "route" && apply.args == mirrored),
+                applied
+                    .iter()
+                    .any(|apply| apply.program == "route" && apply.args == mirrored),
                 "restore {:?} has no matching apply",
                 restore.display_line()
             );
@@ -360,6 +373,9 @@ mod tests {
             SystemCommand::new("route", ["-n", "add"]).display_line(),
             "route -n add"
         );
-        assert_eq!(SystemCommand::new("true", Vec::<String>::new()).display_line(), "true");
+        assert_eq!(
+            SystemCommand::new("true", Vec::<String>::new()).display_line(),
+            "true"
+        );
     }
 }

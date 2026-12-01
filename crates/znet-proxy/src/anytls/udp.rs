@@ -81,7 +81,9 @@ pub fn encode_non_connect_packet(target: &Target, payload: &[u8]) -> NetResult<V
 pub fn decode_non_connect_packet(buf: &[u8]) -> NetResult<(Target, &[u8], usize)> {
     let (target, mut pos) = decode_uot_address(buf)?;
     if pos + 2 > buf.len() {
-        return Err(NetError::Protocol("uot packet is missing its length field".into()));
+        return Err(NetError::Protocol(
+            "uot packet is missing its length field".into(),
+        ));
     }
     let len = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
     pos += 2;
@@ -205,9 +207,8 @@ impl Datagram for AnyTlsUdpSocket {
                     ),
                 ));
             }
-            let packet = encode_connect_packet(buf).map_err(|err| {
-                io::Error::new(io::ErrorKind::InvalidInput, err.to_string())
-            })?;
+            let packet = encode_connect_packet(buf)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
             self.write.write_all(&packet).await?;
             Ok(buf.len())
         })
@@ -224,7 +225,10 @@ impl Datagram for AnyTlsUdpSocket {
             if len > buf.len() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("uot packet of {len} bytes exceeds caller buffer {}", buf.len()),
+                    format!(
+                        "uot packet of {len} bytes exceeds caller buffer {}",
+                        buf.len()
+                    ),
                 ));
             }
             read_exact(&mut self.read, &mut buf[..len]).await?;
@@ -277,15 +281,18 @@ mod tests {
 
     #[test]
     fn request_starts_with_is_connect_and_socks_address() {
-        let request =
-            encode_uot_request(true, &Target::Ip(SocketAddr::from((Ipv4Addr::LOCALHOST, 53))))
-                .unwrap();
+        let request = encode_uot_request(
+            true,
+            &Target::Ip(SocketAddr::from((Ipv4Addr::LOCALHOST, 53))),
+        )
+        .unwrap();
         assert_eq!(request[0], 1);
         assert_eq!(request[1], 0x01);
         assert_eq!(&request[2..6], &[127, 0, 0, 1]);
         assert_eq!(&request[6..8], &53u16.to_be_bytes());
 
-        let request = encode_uot_request(false, &Target::domain("dns.example", 53).unwrap()).unwrap();
+        let request =
+            encode_uot_request(false, &Target::domain("dns.example", 53).unwrap()).unwrap();
         assert_eq!(request[0], 0);
         assert_eq!(request[1], 0x03);
     }

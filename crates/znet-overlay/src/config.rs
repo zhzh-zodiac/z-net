@@ -296,9 +296,8 @@ impl EasyTierConfig {
         }
 
         for listener in &self.listeners {
-            PeerUri::parse(listener).map_err(|e| {
-                NetError::Config(format!("bad listener {listener:?}: {e}"))
-            })?;
+            PeerUri::parse(listener)
+                .map_err(|e| NetError::Config(format!("bad listener {listener:?}: {e}")))?;
         }
         Ok(())
     }
@@ -362,7 +361,10 @@ impl EasyTierConfig {
             "instance_name = {}\n",
             toml_string(&self.instance_name)
         ));
-        out.push_str(&format!("hostname = {}\n", toml_string(&self.instance_name)));
+        out.push_str(&format!(
+            "hostname = {}\n",
+            toml_string(&self.instance_name)
+        ));
         out.push_str(&format!("ipv4 = {}\n", toml_string(&self.ipv4.to_string())));
         out.push_str(&format!("mtu = {}\n", self.mtu));
         out.push_str(&format!("rpc_portal = {}\n", toml_string(&self.rpc_portal)));
@@ -370,7 +372,10 @@ impl EasyTierConfig {
         out.push_str(&format!("proxy_network = {}\n", self.proxy_network));
         out.push_str(&format!("enable_exit_node = {}\n", self.enable_exit_node));
         if let Some(socks5) = self.socks5 {
-            out.push_str(&format!("socks5_proxy = {}\n", toml_string(&socks5.to_string())));
+            out.push_str(&format!(
+                "socks5_proxy = {}\n",
+                toml_string(&socks5.to_string())
+            ));
         }
 
         if !self.listeners.is_empty() {

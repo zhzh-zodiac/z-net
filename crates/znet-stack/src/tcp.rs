@@ -63,10 +63,7 @@ pub enum TcpEvent {
         tuple: FourTuple,
     },
     /// 客户端发来的字节流。
-    Data {
-        handle: SocketHandle,
-        data: Vec<u8>,
-    },
+    Data { handle: SocketHandle, data: Vec<u8> },
     /// 连接结束（RST / FIN 处理完，或握手失败被回收）。
     Closed { handle: SocketHandle },
 }
@@ -410,7 +407,13 @@ fn parse_tcp_syn_v6(packet: &[u8]) -> Option<FourTuple> {
         return None;
     }
     Some(FourTuple::new(
-        SocketAddr::new(IpAddr::V6(Ipv6Addr::from(src)), u16::from_be_bytes([tcp[0], tcp[1]])),
-        SocketAddr::new(IpAddr::V6(Ipv6Addr::from(dst)), u16::from_be_bytes([tcp[2], tcp[3]])),
+        SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::from(src)),
+            u16::from_be_bytes([tcp[0], tcp[1]]),
+        ),
+        SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::from(dst)),
+            u16::from_be_bytes([tcp[2], tcp[3]]),
+        ),
     ))
 }

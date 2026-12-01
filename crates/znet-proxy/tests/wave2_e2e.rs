@@ -47,9 +47,8 @@ fn fake_ip_reverse_lookup_drives_scene_routing() {
         .to_string();
     assert_eq!(host, "vpn.corp.example");
 
-    let engine = RuleEngine::new(
-        RuleTable::compile(&[company_group(true)], Some("direct".into())).unwrap(),
-    );
+    let engine =
+        RuleEngine::new(RuleTable::compile(&[company_group(true)], Some("direct".into())).unwrap());
     let route = engine.evaluate(&MatchContext::domain(&host)).unwrap();
     assert_eq!(route.outbound, "docker-atrust");
     assert_eq!(route.group_id.as_deref(), Some("company-vpn"));
@@ -127,9 +126,8 @@ fn toggling_scene_and_clearing_dns_cache_drops_stale_fake_ips() {
         .fake_ip()
         .unwrap();
 
-    let engine = RuleEngine::new(
-        RuleTable::compile(&[company_group(true)], Some("direct".into())).unwrap(),
-    );
+    let engine =
+        RuleEngine::new(RuleTable::compile(&[company_group(true)], Some("direct".into())).unwrap());
     // 关闭场景（热替换），再刷新 DNS 缓存，避免旧假 IP 继续命中旧线路。
     engine
         .reload(&[company_group(false)], Some("direct".into()))
@@ -145,9 +143,7 @@ fn toggling_scene_and_clearing_dns_cache_drops_stale_fake_ips() {
     );
 }
 
-fn expect_connect_error(
-    result: Result<Box<dyn znet_transport::StreamConn>, NetError>,
-) -> NetError {
+fn expect_connect_error(result: Result<Box<dyn znet_transport::StreamConn>, NetError>) -> NetError {
     match result {
         Ok(_) => panic!("expected the request to fail"),
         Err(err) => err,
@@ -196,10 +192,7 @@ async fn exit_acl_drops_unlisted_peers_before_any_handshake() {
     let dispatcher = Arc::new(dispatcher);
     let _handles = dispatcher.spawn_all().await.expect("spawn exit");
 
-    let mut conn = client_transport
-        .dial_addr(addr)
-        .await
-        .expect("mock dial");
+    let mut conn = client_transport.dial_addr(addr).await.expect("mock dial");
     // 未准入：服务端直接丢弃连接，读侧只能看到 EOF / 错误。
     let mut buf = [0u8; 2];
     let result = tokio::time::timeout(Duration::from_secs(2), conn.read(&mut buf)).await;
@@ -224,10 +217,7 @@ async fn exit_acl_admits_listed_peer_with_credentials() {
     let dispatcher = Arc::new(dispatcher);
     let _handles = dispatcher.spawn_all().await.expect("spawn exit");
 
-    let mut conn = client_transport
-        .dial_addr(addr)
-        .await
-        .expect("mock dial");
+    let mut conn = client_transport.dial_addr(addr).await.expect("mock dial");
     // 只提供用户名密码方法，服务端应选 0x02。
     conn.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
     let mut method = [0u8; 2];
@@ -235,9 +225,11 @@ async fn exit_acl_admits_listed_peer_with_credentials() {
     assert_eq!(method, [0x05, 0x02]);
 
     // 错误密码应被拒。
-    conn.write_all(&[0x01, 0x05, b'p', b'h', b'o', b'n', b'e', 0x03, b'b', b'a', b'd'])
-        .await
-        .unwrap();
+    conn.write_all(&[
+        0x01, 0x05, b'p', b'h', b'o', b'n', b'e', 0x03, b'b', b'a', b'd',
+    ])
+    .await
+    .unwrap();
     let mut auth = [0u8; 2];
     conn.read(&mut auth).await.unwrap();
     assert_eq!(auth, [0x01, 0x01]);
@@ -255,21 +247,19 @@ async fn http_connect_requires_credentials_and_then_tunnels() {
         .await
         .expect("bind http exit");
     let server = Arc::new(
-        HttpConnectServer::new(server_transport)
-            .with_auth(Some(ProxyAuth::new("peer", "s3cret"))),
+        HttpConnectServer::new(server_transport).with_auth(Some(ProxyAuth::new("peer", "s3cret"))),
     );
     tokio::spawn(async move {
         let _ = server.serve(acceptor).await;
     });
 
     // 不带凭据：必须被 407 拒绝。
-    let anonymous =
-        HttpConnectClient::new(Arc::new(client_transport.clone()), Endpoint::direct(proxy_addr), None);
-    let err = expect_connect_error(
-        anonymous
-            .connect(&Target::Ip(echo_addr))
-            .await,
+    let anonymous = HttpConnectClient::new(
+        Arc::new(client_transport.clone()),
+        Endpoint::direct(proxy_addr),
+        None,
     );
+    let err = expect_connect_error(anonymous.connect(&Target::Ip(echo_addr)).await);
     assert!(matches!(err, NetError::Auth(_)), "unexpected error: {err}");
 
     // 带正确凭据：CONNECT 成功并回显。

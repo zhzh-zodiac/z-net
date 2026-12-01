@@ -12,8 +12,8 @@ use znet_transport::{BoxStreamAcceptor, BoxStreamConn, Transport};
 
 use super::udp::{decode_datagram, encode_datagram};
 use super::{
-    reply, reply_for_error, send_reply, Auth, CMD_CONNECT, CMD_UDP_ASSOCIATE, METHOD_NO_AUTH,
-    METHOD_NONE_ACCEPTABLE, METHOD_USER_PASS, USER_PASS_VERSION, VER,
+    reply, reply_for_error, send_reply, Auth, CMD_CONNECT, CMD_UDP_ASSOCIATE,
+    METHOD_NONE_ACCEPTABLE, METHOD_NO_AUTH, METHOD_USER_PASS, USER_PASS_VERSION, VER,
 };
 use crate::relay::relay_bidirectional;
 use crate::util::{read_exact, write_all};
@@ -96,10 +96,9 @@ impl Socks5Server {
     async fn authenticate(&self, conn: &mut BoxStreamConn) -> NetResult<()> {
         let (expect_user, expect_pass) = match &self.auth {
             Auth::None => return Ok(()),
-            Auth::UsernamePassword {
-                username,
-                password,
-            } => (username.as_bytes(), password.as_bytes()),
+            Auth::UsernamePassword { username, password } => {
+                (username.as_bytes(), password.as_bytes())
+            }
         };
 
         let mut version = [0u8; 1];

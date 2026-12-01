@@ -37,9 +37,7 @@ mod subprocess;
 mod transport;
 
 pub use cli_json::{parse_node_ipv4, parse_peers_json, parse_routes_json};
-pub use config::{
-    EasyTierConfig, PeerScheme, PeerUri, DEFAULT_MTU, DEFAULT_RPC_PORTAL,
-};
+pub use config::{EasyTierConfig, PeerScheme, PeerUri, DEFAULT_MTU, DEFAULT_RPC_PORTAL};
 pub use instance::EasyTierInstance;
 #[cfg(feature = "easytier-native")]
 pub use native::{NativeDataPlane, NativeEasyTierProvider};

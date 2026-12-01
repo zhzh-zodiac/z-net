@@ -31,7 +31,11 @@ pub enum PlatformError {
 
 impl PlatformError {
     /// 构造命令失败错误。
-    pub fn command(program: impl Into<String>, args: Vec<String>, message: impl Into<String>) -> Self {
+    pub fn command(
+        program: impl Into<String>,
+        args: Vec<String>,
+        message: impl Into<String>,
+    ) -> Self {
         PlatformError::Command {
             program: program.into(),
             args,
@@ -50,10 +54,7 @@ impl fmt::Display for PlatformError {
                 program,
                 args,
                 message,
-            } => write!(
-                f,
-                "command failed: {program} {args:?}: {message}"
-            ),
+            } => write!(f, "command failed: {program} {args:?}: {message}"),
             PlatformError::Plan(e) => write!(f, "plan error: {e}"),
             PlatformError::Unsupported(e) => write!(f, "unsupported: {e}"),
         }

@@ -99,13 +99,11 @@ async fn socks5_tcp_connect_end_to_end() {
     spawn_socks5(&transport, proxy, Auth::None).await;
 
     let client = Socks5Client::no_auth(Arc::clone(&transport), Endpoint::direct(proxy));
-    let mut conn = tokio::time::timeout(
-        Duration::from_secs(5),
-        client.connect(&Target::Ip(target)),
-    )
-    .await
-    .expect("connect timeout")
-    .expect("socks5 connect");
+    let mut conn =
+        tokio::time::timeout(Duration::from_secs(5), client.connect(&Target::Ip(target)))
+            .await
+            .expect("connect timeout")
+            .expect("socks5 connect");
     assert_echo(&mut conn, b"hello via socks5").await;
 }
 
@@ -200,13 +198,11 @@ async fn http_connect_end_to_end() {
     spawn_http(&transport, proxy).await;
 
     let client = HttpConnectClient::new(Arc::clone(&transport), Endpoint::direct(proxy), None);
-    let mut conn = tokio::time::timeout(
-        Duration::from_secs(5),
-        client.connect(&Target::Ip(target)),
-    )
-    .await
-    .expect("connect timeout")
-    .expect("http connect");
+    let mut conn =
+        tokio::time::timeout(Duration::from_secs(5), client.connect(&Target::Ip(target)))
+            .await
+            .expect("connect timeout")
+            .expect("http connect");
     assert_echo(&mut conn, b"hello via http connect").await;
 }
 
@@ -264,7 +260,11 @@ async fn http_connect_407_maps_to_auth_error() {
         Endpoint::direct(proxy),
         Some(ProxyAuth::new("u", "p")),
     );
-    let err = expect_err(client.connect(&Target::Ip("192.0.2.14:443".parse().unwrap())).await);
+    let err = expect_err(
+        client
+            .connect(&Target::Ip("192.0.2.14:443".parse().unwrap()))
+            .await,
+    );
     assert!(matches!(err, NetError::Auth(_)), "got {err:?}");
 }
 
@@ -296,7 +296,11 @@ async fn socks5_connect_to_unreachable_target_replies_refused() {
 
     let client = Socks5Client::no_auth(Arc::clone(&transport), Endpoint::direct(proxy));
     // 虚拟网上没有监听者 → 服务端拨号失败 → 客户端读到失败 REP。
-    let err = expect_err(client.connect(&Target::Ip("192.0.2.250:9".parse().unwrap())).await);
+    let err = expect_err(
+        client
+            .connect(&Target::Ip("192.0.2.250:9".parse().unwrap()))
+            .await,
+    );
     assert!(matches!(err, NetError::Protocol(_)), "got {err:?}");
 }
 

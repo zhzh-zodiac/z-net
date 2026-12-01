@@ -38,7 +38,6 @@ class FlutterWindow : public Win32Window {
   NOTIFYICONDATAW tray_icon_{};
   bool tray_icon_added_ = false;
   bool allow_close_ = false;
-  bool tray_hint_shown_ = false;
 
   // The project to run.
   flutter::DartProject project_;

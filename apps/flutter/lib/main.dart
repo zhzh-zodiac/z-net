@@ -15,15 +15,11 @@ Future<void> main() async {
   if (configured != null && configured.trim().isNotEmpty) {
     endpoint = configured.trim();
     client = createDaemonClient(endpoint);
-  } else if (Platform.isWindows) {
-    endpoint = 'tcp://127.0.0.1:17890';
-    client = TcpDaemonClient('127.0.0.1', 17890);
-  } else if (Platform.isMacOS || Platform.isLinux) {
-    endpoint = '${Directory.systemTemp.path}/znet-daemon.sock';
-    client = UdsDaemonClient(endpoint);
   } else {
-    endpoint = null;
-    client = MockDaemonClient();
+    endpoint = defaultDaemonEndpoint();
+    client = endpoint == null
+        ? MockDaemonClient()
+        : createDaemonClient(endpoint);
   }
 
   final DaemonLauncher? launcher = endpoint == null

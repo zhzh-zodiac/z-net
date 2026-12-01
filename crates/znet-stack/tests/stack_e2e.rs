@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use smoltcp::wire::{
-    IpAddress, IpProtocol as WireProtocol, Ipv4Address, Ipv4Packet, Ipv4Repr, TcpControl, TcpPacket,
-    TcpRepr, TcpSeqNumber,
+    IpAddress, IpProtocol as WireProtocol, Ipv4Address, Ipv4Packet, Ipv4Repr, TcpControl,
+    TcpPacket, TcpRepr, TcpSeqNumber,
 };
 use znet_core::Endpoint;
 use znet_stack::nat::{UdpKey, UdpNat};
@@ -106,7 +106,9 @@ fn ten_concurrent_syns_to_same_target_all_establish() {
 
     let events = terminator.poll(1);
     assert!(
-        !events.iter().any(|e| matches!(e, TcpEvent::Established { .. })),
+        !events
+            .iter()
+            .any(|e| matches!(e, TcpEvent::Established { .. })),
         "ACK 之前不应建立连接"
     );
 
@@ -332,13 +334,10 @@ async fn udp_nat_round_trip_1200_bytes() {
         "出站通道应拿到真实本地端口"
     );
 
-    let reply = tokio::time::timeout(
-        Duration::from_secs(5),
-        nat.inbound(key, 1),
-    )
-    .await
-    .expect("nat inbound timeout")
-    .expect("nat inbound");
+    let reply = tokio::time::timeout(Duration::from_secs(5), nat.inbound(key, 1))
+        .await
+        .expect("nat inbound timeout")
+        .expect("nat inbound");
     let reply = parse_udp(&reply).unwrap();
     assert_eq!(reply.src, echo_addr);
     assert_eq!(reply.dst, client);
@@ -379,7 +378,9 @@ async fn udp_nat_rejects_oversized_datagram() {
 async fn udp_nat_purges_idle_sessions() {
     let transport = Arc::new(MockTransport::new());
     let mut echo = transport
-        .bind_udp(Endpoint::direct("1.2.3.4:5353".parse::<SocketAddr>().unwrap()))
+        .bind_udp(Endpoint::direct(
+            "1.2.3.4:5353".parse::<SocketAddr>().unwrap(),
+        ))
         .await
         .unwrap();
     tokio::spawn(async move {
@@ -387,7 +388,10 @@ async fn udp_nat_purges_idle_sessions() {
         if echo.recv_from(&mut buf).await.is_ok() {
             let len = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
             let _ = echo
-                .send_to(&buf[..len], Endpoint::direct("10.0.0.2:53002".parse::<SocketAddr>().unwrap()))
+                .send_to(
+                    &buf[..len],
+                    Endpoint::direct("10.0.0.2:53002".parse::<SocketAddr>().unwrap()),
+                )
                 .await;
         }
     });

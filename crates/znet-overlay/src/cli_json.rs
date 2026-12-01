@@ -137,9 +137,8 @@ fn parse_rows<T: for<'de> Deserialize<'de>>(input: &str, what: &str) -> NetResul
             "easytier-cli {what} returned no output"
         )));
     }
-    serde_json::from_str(trimmed).map_err(|err| {
-        NetError::Protocol(format!("bad easytier-cli {what} json: {err}"))
-    })
+    serde_json::from_str(trimmed)
+        .map_err(|err| NetError::Protocol(format!("bad easytier-cli {what} json: {err}")))
 }
 
 fn parse_ip(raw: &str) -> Option<IpAddr> {
@@ -148,10 +147,7 @@ fn parse_ip(raw: &str) -> Option<IpAddr> {
     if let Ok(ip) = trimmed.parse::<IpAddr>() {
         return Some(ip);
     }
-    trimmed
-        .parse::<IpNet>()
-        .ok()
-        .map(|net| net.addr())
+    trimmed.parse::<IpNet>().ok().map(|net| net.addr())
 }
 
 fn parse_cidr_list(raw: &str) -> Vec<IpNet> {

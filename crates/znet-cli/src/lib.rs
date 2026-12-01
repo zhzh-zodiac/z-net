@@ -109,10 +109,15 @@ pub fn run(parsed: &Parsed) -> NetResult<Outcome> {
         return Ok(Outcome::ok(text));
     }
 
-    let socket = parsed
-        .socket
-        .clone()
-        .unwrap_or_else(znet_daemon::default_socket_path);
+    let socket = parsed.socket.clone().unwrap_or_else(|| {
+        #[cfg(unix)]
+        if std::env::var_os(znet_daemon::SOCKET_ENV).is_none()
+            && std::path::Path::new("/var/run/znetd.sock").exists()
+        {
+            return "/var/run/znetd.sock".into();
+        }
+        znet_daemon::default_socket_path()
+    });
     let client = Client::new(socket);
 
     if let Command::Bench { rounds } = parsed.command {

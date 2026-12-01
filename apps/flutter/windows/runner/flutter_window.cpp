@@ -274,18 +274,6 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   if (message == WM_CLOSE && !allow_close_ && tray_icon_added_) {
     SaveWindowPlacement();
     ShowWindow(hwnd, SW_HIDE);
-    if (!tray_hint_shown_) {
-      NOTIFYICONDATAW balloon = tray_icon_;
-      balloon.uFlags = NIF_INFO;
-      balloon.dwInfoFlags = NIIF_INFO;
-      wcscpy_s(balloon.szInfoTitle, L"z-net");
-      wcscpy_s(balloon.szInfo,
-               L"\u5df2\u6700\u5c0f\u5316\u5230\u7cfb\u7edf\u6258\u76d8\uff0c"
-               L"\u7f51\u7edc\u63a5\u7ba1\u4ecd\u5728\u540e\u53f0\u8fd0\u884c\u3002"
-               L"\u53f3\u952e\u6258\u76d8\u56fe\u6807\u53ef\u9000\u51fa\u3002");
-      Shell_NotifyIconW(NIM_MODIFY, &balloon);
-      tray_hint_shown_ = true;
-    }
     return 0;
   }
 

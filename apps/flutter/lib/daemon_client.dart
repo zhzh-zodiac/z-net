@@ -2,6 +2,17 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+/// Default local control endpoint, preferring an installed Unix helper.
+String? defaultDaemonEndpoint() {
+  if (Platform.isWindows) return 'tcp://127.0.0.1:17777';
+  if (Platform.isMacOS || Platform.isLinux) {
+    return File('/var/run/znetd.sock').existsSync()
+        ? '/var/run/znetd.sock'
+        : '${Directory.systemTemp.path}/znet-daemon.sock';
+  }
+  return null;
+}
+
 /// A single daemon response. The daemon reports command failures with ok=false.
 class DaemonException implements Exception {
   DaemonException(this.message);
@@ -45,6 +56,9 @@ abstract class DaemonClient {
   Future<List<Map<String, dynamic>>> outboundList();
   Future<Map<String, dynamic>> upsertOutbound(Map<String, dynamic> outbound);
   Future<Map<String, dynamic>> deleteOutbound(String name);
+  Future<Map<String, dynamic>> sharedExitUpsert(Map<String, dynamic> exit);
+  Future<Map<String, dynamic>> sharedExitDelete(String id);
+  Future<Map<String, dynamic>> discoverPeerExits(String peerVip);
   Future<Map<String, dynamic>> upsertScene(Map<String, dynamic> scene);
   Future<Map<String, dynamic>> deleteScene(String id);
   Future<Map<String, dynamic>> sceneToggle(String id, {bool? enabled});
@@ -108,6 +122,21 @@ abstract class _SocketDaemonClient implements DaemonClient {
   @override
   Future<List<Map<String, dynamic>>> outboundList() async =>
       DaemonProtocol.objects(await request('outbound-list'));
+  @override
+  Future<Map<String, dynamic>> sharedExitUpsert(
+    Map<String, dynamic> exit,
+  ) async => DaemonProtocol.object(
+    await request('shared-exit-upsert', {'exit': exit}),
+  );
+  @override
+  Future<Map<String, dynamic>> sharedExitDelete(String id) async =>
+      DaemonProtocol.object(await request('shared-exit-delete', {'id': id}));
+  @override
+  Future<Map<String, dynamic>> discoverPeerExits(String peerVip) async =>
+      DaemonProtocol.object(
+        await request('peer-exits-discover', {'peer': peerVip}),
+      );
+
   @override
   Future<Map<String, dynamic>> upsertOutbound(
     Map<String, dynamic> outbound,

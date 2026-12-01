@@ -141,12 +141,14 @@ mod tests {
     }
 
     fn provider() -> Arc<MockEasyTierProvider> {
-        Arc::new(MockEasyTierProvider::new().with_peers([
-            PeerInfo::new(1, "router")
-                .with_vip(ip("10.144.0.2"))
-                .with_subnets(["192.168.1.0/24".parse().unwrap()]),
-            PeerInfo::new(2, "pc").with_exit_node(true),
-        ]))
+        Arc::new(
+            MockEasyTierProvider::new().with_peers([
+                PeerInfo::new(1, "router")
+                    .with_vip(ip("10.144.0.2"))
+                    .with_subnets(["192.168.1.0/24".parse().unwrap()]),
+                PeerInfo::new(2, "pc").with_exit_node(true),
+            ]),
+        )
     }
 
     #[test]
@@ -154,7 +156,9 @@ mod tests {
         let provider = provider();
         let mut bad = config();
         bad.no_tun = false;
-        let err = EasyTierInstance::new(Arc::clone(&provider), bad).err().unwrap();
+        let err = EasyTierInstance::new(Arc::clone(&provider), bad)
+            .err()
+            .unwrap();
         assert!(err.to_string().contains("no_tun"));
         assert_eq!(provider.start_calls(), 0);
     }
@@ -211,10 +215,7 @@ mod tests {
         assert_eq!(provider.start_calls(), 2);
         assert_eq!(provider.stop_calls(), 1);
         assert!(instance.is_running());
-        assert_eq!(
-            provider.started_config().unwrap().network_name,
-            "rea-home"
-        );
+        assert_eq!(provider.started_config().unwrap().network_name, "rea-home");
     }
 
     #[test]

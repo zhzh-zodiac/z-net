@@ -63,7 +63,10 @@ impl NetError {
 
     /// 是否可重试：超时与部分 I/O 失败可换线路重试，认证失败不可。
     pub fn is_retryable(&self) -> bool {
-        matches!(self, NetError::Timeout(_) | NetError::Io(_) | NetError::Dns(_))
+        matches!(
+            self,
+            NetError::Timeout(_) | NetError::Io(_) | NetError::Dns(_)
+        )
     }
 
     /// 粗分类，供 UI 展示与日志聚合使用。
@@ -97,8 +100,6 @@ pub enum ErrorKind {
     Auth,
     Other,
 }
-
-
 
 impl fmt::Display for ErrorKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

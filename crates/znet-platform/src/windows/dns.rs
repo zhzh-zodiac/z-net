@@ -117,7 +117,9 @@ mod tests {
         takeover.restore(&mut runner).unwrap();
         let lines = runner.executed_lines();
         assert!(lines[3].contains("ResetServerAddresses"));
-        assert!(lines[4].contains("ForEach-Object { Remove-DnsClientNrptRule -Name $_.Name -Force }"));
+        assert!(
+            lines[4].contains("ForEach-Object { Remove-DnsClientNrptRule -Name $_.Name -Force }")
+        );
         assert!(lines[5].contains("10.0.0.53"));
     }
     #[test]

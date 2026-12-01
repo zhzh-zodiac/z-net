@@ -50,11 +50,7 @@ impl HttpConnectClient {
         Ok(Box::new(PrefixedConn::new(leftover, conn)))
     }
 
-    async fn handshake(
-        &self,
-        conn: &mut BoxStreamConn,
-        target: &Target,
-    ) -> NetResult<Vec<u8>> {
+    async fn handshake(&self, conn: &mut BoxStreamConn, target: &Target) -> NetResult<Vec<u8>> {
         let authority = authority_of(target);
         let mut request = String::with_capacity(160);
         request.push_str(&format!("CONNECT {authority} HTTP/1.1\r\n"));

@@ -161,7 +161,7 @@ znet-cli - z-net 控制与压测工具
   znet-cli help                         显示本帮助
 
 全局选项:
-  --socket <路径>   覆盖控制 socket（默认取 ZNET_SOCKET 或临时目录）
+  --socket <路径>   覆盖控制 socket（默认取 ZNET_SOCKET、系统服务 socket 或临时目录）
 ";
 
 /// 解析 `std::env::args()`（跳过程序名）。

@@ -38,7 +38,8 @@ use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use znet_core::{
     AnyTlsOutbound, DirectOutbound, Endpoint, HttpOutbound, NetError, NetResult, Outbound,
-    PeerExitOutbound, SceneRuleGroup, Socks5Outbound, DEFAULT_PEER_EXIT_PORT,
+    PeerExitOutbound, SceneRuleGroup, Socks5Outbound, DEFAULT_EXIT_DISCOVERY_PORT,
+    DEFAULT_PEER_EXIT_PORT,
 };
 use znet_overlay::{EasyTierConfig, PeerUri};
 
@@ -304,7 +305,7 @@ impl ZnetConfig {
         self.dns.validate()?;
         self.bypass.validate()?;
         self.sharing.validate(&names)?;
-        self.daemon.validate()?;
+        self.daemon.validate(&self.outbounds)?;
         Ok(())
     }
 
@@ -1189,6 +1190,18 @@ impl ExitAclConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedExitConfig {
+    pub id: String,
+    pub name: String,
+    pub outbound: String,
+    pub port: u16,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub allowed_peers: Vec<IpAddr>,
+}
+
 /// 运行时参数。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1223,6 +1236,8 @@ pub struct DaemonConfig {
     /// 首次启动是否自动接管系统（默认 `false`，由用户显式打开总开关）。
     #[serde(default)]
     pub auto_takeover: bool,
+    #[serde(default)]
+    pub shared_exits: Vec<SharedExitConfig>,
 }
 
 impl Default for DaemonConfig {
@@ -1238,13 +1253,14 @@ impl Default for DaemonConfig {
             mtu: default_mtu(),
             dns_service: default_dns_service(),
             auto_takeover: false,
+            shared_exits: Vec::new(),
         }
     }
 }
 
 impl DaemonConfig {
     /// 校验。
-    pub fn validate(&self) -> NetResult<()> {
+    pub fn validate(&self, outbounds: &[OutboundConfig]) -> NetResult<()> {
         if self
             .easytier_bin
             .as_ref()
@@ -1274,6 +1290,48 @@ impl DaemonConfig {
             return Err(NetError::Config(
                 "daemon.dns_service must not be empty".into(),
             ));
+        }
+        let mut ids = std::collections::HashSet::new();
+        let mut ports = std::collections::HashSet::new();
+        for exit in &self.shared_exits {
+            if exit.id.trim().is_empty()
+                || exit.name.trim().is_empty()
+                || exit.outbound.trim().is_empty()
+            {
+                return Err(NetError::Config(
+                    "shared exit id, name and outbound must be nonempty".into(),
+                ));
+            }
+            if !outbounds.iter().any(|item| item.name() == exit.outbound) {
+                return Err(NetError::Config(format!(
+                    "shared exit {:?} references unknown outbound {:?}",
+                    exit.id, exit.outbound
+                )));
+            }
+            if outbounds.iter().any(|item| {
+                item.name() == exit.outbound && matches!(item, OutboundConfig::PeerExit { .. })
+            }) {
+                return Err(NetError::Config(format!(
+                    "shared exit {:?} cannot share a peer-exit outbound",
+                    exit.id
+                )));
+            }
+            if exit.port == 0
+                || exit.port == DEFAULT_EXIT_DISCOVERY_PORT
+                || exit.port == DEFAULT_PEER_EXIT_PORT
+                || !ports.insert(exit.port)
+            {
+                return Err(NetError::Config(format!(
+                    "invalid or duplicate shared exit port {}",
+                    exit.port
+                )));
+            }
+            if !ids.insert(exit.id.as_str()) {
+                return Err(NetError::Config(format!(
+                    "duplicate shared exit id {:?}",
+                    exit.id
+                )));
+            }
         }
         Ok(())
     }
@@ -1422,6 +1480,43 @@ impl IpNetParseExt for IpNet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_exit_rejects_reserved_duplicate_and_unknown_targets() {
+        let mut config = ZnetConfig::parse(&format!(
+            "{MINIMAL}\n[[outbounds]]\nname = 'direct'\ntype = 'direct'\n"
+        ))
+        .unwrap();
+        let exit = SharedExitConfig {
+            id: "office".into(),
+            name: "Office".into(),
+            outbound: "direct".into(),
+            port: 10802,
+            enabled: true,
+            allowed_peers: Vec::new(),
+        };
+        config.daemon.shared_exits.push(exit.clone());
+        assert!(config.validate().is_ok());
+        for port in [0, DEFAULT_EXIT_DISCOVERY_PORT, DEFAULT_PEER_EXIT_PORT] {
+            config.daemon.shared_exits[0].port = port;
+            assert!(config.validate().is_err());
+        }
+        config.daemon.shared_exits[0] = exit.clone();
+        config.daemon.shared_exits.push(SharedExitConfig {
+            id: "second".into(),
+            ..exit.clone()
+        });
+        assert!(config.validate().is_err());
+        config.daemon.shared_exits.pop();
+        config.daemon.shared_exits[0].outbound = "missing".into();
+        assert!(config.validate().is_err());
+        config.daemon.shared_exits[0] = exit;
+        let encoded = toml::to_string(&config).unwrap();
+        assert_eq!(
+            ZnetConfig::parse(&encoded).unwrap().daemon.shared_exits,
+            config.daemon.shared_exits
+        );
+    }
 
     #[test]
     fn peer_exit_port_defaults_in_json_and_toml() {

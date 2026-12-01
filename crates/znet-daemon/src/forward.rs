@@ -1533,7 +1533,11 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
 
-        assert_eq!(received.len(), total, "下行必须逐字节完整送达，不允许丢弃尾部");
+        assert_eq!(
+            received.len(),
+            total,
+            "下行必须逐字节完整送达，不允许丢弃尾部"
+        );
         assert_eq!(received, payload, "下行字节顺序必须与上游一致");
     }
 

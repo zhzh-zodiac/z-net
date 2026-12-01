@@ -168,7 +168,8 @@ impl RoutePlan {
             }
             return Ok(false);
         }
-        self.specs.push(RouteSpec::new(cidr, kind, self.interface.clone()));
+        self.specs
+            .push(RouteSpec::new(cidr, kind, self.interface.clone()));
         Ok(true)
     }
 
@@ -234,7 +235,9 @@ mod tests {
         assert_eq!(kinds.last(), Some(&RouteKind::Capture));
         // 家庭子网排在接管之前
         let first_capture = kinds.iter().position(|k| *k == RouteKind::Capture).unwrap();
-        assert!(kinds[..first_capture].iter().all(|k| *k == RouteKind::Virtual || *k == RouteKind::HomeSubnet));
+        assert!(kinds[..first_capture]
+            .iter()
+            .all(|k| *k == RouteKind::Virtual || *k == RouteKind::HomeSubnet));
         // 1 个虚拟网 + 2 个家庭子网 + 2 条接管 /1 路由
         assert_eq!(plan.specs().len(), 5);
     }
@@ -243,27 +246,37 @@ mod tests {
     fn sorted_specs_use_priority_not_insertion_order() {
         let mut plan = RoutePlan::new("utun3");
         plan.push(net("0.0.0.0/1"), RouteKind::Capture).unwrap();
-        plan.push(net("192.168.1.0/24"), RouteKind::HomeSubnet).unwrap();
+        plan.push(net("192.168.1.0/24"), RouteKind::HomeSubnet)
+            .unwrap();
         plan.push(net("10.144.0.0/24"), RouteKind::Virtual).unwrap();
         let sorted: Vec<_> = plan.sorted_specs().iter().map(|s| s.kind).collect();
         assert_eq!(
             sorted,
-            vec![RouteKind::Virtual, RouteKind::HomeSubnet, RouteKind::Capture]
+            vec![
+                RouteKind::Virtual,
+                RouteKind::HomeSubnet,
+                RouteKind::Capture
+            ]
         );
     }
 
     #[test]
     fn same_cidr_same_kind_is_deduped() {
         let mut plan = RoutePlan::new("utun7");
-        assert!(plan.push(net("192.168.1.0/24"), RouteKind::HomeSubnet).unwrap());
-        assert!(!plan.push(net("192.168.1.0/24"), RouteKind::HomeSubnet).unwrap());
+        assert!(plan
+            .push(net("192.168.1.0/24"), RouteKind::HomeSubnet)
+            .unwrap());
+        assert!(!plan
+            .push(net("192.168.1.0/24"), RouteKind::HomeSubnet)
+            .unwrap());
         assert_eq!(plan.specs().len(), 1);
     }
 
     #[test]
     fn same_cidr_different_kind_is_rejected() {
         let mut plan = RoutePlan::new("utun7");
-        plan.push(net("192.168.1.0/24"), RouteKind::HomeSubnet).unwrap();
+        plan.push(net("192.168.1.0/24"), RouteKind::HomeSubnet)
+            .unwrap();
         let err = plan
             .push(net("192.168.1.0/24"), RouteKind::Virtual)
             .unwrap_err();
@@ -307,7 +320,8 @@ mod tests {
 
     #[test]
     fn plan_without_capture_only_has_known_subnets() {
-        let plan = RoutePlan::build("utun7", [net("10.144.0.0/24")], [] as [IpNet; 0], false).unwrap();
+        let plan =
+            RoutePlan::build("utun7", [net("10.144.0.0/24")], [] as [IpNet; 0], false).unwrap();
         assert_eq!(plan.specs().len(), 1);
         assert!(!plan.specs().iter().any(|s| s.kind == RouteKind::Capture));
     }

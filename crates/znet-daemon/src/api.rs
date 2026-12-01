@@ -17,8 +17,9 @@ use serde_json::{json, Value};
 use znet_core::{NetError, NetResult};
 use znet_overlay::{EasyTierConfig, PeerUri};
 
-use crate::config::OutboundConfig;
+use crate::config::{OutboundConfig, SharedExitConfig};
 use crate::state::DaemonState;
+use std::net::IpAddr;
 use znet_core::SceneRuleGroup as SceneConfig;
 
 /// `bench` 的默认轮数。
@@ -39,6 +40,15 @@ pub enum Request {
     /// 场景规则组清单（含开关状态与目标线路）。
     SceneList,
     OutboundList,
+    SharedExitUpsert {
+        exit: SharedExitConfig,
+    },
+    SharedExitDelete {
+        id: String,
+    },
+    PeerExitsDiscover {
+        peer: IpAddr,
+    },
     UpsertOutbound {
         outbound: OutboundConfig,
     },
@@ -171,6 +181,32 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
             )),
             None => Response::err("outbound list requires a runtime"),
         },
+        Request::SharedExitUpsert { exit } => {
+            mutation_response(state.update_config(None, |config| {
+                if let Some(existing) = config
+                    .daemon
+                    .shared_exits
+                    .iter_mut()
+                    .find(|item| item.id == exit.id)
+                {
+                    *existing = exit.clone();
+                } else {
+                    config.daemon.shared_exits.push(exit.clone());
+                }
+                Ok(())
+            }))
+        }
+        Request::SharedExitDelete { id } => {
+            mutation_response(state.update_config(None, |config| {
+                let before = config.daemon.shared_exits.len();
+                config.daemon.shared_exits.retain(|item| item.id != *id);
+                if before == config.daemon.shared_exits.len() {
+                    return Err(NetError::Config(format!("unknown shared exit {id:?}")));
+                }
+                Ok(())
+            }))
+        }
+        Request::PeerExitsDiscover { peer } => Response::ok(json!({"peer": peer, "exits": []})),
         Request::UpsertOutbound { outbound } => {
             mutation_response(state.update_config(None, |config| {
                 if let Some(existing) = config
@@ -216,6 +252,16 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
                     return Err(NetError::Config(format!(
                         "outbound {name:?} is referenced by urltest {:?}",
                         group.name
+                    )));
+                }
+                if config
+                    .daemon
+                    .shared_exits
+                    .iter()
+                    .any(|exit| exit.outbound == *name)
+                {
+                    return Err(NetError::Config(format!(
+                        "outbound {name:?} is referenced by a shared exit"
                     )));
                 }
                 config.outbounds.remove(index);
@@ -420,6 +466,24 @@ fn outbound_view(outbound: &OutboundConfig) -> Value {
 ///
 /// `server` 用这个入口；其它命令仍然走同步的 [`handle`]，保持既有行为不变。
 pub async fn handle_async(state: &DaemonState, request: &Request) -> Response {
+    if let Request::PeerExitsDiscover { peer } = request {
+        let exits = if state.status().overlay_running {
+            if let Some(transport) = state.overlay_transport() {
+                crate::exit_server::discover_peer_exits(
+                    transport.as_ref(),
+                    *peer,
+                    std::time::Duration::from_secs(2),
+                )
+                .await
+                .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        return Response::ok(json!({"peer": peer, "exits": exits}));
+    }
     if let Request::UrlTest { group } = request {
         let Some(runtime) = state.runtime() else {
             return Response::err("urltest requires a runtime (start znetd with --config)");
@@ -723,6 +787,56 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
             .with_config_path(path)
             .with_outbounds(config.outbounds().unwrap())
             .with_scenes(config.scenes())
+    }
+
+    #[test]
+    fn shared_exit_commands_persist_and_update_status() {
+        let path =
+            std::env::temp_dir().join(format!("znet-shared-exit-{}.toml", std::process::id()));
+        let state = configured_state(path.clone());
+        let exit = SharedExitConfig {
+            id: "office".into(),
+            name: "Office".into(),
+            outbound: "proxy".into(),
+            port: 10802,
+            enabled: true,
+            allowed_peers: Vec::new(),
+        };
+        assert!(handle(&state, &Request::SharedExitUpsert { exit: exit.clone() }).is_ok());
+        assert_eq!(state.status().shared_exits, vec![exit.clone()]);
+        assert_eq!(
+            ZnetConfig::load_validated(&path)
+                .unwrap()
+                .daemon
+                .shared_exits,
+            vec![exit]
+        );
+        assert!(handle(
+            &state,
+            &Request::SharedExitDelete {
+                id: "office".into()
+            }
+        )
+        .is_ok());
+        assert!(state.status().shared_exits.is_empty());
+        assert!(ZnetConfig::load_validated(&path)
+            .unwrap()
+            .daemon
+            .shared_exits
+            .is_empty());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn peer_discovery_without_overlay_returns_empty_catalog() {
+        let peer: IpAddr = "10.144.0.2".parse().unwrap();
+        let response =
+            handle_async(&DaemonState::new(), &Request::PeerExitsDiscover { peer }).await;
+        assert!(response.is_ok());
+        assert_eq!(
+            response.data.unwrap(),
+            json!({"peer": "10.144.0.2", "exits": []})
+        );
     }
 
     #[test]

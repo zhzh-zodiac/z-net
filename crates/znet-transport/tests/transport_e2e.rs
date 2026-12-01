@@ -165,10 +165,7 @@ async fn mock_transport_tcp_round_trip() {
     let transport = MockTransport::new();
     let addr = "127.0.0.1:21080".parse::<SocketAddr>().unwrap();
     let mut acceptor = transport.listen_addr(addr).await.expect("mock listen");
-    assert_eq!(
-        acceptor.local_endpoint(),
-        Some(Endpoint::direct(addr))
-    );
+    assert_eq!(acceptor.local_endpoint(), Some(Endpoint::direct(addr)));
     tokio::spawn(async move {
         let (conn, peer) = acceptor.accept().await.expect("mock accept");
         assert!(matches!(peer, Target::Ip(_)));
@@ -259,7 +256,11 @@ async fn mock_transport_clones_share_one_virtual_net() {
 #[tokio::test]
 async fn mock_transport_dial_without_listener_is_refused() {
     let transport = MockTransport::new();
-    let err = expect_err(transport.dial_addr("127.0.0.1:21084".parse().unwrap()).await);
+    let err = expect_err(
+        transport
+            .dial_addr("127.0.0.1:21084".parse().unwrap())
+            .await,
+    );
     match err {
         NetError::Io(e) => assert_eq!(e.kind(), std::io::ErrorKind::ConnectionRefused),
         other => panic!("expected io error, got {other:?}"),
@@ -304,7 +305,10 @@ async fn mock_udp_send_to_unbound_endpoint_is_refused() {
         .await
         .unwrap();
     let err = client
-        .send_to(b"x", Endpoint::direct("127.0.0.1:21087".parse::<SocketAddr>().unwrap()))
+        .send_to(
+            b"x",
+            Endpoint::direct("127.0.0.1:21087".parse::<SocketAddr>().unwrap()),
+        )
         .await
         .unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);

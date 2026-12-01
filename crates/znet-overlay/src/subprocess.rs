@@ -284,7 +284,11 @@ impl SubprocessEasyTierProvider {
 
 impl Drop for SubprocessEasyTierProvider {
     fn drop(&mut self) {
-        if let Some(mut running) = self.state.lock().unwrap_or_else(|err| err.into_inner()).take()
+        if let Some(mut running) = self
+            .state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take()
         {
             let _ = running.child.kill();
             let _ = running.child.wait();
@@ -362,7 +366,10 @@ impl EasyTierProvider for SubprocessEasyTierProvider {
         let rpc = self.lock().as_ref().map(|r| r.rpc_portal);
         let (peer_count, subnet_route_count) = match rpc {
             Some(rpc) => match self.query_peers(&rpc) {
-                Ok(peers) => (peers.len(), peers.iter().map(|p| p.subnet_routes.len()).sum()),
+                Ok(peers) => (
+                    peers.len(),
+                    peers.iter().map(|p| p.subnet_routes.len()).sum(),
+                ),
                 Err(_) => (0, 0),
             },
             None => (0, 0),
@@ -477,11 +484,7 @@ pub fn core_args(config: &EasyTierConfig, socks5_port: u16) -> Vec<String> {
 }
 
 /// 轮询直到 SOCKS5 端口可连；进程提前退出则带着 stderr 报错。
-fn wait_until_port_open(
-    addr: SocketAddr,
-    timeout: Duration,
-    child: &mut Child,
-) -> NetResult<()> {
+fn wait_until_port_open(addr: SocketAddr, timeout: Duration, child: &mut Child) -> NetResult<()> {
     let probe = SocketAddr::new(addr.ip(), addr.port());
     let deadline = Instant::now() + timeout;
     loop {
@@ -617,7 +620,8 @@ impl OverlayDataPlane for SubprocessDataPlane {
         let proxy = self.proxy;
         let timeout = self.timeout;
         Box::pin(async move {
-            let association = socks5::Socks5UdpAssociation::open(proxy, local.ip(), timeout).await?;
+            let association =
+                socks5::Socks5UdpAssociation::open(proxy, local.ip(), timeout).await?;
             let local_endpoint = znet_core::Endpoint::overlay(local.ip(), local.port());
             Ok(Box::new(Socks5Datagram::new(association, local_endpoint)) as BoxDatagram)
         })

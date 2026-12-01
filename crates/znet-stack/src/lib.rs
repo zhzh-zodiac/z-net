@@ -24,7 +24,5 @@ pub mod udp;
 pub use device::{QueueDevice, DEFAULT_MTU};
 pub use error::StackError;
 pub use nat::{UdpKey, UdpNat, DEFAULT_IDLE_TIMEOUT_MILLIS};
-pub use tcp::{
-    FourTuple, TcpEvent, TcpTerminator, LISTEN_TIMEOUT_MILLIS, SOCKET_BUF,
-};
+pub use tcp::{FourTuple, TcpEvent, TcpTerminator, LISTEN_TIMEOUT_MILLIS, SOCKET_BUF};
 pub use udp::{build_udp, parse_udp, UdpDatagram, UDP_MTU};

@@ -113,11 +113,7 @@ impl UdpNat {
     /// 下行：从会话的出站通道收一个数据报，封成 TUN 可用的完整 IP 包。
     ///
     /// 返回的包方向是 `远端 → 客户端`。
-    pub async fn inbound(
-        &mut self,
-        key: UdpKey,
-        now_millis: i64,
-    ) -> Result<Vec<u8>, StackError> {
+    pub async fn inbound(&mut self, key: UdpKey, now_millis: i64) -> Result<Vec<u8>, StackError> {
         let session = self
             .sessions
             .get_mut(&key)

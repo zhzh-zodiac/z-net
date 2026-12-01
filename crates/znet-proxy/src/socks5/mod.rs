@@ -16,7 +16,7 @@ pub mod server;
 pub mod udp;
 
 pub use client::Socks5Client;
-pub use server::{Socks5Server, Socks5Request};
+pub use server::{Socks5Request, Socks5Server};
 pub use udp::Socks5UdpAssociation;
 
 use znet_core::{NetError, NetResult, Target};
@@ -248,11 +248,7 @@ pub(crate) fn reply_for_error(err: &NetError) -> u8 {
 
 /// 用户名密码字节长度必须能塞进一字节长度前缀。
 pub(crate) fn check_credentials(auth: &Auth) -> NetResult<()> {
-    if let Auth::UsernamePassword {
-        username,
-        password,
-    } = auth
-    {
+    if let Auth::UsernamePassword { username, password } = auth {
         if username.len() > 255 || password.len() > 255 {
             return Err(NetError::Config(
                 "socks5 username/password must be at most 255 bytes".into(),
@@ -288,11 +284,7 @@ pub(crate) async fn client_negotiate(conn: &mut BoxStreamConn, auth: &Auth) -> N
         )));
     }
 
-    if let Auth::UsernamePassword {
-        username,
-        password,
-    } = auth
-    {
+    if let Auth::UsernamePassword { username, password } = auth {
         let mut msg = Vec::with_capacity(3 + username.len() + password.len());
         msg.push(USER_PASS_VERSION);
         msg.push(username.len() as u8);
@@ -332,7 +324,9 @@ mod tests {
 
     #[test]
     fn atyp_ipv6_round_trip() {
-        round_trip(Target::Ip("[2001:db8::1]:443".parse::<SocketAddr>().unwrap()));
+        round_trip(Target::Ip(
+            "[2001:db8::1]:443".parse::<SocketAddr>().unwrap(),
+        ));
     }
 
     #[test]

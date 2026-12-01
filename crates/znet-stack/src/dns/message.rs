@@ -170,9 +170,7 @@ fn read_name(packet: &[u8], start: usize) -> Result<(String, usize), StackError>
                 return Err(malformed("dns compression pointer loop"));
             }
             if target >= pos {
-                return Err(malformed(
-                    "dns compression pointer must point backwards",
-                ));
+                return Err(malformed("dns compression pointer must point backwards"));
             }
             pos = target;
             continue;
@@ -258,7 +256,10 @@ mod tests {
         assert_eq!(&answer[0..2], &[0xC0, 0x0C]);
         assert_eq!(u16::from_be_bytes([answer[2], answer[3]]), TYPE_A);
         assert_eq!(u16::from_be_bytes([answer[4], answer[5]]), CLASS_IN);
-        assert_eq!(u32::from_be_bytes([answer[6], answer[7], answer[8], answer[9]]), 3);
+        assert_eq!(
+            u32::from_be_bytes([answer[6], answer[7], answer[8], answer[9]]),
+            3
+        );
         assert_eq!(u16::from_be_bytes([answer[10], answer[11]]), 4);
         assert_eq!(&answer[12..16], &[198, 18, 0, 1]);
     }

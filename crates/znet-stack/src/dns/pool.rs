@@ -347,7 +347,10 @@ mod tests {
 
         assert_eq!(pool.len(), 2);
         assert_eq!(pool.lookup_domain(a), Some("a.example"));
-        assert!(pool.lookup_ip("b.example", 2).is_none(), "b 应为 LRU 被淘汰");
+        assert!(
+            pool.lookup_ip("b.example", 2).is_none(),
+            "b 应为 LRU 被淘汰"
+        );
         assert_eq!(pool.lookup_domain(c), Some("c.example"));
         let _ = b;
     }

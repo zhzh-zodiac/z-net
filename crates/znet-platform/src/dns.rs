@@ -151,10 +151,9 @@ mod tests {
 
     #[test]
     fn parse_empty_output() {
-        assert!(parse_networksetup_dnsservers(
-            "There aren't any DNS Servers set on Wi-Fi."
-        )
-        .is_empty());
+        assert!(
+            parse_networksetup_dnsservers("There aren't any DNS Servers set on Wi-Fi.").is_empty()
+        );
         assert!(parse_networksetup_dnsservers("").is_empty());
     }
 
@@ -238,9 +237,6 @@ mod tests {
         assert_eq!(pairs.len(), 2);
         assert!(pairs.iter().all(|p| p.restore.is_none()));
         assert_eq!(pairs[0].apply.display_line(), "dscacheutil -flushcache");
-        assert_eq!(
-            pairs[1].apply.display_line(),
-            "killall -HUP mDNSResponder"
-        );
+        assert_eq!(pairs[1].apply.display_line(), "killall -HUP mDNSResponder");
     }
 }

@@ -319,12 +319,11 @@ pub fn parse_lsof_sockets(output: &str) -> Vec<LsofSocket> {
 
     for line in output.lines() {
         let line = line.trim_end();
-        let Some((&tag, value)) = line.as_bytes().split_first().map(|(tag, rest)| {
-            (
-                tag,
-                std::str::from_utf8(rest).unwrap_or_default(),
-            )
-        }) else {
+        let Some((&tag, value)) = line
+            .as_bytes()
+            .split_first()
+            .map(|(tag, rest)| (tag, std::str::from_utf8(rest).unwrap_or_default()))
+        else {
             continue;
         };
         match tag {
@@ -401,16 +400,18 @@ fn pick_record<'a>(records: &'a [LsofSocket], key: &SocketKey) -> Option<&'a Lso
     records
         .iter()
         .find(|record| {
-            record.local == key.local
-                && key.remote.is_some()
-                && record.remote == key.remote
+            record.local == key.local && key.remote.is_some() && record.remote == key.remote
         })
         .or_else(|| {
-            records.iter().find(|record| {
-                record.local.port() == key.port() && record.remote.is_none()
-            })
+            records
+                .iter()
+                .find(|record| record.local.port() == key.port() && record.remote.is_none())
         })
-        .or_else(|| records.iter().find(|record| record.local.port() == key.port()))
+        .or_else(|| {
+            records
+                .iter()
+                .find(|record| record.local.port() == key.port())
+        })
 }
 
 /// 内存实现：单测与「进程查询不可用」的降级路径用。
@@ -574,9 +575,9 @@ mod tests {
 
     #[test]
     fn resolver_failure_propagates_as_platform_error() {
-        let exec = Arc::new(ScriptedExecutor::new(vec![Err(PlatformError::Unsupported(
-            "lsof missing".into(),
-        ))]));
+        let exec = Arc::new(ScriptedExecutor::new(vec![Err(
+            PlatformError::Unsupported("lsof missing".into()),
+        )]));
         let resolver = MacProcessResolver::with_executor(exec);
         assert!(resolver.resolve(&key("port")).is_err());
     }
@@ -599,10 +600,7 @@ mod tests {
             resolver.resolve_port(SocketProto::Tcp, 1080).unwrap(),
             Some(chatgpt)
         );
-        assert_eq!(
-            resolver.resolve_port(SocketProto::Udp, 1080).unwrap(),
-            None
-        );
+        assert_eq!(resolver.resolve_port(SocketProto::Udp, 1080).unwrap(), None);
     }
 
     /// 按顺序返回预设结果的执行器，同时记录每次调用参数。

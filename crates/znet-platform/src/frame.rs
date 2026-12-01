@@ -71,7 +71,10 @@ impl std::fmt::Display for FrameError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             FrameError::TooShort(n) => {
-                write!(f, "utun frame too short: {n} bytes (need {FRAME_HEADER_LEN})")
+                write!(
+                    f,
+                    "utun frame too short: {n} bytes (need {FRAME_HEADER_LEN})"
+                )
             }
             FrameError::UnknownFamily(header) => write!(
                 f,

@@ -4,7 +4,7 @@
   Build a portable z-net bundle for Windows x64.
 
 .DESCRIPTION
-  Builds znetd.exe, znet-cli.exe and znet_flutter.exe in release mode and
+  Builds znetd.exe, znet-cli.exe and z-net.exe in release mode and
   stages the Flutter Release directory plus the two CLIs and wintun.dll into
   a single folder that can be zipped and shipped.
 

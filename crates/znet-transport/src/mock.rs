@@ -139,7 +139,9 @@ fn wildcard_of(addr: SocketAddr) -> SocketAddr {
 
 fn require_direct(endpoint: Endpoint) -> NetResult<SocketAddr> {
     endpoint.as_socket_addr().ok_or_else(|| {
-        NetError::Unsupported(format!("MockTransport 只能承载 Direct 端点，收到 {endpoint}"))
+        NetError::Unsupported(format!(
+            "MockTransport 只能承载 Direct 端点，收到 {endpoint}"
+        ))
     })
 }
 
@@ -263,7 +265,12 @@ impl StreamConn for MockStream {
         Box::pin(async move { self.inner.shutdown().await })
     }
 
-    fn into_split(self: Box<Self>) -> Option<(Box<dyn tokio::io::AsyncRead + Send + Unpin>, Box<dyn tokio::io::AsyncWrite + Send + Unpin>)> {
+    fn into_split(
+        self: Box<Self>,
+    ) -> Option<(
+        Box<dyn tokio::io::AsyncRead + Send + Unpin>,
+        Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
+    )> {
         let (read, write) = tokio::io::split(self.inner);
         Some((Box::new(read), Box::new(write)))
     }
@@ -336,9 +343,10 @@ struct MockAcceptor {
 impl StreamAcceptor for MockAcceptor {
     fn accept(&mut self) -> BoxFuture<'_, io::Result<(BoxStreamConn, Target)>> {
         Box::pin(async move {
-            let pending = self.rx.recv().await.ok_or_else(|| {
-                io::Error::new(io::ErrorKind::BrokenPipe, "mock listener closed")
-            })?;
+            let pending =
+                self.rx.recv().await.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "mock listener closed")
+                })?;
             Ok((pending.conn, pending.peer))
         })
     }
@@ -356,11 +364,7 @@ struct MockDatagram {
 }
 
 impl Datagram for MockDatagram {
-    fn send_to<'a>(
-        &'a mut self,
-        buf: &'a [u8],
-        dst: Endpoint,
-    ) -> BoxFuture<'a, io::Result<usize>> {
+    fn send_to<'a>(&'a mut self, buf: &'a [u8], dst: Endpoint) -> BoxFuture<'a, io::Result<usize>> {
         Box::pin(async move {
             let Endpoint::Direct { addr } = dst else {
                 return Err(io::Error::new(

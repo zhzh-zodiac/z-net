@@ -383,9 +383,7 @@ fn kind_from_interface_name(name: &str) -> InterfaceKind {
     match name {
         "en0" => InterfaceKind::Wifi,
         other if other.starts_with("en") => InterfaceKind::Wired,
-        other if other.starts_with("pdp") || other.starts_with("wwan") => {
-            InterfaceKind::Cellular
-        }
+        other if other.starts_with("pdp") || other.starts_with("wwan") => InterfaceKind::Cellular,
         _ => InterfaceKind::Other,
     }
 }
@@ -496,10 +494,7 @@ impl RecoverySupervisor {
     }
 
     /// 订阅系统事件：监听线程把事件转给本协调器。
-    pub fn start(
-        self: &Arc<Self>,
-        interval: Duration,
-    ) -> Result<MonitorHandle, PlatformError> {
+    pub fn start(self: &Arc<Self>, interval: Duration) -> Result<MonitorHandle, PlatformError> {
         let sink: Arc<dyn NetworkEventSink> = Arc::new(SupervisorSink {
             supervisor: Arc::clone(self),
         });
@@ -655,7 +650,8 @@ mod tests {
                                       gateway: 10.64.64.64\n\
                                    interface: pdp_ip0\n";
 
-    const IFCONFIG_EN0: &str = "en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\
+    const IFCONFIG_EN0: &str =
+        "en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\
                                 \tether aa:bb:cc:dd:ee:ff\n\
                                 \tinet 192.168.1.5 netmask 0xffffff00 broadcast 192.168.1.255\n\
                                 \tinet6 fe80::1%en0 prefixlen 64 secured scopeid 0x4\n";
@@ -669,16 +665,29 @@ mod tests {
                                   Ethernet Address: 11:22:33:44:55:66\n";
 
     fn wifi() -> PhysicalInterface {
-        PhysicalInterface::new("en0", 4, InterfaceKind::Wifi, Some("192.168.1.5".parse().unwrap()))
+        PhysicalInterface::new(
+            "en0",
+            4,
+            InterfaceKind::Wifi,
+            Some("192.168.1.5".parse().unwrap()),
+        )
     }
 
     fn cellular() -> PhysicalInterface {
-        PhysicalInterface::new("pdp_ip0", 9, InterfaceKind::Cellular, Some("10.64.64.10".parse().unwrap()))
+        PhysicalInterface::new(
+            "pdp_ip0",
+            9,
+            InterfaceKind::Cellular,
+            Some("10.64.64.10".parse().unwrap()),
+        )
     }
 
     #[test]
     fn parses_default_route_interface() {
-        assert_eq!(parse_default_route_interface(ROUTE_DEFAULT).as_deref(), Some("en0"));
+        assert_eq!(
+            parse_default_route_interface(ROUTE_DEFAULT).as_deref(),
+            Some("en0")
+        );
         assert_eq!(
             parse_default_route_interface(ROUTE_CELLULAR).as_deref(),
             Some("pdp_ip0")
@@ -689,8 +698,14 @@ mod tests {
 
     #[test]
     fn parses_ifconfig_ipv4_only() {
-        assert_eq!(parse_ifconfig_inet(IFCONFIG_EN0), Some("192.168.1.5".parse().unwrap()));
-        assert_eq!(parse_ifconfig_inet("en0: flags=1\n\tinet6 fe80::1%en0\n"), None);
+        assert_eq!(
+            parse_ifconfig_inet(IFCONFIG_EN0),
+            Some("192.168.1.5".parse().unwrap())
+        );
+        assert_eq!(
+            parse_ifconfig_inet("en0: flags=1\n\tinet6 fe80::1%en0\n"),
+            None
+        );
     }
 
     #[test]
@@ -703,16 +718,28 @@ mod tests {
                 ("Ethernet".to_owned(), "en5".to_owned())
             ]
         );
-        assert_eq!(hardware_port_kind(HARDWARE_PORTS, "en0"), InterfaceKind::Wifi);
-        assert_eq!(hardware_port_kind(HARDWARE_PORTS, "en5"), InterfaceKind::Wired);
-        assert_eq!(hardware_port_kind(HARDWARE_PORTS, "en9"), InterfaceKind::Other);
+        assert_eq!(
+            hardware_port_kind(HARDWARE_PORTS, "en0"),
+            InterfaceKind::Wifi
+        );
+        assert_eq!(
+            hardware_port_kind(HARDWARE_PORTS, "en5"),
+            InterfaceKind::Wired
+        );
+        assert_eq!(
+            hardware_port_kind(HARDWARE_PORTS, "en9"),
+            InterfaceKind::Other
+        );
     }
 
     #[test]
     fn port_labels_map_to_kinds() {
         assert_eq!(kind_for_port_label("Wi-Fi"), InterfaceKind::Wifi);
         assert_eq!(kind_for_port_label("iPhone USB"), InterfaceKind::Cellular);
-        assert_eq!(kind_for_port_label("Thunderbolt Ethernet"), InterfaceKind::Wired);
+        assert_eq!(
+            kind_for_port_label("Thunderbolt Ethernet"),
+            InterfaceKind::Wired
+        );
         assert_eq!(kind_for_port_label("Bridge"), InterfaceKind::Other);
         assert!(InterfaceKind::Wifi.is_physical());
         assert!(!InterfaceKind::Other.is_physical());
