@@ -2878,52 +2878,61 @@ class _DashboardState extends State<Dashboard> {
       builder: (dialogContext) => StatefulBuilder(
         builder: (dialogContext, update) => AlertDialog(
           key: const Key('shared-exit-dialog'),
-          title: const Text('新增共享出口'),
+          title: const Text(
+            '新增共享出口',
+            style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+          ),
           content: SizedBox(
             width: 400,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                DropdownButtonFormField<String>(
-                  key: const Key('shared-exit-outbound'),
-                  initialValue: outbound,
-                  decoration: const InputDecoration(labelText: '本机线路'),
-                  items: choices
-                      .map(
-                        (line) => DropdownMenuItem<String>(
-                          value: '${line['name']}',
-                          child: Text('${line['name']}'),
-                        ),
-                      )
-                      .toList(),
-                  onChanged: (value) => update(() {
-                    if (value != null) {
-                      outbound = value;
-                      name = value;
-                    }
-                  }),
-                ),
-                TextFormField(
-                  key: ValueKey('shared-exit-name-$outbound'),
-                  initialValue: name,
-                  decoration: const InputDecoration(labelText: '共享名称'),
-                  onChanged: (value) => name = value,
-                ),
-                TextFormField(
-                  key: const Key('shared-exit-port'),
-                  initialValue: port,
-                  keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(labelText: '组网端口'),
-                  onChanged: (value) => port = value,
-                ),
-                TextFormField(
-                  key: const Key('shared-exit-peers'),
-                  decoration: const InputDecoration(
-                    labelText: '允许访问的对端 VIP（可选，留空允许同组网所有设备）',
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  DropdownButtonFormField<String>(
+                    key: const Key('shared-exit-outbound'),
+                    initialValue: outbound,
+                    decoration: const InputDecoration(labelText: '本机线路'),
+                    items: choices
+                        .map(
+                          (line) => DropdownMenuItem<String>(
+                            value: '${line['name']}',
+                            child: Text('${line['name']}'),
+                          ),
+                        )
+                        .toList(),
+                    onChanged: (value) => update(() {
+                      if (value != null) {
+                        outbound = value;
+                        name = value;
+                      }
+                    }),
                   ),
-                  onChanged: (value) => allowed = value,
-                ),
-              ],
+                  const SizedBox(height: 12),
+                  TextFormField(
+                    key: ValueKey('shared-exit-name-$outbound'),
+                    initialValue: name,
+                    decoration: const InputDecoration(labelText: '共享名称'),
+                    onChanged: (value) => name = value,
+                  ),
+                  const SizedBox(height: 12),
+                  TextFormField(
+                    key: const Key('shared-exit-port'),
+                    initialValue: port,
+                    keyboardType: TextInputType.number,
+                    decoration: const InputDecoration(labelText: '组网端口'),
+                    onChanged: (value) => port = value,
+                  ),
+                  const SizedBox(height: 12),
+                  TextFormField(
+                    key: const Key('shared-exit-peers'),
+                    decoration: const InputDecoration(
+                      labelText: '允许访问的对端 VIP（可选）',
+                      hintText: '留空允许同组网所有设备，多个用逗号分隔',
+                    ),
+                    onChanged: (value) => allowed = value,
+                  ),
+                ],
+              ),
             ),
           ),
           actions: [
@@ -2977,70 +2986,78 @@ class _DashboardState extends State<Dashboard> {
     final exits = DaemonProtocol.objects(_status['shared_exits'] ?? []);
     return _section(
       '本机共享出口',
-      _card(
-        Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Align(
-              alignment: Alignment.centerRight,
-              child: TextButton.icon(
-                key: const Key('add-shared-exit'),
-                onPressed: _busy ? null : _openSharedExitDialog,
-                icon: const Icon(Icons.add, size: 16),
-                label: const Text('新增共享出口'),
+      exits.isEmpty
+          ? _card(
+              Text(
+                '尚未共享本机线路，点击右上角「新增共享出口」可将本机直连或 atrust 等线路共享给同组网设备。',
+                style: TextStyle(fontSize: 12.5, color: palette.textMuted),
+              ),
+            )
+          : _card(
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  ...exits.map((exit) {
+                    final peers = exit['allowed_peers'] is List
+                        ? exit['allowed_peers'] as List
+                        : const [];
+                    return Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 4),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  '${exit['name']}',
+                                  style: TextStyle(
+                                    color: palette.textPrimary,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  '${exit['outbound']}  ·  :${exit['port']}  ·  ${peers.isEmpty ? '同组网全部设备' : '仅 ${peers.length} 台白名单设备'}',
+                                  style: TextStyle(
+                                    color: palette.textSecondary,
+                                    fontSize: 11,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          ZnetSwitch(
+                            key: Key('shared-exit-toggle-${exit['id']}'),
+                            value: exit['enabled'] != false,
+                            onChanged: (value) => _action(
+                              () => _client.sharedExitUpsert({
+                                ...exit,
+                                'enabled': value,
+                              }),
+                              (_) => '共享出口已更新',
+                            ),
+                          ),
+                          IconButton(
+                            key: Key('shared-exit-delete-${exit['id']}'),
+                            icon: const Icon(Icons.delete_outline, size: 18),
+                            onPressed: () => _action(
+                              () => _client.sharedExitDelete('${exit['id']}'),
+                              (_) => '已删除共享出口',
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  }),
+                ],
               ),
             ),
-            if (exits.isEmpty)
-              Text('尚未共享出口', style: TextStyle(color: palette.textMuted)),
-            ...exits.map((exit) {
-              final peers = exit['allowed_peers'] is List
-                  ? exit['allowed_peers'] as List
-                  : const [];
-              return Row(
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          '${exit['name']}',
-                          style: TextStyle(
-                            color: palette.textPrimary,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        Text(
-                          '${exit['outbound']}  ·  :${exit['port']}  ·  ${peers.isEmpty ? '同组网全部设备' : '仅 ${peers.length} 台白名单设备'}',
-                          style: TextStyle(
-                            color: palette.textSecondary,
-                            fontSize: 11,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  ZnetSwitch(
-                    key: Key('shared-exit-toggle-${exit['id']}'),
-                    value: exit['enabled'] != false,
-                    onChanged: (value) => _action(
-                      () =>
-                          _client.sharedExitUpsert({...exit, 'enabled': value}),
-                      (_) => '共享出口已更新',
-                    ),
-                  ),
-                  IconButton(
-                    key: Key('shared-exit-delete-${exit['id']}'),
-                    icon: const Icon(Icons.delete_outline, size: 18),
-                    onPressed: () => _action(
-                      () => _client.sharedExitDelete('${exit['id']}'),
-                      (_) => '已删除共享出口',
-                    ),
-                  ),
-                ],
-              );
-            }),
-          ],
-        ),
+      action: TextButton.icon(
+        key: const Key('add-shared-exit'),
+        onPressed: _busy ? null : _openSharedExitDialog,
+        icon: const Icon(Icons.add, size: 16),
+        label: const Text('新增共享出口'),
       ),
     );
   }
