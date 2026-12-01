@@ -58,6 +58,7 @@ abstract class DaemonClient {
     Map<String, dynamic> snapshot, {
     bool replace = false,
   });
+  Future<Map<String, dynamic>> setTakeover(bool enabled);
 }
 
 /// Base JSON-Lines socket client shared by UDS (macOS/Linux) and loopback TCP (Windows).
@@ -152,6 +153,10 @@ abstract class _SocketDaemonClient implements DaemonClient {
       'replace': replace,
     }),
   );
+
+  @override
+  Future<Map<String, dynamic>> setTakeover(bool enabled) async =>
+      DaemonProtocol.object(await request('set-takeover', {'enabled': enabled}));
 }
 
 /// One JSON request and one JSON response per Unix socket connection.

@@ -101,6 +101,10 @@ pub enum Request {
     },
     /// 请求退出（daemon 进入 `Stopping` 并还原系统状态）。
     Shutdown,
+    /// 暂停 / 恢复单 TUN 接管；暂停时还原系统路由与 NRPT DNS，daemon 与 UI 保持存活。
+    SetTakeover {
+        enabled: bool,
+    },
 }
 
 /// 控制响应。
@@ -324,6 +328,10 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
             None => Response::err("snapshot import requires a runtime"),
         },
         Request::Ping => Response::ok(json!({ "pong": true })),
+        Request::SetTakeover { enabled } => {
+            state.set_takeover_desired(*enabled);
+            Response::ok(json!({ "enabled": enabled, "phase": state.phase().as_str() }))
+        }
         Request::Shutdown => {
             state.set_phase(crate::state::Phase::Stopping);
             Response::ok(json!({ "shutdown": true }))
@@ -1039,6 +1047,26 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
         assert_eq!(handle(&state, &Request::Ping).data.unwrap()["pong"], true);
         assert!(handle(&state, &Request::Shutdown).is_ok());
         assert_eq!(state.phase(), crate::state::Phase::Stopping);
+    }
+
+    #[test]
+    fn set_takeover_toggles_desired_and_reports_phase() {
+        let state = state();
+        let paused = handle(&state, &Request::SetTakeover { enabled: false });
+        assert!(paused.is_ok());
+        let data = paused.data.unwrap();
+        assert_eq!(data["enabled"], false);
+        assert_eq!(data["phase"], state.phase().as_str());
+        assert!(!state.takeover_desired());
+        // 暂停 -> 恢复
+        let resumed = handle(&state, &Request::SetTakeover { enabled: true });
+        assert!(resumed.is_ok());
+        assert_eq!(resumed.data.unwrap()["enabled"], true);
+        assert!(state.takeover_desired());
+        assert_eq!(
+            encode_request(&Request::SetTakeover { enabled: false }).unwrap(),
+            "{\"cmd\":\"set-takeover\",\"enabled\":false}\n"
+        );
     }
 
     #[test]

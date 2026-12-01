@@ -174,6 +174,58 @@ void main() {
     },
   );
 
+  test('set-takeover encodes and the mock pauses / resumes takeover', () async {
+    expect(
+      DaemonProtocol.encode('set-takeover', {'enabled': false}),
+      '{"cmd":"set-takeover","enabled":false}\n',
+    );
+    expect(
+      DaemonProtocol.encode('set-takeover', {'enabled': true}),
+      '{"cmd":"set-takeover","enabled":true}\n',
+    );
+    final client = MockDaemonClient();
+    expect((await client.status())['takeover'], true);
+    final paused = await client.setTakeover(false);
+    expect(paused['enabled'], false);
+    expect(paused['phase'], 'paused');
+    final status = await client.status();
+    expect(status['phase'], 'paused');
+    expect(status['takeover'], false);
+    expect(status['connections'], 0);
+    expect(await client.conns(), isEmpty);
+    final resumed = await client.setTakeover(true);
+    expect(resumed['enabled'], true);
+    expect(resumed['phase'], 'running');
+    expect((await client.status())['takeover'], true);
+  });
+
+  test('socket client sends set-takeover exactly', () async {
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final requests = <Map<String, dynamic>>[];
+    final subscription = server.listen((socket) async {
+      final line = await socket
+          .cast<List<int>>()
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .first;
+      requests.add(jsonDecode(line) as Map<String, dynamic>);
+      socket.write('{"ok":true,"data":{"enabled":false,"phase":"paused"}}\n');
+      await socket.flush();
+      socket.destroy();
+    });
+    try {
+      final client = TcpDaemonClient('127.0.0.1', server.port);
+      final result = await client.setTakeover(false);
+      expect(result['phase'], 'paused');
+      expect(requests, [
+        {'cmd': 'set-takeover', 'enabled': false},
+      ]);
+    } finally {
+      await subscription.cancel();
+      await server.close();
+    }
+  });
+
   test(
     'mock has realistic topology and scene switch converges connections',
     () async {

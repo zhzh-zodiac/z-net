@@ -105,11 +105,13 @@ class MockDaemonClient implements DaemonClient {
   ];
   String? _exit = 'AnyTLS-URLTest';
   int _epoch = 0;
+  bool _takeover = true;
   int testRuns = 0;
 
   @override
   Future<Map<String, dynamic>> status() async => {
-    'phase': 'running',
+    'phase': _takeover ? 'running' : 'paused',
+    'takeover': _takeover,
     'tun': 'utun7',
     'virtual_ipv4': '10.144.0.8/24',
     'overlay_wired': true,
@@ -308,6 +310,14 @@ class MockDaemonClient implements DaemonClient {
       'dns_cleared': true,
       'runtime_rebuilt': true,
     };
+  }
+
+  @override
+  Future<Map<String, dynamic>> setTakeover(bool enabled) async {
+    _takeover = enabled;
+    // 暂停接管后 TUN 已经不在，存量连接不可能还活着。
+    if (!enabled) _connections.clear();
+    return {'enabled': enabled, 'phase': _takeover ? 'running' : 'paused'};
   }
 
   @override

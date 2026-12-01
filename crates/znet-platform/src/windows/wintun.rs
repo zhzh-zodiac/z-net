@@ -5,13 +5,14 @@ use std::ffi::c_void;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE, WAIT_OBJECT_0};
 use windows_sys::Win32::NetworkManagement::{
     IpHelper::ConvertInterfaceLuidToIndex, Ndis::NET_LUID_LH,
 };
 use windows_sys::Win32::System::{
     LibraryLoader::{GetProcAddress, LoadLibraryW},
-    Threading::{WaitForSingleObject, INFINITE},
+    Threading::WaitForSingleObject,
 };
 
 type Create = unsafe extern "system" fn(*const u16, *const u16, *const c_void) -> *mut c_void;
@@ -152,6 +153,7 @@ impl Drop for WintunAdapter {
 pub struct WintunSession {
     adapter: WintunAdapter,
     handle: usize,
+    closed: AtomicBool,
 }
 // SAFETY: Wintun permits concurrent reads and writes on a live session.
 unsafe impl Send for WintunSession {}
@@ -172,7 +174,13 @@ impl WintunSession {
         Ok(Self {
             adapter,
             handle: handle as usize,
+            closed: AtomicBool::new(false),
         })
+    }
+    /// Signal any reader blocked in [`Self::read_packet`] to exit; idempotent.
+    /// The underlying Wintun session is ended in [`Drop`] once all readers release `Arc`.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
     }
     pub fn name(&self) -> &str {
         self.adapter.name()
@@ -181,9 +189,16 @@ impl WintunSession {
         self.adapter.interface_index()
     }
     pub fn read_packet(&self, buf: &mut [u8]) -> Result<usize, PlatformError> {
+        const WAIT_TIMEOUT: u32 = 258;
         loop {
+            if self.closed.load(Ordering::SeqCst) {
+                return Err(PlatformError::Io(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "wintun session closed",
+                )));
+            }
             let mut len = 0;
-            // SAFETY: Session remains live through this call and `len` is writable.
+            // SAFETY: Session remains live until `Drop`, which only runs after all `Arc` clones end.
             let ptr = unsafe { (self.adapter.api.receive)(self.handle as *mut c_void, &mut len) };
             if ptr.is_null() {
                 let err = io::Error::last_os_error();
@@ -196,7 +211,8 @@ impl WintunSession {
                     return Err(io::Error::last_os_error().into());
                 }
                 // SAFETY: The event remains valid while this session is live.
-                if unsafe { WaitForSingleObject(event, INFINITE) } != WAIT_OBJECT_0 {
+                let wait = unsafe { WaitForSingleObject(event, 50) };
+                if wait != WAIT_OBJECT_0 && wait != WAIT_TIMEOUT {
                     return Err(io::Error::last_os_error().into());
                 }
                 continue;
@@ -244,10 +260,14 @@ impl PacketIo for WintunSession {
     fn write_packet(&self, packet: &[u8]) -> Result<(), PlatformError> {
         self.write_packet(packet)
     }
+    fn close(&self) {
+        WintunSession::close(self);
+    }
 }
 impl Drop for WintunSession {
     fn drop(&mut self) {
-        // SAFETY: This handle was returned by StartSession; adapter and DLL are still live.
+        self.closed.store(true, Ordering::SeqCst);
+        // SAFETY: Drop runs only after the last Arc<WintunDevice> (including reader thread) exits.
         unsafe { (self.adapter.api.end)(self.handle as *mut c_void) };
     }
 }

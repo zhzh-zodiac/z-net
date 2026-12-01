@@ -92,6 +92,55 @@ pub(super) async fn real_mode(
             dll.display()
         ));
     }
+    // 控制面只起一次：暂停接管期间 daemon 与 UI 必须保持存活，
+    // 否则用户就没有任何入口把接管恢复回来。
+    let server = ControlServer::new(&socket);
+    let server_state = Arc::clone(&state);
+    let server_task = tokio::spawn(async move { server.serve(server_state).await });
+    let mut runner = SystemRunner;
+    let mut outcome = Ok(());
+    while state.phase() != Phase::Stopping {
+        if state.takeover_desired() {
+            if let Err(err) = takeover_cycle(
+                &config,
+                Arc::clone(&transport),
+                Arc::clone(&runtime),
+                Arc::clone(&state),
+                overlay.as_ref(),
+                &mut runner,
+            )
+            .await
+            {
+                state.set_phase(Phase::Stopping);
+                outcome = Err(err);
+                break;
+            }
+        } else {
+            state.set_phase(Phase::Paused);
+            tokio::select! {
+                _ = shutdown_signal() => state.set_phase(Phase::Stopping),
+                _ = tokio::time::sleep(Duration::from_millis(120)) => {}
+            }
+        }
+    }
+    server_task.abort();
+    state.set_phase(Phase::Stopped);
+    drop(overlay);
+    outcome
+}
+
+/// 一轮完整接管：下发路由 / DNS -> 跑数据面 -> 还原。
+///
+/// 返回时系统路由与 NRPT 规则一定已被还原（`Takeover::apply` 失败时会自行回滚），
+/// 调用方据此决定是继续暂停还是退出。
+async fn takeover_cycle(
+    config: &ZnetConfig,
+    transport: Arc<dyn Transport>,
+    runtime: Arc<Runtime>,
+    state: Arc<DaemonState>,
+    overlay: Option<&OverlaySession>,
+    runner: &mut SystemRunner,
+) -> Result<(), String> {
     let tun = Arc::new(
         WintunDevice::open("znet0", "z-net", None)
             .map_err(|e| format!("open Wintun znet0 (run as administrator): {e}"))?,
@@ -134,41 +183,26 @@ pub(super) async fn real_mode(
         None
     };
     pairs.extend(WindowsTakeoverPlan::new(routes, dns).pairs());
-    let mut runner = SystemRunner;
-    let server = ControlServer::new(&socket);
-    let server_state = Arc::clone(&state);
-    let server_task = tokio::spawn(async move { server.serve(server_state).await });
-    let mut takeover = match Takeover::apply(&pairs, &mut runner) {
-        Ok(takeover) => takeover,
-        Err(err) => {
-            state.set_phase(Phase::Stopping);
-            server_task.abort();
-            state.set_phase(Phase::Stopped);
-            return Err(format!("Windows takeover: {err}"));
-        }
-    };
-    let outcome = if state.phase() == Phase::Stopping {
-        Ok(())
-    } else {
-        state.set_phase(Phase::Running);
-        println!("tun          znet0 (index {index})");
-        data_loop(
-            &config,
-            transport,
-            runtime,
-            Arc::clone(&state),
-            &tun,
-            overlay.as_ref(),
-        )
-        .await
-    };
-    state.set_phase(Phase::Stopping);
-    server_task.abort();
+    let mut takeover = Takeover::apply(&pairs, runner)
+        .map_err(|err| format!("Windows takeover: {err}"))?;
+    state.set_takeover_active(true);
+    state.set_phase(Phase::Running);
+    println!("tun          znet0 (index {index})");
+    let outcome = data_loop(config, transport, runtime, Arc::clone(&state), &tun, overlay).await;
+    // 先结束 Wintun 会话：读取线程阻塞在 ReceivePacket 上，只有 EndSession
+    // 能让它返回；随后 drop 掉本轮句柄，适配器与 session 才真正关闭。
+    tun.close();
+    drop(tun);
     let restore = takeover
-        .restore(&mut runner)
+        .restore(runner)
         .map_err(|e| format!("Windows restore: {e}"));
-    state.set_phase(Phase::Stopped);
-    drop(overlay);
+    state.set_takeover_active(false);
+    state.clear_tun();
+    // 暂停接管时 TUN 已经不在，存量连接必须一起断掉，否则它们会一直挂在空转的 relay 上。
+    state.registry().converge_all();
+    if state.phase() != Phase::Stopping {
+        state.set_phase(Phase::Paused);
+    }
     outcome?;
     restore
 }
@@ -238,12 +272,15 @@ async fn data_loop(
     let mut tick = tokio::time::interval(Duration::from_millis(10));
     loop {
         tokio::select! {
-            _ = shutdown_signal() => return Ok(()),
+            _ = shutdown_signal() => {
+                state.set_phase(Phase::Stopping);
+                return Ok(());
+            },
             reply = reply_rx.recv() => {
                 if let Some(reply) = reply { tun.write_packet(&reply).map_err(|e| e.to_string())?; }
             },
             _ = tick.tick() => {
-                if state.phase() == Phase::Stopping { return Ok(()); }
+                if state.phase() == Phase::Stopping || !state.takeover_desired() { return Ok(()); }
                 if state.epoch() != epoch {
                     if let Some(current) = state.runtime() {
                         tcp = TcpRelay::new(Arc::clone(current.router()), Arc::clone(state.registry()))

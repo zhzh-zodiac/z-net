@@ -18,6 +18,8 @@ pub fn decode_packet(packet: &[u8]) -> Result<IpFamily, FrameError> {
 pub trait PacketIo: Send + Sync {
     fn read_packet(&self) -> Result<Vec<u8>, PlatformError>;
     fn write_packet(&self, packet: &[u8]) -> Result<(), PlatformError>;
+    /// Ends the session so a reader blocked in [`Self::read_packet`] returns; idempotent.
+    fn close(&self) {}
 }
 
 /// Driver session seam. A Windows service can supply a Wintun session here;
@@ -67,6 +69,10 @@ impl WintunDevice {
         }
         buf[..packet.len()].copy_from_slice(&packet);
         Ok(packet.len())
+    }
+    /// End the session so a reader blocked in [`Self::read_packet`] returns.
+    pub fn close(&self) {
+        self.io.close();
     }
     /// Netsh address change paired with the previous static address or DHCP state.
     /// Pass this pair to `Takeover::apply` so rollback is recorded.

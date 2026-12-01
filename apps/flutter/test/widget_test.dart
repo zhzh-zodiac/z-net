@@ -80,6 +80,38 @@ void main() {
     },
   );
 
+  testWidgets('master switch pauses and resumes single-TUN takeover', (
+    tester,
+  ) async {
+    size(tester, 920, 620);
+    final client = MockDaemonClient();
+    await tester.pumpWidget(ZnetApp(client: client));
+    await tester.pumpAndSettle();
+    expect(find.text('系统接管'), findsOneWidget);
+    expect(find.byKey(const Key('takeover-switch')), findsOneWidget);
+    expect(
+      tester.widget<Switch>(find.byKey(const Key('takeover-switch'))).value,
+      true,
+    );
+    await tester.tap(find.byKey(const Key('takeover-switch')));
+    await tester.pumpAndSettle();
+    expect((await client.status())['phase'], 'paused');
+    expect(find.textContaining('已暂停接管'), findsWidgets);
+    expect(
+      tester.widget<Switch>(find.byKey(const Key('takeover-switch'))).value,
+      false,
+    );
+    await tester.tap(find.byKey(const Key('takeover-switch')));
+    await tester.pumpAndSettle();
+    expect((await client.status())['phase'], 'running');
+    expect(find.text('已恢复单 TUN 接管'), findsOneWidget);
+    expect(
+      tester.widget<Switch>(find.byKey(const Key('takeover-switch'))).value,
+      true,
+    );
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('theme, snapshot export/import and scene drawer edit', (
     tester,
   ) async {

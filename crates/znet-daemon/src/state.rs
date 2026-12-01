@@ -37,6 +37,8 @@ pub enum Phase {
     Stopping,
     /// 运行中但能力受限（例如 EasyTier 未接入真实数据面）。
     Degraded,
+    /// 用户主动暂停接管：系统路由 / DNS 已还原，daemon 与 UI 仍在运行。
+    Paused,
 }
 
 impl Phase {
@@ -47,6 +49,7 @@ impl Phase {
             Phase::Running => "running",
             Phase::Stopping => "stopping",
             Phase::Degraded => "degraded",
+            Phase::Paused => "paused",
         }
     }
 }
@@ -99,6 +102,9 @@ pub struct StatusReport {
     pub connections: usize,
     /// 配置世代：每次「需要收敛存量连接」的变更 +1。
     pub epoch: u64,
+    /// 当前是否真正处于单 TUN 接管状态（暂停后为 `false`）。
+    #[serde(default)]
+    pub takeover: bool,
 }
 
 /// 场景开关结果。
@@ -137,6 +143,10 @@ struct Inner {
     scenes: Vec<SceneRuleGroup>,
     epoch: u64,
     tun_available: bool,
+    /// 用户是否希望接管（默认 `true`）；暂停 / 恢复只改这个开关。
+    takeover_desired: bool,
+    /// 数据面是否已真正接管系统路由 / DNS。
+    takeover_active: bool,
 }
 
 /// 守护进程共享状态。
@@ -170,6 +180,8 @@ impl DaemonState {
                 scenes: Vec::new(),
                 epoch: 0,
                 tun_available: znet_platform::tun_available(),
+                takeover_desired: true,
+                takeover_active: false,
             }),
             registry: Arc::new(ConnectionRegistry::new()),
             runtime: Mutex::new(None),
@@ -334,6 +346,39 @@ impl DaemonState {
     /// TUN 设备名。
     pub fn tun(&self) -> Option<String> {
         self.inner.lock().unwrap().tun.clone()
+    }
+
+    /// 清空 TUN 设备名（暂停接管 / 退出时调用）。
+    pub fn clear_tun(&self) {
+        self.inner.lock().unwrap().tun = None;
+    }
+
+    /// 用户是否希望接管系统（默认 `true`）。
+    pub fn takeover_desired(&self) -> bool {
+        self.inner.lock().unwrap().takeover_desired
+    }
+
+    /// 设置接管开关，返回设置前的值。
+    ///
+    /// 无真实 TUN 能力时阶段只有 `Degraded` / `Paused` 两种，这里同步切换，
+    /// 让 UI 在空跑模式下也能如实反映「暂停 / 恢复」。
+    pub fn set_takeover_desired(&self, enabled: bool) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        let previous = inner.takeover_desired;
+        inner.takeover_desired = enabled;
+        if !inner.tun_available {
+            if !enabled && inner.phase == Phase::Degraded {
+                inner.phase = Phase::Paused;
+            } else if enabled && inner.phase == Phase::Paused {
+                inner.phase = Phase::Degraded;
+            }
+        }
+        previous
+    }
+
+    /// 记录数据面是否已真正接管。
+    pub fn set_takeover_active(&self, active: bool) {
+        self.inner.lock().unwrap().takeover_active = active;
     }
 
     /// 用 EasyTier 的实时状态刷新对端与路由。
@@ -578,6 +623,7 @@ impl DaemonState {
             scenes: inner.scenes.clone(),
             connections,
             epoch: inner.epoch,
+            takeover: inner.takeover_active,
         }
     }
 }

@@ -248,15 +248,58 @@ class _DashboardState extends State<Dashboard> {
     _toast(value ? '已进入演示模式' : '已返回本机 daemon');
   }
 
+  /// 暂停 / 恢复单 TUN 接管。
+  ///
+  /// Windows 真实 TUN 的还原（删路由、删 NRPT 规则）与重新下发都由 daemon
+  /// 异步完成，所以这里轮询到阶段落定为止；演示 / 空跑模式一次刷新即可。
+  Future<void> _toggleTakeover(bool enabled) async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      await _client.setTakeover(enabled);
+      final expected = enabled ? 'running' : 'paused';
+      final waiting = !_demo && _status['tun_available'] == true;
+      final attempts = waiting ? 12 : 1;
+      for (var attempt = 0; attempt < attempts; attempt++) {
+        await _refresh(silent: true);
+        if (!mounted) return;
+        if (_status['phase'] == expected) break;
+        if (attempt + 1 < attempts) {
+          await Future<void>.delayed(const Duration(milliseconds: 500));
+        }
+      }
+      if (!mounted) return;
+      _toast(enabled ? '已恢复单 TUN 接管' : '已暂停接管，路由与 DNS 已还原');
+    } catch (error) {
+      _toast('操作失败：$error');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
   String get _phase => switch (_status['phase']) {
     'running' => '${_status['platform']}' == 'windows-wintun'
         ? '单 TUN 已接管'
         : '已接管 · Wintun / utun',
     'degraded' => '仅控制面（空跑）',
+    'paused' => '已暂停接管（系统直连）',
     'starting' => '正在连接',
     'stopping' => '正在停止',
     _ => '未连接',
   };
+
+  /// 当前接管开关状态；老版本 daemon 没有 `takeover` 字段时按 phase 推断。
+  bool get _takeoverOn {
+    final takeover = _status['takeover'];
+    if (takeover is bool) return takeover;
+    return _status['phase'] != 'paused';
+  }
+
+  bool get _showTakeoverSwitch =>
+      _demo ||
+      _status['tun_available'] == true ||
+      _status['phase'] == 'running' ||
+      _status['phase'] == 'paused';
 
   List<String> get _outbounds {
     final names = <String>{
@@ -652,6 +695,47 @@ class _DashboardState extends State<Dashboard> {
     ),
   );
 
+  /// 主控台顶部状态行；`trailing` 通常是接管开关。
+  Widget _consoleStatus({required int peerCount, Widget? trailing}) {
+    final color = _status['phase'] == 'running'
+        ? Colors.green
+        : latencyColor(context, 180);
+    return Row(
+      children: [
+        Icon(Icons.circle, size: 11, color: color),
+        const SizedBox(width: 10),
+        _pill(_phase, color),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Text(
+            '${_status['virtual_ipv4'] ?? '未分配虚拟 IP'} · $peerCount 台设备',
+            overflow: TextOverflow.ellipsis,
+            style: tabular.copyWith(fontSize: 12),
+          ),
+        ),
+        if (trailing != null) ...[const SizedBox(width: 8), trailing],
+      ],
+    );
+  }
+
+  Widget _takeoverToggle(ThemeData theme) => Row(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      Text(
+        '系统接管',
+        style: TextStyle(
+          fontSize: 12,
+          color: theme.colorScheme.onSurfaceVariant,
+        ),
+      ),
+      Switch(
+        key: const Key('takeover-switch'),
+        value: _takeoverOn,
+        onChanged: _busy ? null : _toggleTakeover,
+      ),
+    ],
+  );
+
   Widget _console(bool desktop) {
     final theme = Theme.of(context);
     final peers = DaemonProtocol.objects(_status['peers'] ?? []);
@@ -659,31 +743,25 @@ class _DashboardState extends State<Dashboard> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _card(
-          Row(
-            children: [
-              Icon(
-                Icons.circle,
-                size: 11,
-                color: _status['phase'] == 'running'
-                    ? Colors.green
-                    : latencyColor(context, 180),
-              ),
-              const SizedBox(width: 10),
-              _pill(
-                _phase,
-                _status['phase'] == 'running'
-                    ? Colors.green
-                    : latencyColor(context, 180),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Text(
-                  '${_status['virtual_ipv4'] ?? '未分配虚拟 IP'} · ${peers.length} 台设备',
-                  overflow: TextOverflow.ellipsis,
-                  style: tabular.copyWith(fontSize: 12),
-                ),
-              ),
-            ],
+          LayoutBuilder(
+            builder: (context, size) {
+              if (!_showTakeoverSwitch) return _consoleStatus(peerCount: peers.length);
+              final toggle = _takeoverToggle(theme);
+              // 窄屏放不下一行时把开关换到第二行，避免挤压 / 溢出。
+              if (size.maxWidth < 420) {
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    _consoleStatus(peerCount: peers.length),
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: toggle,
+                    ),
+                  ],
+                );
+              }
+              return _consoleStatus(peerCount: peers.length, trailing: toggle);
+            },
           ),
         ),
         const SizedBox(height: 20),
