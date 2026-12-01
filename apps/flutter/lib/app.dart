@@ -186,6 +186,12 @@ class _DashboardState extends State<Dashboard> {
         _lines = result[2] as List<Map<String, dynamic>>;
         _routes = result[3] as List<Map<String, dynamic>>;
         _conns = result[4] as List<Map<String, dynamic>>;
+        if (_takeoverPendingTarget != null) {
+          final expected = _takeoverPendingTarget! ? 'running' : 'paused';
+          if (_status['phase'] == expected) {
+            _takeoverPendingTarget = null;
+          }
+        }
         _loadError = null;
         _loading = false;
       });
@@ -260,32 +266,47 @@ class _DashboardState extends State<Dashboard> {
   /// 异步完成，所以这里轮询到阶段落定为止；演示 / 空跑模式一次刷新即可。
   Future<void> _toggleTakeover(bool enabled) async {
     if (_busy) return;
+    // Invalidate any in-flight background poll started before this toggle so
+    // an older `running` snapshot can never overwrite the new state.
+    _version++;
     setState(() {
       _busy = true;
       _takeoverPendingTarget = enabled;
     });
+    var settled = false;
+    var failed = false;
     try {
       await _client.setTakeover(enabled);
       final expected = enabled ? 'running' : 'paused';
       final waiting = !_demo && _status['tun_available'] == true;
-      final attempts = waiting ? 12 : 1;
+      final attempts = waiting ? 40 : 1;
       for (var attempt = 0; attempt < attempts; attempt++) {
         await _refresh(silent: true);
         if (!mounted) return;
-        if (_status['phase'] == expected) break;
+        if (!waiting || _status['phase'] == expected) {
+          settled = true;
+          break;
+        }
         if (attempt + 1 < attempts) {
-          await Future<void>.delayed(const Duration(milliseconds: 500));
+          await Future<void>.delayed(const Duration(milliseconds: 350));
         }
       }
       if (!mounted) return;
-      _toast(enabled ? '已恢复单 TUN 接管' : '已暂停接管，路由与 DNS 已还原');
+      if (settled) {
+        _toast(enabled ? '已恢复单 TUN 接管' : '已暂停接管，路由与 DNS 已还原');
+      } else {
+        _toast(enabled ? '正在后台开启接管，请稍候...' : '正在后台还原网络，请稍候...');
+      }
     } catch (error) {
+      failed = true;
       _toast('操作失败：$error');
     } finally {
       if (mounted) {
         setState(() {
           _busy = false;
-          _takeoverPendingTarget = null;
+          if (settled || failed) {
+            _takeoverPendingTarget = null;
+          }
         });
       }
     }
