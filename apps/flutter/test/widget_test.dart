@@ -19,6 +19,18 @@ class DelayedTakeoverClient extends MockDaemonClient {
   }
 }
 
+class TransitionalTakeoverClient extends MockDaemonClient {
+  TransitionalTakeoverClient(this.phase);
+
+  final String phase;
+
+  @override
+  Future<Map<String, dynamic>> status() async => {
+    ...await super.status(),
+    'phase': phase,
+  };
+}
+
 void main() {
   void size(WidgetTester tester, double width, double height) {
     tester.view.physicalSize = Size(width, height);
@@ -180,6 +192,50 @@ void main() {
       '开启中',
     );
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('cold-start phases use the same Hero loading state', (
+    tester,
+  ) async {
+    size(tester, 920, 620);
+    for (final (phase, target, title, badge) in [
+      ('starting', true, '正在开启单 TUN 接管...', '开启中'),
+      ('stopping', false, '正在暂停并还原系统网络...', '还原中'),
+    ]) {
+      await tester.pumpWidget(
+        ZnetApp(client: TransitionalTakeoverClient(phase)),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(find.text(title), findsOneWidget);
+      expect(find.text(badge), findsWidgets);
+      expect(find.byType(LinearProgressIndicator), findsOneWidget);
+      final control = tester.widget<ZnetSwitch>(
+        find.byKey(const Key('takeover-switch')),
+      );
+      expect(control.value, target);
+      expect(control.loading, true);
+      expect(control.onChanged, isNull);
+      if (!target) {
+        final palette = ZnetColors.of(
+          tester.element(find.byKey(const Key('takeover-switch'))),
+        );
+        expect(
+          tester
+              .widget<CircularProgressIndicator>(
+                find.descendant(
+                  of: find.byKey(const Key('takeover-switch')),
+                  matching: find.byType(CircularProgressIndicator),
+                ),
+              )
+              .color,
+          palette.amber,
+        );
+      }
+
+      await tester.pumpWidget(const SizedBox.shrink());
+    }
   });
 
   testWidgets('paused scene card shows pending badge and toggles immediately', (

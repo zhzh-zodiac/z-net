@@ -291,27 +291,32 @@ class _DashboardState extends State<Dashboard> {
 
   // -------------------------------------------------------------- 派生状态
 
-  String get _phase => switch (_status['phase']) {
-    'running' =>
-      '${_status['platform']}' == 'windows-wintun'
-          ? '单 TUN 已接管'
-          : '已接管 · Wintun / utun',
-    'degraded' => '仅控制面（空跑）',
-    'paused' => '已暂停接管（系统直连）',
-    'starting' => '正在连接',
-    'stopping' => '正在停止',
-    _ => '未连接',
-  };
+  bool? get _effectiveTakeoverPending {
+    if (_takeoverPendingTarget != null) return _takeoverPendingTarget;
+    if (_status['phase'] == 'starting') return true;
+    if (_status['phase'] == 'stopping') return false;
+    return null;
+  }
+
+  String get _phase => _effectiveTakeoverPending != null
+      ? (_effectiveTakeoverPending! ? '正在开启单 TUN 接管...' : '正在暂停并还原系统网络...')
+      : switch (_status['phase']) {
+          'running' =>
+            '${_status['platform']}' == 'windows-wintun'
+                ? '单 TUN 已接管'
+                : '已接管 · Wintun / utun',
+          'degraded' => '仅控制面（空跑）',
+          'paused' => '已暂停接管（系统直连）',
+          _ => '未连接',
+        };
 
   /// 侧栏底部状态胶囊使用的短标签。
-  String get _phaseShort => _takeoverPendingTarget != null
-      ? (_takeoverPendingTarget! ? '开启中' : '还原中')
+  String get _phaseShort => _effectiveTakeoverPending != null
+      ? (_effectiveTakeoverPending! ? '开启中' : '还原中')
       : switch (_status['phase']) {
           'running' => '单 TUN 已接管',
           'paused' => '已暂停接管',
           'degraded' => '仅控制面（空跑）',
-          'starting' => '正在连接',
-          'stopping' => '正在停止',
           _ => '未连接',
         };
 
@@ -558,8 +563,8 @@ class _DashboardState extends State<Dashboard> {
     );
   }
 
-  Color _phaseColor(ZnetPalette palette) => _takeoverPendingTarget != null
-      ? (_takeoverPendingTarget! ? palette.accent : palette.amber)
+  Color _phaseColor(ZnetPalette palette) => _effectiveTakeoverPending != null
+      ? (_effectiveTakeoverPending! ? palette.accent : palette.amber)
       : switch (_status['phase']) {
           'running' => palette.accent,
           'paused' => palette.textMuted,
@@ -1015,9 +1020,9 @@ class _DashboardState extends State<Dashboard> {
           ),
           const SizedBox(height: 2),
           Text(
-            _takeoverPendingTarget == null
+            _effectiveTakeoverPending == null
                 ? '关闭将还原路由与 DNS'
-                : _takeoverPendingTarget!
+                : _effectiveTakeoverPending!
                 ? '正在创建 znet0 与下发路由...'
                 : '正在撤销路由与 NRPT DNS...',
             style: TextStyle(fontSize: 10, color: palette.textMuted),
@@ -1027,11 +1032,14 @@ class _DashboardState extends State<Dashboard> {
       const SizedBox(width: 12),
       ZnetSwitch(
         key: const Key('takeover-switch'),
-        value: _takeoverPendingTarget ?? _takeoverOn,
-        loading: _takeoverPendingTarget != null,
+        value: _effectiveTakeoverPending ?? _takeoverOn,
+        loading: _effectiveTakeoverPending != null,
+        activeColor: _effectiveTakeoverPending == false ? palette.amber : null,
         width: 42,
         height: 24,
-        onChanged: _busy ? null : _toggleTakeover,
+        onChanged: _busy || _effectiveTakeoverPending != null
+            ? null
+            : _toggleTakeover,
       ),
     ],
   );
@@ -1039,10 +1047,9 @@ class _DashboardState extends State<Dashboard> {
   Widget _hero() {
     final palette = ZnetColors.of(context);
     final phase = _status['phase'];
-    final pending = _takeoverPendingTarget;
+    final pending = _effectiveTakeoverPending;
     final running = phase == 'running';
     final paused = phase == 'paused';
-    final starting = phase == 'starting';
     final accent = pending != null
         ? (pending ? palette.accent : palette.amber)
         : running
@@ -1058,7 +1065,7 @@ class _DashboardState extends State<Dashboard> {
         ? '已暂停接管（系统直连）'
         : phase == 'degraded'
         ? '仅控制面（空跑）'
-        : '正在建立接管…';
+        : '未连接';
     final summary =
         '虚拟 IP ${_status['virtual_ipv4'] ?? '未分配'} · '
         '活跃连接 ${_conns.length} · '
@@ -1122,8 +1129,6 @@ class _DashboardState extends State<Dashboard> {
                         ? '系统直连'
                         : running
                         ? '运行中'
-                        : starting
-                        ? '启动中'
                         : '空跑',
                     accent,
                   ),

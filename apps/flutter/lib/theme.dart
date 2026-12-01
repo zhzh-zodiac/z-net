@@ -366,7 +366,7 @@ class ZnetSwitch extends StatelessWidget {
                         height: 10,
                         child: CircularProgressIndicator(
                           strokeWidth: 1.6,
-                          color: onColor,
+                          color: value ? onColor : activeColor ?? palette.amber,
                         ),
                       )
                     : null,
