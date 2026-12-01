@@ -1,6 +1,7 @@
 #include "flutter_window.h"
 
 #include <windows.h>
+#include <shellapi.h>
 
 #include <cstdio>
 #include <cwchar>
@@ -8,6 +9,7 @@
 #include <string>
 
 #include "flutter/generated_plugin_registrant.h"
+#include "resource.h"
 
 namespace {
 
@@ -15,6 +17,10 @@ namespace {
 // file can never make the window unrecoverably tiny.
 constexpr LONG kMinWindowWidth = 600;
 constexpr LONG kMinWindowHeight = 450;
+constexpr UINT kTrayCallbackMessage = WM_APP + 1;
+constexpr UINT kRestoreWindowMessage = WM_APP + 2;
+constexpr UINT kShowWindowMenuItem = 1;
+constexpr UINT kExitMenuItem = 2;
 
 constexpr const wchar_t kStateDirName[] = L"\\z-net";
 constexpr const wchar_t kStateFileName[] = L"\\window_state.txt";
@@ -128,6 +134,16 @@ bool FlutterWindow::OnCreate() {
   RegisterPlugins(flutter_controller_->engine());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
+  tray_icon_.cbSize = static_cast<DWORD>(sizeof(tray_icon_));
+  tray_icon_.hWnd = GetHandle();
+  tray_icon_.uID = 1;
+  tray_icon_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+  tray_icon_.uCallbackMessage = kTrayCallbackMessage;
+  tray_icon_.hIcon = LoadIcon(GetModuleHandle(nullptr),
+                              MAKEINTRESOURCE(IDI_APP_ICON));
+  wcscpy_s(tray_icon_.szTip, L"z-net");
+  tray_icon_added_ = Shell_NotifyIconW(NIM_ADD, &tray_icon_) != FALSE;
+
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
   });
@@ -203,6 +219,11 @@ void FlutterWindow::SaveWindowPlacement() {
 void FlutterWindow::OnDestroy() {
   SaveWindowPlacement();
 
+  if (tray_icon_added_) {
+    Shell_NotifyIconW(NIM_DELETE, &tray_icon_);
+    tray_icon_added_ = false;
+  }
+
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
@@ -210,10 +231,89 @@ void FlutterWindow::OnDestroy() {
   Win32Window::OnDestroy();
 }
 
+void FlutterWindow::RestoreFromTray(HWND hwnd) {
+  ShowWindow(hwnd, SW_SHOW);
+  ShowWindow(hwnd, SW_RESTORE);
+  SetForegroundWindow(hwnd);
+}
+
+void FlutterWindow::ShowTrayMenu(HWND hwnd) {
+  HMENU menu = CreatePopupMenu();
+  if (menu == nullptr) {
+    return;
+  }
+
+  AppendMenuW(menu, MF_STRING, kShowWindowMenuItem,
+              L"\u663e\u793a\u4e3b\u7a97\u53e3");
+  AppendMenuW(menu, MF_STRING, kExitMenuItem,
+              L"\u9000\u51fa z-net\uff08\u8fd8\u539f\u7f51\u7edc\uff09");
+
+  POINT cursor{};
+  if (GetCursorPos(&cursor)) {
+    SetForegroundWindow(hwnd);
+    const UINT command = static_cast<UINT>(TrackPopupMenu(
+        menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, cursor.x, cursor.y, 0, hwnd,
+        nullptr));
+    if (command == kShowWindowMenuItem) {
+      RestoreFromTray(hwnd);
+    } else if (command == kExitMenuItem) {
+      allow_close_ = true;
+      PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    }
+  }
+
+  DestroyMenu(menu);
+  PostMessageW(hwnd, WM_NULL, 0, 0);
+}
+
 LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  // Handle close before Flutter or the base window can destroy the runner.
+  if (message == WM_CLOSE && !allow_close_ && tray_icon_added_) {
+    SaveWindowPlacement();
+    ShowWindow(hwnd, SW_HIDE);
+    if (!tray_hint_shown_) {
+      NOTIFYICONDATAW balloon = tray_icon_;
+      balloon.uFlags = NIF_INFO;
+      balloon.dwInfoFlags = NIIF_INFO;
+      wcscpy_s(balloon.szInfoTitle, L"z-net");
+      wcscpy_s(balloon.szInfo,
+               L"\u5df2\u6700\u5c0f\u5316\u5230\u7cfb\u7edf\u6258\u76d8\uff0c"
+               L"\u7f51\u7edc\u63a5\u7ba1\u4ecd\u5728\u540e\u53f0\u8fd0\u884c\u3002"
+               L"\u53f3\u952e\u6258\u76d8\u56fe\u6807\u53ef\u9000\u51fa\u3002");
+      Shell_NotifyIconW(NIM_MODIFY, &balloon);
+      tray_hint_shown_ = true;
+    }
+    return 0;
+  }
+
+  if (message == kTrayCallbackMessage) {
+    switch (LOWORD(lparam)) {
+      case WM_LBUTTONUP:
+      case WM_LBUTTONDBLCLK:
+        RestoreFromTray(hwnd);
+        break;
+      case WM_RBUTTONUP:
+      case WM_CONTEXTMENU:
+        ShowTrayMenu(hwnd);
+        break;
+    }
+    return 0;
+  }
+
+  if (message == kRestoreWindowMessage) {
+    RestoreFromTray(hwnd);
+    return 0;
+  }
+
+  if (message == WM_QUERYENDSESSION) {
+    allow_close_ = true;
+  } else if (message == WM_ENDSESSION) {
+    allow_close_ = wparam != FALSE;
+  }
+
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =

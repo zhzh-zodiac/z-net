@@ -3,6 +3,7 @@
 
 #include <flutter/dart_project.h>
 #include <flutter/flutter_view_controller.h>
+#include <shellapi.h>
 
 #include <memory>
 
@@ -30,6 +31,14 @@ class FlutterWindow : public Win32Window {
   // Persists the window's normal desktop bounds so a minimized / maximized
   // window still remembers where to come back to.
   void SaveWindowPlacement();
+
+  void RestoreFromTray(HWND hwnd);
+  void ShowTrayMenu(HWND hwnd);
+
+  NOTIFYICONDATAW tray_icon_{};
+  bool tray_icon_added_ = false;
+  bool allow_close_ = false;
+  bool tray_hint_shown_ = false;
 
   // The project to run.
   flutter::DartProject project_;
