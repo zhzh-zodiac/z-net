@@ -189,13 +189,13 @@ async fn takeover_cycle(
     state.set_phase(Phase::Running);
     println!("tun          znet0 (index {index})");
     let outcome = data_loop(config, transport, runtime, Arc::clone(&state), &tun, overlay).await;
-    // 先结束 Wintun 会话：读取线程阻塞在 ReceivePacket 上，只有 EndSession
-    // 能让它返回；随后 drop 掉本轮句柄，适配器与 session 才真正关闭。
+    // 先通知读取线程退出，趁 znet0 适配器仍在时执行路由与 NRPT 还原，
+    // 最后 drop(tun) 销毁 Wintun 适配器与会话。
     tun.close();
-    drop(tun);
     let restore = takeover
         .restore(runner)
         .map_err(|e| format!("Windows restore: {e}"));
+    drop(tun);
     state.set_takeover_active(false);
     state.clear_tun();
     // 暂停接管时 TUN 已经不在，存量连接必须一起断掉，否则它们会一直挂在空转的 relay 上。
