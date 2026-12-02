@@ -384,7 +384,29 @@ async fn data_loop(
                         });
                         continue;
                     }
-                    let _ = scene.decide(&znet_core::Target::Ip(datagram.dst), datagram.src, datagram.dst, znet_platform::SocketProto::Udp);
+                    let route = scene.decide(
+                        &znet_core::Target::Ip(datagram.dst),
+                        datagram.src,
+                        datagram.dst,
+                        znet_platform::SocketProto::Udp,
+                    );
+                    let is_fake_ip = matches!(
+                        datagram.dst.ip(),
+                        std::net::IpAddr::V4(ip) if ip.octets()[0] == 198 && (ip.octets()[1] & 0xfe) == 18
+                    );
+                    let proxied_quic = datagram.dst.port() == 443
+                        && route
+                            .as_ref()
+                            .is_some_and(|r| r.outbound != "direct");
+                    if is_fake_ip || proxied_quic {
+                        // Windows 数据面当前未做代理侧 UDP/QUIC 转发：对发往 fake-IP 或
+                        // 命中代理线路的 UDP:443 (QUIC) 立即回 ICMP Port Unreachable，
+                        // 让 Chrome/Edge 在 <1ms 内回退到 TCP/HTTP2 走代理，不再白等 30s 超时。
+                        if let Some(icmp) = build_icmp_port_unreachable(&packet) {
+                            let _ = tun.write_packet(&icmp);
+                        }
+                        continue;
+                    }
                     let transport = Arc::clone(&transport);
                     let replies = reply_tx.clone();
                     tokio::spawn(async move {
@@ -404,4 +426,52 @@ async fn data_loop(
             }
         }
     }
+}
+
+/// 构造 IPv4 ICMP Destination Unreachable (Type 3, Code 3: Port Unreachable)。
+///
+/// Chrome/Edge 收到后会在 <1ms 内中止 QUIC (UDP:443) 并回退到 TCP/HTTP2。
+fn build_icmp_port_unreachable(original: &[u8]) -> Option<Vec<u8>> {
+    if original.len() < 20 || (original[0] >> 4) != 4 {
+        return None;
+    }
+    let ihl = ((original[0] & 0x0f) as usize) * 4;
+    if ihl < 20 || original.len() < ihl {
+        return None;
+    }
+    let quoted_len = original.len().min(ihl + 8);
+    let icmp_len = 8 + quoted_len;
+    let total_len = 20 + icmp_len;
+    let mut out = vec![0u8; total_len];
+    // IPv4 header: src = original dst, dst = original src, protocol = ICMP(1)
+    out[0] = 0x45;
+    out[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    out[8] = 64; // TTL
+    out[9] = 1; // ICMP
+    out[12..16].copy_from_slice(&original[16..20]);
+    out[16..20].copy_from_slice(&original[12..16]);
+    let ip_cksum = internet_checksum(&out[..20]);
+    out[10..12].copy_from_slice(&ip_cksum.to_be_bytes());
+    // ICMP header: Type 3 (Dest Unreachable), Code 3 (Port Unreachable)
+    out[20] = 3;
+    out[21] = 3;
+    out[28..28 + quoted_len].copy_from_slice(&original[..quoted_len]);
+    let icmp_cksum = internet_checksum(&out[20..]);
+    out[22..24].copy_from_slice(&icmp_cksum.to_be_bytes());
+    Some(out)
+}
+
+fn internet_checksum(data: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    let mut chunks = data.chunks_exact(2);
+    for chunk in &mut chunks {
+        sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+    }
+    if let Some(&last) = chunks.remainder().first() {
+        sum += u32::from(last) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
 }
