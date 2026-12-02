@@ -16,6 +16,12 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
   $old = Join-Path $env:APPDATA 'z-net\znet.toml'
   if (-not (Test-Path -LiteralPath $old)) { throw "No config at $ConfigPath or $old" }
   Copy-Item -LiteralPath $old -Destination $ConfigPath
+  $oldSubs = Join-Path $env:APPDATA 'z-net\subscriptions'
+  if (Test-Path -LiteralPath $oldSubs) {
+    $targetSubs = Join-Path (Split-Path -Parent $ConfigPath) 'subscriptions'
+    New-Item -ItemType Directory -Path $targetSubs -Force | Out-Null
+    Copy-Item -Path (Join-Path $oldSubs '*') -Destination $targetSubs -Recurse -Force -ErrorAction SilentlyContinue
+  }
 }
 if (Get-Service -Name ZNetDaemon -ErrorAction SilentlyContinue) {
   & sc.exe stop ZNetDaemon | Out-Null

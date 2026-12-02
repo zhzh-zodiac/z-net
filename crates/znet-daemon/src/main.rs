@@ -959,7 +959,11 @@ async fn data_loop(
                 if state.phase() == Phase::Stopping || !state.takeover_desired() { return Ok(()); }
                 if state.epoch() != active_epoch {
                     if let Some(current) = state.runtime() {
-                        tcp = TcpRelay::new(Arc::clone(current.router()), Arc::clone(state.registry())).with_scene_router(Arc::new(current.scene_router()));
+                        // 只换选路，不重建 relay：重建会丢掉存量会话与 smoltcp 状态。
+                        tcp.update_routing(
+                            Arc::clone(current.router()),
+                            Arc::new(current.scene_router()),
+                        );
                         dns = current.dns_interceptor();
                         scene_router = current.scene_router();
                         bypass = BypassList::new();

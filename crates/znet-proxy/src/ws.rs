@@ -74,6 +74,36 @@ pub struct WsConn<I> {
     eof: bool,
 }
 
+/// 读半部：只解析帧、只吐明文。
+///
+/// 因为底层连接已被真正切开，读半部手里没有写方向，收到 `PING` 时无法回
+/// `PONG`；这与 `ReadHalfConn` / `Hysteria2ReadHalf` 的单向语义保持一致。
+pub struct WsReadHalf<I> {
+    inner: I,
+    plain: Vec<u8>,
+    pos: usize,
+    fragment: Vec<u8>,
+    pending_raw: Vec<u8>,
+    eof: bool,
+}
+
+/// 写半部：只把明文封成二进制帧。
+pub struct WsWriteHalf<I> {
+    inner: I,
+}
+
+impl<I: std::fmt::Debug> std::fmt::Debug for WsReadHalf<I> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WsReadHalf").finish_non_exhaustive()
+    }
+}
+
+impl<I: std::fmt::Debug> std::fmt::Debug for WsWriteHalf<I> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WsWriteHalf").finish_non_exhaustive()
+    }
+}
+
 impl<I: std::fmt::Debug> std::fmt::Debug for WsConn<I> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WsConn")
@@ -160,18 +190,30 @@ impl<I: StreamConn> WsConn<I> {
 
     /// 直接从底层读一段进缓冲；返回 `false` 表示 EOF。
     async fn fill(&mut self) -> io::Result<bool> {
-        let mut chunk = vec![0u8; 16 * 1024];
-        let n = self.inner.read(&mut chunk).await?;
-        if n == 0 {
-            return Ok(false);
-        }
-        self.pending_raw.extend_from_slice(&chunk[..n]);
-        Ok(true)
+        fill_into(&mut self.inner, &mut self.pending_raw).await
     }
 
     /// 从原始缓冲里解析出一帧，返回 (opcode, fin, payload)。
     fn parse_frame(&mut self) -> Option<(u8, bool, Vec<u8>)> {
-        let buf = &self.pending_raw;
+        parse_frame_from(&mut self.pending_raw)
+    }
+}
+
+/// 从底层读一段原始字节追加到 `pending_raw`；返回 `false` 表示 EOF。
+async fn fill_into<I: StreamConn>(inner: &mut I, pending_raw: &mut Vec<u8>) -> io::Result<bool> {
+    let mut chunk = vec![0u8; 16 * 1024];
+    let n = inner.read(&mut chunk).await?;
+    if n == 0 {
+        return Ok(false);
+    }
+    pending_raw.extend_from_slice(&chunk[..n]);
+    Ok(true)
+}
+
+/// 从原始缓冲里解析出一帧，返回 (opcode, fin, payload)。
+fn parse_frame_from(pending_raw: &mut Vec<u8>) -> Option<(u8, bool, Vec<u8>)> {
+    {
+        let buf: &Vec<u8> = pending_raw;
         if buf.len() < 2 {
             return None;
         }
@@ -221,8 +263,100 @@ impl<I: StreamConn> WsConn<I> {
                 *b ^= m[i % 4];
             }
         }
-        self.pending_raw.drain(..idx + payload_len);
+        pending_raw.drain(..idx + payload_len);
         Some((opcode, fin, payload))
+    }
+}
+
+impl<I: StreamConn> WsReadHalf<I> {
+    /// 解出下一段明文。读半部没有写方向，因此不对 `PING` 回 `PONG`。
+    async fn read_into(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if self.pos < self.plain.len() {
+                let n = std::cmp::min(buf.len(), self.plain.len() - self.pos);
+                buf[..n].copy_from_slice(&self.plain[self.pos..self.pos + n]);
+                self.pos += n;
+                if self.pos >= self.plain.len() {
+                    self.plain.clear();
+                    self.pos = 0;
+                }
+                return Ok(n);
+            }
+            if self.eof {
+                return Ok(0);
+            }
+            while let Some((opcode, fin, payload)) = parse_frame_from(&mut self.pending_raw) {
+                match opcode {
+                    OP_BINARY | OP_TEXT | OP_CONTINUATION => {
+                        self.fragment.extend_from_slice(&payload);
+                        if !fin {
+                            continue;
+                        }
+                        let complete = std::mem::take(&mut self.fragment);
+                        if !complete.is_empty() {
+                            self.plain = complete;
+                            self.pos = 0;
+                            break;
+                        }
+                    }
+                    OP_CLOSE => {
+                        self.eof = true;
+                        return Ok(0);
+                    }
+                    _ => {}
+                }
+            }
+            if self.pos < self.plain.len() {
+                continue;
+            }
+            if !fill_into(&mut self.inner, &mut self.pending_raw).await? {
+                self.eof = true;
+                return Ok(0);
+            }
+        }
+    }
+}
+
+impl<I: StreamConn> StreamConn for WsReadHalf<I> {
+    fn read<'a>(&'a mut self, buf: &'a mut [u8]) -> BoxFuture<'a, io::Result<usize>> {
+        Box::pin(async move { self.read_into(buf).await })
+    }
+
+    fn write_all<'a>(&'a mut self, _buf: &'a [u8]) -> BoxFuture<'a, io::Result<()>> {
+        Box::pin(async {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "websocket read half cannot write",
+            ))
+        })
+    }
+
+    fn shutdown(&mut self) -> BoxFuture<'_, io::Result<()>> {
+        Box::pin(async move { self.inner.shutdown().await })
+    }
+}
+
+impl<I: StreamConn> StreamConn for WsWriteHalf<I> {
+    fn read<'a>(&'a mut self, _buf: &'a mut [u8]) -> BoxFuture<'a, io::Result<usize>> {
+        Box::pin(async { Ok(0) })
+    }
+
+    fn write_all<'a>(&'a mut self, buf: &'a [u8]) -> BoxFuture<'a, io::Result<()>> {
+        Box::pin(async move {
+            if buf.is_empty() {
+                return Ok(());
+            }
+            let frame = encode_frame(OP_BINARY, buf);
+            self.inner.write_all(&frame).await
+        })
+    }
+
+    fn shutdown(&mut self) -> BoxFuture<'_, io::Result<()>> {
+        Box::pin(async move {
+            let frame = encode_frame(OP_CLOSE, &[]);
+            let _ = self.inner.write_all(&frame).await;
+            self.inner.shutdown().await
+        })
     }
 }
 
@@ -300,6 +434,31 @@ impl<I: StreamConn> StreamConn for WsConn<I> {
             self.inner.shutdown().await
         })
     }
+
+    /// 拆成读 / 写半部：帧解析状态留在读侧，写侧只保留封帧能力。
+    fn split_conn(self: Box<Self>) -> Option<(BoxStreamConn, BoxStreamConn)> {
+        let Self {
+            inner,
+            plain,
+            pos,
+            fragment,
+            pending_raw,
+            handshaked: _,
+            eof,
+        } = *self;
+        let (read_inner, write_inner) = Box::new(inner).split_conn()?;
+        Some((
+            Box::new(WsReadHalf {
+                inner: read_inner,
+                plain,
+                pos,
+                fragment,
+                pending_raw,
+                eof,
+            }),
+            Box::new(WsWriteHalf { inner: write_inner }),
+        ))
+    }
 }
 
 /// 在一条 [`BoxStreamConn`] 上完成 WebSocket 升级。
@@ -355,6 +514,7 @@ fn base64_encode(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn accept_matches_rfc6455_example() {
@@ -381,5 +541,128 @@ mod tests {
         let frame = encode_frame(OP_BINARY, &[0u8; 300]);
         assert_eq!(frame[1] & 0x7f, 126);
         assert_eq!(u16::from_be_bytes([frame[2], frame[3]]), 300);
+    }
+
+    /// 服务端方向的帧（不掩码），用于模拟对端。
+    fn server_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x80 | opcode];
+        let len = payload.len();
+        if len < 126 {
+            out.push(len as u8);
+        } else {
+            out.push(126);
+            out.extend_from_slice(&(len as u16).to_be_bytes());
+        }
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[tokio::test]
+    async fn split_conn_relays_frames_bidirectionally() {
+        use znet_core::Endpoint;
+        use znet_transport::{MockTransport, StreamAcceptor, Transport};
+
+        let transport = Arc::new(MockTransport::new());
+        let addr: std::net::SocketAddr = "127.0.0.1:24321".parse().unwrap();
+        let mut acceptor = transport.listen(Endpoint::direct(addr)).await.unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut conn: BoxStreamConn = acceptor.accept().await.unwrap().0;
+            // 读完 Upgrade 握手请求头
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                let n = conn.read(&mut byte).await.unwrap();
+                assert_ne!(n, 0);
+                head.push(byte[0]);
+            }
+            let text = String::from_utf8_lossy(&head).to_string();
+            let key = text
+                .lines()
+                .find_map(|l| {
+                    let (name, value) = l.split_once(':')?;
+                    name.trim()
+                        .eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| value.trim().to_owned())
+                })
+                .expect("client sent Sec-WebSocket-Key");
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                ws_accept(&key)
+            );
+            conn.write_all(resp.as_bytes()).await.unwrap();
+            conn.write_all(&server_frame(OP_BINARY, b"pong")).await.unwrap();
+
+            // 客户端写半部发来的二进制帧必须能被服务端解出来。
+            let mut frame = Vec::new();
+            let mut buf = [0u8; 64];
+            loop {
+                let n = conn.read(&mut buf).await.unwrap();
+                assert_ne!(n, 0);
+                frame.extend_from_slice(&buf[..n]);
+                if let Some((opcode, _, payload)) = parse_frame_from(&mut frame) {
+                    assert_eq!(opcode, OP_BINARY);
+                    assert_eq!(payload, b"ping");
+                    break;
+                }
+            }
+        });
+
+        let client = transport.dial(Endpoint::direct(addr)).await.unwrap();
+        let ws = WsConn::connect(client, &WsConfig::new("example.com", "/ws"))
+            .await
+            .expect("ws handshake");
+        let (mut read, mut write) = Box::new(ws).split_conn().expect("ws supports split_conn");
+
+        write.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 16];
+        let n = read.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"pong");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn split_conn_halves_are_one_directional() {
+        use znet_core::Endpoint;
+        use znet_transport::{MockTransport, StreamAcceptor, Transport};
+
+        let transport = Arc::new(MockTransport::new());
+        let addr: std::net::SocketAddr = "127.0.0.1:24322".parse().unwrap();
+        let mut acceptor = transport.listen(Endpoint::direct(addr)).await.unwrap();
+        tokio::spawn(async move {
+            let mut conn: BoxStreamConn = acceptor.accept().await.unwrap().0;
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                if conn.read(&mut byte).await.unwrap() == 0 {
+                    return;
+                }
+                head.push(byte[0]);
+            }
+            let text = String::from_utf8_lossy(&head).to_string();
+            let key = text
+                .lines()
+                .find_map(|l| {
+                    let (name, value) = l.split_once(':')?;
+                    name.trim()
+                        .eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| value.trim().to_owned())
+                })
+                .unwrap();
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                ws_accept(&key)
+            );
+            let _ = conn.write_all(resp.as_bytes()).await;
+        });
+
+        let client = transport.dial(Endpoint::direct(addr)).await.unwrap();
+        let ws = WsConn::connect(client, &WsConfig::new("example.com", "/ws"))
+            .await
+            .unwrap();
+        let (mut read, mut write) = Box::new(ws).split_conn().expect("ws supports split_conn");
+        assert!(read.write_all(b"nope").await.is_err());
+        let mut buf = [0u8; 4];
+        assert_eq!(write.read(&mut buf).await.unwrap(), 0);
     }
 }

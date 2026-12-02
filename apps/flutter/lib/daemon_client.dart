@@ -6,7 +6,8 @@ import 'dart:io';
 String? defaultDaemonEndpoint() {
   if (Platform.isWindows) return 'tcp://127.0.0.1:17777';
   if (Platform.isMacOS || Platform.isLinux) {
-    return File('/var/run/znetd.sock').existsSync()
+    return FileSystemEntity.typeSync('/var/run/znetd.sock') !=
+            FileSystemEntityType.notFound
         ? '/var/run/znetd.sock'
         : '${Directory.systemTemp.path}/znet-daemon.sock';
   }

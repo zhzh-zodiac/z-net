@@ -189,7 +189,12 @@ impl SubscriptionFetcher {
             let port = url
                 .port_or_known_default()
                 .ok_or_else(|| bad("missing HTTP port"))?;
-            let target = Target::domain(&host, port)?;
+            // 字面量 IP（含 IPv6）必须走 `Target::Ip`：`Target::domain` 会把
+            // `::1` / `2001:db8::1` 当作域名标签写入 ATYP=3，代理侧无法解析。
+            let target = match host.parse::<std::net::IpAddr>() {
+                Ok(ip) => Target::Ip(std::net::SocketAddr::new(ip, port)),
+                Err(_) => Target::domain(&host, port)?,
+            };
             let conn = if let Some(name) = proxy {
                 self.proxy
                     .as_ref()

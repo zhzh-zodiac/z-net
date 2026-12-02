@@ -268,6 +268,19 @@ fn hysteria2_tls_config(skip_cert_verify: bool) -> NetResult<rustls::ClientConfi
 
 // ------------------------------------------------------------------ 流
 
+/// 持有 h3 driver 的 `JoinHandle`，drop 时 abort。
+///
+/// `JoinHandle` 自己 drop 只是 detach，任务会继续跑并一直持有 QUIC 连接与
+/// UDP socket；只有显式 `abort()` 才能真正释放。流被丢弃（含握手后期出错）
+/// 时都必须触发，所以用 `Arc` 在整条流与两个半部之间共享同一个句柄。
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// 一条 Hysteria 2 的流（QUIC bidi stream）。
 pub struct Hysteria2Stream {
     /// 必须持有：drop 会关闭整条 QUIC 连接。
@@ -279,11 +292,11 @@ pub struct Hysteria2Stream {
     recv: quinn::RecvStream,
     /// 是否已跳过 TCP 响应头。
     response_head_read: bool,
-    /// h3 层保活：driver 被 drop 时 h3 会关闭底层 QUIC 连接。
+    /// h3 层保活：driver 被 abort 时 h3 会关闭底层 QUIC 连接。
     #[allow(dead_code)]
-    h3_driver: tokio::task::JoinHandle<()>,
+    h3_driver: Arc<AbortOnDrop>,
     #[allow(dead_code)]
-    h3_send_request: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+    h3_send_request: Arc<h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>>,
 }
 
 impl std::fmt::Debug for Hysteria2Stream {
@@ -328,23 +341,21 @@ impl StreamConn for Hysteria2Stream {
 
     fn split_conn(self: Box<Self>) -> Option<(BoxStreamConn, BoxStreamConn)> {
         let me = *self;
-        let h3 = Arc::new(me.h3_driver);
-        let send_request = Arc::new(me.h3_send_request);
         Some((
             Box::new(Hysteria2ReadHalf {
                 endpoint: me.endpoint.clone(),
                 conn: me.conn.clone(),
                 recv: me.recv,
                 response_head_read: me.response_head_read,
-                h3_driver: h3.clone(),
-                h3_send_request: send_request.clone(),
+                h3_driver: Arc::clone(&me.h3_driver),
+                h3_send_request: Arc::clone(&me.h3_send_request),
             }),
             Box::new(Hysteria2WriteHalf {
                 endpoint: me.endpoint,
                 conn: me.conn,
                 send: me.send,
-                h3_driver: h3,
-                h3_send_request: send_request,
+                h3_driver: me.h3_driver,
+                h3_send_request: me.h3_send_request,
             }),
         ))
     }
@@ -359,7 +370,7 @@ pub struct Hysteria2ReadHalf {
     recv: quinn::RecvStream,
     response_head_read: bool,
     #[allow(dead_code)]
-    h3_driver: Arc<tokio::task::JoinHandle<()>>,
+    h3_driver: Arc<AbortOnDrop>,
     #[allow(dead_code)]
     h3_send_request: Arc<h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>>,
 }
@@ -410,7 +421,7 @@ pub struct Hysteria2WriteHalf {
     conn: quinn::Connection,
     send: quinn::SendStream,
     #[allow(dead_code)]
-    h3_driver: Arc<tokio::task::JoinHandle<()>>,
+    h3_driver: Arc<AbortOnDrop>,
     #[allow(dead_code)]
     h3_send_request: Arc<h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>>,
 }
@@ -449,8 +460,8 @@ impl StreamConn for Hysteria2WriteHalf {
 struct Established {
     endpoint: quinn::Endpoint,
     conn: quinn::Connection,
-    h3_driver: tokio::task::JoinHandle<()>,
-    h3_send_request: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+    h3_driver: Arc<AbortOnDrop>,
+    h3_send_request: Arc<h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>>,
 }
 
 /// Hysteria 2 客户端。
@@ -525,6 +536,17 @@ impl Hysteria2Client {
         )
     }
 
+    /// 实际使用的 SNI。
+    ///
+    /// 未显式配置时必须回退到**配置里的域名**（`ServerAddr::host_string`），
+    /// 不能回退到解析后的 IP：服务端证书签的是域名，拿 IP 当 SNI 会让证书
+    /// 校验必然失败（`skip_cert_verify = false` 的默认路径直接不可用）。
+    fn effective_sni(&self) -> String {
+        self.sni
+            .clone()
+            .unwrap_or_else(|| self.server.host_string())
+    }
+
     /// 建立 QUIC + HTTP/3 认证 + 打开数据流。
     pub async fn connect(&self, target: &Target) -> NetResult<BoxStreamConn> {
         if self.password.is_empty() {
@@ -540,10 +562,7 @@ impl Hysteria2Client {
         }
         let endpoint = resolve_server(&self.server, self.resolver.as_deref()).await?;
         let server = socket_addr(endpoint)?;
-        let sni = self
-            .sni
-            .clone()
-            .unwrap_or_else(|| endpoint_host(&endpoint));
+        let sni = self.effective_sni();
 
         let Established {
             endpoint,
@@ -607,10 +626,12 @@ impl Hysteria2Client {
                 .await
                 .map_err(|e| NetError::Protocol(format!("h3 client init failed: {e}")))?;
         // 认证用的 h3 层必须一直活着：driver 结束、`h3_conn` 被 drop 会关闭 QUIC 连接。
-        let driver = tokio::spawn(async move {
+        // 这里用 `AbortOnDrop` 包住句柄：任何后续错误路径或流被丢弃时都会 abort 该
+        // 任务，否则 `JoinHandle` 只是 detach，任务会一直占着 QUIC 连接与 UDP socket。
+        let driver = Arc::new(AbortOnDrop(tokio::spawn(async move {
             let _keep_alive = h3_conn;
             std::future::pending::<()>().await;
-        });
+        })));
 
         let uri = format!("https://{AUTH_HOST}{AUTH_PATH}");
         let request = http::Request::builder()
@@ -634,7 +655,8 @@ impl Hysteria2Client {
             .await
             .map_err(|e| NetError::Protocol(format!("auth response failed: {e}")))?;
         if response.status().as_u16() != STATUS_AUTH_OK {
-            driver.abort();
+            // 认证被拒：driver 由 `AbortOnDrop` 负责收尾，这里显式 abort 让其立即退出。
+            driver.0.abort();
             return Err(NetError::Config(format!(
                 "hysteria2 auth rejected with status {}",
                 response.status().as_u16()
@@ -652,7 +674,7 @@ impl Hysteria2Client {
             endpoint,
             conn,
             h3_driver: driver,
-            h3_send_request: send_request,
+            h3_send_request: Arc::new(send_request),
         })
     }
 }
@@ -661,10 +683,6 @@ fn socket_addr(endpoint: znet_core::Endpoint) -> NetResult<SocketAddr> {
     endpoint.as_socket_addr().ok_or_else(|| {
         NetError::Unsupported("hysteria2 requires a direct IP endpoint for QUIC".into())
     })
-}
-
-fn endpoint_host(endpoint: &znet_core::Endpoint) -> String {
-    endpoint.ip().to_string()
 }
 
 #[cfg(test)]
@@ -749,5 +767,65 @@ mod tests {
     fn tls_config_sets_h3_alpn() {
         let config = hysteria2_tls_config(true).unwrap();
         assert_eq!(config.alpn_protocols, vec![ALPN_H3.to_vec()]);
+    }
+
+    #[test]
+    fn default_sni_is_the_configured_domain_not_the_resolved_ip() {
+        let transport: Arc<dyn Transport> = Arc::new(znet_transport::MockTransport::new());
+        // 域名形式的服务端：默认 SNI 必须是域名。
+        let client = Hysteria2Client::new(
+            Arc::clone(&transport),
+            ServerAddr::parse_direct("node.example.com:443").unwrap(),
+            "secret",
+        );
+        assert_eq!(client.effective_sni(), "node.example.com");
+
+        // 显式配置优先。
+        let mut with_sni = client.clone();
+        with_sni.sni = Some("front.example.net".into());
+        assert_eq!(with_sni.effective_sni(), "front.example.net");
+
+        // 纯 IP 服务端没有域名可用，只能回退到 IP 文本。
+        let ip_only = Hysteria2Client::new(
+            transport,
+            ServerAddr::parse_direct("203.0.113.9:443").unwrap(),
+            "secret",
+        );
+        assert_eq!(ip_only.effective_sni(), "203.0.113.9");
+    }
+
+    #[tokio::test]
+    async fn abort_on_drop_cancels_the_driver_task() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let notify = Arc::clone(&started);
+        let guard = Arc::new(AbortOnDrop(tokio::spawn(async move {
+            notify.notify_one();
+            std::future::pending::<()>().await;
+        })));
+        started.notified().await;
+
+        // 两个半部都持有同一份 `Arc`：只要还有一个 alive，任务就不该被取消。
+        let shared = Arc::clone(&guard);
+        drop(guard);
+        assert!(!shared.0.is_finished(), "任务应仍在运行");
+
+        drop(shared);
+        // abort 是异步生效的，让出一次调度后再确认。
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        // 用另一种方式确认：重新跑一个任务，drop 之后它不会再推进。
+        let progressed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&progressed);
+        let guard = AbortOnDrop(tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }));
+        drop(guard);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !progressed.load(std::sync::atomic::Ordering::SeqCst),
+            "drop 之后任务必须被 abort，不能再推进"
+        );
     }
 }

@@ -369,6 +369,31 @@ auto_takeover = false
       await dataDir.create(recursive: true);
     }
     final configFile = File('${dataDir.path}${sep}znet.toml');
+    if (Platform.isWindows) {
+      final serviceDir = Directory(r'C:\ProgramData\z-net');
+      final serviceConfig = File(r'C:\ProgramData\z-net\znet.toml');
+      if (serviceConfig.existsSync()) {
+        final serviceNewer =
+            !configFile.existsSync() ||
+            serviceConfig.lastModifiedSync().isAfter(
+              configFile.lastModifiedSync(),
+            );
+        if (serviceNewer) {
+          await serviceConfig.copy(configFile.path);
+          final serviceSubs = Directory('${serviceDir.path}${sep}subscriptions');
+          if (serviceSubs.existsSync()) {
+            final userSubs = Directory('${dataDir.path}${sep}subscriptions');
+            await userSubs.create(recursive: true);
+            await for (final entity in serviceSubs.list()) {
+              if (entity is File) {
+                final name = entity.uri.pathSegments.last;
+                await entity.copy('${userSubs.path}$sep$name');
+              }
+            }
+          }
+        }
+      }
+    }
     if (!configFile.existsSync()) {
       await configFile.writeAsString(defaultConfigTemplate);
     }

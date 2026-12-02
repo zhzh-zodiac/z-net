@@ -50,6 +50,40 @@ impl Outcome {
     }
 }
 
+/// `sub add` / `sub refresh` 要等远端拉取 + 解析，5 秒默认超时太短。
+pub const SUBSCRIPTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// `urltest` 会串行探测整组节点，留更宽的预算。
+pub const URLTEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// 解析控制 socket 的地址。
+///
+/// 所有子命令（含 `--json` 包装的那条路径）都必须走同一套规则：显式 `--socket`
+/// 优先，其次是 `/var/run/znetd.sock`（仅在未设置环境变量时），最后由平台默认值兜底。
+/// 否则 `znet-cli --json status` 会在 `znetd` 以系统级 socket 运行时连不上。
+pub fn resolve_socket_path(explicit: Option<&std::path::PathBuf>) -> std::path::PathBuf {
+    if let Some(path) = explicit {
+        return path.clone();
+    }
+    #[cfg(unix)]
+    if std::env::var_os(znet_daemon::SOCKET_ENV).is_none()
+        && std::path::Path::new("/var/run/znetd.sock").exists()
+    {
+        return "/var/run/znetd.sock".into();
+    }
+    znet_daemon::default_socket_path()
+}
+
+/// 需要长超时的命令：返回 `Some` 表示用这个预算而不是默认的 5 秒。
+fn timeout_for(command: &Command) -> Option<std::time::Duration> {
+    match command {
+        // `--json <cmd>` 只是换输出格式，超时策略必须跟着内层命令走。
+        Command::Json(inner) => timeout_for(inner),
+        Command::Sub { .. } | Command::SubImportFile { .. } => Some(SUBSCRIPTION_TIMEOUT),
+        Command::UrlTest { .. } => Some(URLTEST_TIMEOUT),
+        _ => None,
+    }
+}
+
 /// 把子命令映射成控制请求；`Help` 不产生请求。
 pub fn request_for(command: &Command) -> Option<Request> {
     match command {
@@ -110,12 +144,12 @@ pub fn run(parsed: &Parsed) -> NetResult<Outcome> {
         let request = request_for(command).ok_or_else(|| {
             znet_core::NetError::Config("JSON unavailable for local command".into())
         })?;
-        let client = Client::new(
-            parsed
-                .socket
-                .clone()
-                .unwrap_or_else(znet_daemon::default_socket_path),
-        );
+        // 与普通命令共用同一套 socket 发现规则。
+        let client = Client::new(resolve_socket_path(parsed.socket.as_ref()));
+        let client = match timeout_for(command) {
+            Some(timeout) => client.with_timeout(timeout),
+            None => client,
+        };
         let response = client.call(&request)?;
         return Ok(Outcome {
             text: serde_json::to_string_pretty(&response).unwrap_or_default(),
@@ -140,16 +174,11 @@ pub fn run(parsed: &Parsed) -> NetResult<Outcome> {
         return Ok(Outcome::ok(text));
     }
 
-    let socket = parsed.socket.clone().unwrap_or_else(|| {
-        #[cfg(unix)]
-        if std::env::var_os(znet_daemon::SOCKET_ENV).is_none()
-            && std::path::Path::new("/var/run/znetd.sock").exists()
-        {
-            return "/var/run/znetd.sock".into();
-        }
-        znet_daemon::default_socket_path()
-    });
-    let client = Client::new(socket);
+    let socket = resolve_socket_path(parsed.socket.as_ref());
+    let client = match timeout_for(&parsed.command) {
+        Some(timeout) => Client::new(socket).with_timeout(timeout),
+        None => Client::new(socket),
+    };
 
     if let Command::Bench { rounds } = parsed.command {
         let report = client.bench(rounds)?;
@@ -379,6 +408,79 @@ mod tests {
         assert!(outcome.text.contains("znet-cli status"));
     }
 
+    /// `--socket` 必须优先于发现逻辑；否则显式指定会被系统路径覆盖。
+    #[test]
+    fn explicit_socket_wins_over_discovery() {
+        let explicit = PathBuf::from("/tmp/explicit-znetd.sock");
+        assert_eq!(
+            resolve_socket_path(Some(&explicit)),
+            explicit,
+            "--socket must be authoritative"
+        );
+    }
+
+    /// 没有显式 `--socket` 时回落到平台默认路径（系统路径存在时优先）。
+    #[test]
+    fn socket_discovery_falls_back_to_platform_default() {
+        let resolved = resolve_socket_path(None);
+        #[cfg(unix)]
+        {
+            let system = PathBuf::from("/var/run/znetd.sock");
+            if std::env::var_os(znet_daemon::SOCKET_ENV).is_none() && system.exists() {
+                assert_eq!(resolved, system);
+                return;
+            }
+        }
+        assert_eq!(resolved, znet_daemon::default_socket_path());
+    }
+
+    /// 慢命令必须拿到比默认 5 秒更宽的预算，其余命令沿用默认值。
+    #[test]
+    fn slow_commands_get_longer_timeouts() {
+        assert_eq!(timeout_for(&Command::Status), None);
+        assert_eq!(
+            timeout_for(&Command::UrlTest { group: None }),
+            Some(std::time::Duration::from_secs(60))
+        );
+        assert_eq!(
+            timeout_for(&Command::Sub {
+                request: "{\"cmd\":\"subscription-refresh\"}".into()
+            }),
+            Some(std::time::Duration::from_secs(30))
+        );
+        assert_eq!(
+            timeout_for(&Command::SubImportFile {
+                id: "demo".into(),
+                name: None,
+                file: PathBuf::from("/tmp/sub.txt"),
+            }),
+            Some(std::time::Duration::from_secs(30))
+        );
+        // `--json` 包装的子命令继承同一条规则。
+        assert_eq!(
+            timeout_for(&Command::Json(Box::new(Command::UrlTest { group: None }))),
+            Some(std::time::Duration::from_secs(60))
+        );
+    }
+
+    /// `--json` 和普通命令必须解析到同一个 socket。
+    #[test]
+    fn json_path_uses_the_same_socket_discovery() {
+        let path = socket_path("js");
+        let listener = bind_daemon(&path);
+        let handle = spawn_fake_daemon(listener, state(), 1);
+
+        let outcome = run(&Parsed {
+            command: Command::Json(Box::new(Command::Status)),
+            socket: Some(path),
+        })
+        .unwrap();
+        assert!(outcome.success, "{outcome:?}");
+        let parsed: serde_json::Value = serde_json::from_str(&outcome.text).unwrap();
+        assert_eq!(parsed["ok"], true);
+        handle.join().unwrap();
+    }
+
     #[test]
     fn status_end_to_end_against_daemon_protocol() {
         let path = socket_path("status");
@@ -489,15 +591,9 @@ fn run_subscription(parsed: &Parsed, command: &Command, json: bool) -> NetResult
         },
         _ => request_for(command).expect("subscription request"),
     };
-    let client = Client::new(parsed.socket.clone().unwrap_or_else(|| {
-        #[cfg(unix)]
-        if std::env::var_os(znet_daemon::SOCKET_ENV).is_none()
-            && std::path::Path::new("/var/run/znetd.sock").exists()
-        {
-            return "/var/run/znetd.sock".into();
-        }
-        znet_daemon::default_socket_path()
-    }));
+    // 订阅操作要等远端拉取，统一用 30 秒预算；socket 发现规则与其它命令一致。
+    let client = Client::new(resolve_socket_path(parsed.socket.as_ref()))
+        .with_timeout(SUBSCRIPTION_TIMEOUT);
     let mut response = client.call(&request)?;
     // Mutation outcomes describe runtime rebuilds. Read the resulting inventory for useful counts.
     if response.is_ok()

@@ -106,15 +106,20 @@ impl Runtime {
             direct_dns,
             Arc::new(NodeLatencyCache::new()),
             Arc::new(tokio::sync::Semaphore::new(DEFAULT_PROBE_CONCURRENCY)),
+            None,
         )
     }
 
+    /// `reuse_dns` 为 `Some` 时复用同一个 [`SharedDns`]（`reload` 路径），
+    /// 只把新配置带来的白名单并入，不再新建 `FakeIpPool`——否则存量
+    /// 「假 IP -> 域名」映射会整体丢失，已建立的连接反查不到域名。
     fn build_inner(
         config: ZnetConfig,
         transport: Arc<dyn Transport>,
         direct_dns: Vec<SocketAddr>,
         latency_cache: Arc<NodeLatencyCache>,
         probe_limit: Arc<tokio::sync::Semaphore>,
+        reuse_dns: Option<Arc<SharedDns>>,
     ) -> NetResult<Self> {
         config.validate()?;
         let mut outbounds = config.outbounds()?;
@@ -268,7 +273,17 @@ impl Runtime {
             &scenes,
             default_exit.clone(),
         )?));
-        let dns = Arc::new(SharedDns::from_config(&config.dns));
+        // `reload` 复用同一个 `SharedDns`：地址池与反查表必须留着，否则重建后
+        // 存量连接「假 IP -> 域名」全部失效。新配置只追加白名单。
+        let dns = match reuse_dns {
+            Some(dns) => {
+                // `from_config` 会把 `dns.fake_ip_filter` 内联进池子，复用路径
+                // 必须显式补上，否则 reload 新增的白名单不会生效。
+                dns.extend_filter(&config.dns.fake_ip_filter);
+                dns
+            }
+            None => Arc::new(SharedDns::from_config(&config.dns)),
+        };
         // 场景组自带的 `fake_ip_filter` 只有启用时才生效；启动时并入 DNS 白名单。
         dns.extend_filter(&rules.snapshot().active_fake_ip_filter());
         dns.extend_filter(
@@ -320,6 +335,7 @@ impl Runtime {
             self.direct_dns.clone(),
             Arc::clone(&self.latency_cache),
             Arc::clone(&self.probe_limit),
+            Some(Arc::clone(&self.dns)),
         )
     }
 
@@ -913,5 +929,90 @@ nodes = ["proxy"]
             .is_none());
         let network = config().network.virtual_ipv4;
         assert_eq!(network, "10.144.0.3/24".parse::<IpNet>().unwrap());
+    }
+
+    /// `rebuild` 必须复用同一个 `SharedDns`：已分配的假 IP 反查不能丢。
+    #[test]
+    fn rebuild_preserves_the_fake_ip_pool() {
+        let transport: Arc<dyn Transport> = Arc::new(MockTransport::new());
+        let runtime = Runtime::build(config(), transport).unwrap();
+
+        let query = crate::dns_resolver::dns_a_query("intranet.corp.example").unwrap();
+        let decision = runtime.dns().handle_query(&query, 0).unwrap();
+        let ip = match decision {
+            znet_stack::dns::DnsDecision::FakeIp { ip, .. } => ip,
+            other => panic!("expected a fake-ip answer, got {other:?}"),
+        };
+        assert_eq!(
+            runtime.dns().lookup_domain(std::net::IpAddr::V4(ip)).as_deref(),
+            Some("intranet.corp.example")
+        );
+
+        let rebuilt = runtime.rebuild(config()).unwrap();
+        // 地址池与反查表都在同一份 `SharedDns` 里。
+        assert_eq!(
+            rebuilt
+                .dns()
+                .lookup_domain(std::net::IpAddr::V4(ip))
+                .as_deref(),
+            Some("intranet.corp.example"),
+            "reload must not drop the fake-ip reverse table"
+        );
+        assert_eq!(
+            runtime.dns().lookup_domain(std::net::IpAddr::V4(ip)).as_deref(),
+            Some("intranet.corp.example")
+        );
+        assert_eq!(
+            rebuilt.dns().lookup_ip("intranet.corp.example", 0),
+            Some(std::net::IpAddr::V4(ip))
+        );
+        assert!(
+            Arc::ptr_eq(runtime.dns(), rebuilt.dns()),
+            "rebuild should reuse the same SharedDns allocation"
+        );
+    }
+
+    /// `rebuild` 也要复用延迟缓存，否则每次 reload 都会丢掉测速结果。
+    #[test]
+    fn rebuild_preserves_the_latency_cache() {
+        let transport: Arc<dyn Transport> = Arc::new(MockTransport::new());
+        let runtime = Runtime::build(config(), transport).unwrap();
+        runtime.latency_cache().insert(
+            "direct",
+            znet_proxy::urltest::NodeLatency {
+                latency_ms: Some(42),
+                available: true,
+                tested_at_millis: 1_700_000_000_000,
+            },
+        );
+
+        let rebuilt = runtime.rebuild(config()).unwrap();
+        assert!(Arc::ptr_eq(runtime.latency_cache(), rebuilt.latency_cache()));
+        assert_eq!(
+            rebuilt
+                .latency_cache()
+                .get("direct")
+                .and_then(|entry| entry.latency_ms),
+            Some(42)
+        );
+    }
+
+    /// 重载后新配置的 `fake_ip_filter` 必须并入既有池子（而不是被丢弃）。
+    #[test]
+    fn rebuild_extends_the_existing_filter_with_the_new_config() {
+        let transport: Arc<dyn Transport> = Arc::new(MockTransport::new());
+        let runtime = Runtime::build(config(), transport).unwrap();
+        let mut next = config();
+        next.dns.fake_ip_filter = vec!["new-internal.example".into()];
+
+        let rebuilt = runtime.rebuild(next).unwrap();
+        let query = crate::dns_resolver::dns_a_query("new-internal.example").unwrap();
+        assert!(
+            matches!(
+                rebuilt.dns().handle_query(&query, 0).unwrap(),
+                znet_stack::dns::DnsDecision::Bypass
+            ),
+            "the reloaded filter must take effect on the reused pool"
+        );
     }
 }

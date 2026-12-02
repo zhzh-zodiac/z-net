@@ -242,6 +242,7 @@ class _DashboardState extends State<Dashboard> {
       final result = await _client.urltest();
       if (!mounted) return;
       setState(() => _groups = DaemonProtocol.objects(result['groups']));
+      await _refresh(silent: true);
       _toast('测速已完成');
     } catch (error) {
       _toast('测速失败：$error');
@@ -1611,14 +1612,31 @@ class _DashboardState extends State<Dashboard> {
   Widget _subscriptionRow(Map<String, dynamic> sub) {
     final palette = ZnetColors.of(context);
     final group = 'sub:${sub['id']}';
+    final currentExit = '${_status['exit'] ?? ''}';
     final selected =
-        '${_status['exit']}' == group ||
-        '${_status['exit']}'.startsWith('$group:');
-    final active = sub['selected_node'] ?? _groupOf(group)?['fastest'];
+        currentExit == group || currentExit.startsWith('$group:');
+    final activeRegion = currentExit.startsWith('$group:')
+        ? currentExit.substring(group.length + 1)
+        : null;
+    final activeGroup = activeRegion == null ? group : '$group:$activeRegion';
+    final regionSelections = sub['region_selections'] as Map? ?? {};
+    final active =
+        (activeRegion == null
+            ? sub['selected_node']
+            : regionSelections[activeRegion]) ??
+        _groupOf(activeGroup)?['fastest'] ??
+        _groupOf(group)?['fastest'];
     final nodes = DaemonProtocol.objects(sub['nodes'] ?? []);
     final current = nodes
         .where((n) => n['outbound_name'] == active)
         .firstOrNull;
+    final regions = DaemonProtocol.objects(sub['regions'] ?? []);
+    final regionLabel = activeRegion == null
+        ? (current?['region_label'] ?? '全部地区')
+        : (regions
+                  .where((r) => r['code'] == activeRegion)
+                  .firstOrNull?['label'] ??
+              activeRegion);
     final ms = current?['latency_ms'];
     return InkWell(
       key: Key('exit-$group'),
@@ -1648,7 +1666,7 @@ class _DashboardState extends State<Dashboard> {
                     ),
                   ),
                   Text(
-                    '${current?['raw_name'] ?? '自动选优'} · ${current?['region_label'] ?? '全部地区'}',
+                    '${current?['raw_name'] ?? '自动选优'} · $regionLabel',
                     style: monoStyle(fontSize: 10, color: palette.textMuted),
                   ),
                 ],
@@ -1691,6 +1709,7 @@ class _DashboardState extends State<Dashboard> {
     final rows = _routeRows;
     final latency = _nodeLatency;
     final nodes = _groups
+        .where((group) => !'${group['name'] ?? ''}'.startsWith('sub:'))
         .expand((group) => DaemonProtocol.objects(group['nodes'] ?? []))
         .toList();
     return _card(
@@ -2486,6 +2505,7 @@ class _DashboardState extends State<Dashboard> {
               const SizedBox(height: 6),
               DropdownButtonFormField<String>(
                 key: const Key('edit-outbound'),
+                isExpanded: true,
                 initialValue: _draftOutbound,
                 items: options
                     .map(
@@ -3063,6 +3083,7 @@ class _DashboardState extends State<Dashboard> {
                 children: [
                   DropdownButtonFormField<String>(
                     key: const Key('shared-exit-outbound'),
+                    isExpanded: true,
                     initialValue: outbound,
                     decoration: const InputDecoration(labelText: '本机线路'),
                     items: choices

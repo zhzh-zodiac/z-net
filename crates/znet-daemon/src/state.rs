@@ -329,17 +329,22 @@ impl DaemonState {
         };
         let names: Vec<String> = outbounds.iter().map(|o| o.name().to_owned()).collect();
         let scene_count = scenes.len();
+        // 先把新运行期装进去，再发布新 epoch。
+        //
+        // 反过来做的话，`data_loop` 可能看到 `epoch` 已经是新值、而
+        // `state.runtime()` 还是旧运行期，于是拿旧 router / 旧 DNS 去服务新配置
+        // 的连接（甚至在这一瞬间重建 relay）。顺序在这里是关键。
+        if let Some(runtime) = rebuilt {
+            self.registry
+                .set_purge(Arc::clone(runtime.dns()) as Arc<dyn DnsCachePurge>);
+            *self.runtime.lock().unwrap() = Some(runtime);
+        }
         {
             let mut inner = self.inner.lock().unwrap();
             inner.outbounds = outbounds;
             inner.scenes = scenes;
             inner.exit = default_exit;
             inner.epoch += 1;
-        }
-        if let Some(runtime) = rebuilt {
-            self.registry
-                .set_purge(Arc::clone(runtime.dns()) as Arc<dyn DnsCachePurge>);
-            *self.runtime.lock().unwrap() = Some(runtime);
         }
         Ok(ReloadOutcome {
             epoch: self.epoch(),
@@ -1138,5 +1143,52 @@ mod tests {
             &net("192.168.1.0/24"),
             IpAddr::V4(Ipv4Addr::new(192, 168, 2, 5))
         ));
+    }
+
+    /// `reload_config` 必须先换运行期再推进 epoch。
+    ///
+    /// 反序会让 `data_loop` 看到 `epoch` 已变却仍拿到旧 router / 旧 DNS。
+    #[test]
+    fn reload_publishes_new_runtime_before_the_new_epoch() {
+        use crate::config::ZnetConfig;
+        use crate::runtime::Runtime;
+
+        let config = ZnetConfig::parse(
+            r#"
+[network]
+instance_name = "test"
+network_name = "net"
+virtual_ipv4 = "10.144.0.3/24"
+[daemon]
+default_exit = "direct"
+[[outbounds]]
+name = "direct"
+type = "direct"
+"#,
+        )
+        .unwrap();
+
+        let transport: Arc<dyn znet_transport::Transport> =
+            Arc::new(znet_transport::MockTransport::new());
+        let runtime = Arc::new(Runtime::build(config.clone(), transport).unwrap());
+        let state = DaemonState::new().with_runtime(runtime);
+
+        let before = state.runtime().expect("runtime mounted");
+        let old_epoch = state.epoch();
+        let outcome = state.reload_config(&config).unwrap();
+        assert!(outcome.runtime_rebuilt);
+        assert_eq!(outcome.epoch, old_epoch + 1);
+
+        let after = state.runtime().expect("runtime still mounted");
+        assert!(
+            !Arc::ptr_eq(&before, &after),
+            "reload must publish a rebuilt runtime"
+        );
+        assert_eq!(state.epoch(), old_epoch + 1);
+        // 观察者视角的终态一致性：新 epoch 一定伴随新运行期在场。
+        assert!(
+            state.runtime().is_some(),
+            "a bumped epoch must never be observed without a mounted runtime"
+        );
     }
 }

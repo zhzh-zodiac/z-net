@@ -145,8 +145,11 @@ pub(super) async fn real_mode(
         if state.takeover_desired() {
             state.set_takeover_error(None);
             let current_runtime = state.runtime().unwrap_or_else(|| Arc::clone(&runtime));
+            // 用当前运行期的配置驱动本轮接管：`reload` 之后 `config` 已经过期，
+            // 继续用它会导致虚拟 IP / 路由 / DNS 开关全部停留启动时的取值。
+            let current_config = current_runtime.config().clone();
             if let Err(err) = takeover_cycle(
-                &config,
+                &current_config,
                 Arc::clone(&transport),
                 current_runtime,
                 Arc::clone(&state),
@@ -304,7 +307,7 @@ fn is_tcp(packet: &[u8]) -> bool {
 }
 
 async fn data_loop(
-    config: &ZnetConfig,
+    _config: &ZnetConfig,
     transport: Arc<dyn Transport>,
     runtime: Arc<Runtime>,
     state: Arc<DaemonState>,
@@ -318,6 +321,8 @@ async fn data_loop(
     let mut dns = runtime.dns_interceptor();
     let mut scene = runtime.scene_router();
     let mut epoch = state.epoch();
+    // `config` 是启动时的快照；热重载后必须以运行期配置为准。
+    let mut dns_enabled = runtime.config().dns.enabled;
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, String>>(256);
     let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
     let reader = Arc::clone(tun);
@@ -351,10 +356,14 @@ async fn data_loop(
                 if state.phase() == Phase::Stopping || !state.takeover_desired() { return Ok(()); }
                 if state.epoch() != epoch {
                     if let Some(current) = state.runtime() {
-                        tcp = TcpRelay::new(Arc::clone(current.router()), Arc::clone(state.registry()))
-                            .with_scene_router(Arc::new(current.scene_router()));
+                        // 只换选路，不重建 relay：重建会丢掉存量会话与 smoltcp 状态。
+                        tcp.update_routing(
+                            Arc::clone(current.router()),
+                            Arc::new(current.scene_router()),
+                        );
                         dns = current.dns_interceptor();
                         scene = current.scene_router();
+                        dns_enabled = current.config().dns.enabled;
                     }
                     epoch = state.epoch();
                 }
@@ -370,7 +379,7 @@ async fn data_loop(
                     continue;
                 }
                 if let Ok(datagram) = parse_udp(&packet) {
-                    if datagram.dst.port() == 53 && config.dns.enabled {
+                    if datagram.dst.port() == 53 && dns_enabled {
                         // PassThrough on UDP:53 is a fake-ip-filter hit (or an unsupported query).
                         let transport = Arc::clone(&transport);
                         let replies = reply_tx.clone();

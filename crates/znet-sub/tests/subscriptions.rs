@@ -498,3 +498,150 @@ fn uri_list_p3_protocols_parse_and_unsupported_skipped() {
         );
     }
 }
+
+/// `ss://...?plugin=...` 必须和 YAML 的 `plugin:` 一样被跳过，而不是当成裸 SS。
+#[test]
+fn ss_plugin_uri_is_skipped_as_unsupported() {
+    use base64::engine::general_purpose::STANDARD as B64;
+    let plain = format!("ss://{}@192.0.2.30:8388#Plain", B64.encode("aes-128-gcm:pw"));
+    let plugin = format!(
+        "ss://{}@192.0.2.31:8388?plugin=obfs-local%3Bobfs%3Dhttp#Plugin",
+        B64.encode("aes-128-gcm:pw")
+    );
+    let cache = parse_subscription(&sub(), &format!("{plain}\n{plugin}")).unwrap();
+    assert_eq!(cache.nodes.len(), 1, "only the plugin-free node survives");
+    assert_eq!(cache.skipped.len(), 1);
+    assert_eq!(cache.skipped[0].protocol, "ss");
+    assert!(
+        cache.skipped[0].reason.contains("plugin"),
+        "reason should name the plugin, got {:?}",
+        cache.skipped[0].reason
+    );
+
+    // 空 `plugin=` 不算插件，不应误伤。
+    let empty_plugin = format!(
+        "ss://{}@192.0.2.32:8388?plugin=#EmptyPlugin",
+        B64.encode("aes-128-gcm:pw")
+    );
+    let cache = parse_subscription(&sub(), &empty_plugin).unwrap();
+    assert_eq!(cache.nodes.len(), 1);
+    assert!(cache.skipped.is_empty());
+}
+
+/// VMess / Trojan 的未实现传输层必须显式跳过（否则会静默变成 raw TCP）。
+#[test]
+fn unsupported_transports_are_skipped_in_uri_and_yaml() {
+    use base64::engine::general_purpose::STANDARD as B64;
+    let mut lines = Vec::new();
+    for network in ["grpc", "h2", "kcp", "quic", "httpupgrade"] {
+        let vmess = serde_json::json!({
+            "ps": format!("VMess {network}"), "add": "192.0.2.40", "port": "443",
+            "id": "b831381d-6324-4d53-ad4f-8cda48b30811", "aid": "0",
+            "scy": "auto", "net": network
+        });
+        lines.push(format!("vmess://{}", B64.encode(vmess.to_string())));
+        lines.push(format!(
+            "trojan://pw@192.0.2.41:443?sni=t.example&type={network}#Trojan%20{network}"
+        ));
+    }
+    // 一个仍然支持的节点，确认上面的跳过没有连带影响。
+    lines.push("trojan://pw@192.0.2.42:443#Trojan%20TCP".to_string());
+    let cache = parse_subscription(&sub(), &lines.join("\n")).unwrap();
+    assert_eq!(cache.nodes.len(), 1, "only plain TCP trojan survives");
+    assert_eq!(cache.skipped.len(), 10, "5 vmess + 5 trojan transports");
+    for network in ["grpc", "h2", "kcp", "quic", "httpupgrade"] {
+        assert!(
+            cache
+                .skipped
+                .iter()
+                .any(|s| s.protocol == "vmess" && s.reason.contains(network)),
+            "vmess {network} should be skipped"
+        );
+        assert!(
+            cache
+                .skipped
+                .iter()
+                .any(|s| s.protocol == "trojan" && s.reason.contains(network)),
+            "trojan {network} should be skipped"
+        );
+    }
+
+    // YAML 走同一套判定。
+    let yaml = r#"
+proxies:
+  - {name: VM, type: vmess, server: 192.0.2.43, port: 443, uuid: b831381d-6324-4d53-ad4f-8cda48b30811, network: grpc}
+  - {name: TJ, type: trojan, server: 192.0.2.44, port: 443, password: pw, network: httpupgrade}
+  - {name: OK, type: trojan, server: 192.0.2.45, port: 443, password: pw, network: ws}
+"#;
+    let cache = parse_subscription(&sub(), yaml).unwrap();
+    assert_eq!(cache.nodes.len(), 1);
+    assert_eq!(cache.skipped.len(), 2);
+    assert!(cache
+        .skipped
+        .iter()
+        .any(|s| s.protocol == "vmess" && s.reason.contains("grpc")));
+    assert!(cache
+        .skipped
+        .iter()
+        .any(|s| s.protocol == "trojan" && s.reason.contains("httpupgrade")));
+}
+
+/// 字面量 IP（含 IPv6）必须作为 `Target::Ip` 交给代理拨号器。
+#[tokio::test]
+async fn fetch_route_uses_ip_target_for_literal_hosts() {
+    use std::sync::Mutex;
+
+    struct Capturing(Arc<MockTransport>, Arc<Mutex<Vec<Target>>>);
+    impl ProxyDialer for Capturing {
+        fn dial<'a>(
+            &'a self,
+            _name: &'a str,
+            target: &'a Target,
+        ) -> BoxFuture<'a, NetResult<BoxStreamConn>> {
+            Box::pin(async move {
+                self.1.lock().unwrap().push(target.clone());
+                self.0.dial_addr("192.0.2.3:80".parse().unwrap()).await
+            })
+        }
+    }
+
+    for (url, expected) in [
+        (
+            "http://192.0.2.60/sub",
+            Target::Ip("192.0.2.60:80".parse().unwrap()),
+        ),
+        (
+            "http://[2001:db8::60]/sub",
+            Target::Ip("[2001:db8::60]:80".parse().unwrap()),
+        ),
+    ] {
+        let transport = Arc::new(MockTransport::new());
+        let body = "anytls://p@proxy.example:443#HK";
+        let server = mock_response(
+            Arc::clone(&transport),
+            "192.0.2.3:80",
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let dyn_transport: Arc<dyn znet_transport::Transport> = transport.clone();
+        let fetcher = SubscriptionFetcher::new(
+            dyn_transport,
+            Arc::new(StaticHostResolver::default()),
+        )
+        .with_proxy(Arc::new(Capturing(transport, Arc::clone(&seen))), Some("proxy".into()));
+        let mut config = sub();
+        config.url = url.into();
+        config.fetch_policy = FetchPolicy::Proxy("proxy".into());
+        assert_eq!(fetcher.fetch(&config).await.unwrap().body, body);
+        assert_eq!(
+            seen.lock().unwrap().first().cloned(),
+            Some(expected),
+            "{url} should dial as Target::Ip"
+        );
+        server.await.unwrap();
+    }
+}

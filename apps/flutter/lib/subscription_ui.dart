@@ -53,11 +53,13 @@ Future<void> showSubscriptionImport(
 
   await showDialog<void>(
     context: context,
-    barrierDismissible: !busy,
+    barrierDismissible: true,
     builder: (dialogContext) => StatefulBuilder(
       builder: (dialogContext, update) {
         final c = ZnetColors.of(dialogContext);
-        return Dialog(
+        return PopScope(
+          canPop: !busy,
+          child: Dialog(
           key: const Key('subscription-import-dialog'),
           backgroundColor: c.surface,
           shape: RoundedRectangleBorder(
@@ -132,8 +134,11 @@ Future<void> showSubscriptionImport(
                                 onTap: busy
                                     ? null
                                     : () => update(() {
-                                        offline = item.$1;
-                                        error = null;
+                                        if (offline != item.$1) {
+                                          offline = item.$1;
+                                          content = '';
+                                          error = null;
+                                        }
                                       }),
                                 child: AnimatedContainer(
                                   duration: const Duration(milliseconds: 140),
@@ -484,6 +489,7 @@ Future<void> showSubscriptionImport(
               ),
             ),
           ),
+        ),
         );
       },
     ),
@@ -571,7 +577,16 @@ class _SubscriptionDetailState extends State<SubscriptionDetail> {
       final subs = await widget.client.subscriptionList();
       widget.changed();
       if (mounted) {
-        setState(() => sub = subs.firstWhere((s) => s['id'] == sub['id']));
+        final next = subs.firstWhere((s) => s['id'] == sub['id']);
+        final validRegions = DaemonProtocol.objects(
+          next['regions'] ?? [],
+        ).map((r) => r['code']).toSet();
+        setState(() {
+          sub = next;
+          if (region != null && !validRegions.contains(region)) {
+            region = null;
+          }
+        });
       }
     } catch (e) {
       if (mounted) setState(() => error = '$e');
@@ -701,6 +716,10 @@ class _SubscriptionDetailState extends State<SubscriptionDetail> {
                 onPressed: busy
                     ? null
                     : () async {
+                        setState(() {
+                          busy = true;
+                          error = null;
+                        });
                         try {
                           await widget.client.subscriptionDelete(
                             '${sub['id']}',
@@ -708,7 +727,12 @@ class _SubscriptionDetailState extends State<SubscriptionDetail> {
                           widget.changed();
                           if (context.mounted) Navigator.pop(context);
                         } catch (e) {
-                          if (mounted) setState(() => error = '$e');
+                          if (mounted) {
+                            setState(() {
+                              error = '$e';
+                              busy = false;
+                            });
+                          }
                         }
                       },
                 child: const Text('删除订阅'),

@@ -323,9 +323,134 @@ fn failed_config_persistence_restores_cache_and_runtime() {
     assert_eq!(SubscriptionCache::load(path).unwrap(), previous);
     assert!(Arc::ptr_eq(&runtime, &f.state.runtime().unwrap()));
 }
+/// A batch refresh must skip offline (url-less) subscriptions and keep going when
+/// one remote subscription fails, still persisting the caches that did succeed.
+#[tokio::test]
+async fn batch_refresh_skips_offline_subs_and_survives_partial_failure() {
+    let f = Fixture::new();
+    // Offline subscription imported from text: no `url`, nothing to fetch.
+    f.import("offline");
+    // A healthy remote subscription served over the mock transport.
+    let mut healthy = znet_sub::SubscriptionConfig {
+        id: "healthy".into(),
+        name: "Healthy".into(),
+        url: "http://192.0.2.20/sub".into(),
+        ..Default::default()
+    };
+    healthy.enabled = true;
+    assert!(
+        handle(
+            &f.state,
+            &Request::SubscriptionUpsert {
+                subscription: healthy,
+                refresh: false
+            }
+        )
+        .ok
+    );
+    // A remote subscription whose host has no listener at all.
+    let mut broken = znet_sub::SubscriptionConfig {
+        id: "broken".into(),
+        name: "Broken".into(),
+        url: "http://192.0.2.21/sub".into(),
+        ..Default::default()
+    };
+    broken.enabled = true;
+    assert!(
+        handle(
+            &f.state,
+            &Request::SubscriptionUpsert {
+                subscription: broken,
+                refresh: false
+            }
+        )
+        .ok
+    );
+
+    let mut listener = f
+        .transport
+        .listen_addr("192.0.2.20:80".parse().unwrap())
+        .await
+        .unwrap();
+    let server = tokio::spawn(async move {
+        let (mut conn, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            let mut b = [0];
+            assert_eq!(conn.read(&mut b).await.unwrap(), 1);
+            request.push(b[0]);
+        }
+        let body = "anytls://p@jp.example:443#JP";
+        conn.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let response = handle_async(&f.state, &Request::SubscriptionRefresh { id: None }).await;
+    // Partial success: the healthy subscription is applied...
+    assert!(response.ok, "{response:?}");
+    assert!(f.state.runtime().unwrap().router().contains("sub:healthy/JP"));
+    assert!(f.dir.join("subscriptions/healthy.json").exists());
+    // ...the offline one was skipped (its cache is still there, untouched)...
+    assert!(f.dir.join("subscriptions/offline.json").exists());
+    // ...and the failure is reported instead of aborting the batch.
+    let error = response.error.unwrap_or_default();
+    assert!(error.contains("broken"), "failure must name the sub: {error}");
+
+    server.await.unwrap();
+}
+
+/// Saving a subscription as disabled must fall back `default_exit` to `direct`,
+/// exactly like deleting it does, otherwise the next config validation fails.
 #[test]
-fn subscription_api_defaults_and_snapshot_omit_secrets() {
-    let request: Request =
+fn disabling_a_subscription_falls_back_default_exit_to_direct() {
+    let f = Fixture::new();
+    f.import("demo");
+    // Only `set_exit_persisted` writes `daemon.default_exit` into the config,
+    // which is the field the upsert fallback has to repair.
+    f.state.set_exit_persisted("sub:demo").unwrap();
+    assert_eq!(
+        f.state
+            .runtime()
+            .unwrap()
+            .config()
+            .daemon
+            .default_exit
+            .as_deref(),
+        Some("sub:demo")
+    );
+
+    let mut sub = f.state.runtime().unwrap().config().subscriptions[0].clone();
+    sub.enabled = false;
+    let response = handle(
+        &f.state,
+        &Request::SubscriptionUpsert {
+            subscription: sub,
+            refresh: false,
+        },
+    );
+    assert!(response.ok, "{response:?}");
+    assert_eq!(
+        f.state
+            .runtime()
+            .unwrap()
+            .config()
+            .daemon
+            .default_exit
+            .as_deref(),
+        Some("direct")
+    );
+    assert!(!f.state.runtime().unwrap().router().contains("sub:demo"));
+}
+
+#[test]
+fn subscription_api_defaults_and_snapshot_omit_secrets() {    let request: Request =
         serde_json::from_str(r#"{"cmd":"subscription-upsert","subscription":{"id":"demo"}}"#)
             .unwrap();
     assert!(matches!(

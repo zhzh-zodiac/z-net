@@ -23,6 +23,28 @@ fn upsert(config: &mut crate::config::ZnetConfig, sub: SubscriptionConfig) {
         config.subscriptions.push(sub);
     }
 }
+
+/// 订阅不再贡献节点时，把指向它的默认出口回落到 `direct`。
+///
+/// 停用 / 删除订阅后它的节点全部消失，`default_exit` 若仍指向该订阅的组或
+/// 节点，后续 `config.validate()` 会直接失败；回落规则与
+/// `SubscriptionDelete` 保持一致。
+fn fallback_default_exit(config: &mut crate::config::ZnetConfig, id: &str) {
+    if !config
+        .daemon
+        .default_exit
+        .as_ref()
+        .is_some_and(|s| subscription_matches(s, id))
+    {
+        return;
+    }
+    config.daemon.default_exit = config
+        .outbounds
+        .iter()
+        .find(|o| matches!(o, crate::config::OutboundConfig::Direct { .. }))
+        .or_else(|| config.outbounds.first())
+        .map(|o| o.name().to_owned());
+}
 pub fn handle(state: &DaemonState, request: &Request) -> Response {
     match request {
         Request::SubscriptionList => {
@@ -56,6 +78,11 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
             state.update_subscriptions(std::slice::from_ref(&subscription.id), |config| {
                 subscription.validate()?;
                 upsert(config, subscription.clone());
+                // 停用的订阅不再贡献任何节点：若默认出口正指向它，必须回落到
+                // direct（与 `SubscriptionDelete` 一致），否则配置校验会失败。
+                if !subscription.enabled {
+                    fallback_default_exit(config, &subscription.id);
+                }
                 Ok(vec![])
             }),
         ),
@@ -214,15 +241,24 @@ pub async fn refresh(state: &DaemonState, request: &Request) -> Response {
     };
     let (subs, upsert_sub) = match request {
         Request::SubscriptionRefresh { id } => {
-            let subs = runtime
+            let mut subs = runtime
                 .config()
                 .subscriptions
                 .iter()
                 .filter(|s| s.enabled && id.as_ref().is_none_or(|id| s.id == *id))
                 .cloned()
                 .collect::<Vec<_>>();
-            if id.is_some() && subs.is_empty() {
-                return Response::err("unknown or disabled subscription");
+            if id.is_some() {
+                if subs.is_empty() {
+                    return Response::err("unknown or disabled subscription");
+                }
+            } else {
+                // 批量刷新：离线（文本导入、`url` 为空）的订阅没有远端可拉，
+                // 跳过它们而不是让整批失败。
+                subs.retain(|s| !s.url.is_empty());
+                if subs.is_empty() {
+                    return Response::ok(json!({"refreshed": []}));
+                }
             }
             (subs, None)
         }
@@ -233,6 +269,8 @@ pub async fn refresh(state: &DaemonState, request: &Request) -> Response {
         _ => return handle(state, request),
     };
     let mut caches = Vec::new();
+    let mut refreshed = Vec::new();
+    let mut failures = Vec::new();
     let fetcher = runtime.subscription_fetcher();
     for sub in &subs {
         match fetcher
@@ -240,14 +278,35 @@ pub async fn refresh(state: &DaemonState, request: &Request) -> Response {
             .await
             .and_then(|response| response.parse(sub))
         {
-            Ok(cache) => caches.push(cache),
-            Err(e) => return Response::err(format!("subscription {} refresh failed: {e}", sub.id)),
+            Ok(cache) => {
+                refreshed.push(sub.id.clone());
+                caches.push(cache);
+            }
+            Err(e) => {
+                // 单个远端订阅失败不能拖垮整批：成功的缓存照样落盘。
+                let message = format!("subscription {} refresh failed: {e}", sub.id);
+                if upsert_sub.is_some() {
+                    return Response::err(message);
+                }
+                failures.push(message);
+            }
         }
     }
-    let ids = subs.iter().map(|s| s.id.clone()).collect::<Vec<_>>();
-    result(state.update_subscriptions(&ids, |config| {
+    if caches.is_empty() {
+        return Response::err(
+            failures
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "no subscription was refreshed".into()),
+        );
+    }
+    let ids = refreshed.clone();
+    let outcome = state.update_subscriptions(&ids, |config| {
         // Do not overwrite edits made while an HTTP request was in flight.
         for sub in &subs {
+            if !refreshed.contains(&sub.id) {
+                continue;
+            }
             let before = runtime
                 .config()
                 .subscriptions
@@ -264,7 +323,13 @@ pub async fn refresh(state: &DaemonState, request: &Request) -> Response {
             upsert(config, sub);
         }
         Ok(caches)
-    }))
+    });
+    let mut response = result(outcome);
+    if response.ok && !failures.is_empty() {
+        // 部分成功：缓存已落盘，但把失败原因带回去，便于 UI 标红。
+        response.error = Some(failures.join("; "));
+    }
+    response
 }
 
 /// Checks current runtime snapshots, so reloads and subscription edits take effect immediately.

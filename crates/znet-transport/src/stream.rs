@@ -48,7 +48,7 @@ pub trait StreamConn: Send {
     }
 }
 
-impl<T: StreamConn + ?Sized> StreamConn for Box<T> {
+impl<T: StreamConn> StreamConn for Box<T> {
     fn read<'a>(&'a mut self, buf: &'a mut [u8]) -> BoxFuture<'a, io::Result<usize>> {
         (**self).read(buf)
     }
@@ -67,15 +67,43 @@ impl<T: StreamConn + ?Sized> StreamConn for Box<T> {
         Box<dyn AsyncRead + Send + Unpin>,
         Box<dyn AsyncWrite + Send + Unpin>,
     )> {
-        // `Box<dyn StreamConn>` 的 `into_split` 必须把内层盒子当作 `Box<dyn StreamConn>`
-        // 再拆，否则抹掉 dyn 层后无法调用默认实现。
-        let inner: Box<dyn StreamConn> = self;
-        inner.into_split()
+        // 取出内层 `T` 再拆，直接派发到具体实现的 `into_split`。
+        // 注意不能先 `let inner: Box<dyn StreamConn> = self;`：那是**再包一层**，
+        // 会重新落回本 impl 造成无限递归。
+        (*self).into_split()
     }
 
     fn split_conn(self: Box<Self>) -> Option<(BoxStreamConn, BoxStreamConn)> {
-        let inner: Box<dyn StreamConn> = self;
-        inner.split_conn()
+        (*self).split_conn()
+    }
+}
+
+/// `Box<dyn StreamConn>` 需要单独实现：`self: Box<Self>` 的类型就是
+/// `Box<Box<dyn StreamConn>>`，必须先拆掉外层盒子，再走 trait object 的虚调用。
+impl StreamConn for Box<dyn StreamConn> {
+    fn read<'a>(&'a mut self, buf: &'a mut [u8]) -> BoxFuture<'a, io::Result<usize>> {
+        (**self).read(buf)
+    }
+
+    fn write_all<'a>(&'a mut self, buf: &'a [u8]) -> BoxFuture<'a, io::Result<()>> {
+        (**self).write_all(buf)
+    }
+
+    fn shutdown(&mut self) -> BoxFuture<'_, io::Result<()>> {
+        (**self).shutdown()
+    }
+
+    fn into_split(
+        self: Box<Self>,
+    ) -> Option<(
+        Box<dyn AsyncRead + Send + Unpin>,
+        Box<dyn AsyncWrite + Send + Unpin>,
+    )> {
+        StreamConn::into_split(*self)
+    }
+
+    fn split_conn(self: Box<Self>) -> Option<(BoxStreamConn, BoxStreamConn)> {
+        StreamConn::split_conn(*self)
     }
 }
 

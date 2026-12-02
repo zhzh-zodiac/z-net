@@ -564,10 +564,8 @@ impl Masker {
 
 // ------------------------------------------------------------------ 流式适配
 
-/// 一条 VMess 连接（已写完首包）。
-pub struct VmessStream {
-    inner: BoxStreamConn,
-    writer: BodyWriter,
+/// 响应方向的解密状态；`split_conn` 时整体搬进 [`VmessReadHalf`]。
+struct VmessReadState {
     read_cipher: BodyCipher,
     /// 响应方向密钥（由请求密钥 SHA256 派生）。
     resp_key: [u8; 16],
@@ -580,8 +578,32 @@ pub struct VmessStream {
     counter: u16,
     /// 响应方向的分块掩码（Option 0x04 时才有）。
     masker: Option<Masker>,
+}
+
+/// 请求方向的加密状态；`split_conn` 时整体搬进 [`VmessWriteHalf`]。
+struct VmessWriteState {
+    writer: BodyWriter,
     /// 首次写之前要先发出的请求头。
     prefix: Vec<u8>,
+}
+
+/// 一条 VMess 连接（已写完首包）。
+pub struct VmessStream {
+    inner: BoxStreamConn,
+    read: VmessReadState,
+    write: VmessWriteState,
+}
+
+/// 读半部：只做响应方向解密。
+pub struct VmessReadHalf {
+    inner: BoxStreamConn,
+    read: VmessReadState,
+}
+
+/// 写半部：只做请求方向加密。
+pub struct VmessWriteHalf {
+    inner: BoxStreamConn,
+    write: VmessWriteState,
 }
 
 impl VmessStream {
@@ -592,32 +614,38 @@ impl VmessStream {
         resp_iv.copy_from_slice(&Sha256::digest(sealed.request_body_iv)[..16]);
         Self {
             inner,
-            writer: BodyWriter::new(
-                cipher,
-                sealed.request_body_key,
-                sealed.request_body_iv,
-                option,
-            ),
-            read_cipher: BodyCipher::new(cipher, &resp_key),
-            resp_key,
-            resp_iv,
-            expect_v: sealed.response_v,
-            header_done: false,
-            plain: Vec::new(),
-            pos: 0,
-            eof: false,
-            counter: 0,
-            masker: (option & 0x04 != 0).then(|| Masker::with_options(&resp_iv, true, false)),
-            prefix: sealed.bytes.clone(),
+            read: VmessReadState {
+                read_cipher: BodyCipher::new(cipher, &resp_key),
+                resp_key,
+                resp_iv,
+                expect_v: sealed.response_v,
+                header_done: false,
+                plain: Vec::new(),
+                pos: 0,
+                eof: false,
+                counter: 0,
+                masker: (option & 0x04 != 0).then(|| Masker::with_options(&resp_iv, true, false)),
+            },
+            write: VmessWriteState {
+                writer: BodyWriter::new(
+                    cipher,
+                    sealed.request_body_key,
+                    sealed.request_body_iv,
+                    option,
+                ),
+                prefix: sealed.bytes.clone(),
+            },
         }
     }
+}
 
+impl VmessReadState {
     /// 解析响应头（两段 AEAD），校验 V 字节。
-    async fn read_response_header(&mut self) -> std::io::Result<()> {
+    async fn read_response_header(&mut self, inner: &mut dyn StreamConn) -> std::io::Result<()> {
         let len_key = kdf16(&self.resp_key, "AEAD Resp Header Len Key", &[]);
         let len_nonce = kdf12(&self.resp_iv, "AEAD Resp Header Len IV", &[]);
         let mut len_block = [0u8; 2 + TAG_LEN];
-        read_exact_conn(&mut *self.inner, &mut len_block).await?;
+        read_exact_conn(inner, &mut len_block).await?;
         let header_cipher = BodyCipher::Aes128Gcm(len_key);
         let len_plain = header_cipher
             .open(&len_nonce, &len_block)
@@ -630,7 +658,7 @@ impl VmessStream {
         let hdr_key = kdf16(&self.resp_key, "AEAD Resp Header Key", &[]);
         let hdr_nonce = kdf12(&self.resp_iv, "AEAD Resp Header IV", &[]);
         let mut hdr_block = vec![0u8; header_len + TAG_LEN];
-        read_exact_conn(&mut *self.inner, &mut hdr_block).await?;
+        read_exact_conn(inner, &mut hdr_block).await?;
         let header_cipher = BodyCipher::Aes128Gcm(hdr_key);
         let header = header_cipher
             .open(&hdr_nonce, &hdr_block)
@@ -645,85 +673,151 @@ impl VmessStream {
         }
         Ok(())
     }
+
+    /// 读一段明文；`pub` 仅在 crate 内使用，半部与整条流共用同一实现。
+    async fn read_from(
+        &mut self,
+        inner: &mut dyn StreamConn,
+        buf: &mut [u8],
+    ) -> std::io::Result<usize> {
+        loop {
+            if self.pos < self.plain.len() {
+                let n = std::cmp::min(buf.len(), self.plain.len() - self.pos);
+                buf[..n].copy_from_slice(&self.plain[self.pos..self.pos + n]);
+                self.pos += n;
+                if self.pos >= self.plain.len() {
+                    self.plain.clear();
+                    self.pos = 0;
+                }
+                return Ok(n);
+            }
+            if self.eof {
+                return Ok(0);
+            }
+            if !self.header_done {
+                self.read_response_header(inner).await?;
+                self.header_done = true;
+                continue;
+            }
+
+            let mut len_buf = [0u8; 2];
+            match read_exact_conn(inner, &mut len_buf).await {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    self.eof = true;
+                    return Ok(0);
+                }
+                Err(e) => {
+                    self.eof = true;
+                    return Err(e);
+                }
+            }
+            let mut len = u16::from_be_bytes(len_buf) as usize;
+            if let Some(m) = &mut self.masker {
+                len ^= m.next_mask() as usize;
+            }
+            if len < TAG_LEN {
+                self.eof = true;
+                return Err(err(format!("vmess response chunk length invalid: {len}")));
+            }
+            let mut ciphertext = vec![0u8; len];
+            read_exact_conn(inner, &mut ciphertext).await?;
+
+            let nonce = make_nonce(&self.resp_iv, self.counter);
+            self.counter = self.counter.wrapping_add(1);
+            self.plain = self
+                .read_cipher
+                .open(&nonce, &ciphertext)
+                .map_err(|e| err(e.to_string()))?;
+            self.pos = 0;
+            if self.plain.is_empty() {
+                self.eof = true;
+                return Ok(0);
+            }
+        }
+    }
+}
+
+impl VmessWriteState {
+    async fn write_to(&mut self, inner: &mut dyn StreamConn, buf: &[u8]) -> std::io::Result<()> {
+        let prefix = std::mem::take(&mut self.prefix);
+        if !prefix.is_empty() {
+            inner.write_all(&prefix).await?;
+        }
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let wire = self.writer.encode(buf).map_err(|e| err(e.to_string()))?;
+        inner.write_all(&wire).await
+    }
 }
 
 fn err(msg: impl Into<String>) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, msg.into())
 }
 
+fn read_only_half_error() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "vmess read half cannot write",
+    )
+}
+
 impl StreamConn for VmessStream {
     fn read<'a>(&'a mut self, buf: &'a mut [u8]) -> BoxFuture<'a, std::io::Result<usize>> {
-        Box::pin(async move {
-            loop {
-                if self.pos < self.plain.len() {
-                    let n = std::cmp::min(buf.len(), self.plain.len() - self.pos);
-                    buf[..n].copy_from_slice(&self.plain[self.pos..self.pos + n]);
-                    self.pos += n;
-                    if self.pos >= self.plain.len() {
-                        self.plain.clear();
-                        self.pos = 0;
-                    }
-                    return Ok(n);
-                }
-                if self.eof {
-                    return Ok(0);
-                }
-                if !self.header_done {
-                    self.read_response_header().await?;
-                    self.header_done = true;
-                    continue;
-                }
-
-                let mut len_buf = [0u8; 2];
-                match read_exact_conn(&mut *self.inner, &mut len_buf).await {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                        self.eof = true;
-                        return Ok(0);
-                    }
-                    Err(e) => {
-                        self.eof = true;
-                        return Err(e);
-                    }
-                }
-                let mut len = u16::from_be_bytes(len_buf) as usize;
-                if let Some(m) = &mut self.masker {
-                    len ^= m.next_mask() as usize;
-                }
-                if len < TAG_LEN {
-                    self.eof = true;
-                    return Err(err(format!("vmess response chunk length invalid: {len}")));
-                }
-                let mut ciphertext = vec![0u8; len];
-                read_exact_conn(&mut *self.inner, &mut ciphertext).await?;
-
-                let nonce = make_nonce(&self.resp_iv, self.counter);
-                self.counter = self.counter.wrapping_add(1);
-                self.plain = self
-                    .read_cipher
-                    .open(&nonce, &ciphertext)
-                    .map_err(|e| err(e.to_string()))?;
-                self.pos = 0;
-                if self.plain.is_empty() {
-                    self.eof = true;
-                    return Ok(0);
-                }
-            }
-        })
+        Box::pin(async move { self.read.read_from(&mut *self.inner, buf).await })
     }
 
     fn write_all<'a>(&'a mut self, buf: &'a [u8]) -> BoxFuture<'a, std::io::Result<()>> {
-        Box::pin(async move {
-            let prefix = std::mem::take(&mut self.prefix);
-            if !prefix.is_empty() {
-                self.inner.write_all(&prefix).await?;
-            }
-            if buf.is_empty() {
-                return Ok(());
-            }
-            let wire = self.writer.encode(buf).map_err(|e| err(e.to_string()))?;
-            self.inner.write_all(&wire).await
-        })
+        Box::pin(async move { self.write.write_to(&mut *self.inner, buf).await })
+    }
+
+    fn shutdown(&mut self) -> BoxFuture<'_, std::io::Result<()>> {
+        Box::pin(async move { self.inner.shutdown().await })
+    }
+
+    /// 拆成读 / 写半部：请求与响应方向的状态互不共享，可以并发转发。
+    fn split_conn(self: Box<Self>) -> Option<(BoxStreamConn, BoxStreamConn)> {
+        let Self {
+            inner,
+            read,
+            write,
+        } = *self;
+        let (read_inner, write_inner) = inner.split_conn()?;
+        Some((
+            Box::new(VmessReadHalf {
+                inner: read_inner,
+                read,
+            }),
+            Box::new(VmessWriteHalf {
+                inner: write_inner,
+                write,
+            }),
+        ))
+    }
+}
+
+impl StreamConn for VmessReadHalf {
+    fn read<'a>(&'a mut self, buf: &'a mut [u8]) -> BoxFuture<'a, std::io::Result<usize>> {
+        Box::pin(async move { self.read.read_from(&mut *self.inner, buf).await })
+    }
+
+    fn write_all<'a>(&'a mut self, _buf: &'a [u8]) -> BoxFuture<'a, std::io::Result<()>> {
+        Box::pin(async move { Err(read_only_half_error()) })
+    }
+
+    fn shutdown(&mut self) -> BoxFuture<'_, std::io::Result<()>> {
+        Box::pin(async move { self.inner.shutdown().await })
+    }
+}
+
+impl StreamConn for VmessWriteHalf {
+    fn read<'a>(&'a mut self, _buf: &'a mut [u8]) -> BoxFuture<'a, std::io::Result<usize>> {
+        Box::pin(async { Ok(0) })
+    }
+
+    fn write_all<'a>(&'a mut self, buf: &'a [u8]) -> BoxFuture<'a, std::io::Result<()>> {
+        Box::pin(async move { self.write.write_to(&mut *self.inner, buf).await })
     }
 
     fn shutdown(&mut self) -> BoxFuture<'_, std::io::Result<()>> {
@@ -837,11 +931,8 @@ impl VmessClient {
             .sni
             .clone()
             .unwrap_or_else(|| self.server.host_string());
-        let endpoint = resolve_server(&self.server, self.resolver.as_deref()).await?;
-        let mut conn = self.transport.dial(endpoint).await?;
-
-        if self.tls {
-            // TLS 承载时无法复用已拨出的 conn：重新经 tls 建连。
+        // TLS 承载时 `open_tls` 自己会拨 TCP；先拨一次再丢掉只会白发一次握手。
+        let mut conn = if self.tls {
             let tls_stream = tls::open_tls(
                 Arc::clone(&self.transport),
                 &self.server,
@@ -851,8 +942,12 @@ impl VmessClient {
                 &self.alpn_for_vmess(),
             )
             .await?;
-            conn = tls::boxed(tls_stream);
-        }
+            tls::boxed(tls_stream)
+        } else {
+            let endpoint = resolve_server(&self.server, self.resolver.as_deref()).await?;
+            self.transport.dial(endpoint).await?
+        };
+
         if let Some(path) = &self.ws_path {
             let host = self.ws_host.clone().unwrap_or_else(|| sni.clone());
             conn = upgrade(conn, &WsConfig::new(host, path.clone())).await?;
@@ -1066,5 +1161,127 @@ mod tests {
             build_header(&uuid, VmessCipher::Aes128Gcm, CMD_TCP, &t, 0, &mut fixed_seed(1)).unwrap();
         // port(2) + atyp(1) 之后紧跟 4 字节地址；域名类型才会有长度字节。
         assert_eq!(header[HEADER_LEN - 1], ATYP_IPV4);
+    }
+
+    /// 服务端响应：两段 AEAD 头 + 一个响应体分块。
+    fn server_response(sealed: &SealedHeader, cipher: VmessCipher, payload: &[u8]) -> Vec<u8> {
+        let mut resp_key = [0u8; 16];
+        resp_key.copy_from_slice(&Sha256::digest(sealed.request_body_key)[..16]);
+        let mut resp_iv = [0u8; 16];
+        resp_iv.copy_from_slice(&Sha256::digest(sealed.request_body_iv)[..16]);
+
+        let hdr_plain = vec![sealed.response_v, 0, 0, 3];
+        let len_key = kdf16(&resp_key, "AEAD Resp Header Len Key", &[]);
+        let len_nonce = kdf12(&resp_iv, "AEAD Resp Header Len IV", &[]);
+        let len_block = gcm_seal(&len_key, &len_nonce, &[], &(hdr_plain.len() as u16).to_be_bytes())
+            .expect("seal response header length");
+        let hdr_key = kdf16(&resp_key, "AEAD Resp Header Key", &[]);
+        let hdr_nonce = kdf12(&resp_iv, "AEAD Resp Header IV", &[]);
+        let hdr_block = gcm_seal(&hdr_key, &hdr_nonce, &[], &hdr_plain).expect("seal response header");
+
+        let mut out = len_block;
+        out.extend_from_slice(&hdr_block);
+        let ct = BodyCipher::new(cipher, &resp_key)
+            .seal(&make_nonce(&resp_iv, 0), payload)
+            .expect("seal response body");
+        out.extend_from_slice(&(ct.len() as u16).to_be_bytes());
+        out.extend_from_slice(&ct);
+        out
+    }
+
+    #[tokio::test]
+    async fn split_conn_yields_read_and_write_halves() {
+        use znet_core::Endpoint;
+        use znet_transport::{MockTransport, StreamAcceptor, Transport};
+
+        let transport = Arc::new(MockTransport::new());
+        let addr: SocketAddr = "127.0.0.1:24311".parse().unwrap();
+        let mut acceptor = transport
+            .listen(Endpoint::direct(addr))
+            .await
+            .expect("mock listen");
+
+        let cipher = VmessCipher::Aes128Gcm;
+        let uuid = parse_uuid(UUID).unwrap();
+        let sealed = seal_header(
+            &uuid,
+            cipher,
+            CMD_TCP,
+            &target("example.com", 80),
+            1_700_000_000,
+            &mut fixed_seed(5),
+        )
+        .unwrap();
+        let request_bytes = sealed.bytes.clone();
+        let request_key = sealed.request_body_key;
+        let request_iv = sealed.request_body_iv;
+        let response = server_response(&sealed, cipher, b"pong");
+
+        let server = tokio::spawn(async move {
+            let mut conn = acceptor.accept().await.expect("accept").0;
+            // 请求头随首帧一起到达。
+            let mut head = vec![0u8; request_bytes.len()];
+            read_exact_conn(&mut *conn, &mut head).await.unwrap();
+            assert_eq!(head, request_bytes);
+            let mut len_buf = [0u8; 2];
+            read_exact_conn(&mut *conn, &mut len_buf).await.unwrap();
+            let len = u16::from_be_bytes(len_buf) as usize;
+            let mut chunk = vec![0u8; len];
+            read_exact_conn(&mut *conn, &mut chunk).await.unwrap();
+            let plain = BodyCipher::new(cipher, &request_key)
+                .open(&make_nonce(&request_iv, 0), &chunk)
+                .expect("open request body");
+            assert_eq!(plain, b"ping");
+            conn.write_all(&response).await.unwrap();
+            conn.shutdown().await.unwrap();
+        });
+
+        let client = transport
+            .dial(Endpoint::direct(addr))
+            .await
+            .expect("mock dial");
+        let stream = Box::new(VmessStream::new(client, &sealed, cipher, OPTION));
+        let (mut read, mut write) = stream.split_conn().expect("vmess supports split_conn");
+
+        // 写半部独立工作：请求头 + 加密分块一起发出。
+        write.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 16];
+        let n = read.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"pong");
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn split_conn_halves_are_one_directional() {
+        use znet_core::Endpoint;
+        use znet_transport::{MockTransport, Transport};
+
+        let transport = Arc::new(MockTransport::new());
+        let addr: SocketAddr = "127.0.0.1:24312".parse().unwrap();
+        let _acceptor = transport
+            .listen(Endpoint::direct(addr))
+            .await
+            .expect("mock listen");
+        let client = transport
+            .dial(Endpoint::direct(addr))
+            .await
+            .expect("mock dial");
+        let cipher = VmessCipher::Aes128Gcm;
+        let uuid = parse_uuid(UUID).unwrap();
+        let sealed = seal_header(
+            &uuid,
+            cipher,
+            CMD_TCP,
+            &target("example.com", 80),
+            1_700_000_000,
+            &mut fixed_seed(6),
+        )
+        .unwrap();
+        let stream = Box::new(VmessStream::new(client, &sealed, cipher, OPTION));
+        let (mut read, mut write) = stream.split_conn().expect("vmess supports split_conn");
+        assert!(read.write_all(b"nope").await.is_err());
+        let mut buf = [0u8; 4];
+        assert_eq!(write.read(&mut buf).await.unwrap(), 0);
     }
 }

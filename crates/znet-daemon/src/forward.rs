@@ -839,6 +839,28 @@ impl LineRouter {
             .cloned()
     }
 
+    /// `URLTest` 组的拨号候选顺序：首选节点在前，其余成员依次跟上。
+    ///
+    /// 首选 = 缓存里的最快可用节点，没有测速结果时退回组内第一条。全部候选
+    /// 都失败时调用方保留最后一次错误，避免「测速全挂就彻底断网」。
+    fn urltest_candidates(&self, group: &UrlTestLine) -> Vec<String> {
+        let mut candidates: Vec<String> = Vec::new();
+        let registered = |node: &String| self.lines.contains_key(node);
+
+        if let Some(fastest) = group.test.fastest() {
+            if group.nodes.contains(&fastest) && registered(&fastest) {
+                candidates.push(fastest);
+            }
+        }
+        for node in &group.nodes {
+            if !registered(node) || candidates.contains(node) {
+                continue;
+            }
+            candidates.push(node.clone());
+        }
+        candidates
+    }
+
     fn requested_name(&self, name: Option<&str>) -> NetResult<String> {
         match name {
             Some(name) => Ok(name.to_owned()),
@@ -864,6 +886,33 @@ impl LineRouter {
         if let Some(line) = self.lines.get(&requested) {
             let conn = line.connect(target).await?;
             return Ok((requested, conn));
+        }
+        if let Some(group) = self.urltest.get(&requested) {
+            let candidates = self.urltest_candidates(group);
+            if candidates.is_empty() {
+                return Err(NetError::Config(format!(
+                    "urltest group {requested:?} has no registered member; available: {:?}",
+                    self.names()
+                )));
+            }
+            // 首选节点建连失败时换下一个成员，并回报测速组，避免继续把
+            // 流量往已经挂掉的节点上送（最多 3 次尝试）。
+            let mut last_error = None;
+            for node in candidates.iter().take(3) {
+                let Some(line) = self.lines.get(node) else {
+                    continue;
+                };
+                match line.connect(target).await {
+                    Ok(conn) => return Ok((requested, conn)),
+                    Err(err) => {
+                        group.test.report_failure(node);
+                        last_error = Some(err);
+                    }
+                }
+            }
+            return Err(last_error.unwrap_or_else(|| {
+                NetError::Config(format!("urltest group {requested:?} could not dial any member"))
+            }));
         }
         let node = self.resolve_node(&requested).ok_or_else(|| {
             NetError::Config(format!(
@@ -963,6 +1012,20 @@ impl TcpRelay {
     pub fn with_scene_router(mut self, router: Arc<crate::pipeline::SceneRouter>) -> Self {
         self.scene_router = Some(router);
         self
+    }
+
+    /// 原地热更新选路：只换 router 与 scene_router。
+    ///
+    /// `reload` 时**不能**重建整个 `TcpRelay`——那会丢掉 `TcpTerminator` 的
+    /// smoltcp 状态与所有存量会话，等于把已经建立的连接全部掐断。这里只替换
+    /// 选路用的两个 `Arc`，进行中的会话继续用它们建立时的 `Line` 转发。
+    pub fn update_routing(
+        &mut self,
+        router: Arc<LineRouter>,
+        scene_router: Arc<crate::pipeline::SceneRouter>,
+    ) {
+        self.router = router;
+        self.scene_router = Some(scene_router);
     }
 
     /// 指定终结器占位本机地址。
@@ -1395,6 +1458,113 @@ mod tests {
         assert_eq!(router.resolve_node("empty"), None);
     }
 
+    /// 测速组的首选节点建连失败时，必须换下一个成员并回报失败。
+    #[tokio::test]
+    async fn urltest_dial_fails_over_to_the_next_member() {
+        use std::time::Duration as StdDuration;
+        use znet_proxy::urltest::{Prober, UrlTest, UrlTestConfig};
+
+        struct FixedProber;
+        impl Prober for FixedProber {
+            fn probe<'a>(
+                &'a self,
+                _node: &'a str,
+            ) -> BoxFuture<'a, NetResult<StdDuration>> {
+                Box::pin(async { Ok(StdDuration::from_millis(10)) })
+            }
+        }
+
+        let transport = transport();
+        // `broken` 指向一个没有监听者的地址：拨号必然失败。
+        let broken_addr: SocketAddr = "9.9.9.9:1080".parse().unwrap();
+        let good_addr: SocketAddr = "1.2.3.4:443".parse().unwrap();
+        spawn_echo(&transport, good_addr).await;
+
+        let mut router = LineRouter::new();
+        router.insert(
+            "broken",
+            Line::socks5(Arc::clone(&transport), Endpoint::direct(broken_addr)),
+        );
+        router.insert("good", Line::direct(Arc::clone(&transport)));
+
+        let test = Arc::new(UrlTest::new(
+            vec!["broken".into(), "good".into()],
+            Arc::new(FixedProber),
+            UrlTestConfig {
+                interval: StdDuration::from_secs(300),
+                timeout: StdDuration::from_secs(1),
+                max_failures: 1,
+            },
+        ));
+        router.insert_urltest("auto", vec!["broken".into(), "good".into()], Arc::clone(&test));
+        router.set_default("auto");
+
+        // 候选顺序：首选（缓存为空时是组内第一条）+ 其余成员。
+        let candidates = router.urltest_candidates(router.urltest("auto").unwrap());
+        assert_eq!(candidates, vec!["broken".to_string(), "good".to_string()]);
+
+        let outcome = router
+            .dial(
+                Some("auto"),
+                &Target::Ip("1.2.3.4:443".parse().unwrap()),
+            )
+            .await;
+        let (name, _conn) = outcome.expect("dial must fail over to the healthy member");
+        assert_eq!(name, "auto", "the logical line stays the group name");
+        assert!(
+            !test.is_available("broken"),
+            "the failed node must be reported to the urltest group"
+        );
+    }
+
+    /// 组内全部成员失败时返回最后一次错误，而不是 panic / 静默切默认线路。
+    #[tokio::test]
+    async fn urltest_dial_reports_the_last_error_when_every_member_fails() {
+        use std::time::Duration as StdDuration;
+        use znet_proxy::urltest::{Prober, UrlTest, UrlTestConfig};
+
+        struct FailingProber;
+        impl Prober for FailingProber {
+            fn probe<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, NetResult<StdDuration>> {
+                Box::pin(async { Err(NetError::Protocol("unreachable".into())) })
+            }
+        }
+
+        let transport = transport();
+        let mut router = LineRouter::new();
+        for name in ["dead-a", "dead-b"] {
+            router.insert(
+                name,
+                Line::socks5(
+                    Arc::clone(&transport),
+                    Endpoint::direct("9.9.9.9:1080".parse::<SocketAddr>().unwrap()),
+                ),
+            );
+        }
+        let test = Arc::new(UrlTest::new(
+            vec!["dead-a".into(), "dead-b".into()],
+            Arc::new(FailingProber),
+            UrlTestConfig {
+                interval: StdDuration::from_secs(300),
+                timeout: StdDuration::from_secs(1),
+                max_failures: 1,
+            },
+        ));
+        router.insert_urltest("auto", vec!["dead-a".into(), "dead-b".into()], test);
+
+        let result = router
+            .dial(Some("auto"), &Target::Ip("1.2.3.4:443".parse().unwrap()))
+            .await;
+        let err = match result {
+            Ok(_) => panic!("all members are unreachable, dial must fail"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, NetError::Io(_) | NetError::Protocol(_)),
+            "expected the underlying dial error, got {err:?}"
+        );
+    }
+
     #[test]
     fn builds_rfc1035_a_query() {
         let query = dns_a_query("www.baidu.com").unwrap();
@@ -1711,6 +1881,101 @@ mod tests {
         }
         assert_eq!(relay.active(), 0, "被收敛的连接必须从活跃表里消失");
         assert_eq!(relay.stats().closed, 1);
+    }
+
+    /// `update_routing` 必须原地换选路，**不能**把存量会话连带清掉。
+    #[tokio::test]
+    async fn update_routing_swaps_lines_without_dropping_live_sessions() {
+        let transport = transport();
+        let echo_addr: SocketAddr = "1.2.3.4:443".parse().unwrap();
+        spawn_echo(&transport, echo_addr).await;
+        // 换路之后的第二条线路：直连另一个 echo，用不同的回包区分。
+        let second_echo: SocketAddr = "5.6.7.8:443".parse().unwrap();
+        spawn_echo(&transport, second_echo).await;
+
+        let mut router = LineRouter::new();
+        router.insert("first", Line::direct(Arc::clone(&transport)));
+        router.set_default("first");
+        let (registry, _purge) = registry();
+        let mut relay = TcpRelay::new(Arc::new(router), Arc::clone(&registry));
+
+        // 建立第一条连接。
+        let client_port = 42_000u16;
+        let syn = build_tcp(
+            CLIENT,
+            SERVER,
+            client_port,
+            SERVER_PORT,
+            1000,
+            None,
+            TcpControl::Syn,
+            &[],
+        );
+        let outgoing = relay.on_packet(syn, 1).await.unwrap();
+        let (_, server_seq) = syn_ack_of(&outgoing[0]);
+        let ack = build_tcp(
+            CLIENT,
+            SERVER,
+            client_port,
+            SERVER_PORT,
+            1001,
+            Some(server_seq.wrapping_add(1)),
+            TcpControl::None,
+            &[],
+        );
+        relay.on_packet(ack, 2).await.unwrap();
+        assert_eq!(relay.active(), 1);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while relay.stats().established == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("direct dial completes");
+
+        // 换路：默认线路切到另一个 router。
+        let mut next = LineRouter::new();
+        next.insert("second", Line::direct(Arc::clone(&transport)));
+        next.set_default("second");
+        let scene = Arc::new(crate::pipeline::SceneRouter::new(
+            Arc::new(znet_proxy::rules::RuleEngine::new(
+                znet_proxy::rules::RuleTable::compile(&[], None).unwrap(),
+            )),
+            Arc::new(znet_platform::MockProcessResolver::new()),
+            Arc::new(crate::pipeline::SharedDns::with_settings(60, 256, &[])),
+        ));
+        relay.update_routing(Arc::new(next), Arc::clone(&scene));
+
+        // 存量会话仍在，且继续能收发。
+        assert_eq!(relay.active(), 1, "update_routing must not drop live sessions");
+        assert_eq!(registry.len(), 1, "registration must survive the hot swap");
+
+        let data = build_tcp(
+            CLIENT,
+            SERVER,
+            client_port,
+            SERVER_PORT,
+            1001,
+            Some(server_seq.wrapping_add(1)),
+            TcpControl::None,
+            b"after reload",
+        );
+        relay.on_packet(data, 3).await.unwrap();
+        let mut received = Vec::new();
+        for tick in 0..200 {
+            let outgoing = relay.pump(10 + tick).await.unwrap();
+            let mut got = payloads(&outgoing);
+            if !got.is_empty() {
+                received.append(&mut got);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            received.concat(),
+            b"after reload",
+            "the live session must keep forwarding after a routing swap"
+        );
     }
 
     #[tokio::test]

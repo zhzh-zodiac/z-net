@@ -98,6 +98,26 @@ fn param<'a>(pairs: &'a [(String, String)], keys: &[&str]) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
+/// 已知但未实现的传输层。
+///
+/// 这些网络类型在 VMess / Trojan 里都有各自的封装方式，把它们当成 raw TCP
+/// 会静默产生一条永远连不通的节点，因此必须显式跳过。
+const UNSUPPORTED_TRANSPORTS: &[&str] = &["grpc", "h2", "kcp", "quic", "httpupgrade"];
+
+/// 校验 `network` / `type` 字段；命中未实现的传输层时返回 `Unsupported`。
+fn check_transport(network: &str) -> NetResult<()> {
+    let network = network.trim();
+    if UNSUPPORTED_TRANSPORTS
+        .iter()
+        .any(|unsupported| network.eq_ignore_ascii_case(unsupported))
+    {
+        return Err(NetError::Unsupported(format!(
+            "{network} transport is not supported"
+        )));
+    }
+    Ok(())
+}
+
 /// `ss://`：SIP002（`base64(method:pass)@host:port`）与 legacy
 /// （`base64(method:pass@host:port)`）两种写法。
 fn parse_ss(line: &str) -> NetResult<(String, String, Outbound)> {
@@ -149,6 +169,13 @@ fn parse_ss(line: &str) -> NetResult<(String, String, Outbound)> {
     let addr = server(host.trim_matches(['[', ']']), port)?;
     let name = fragment.unwrap_or_else(|| format!("{}:{}", host.trim_matches(['[', ']']), port));
     let pairs = query_pairs(query);
+    // `plugin=...` 需要 shadow-tls / v2ray-plugin 之类的额外封装；
+    // 静默按普通 SS 直连会生成一条永远连不通的节点，因此与 YAML 解析保持一致。
+    if let Some(plugin) = param(&pairs, &["plugin"]).filter(|p| !p.is_empty()) {
+        return Err(NetError::Unsupported(format!(
+            "ss plugin {plugin:?} is not supported"
+        )));
+    }
     let udp = param(&pairs, &["udp"]).map(flag).unwrap_or(true);
     let mut o = ShadowsocksOutbound::new("", addr, method, password);
     o.udp = udp;
@@ -198,6 +225,7 @@ fn parse_vmess(line: &str) -> NetResult<(String, String, Outbound)> {
     let addr = server(host.trim_matches(['[', ']']), port)?;
 
     let network = json["net"].as_str().unwrap_or("tcp");
+    check_transport(network)?;
     let tls = json["tls"]
         .as_str()
         .map(|s| s.eq_ignore_ascii_case("tls"))
@@ -323,7 +351,9 @@ fn uri(line: &str) -> NetResult<(String, String, Outbound)> {
             o.alpn = param(&pairs, &["alpn"])
                 .map(|v| v.split(',').filter(|s| !s.is_empty()).map(str::to_owned).collect())
                 .unwrap_or_default();
-            if param(&pairs, &["type", "network"]).is_some_and(|v| v.eq_ignore_ascii_case("ws")) {
+            let trojan_network = param(&pairs, &["type", "network"]).unwrap_or("tcp");
+            check_transport(trojan_network)?;
+            if trojan_network.eq_ignore_ascii_case("ws") {
                 o.ws_path = Some(param(&pairs, &["path"]).unwrap_or("/").to_owned());
                 o.ws_host = param(&pairs, &["host"]).map(str::to_owned);
             }
@@ -425,7 +455,9 @@ fn yaml_node(v: &serde_yaml::Value) -> NetResult<(String, String, Outbound)> {
                         .collect()
                 })
                 .unwrap_or_default();
-            if v["network"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("ws")) {
+            let trojan_network = v["network"].as_str().unwrap_or("tcp");
+            check_transport(trojan_network)?;
+            if trojan_network.eq_ignore_ascii_case("ws") {
                 let opts = &v["ws-opts"];
                 o.ws_path = Some(
                     opts["path"]
@@ -465,7 +497,9 @@ fn yaml_node(v: &serde_yaml::Value) -> NetResult<(String, String, Outbound)> {
                 .or_else(|| v["sni"].as_str())
                 .map(str::to_owned);
             o.skip_cert_verify = v["skip-cert-verify"].as_bool().unwrap_or(false);
-            if v["network"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("ws")) {
+            let vmess_network = v["network"].as_str().unwrap_or("tcp");
+            check_transport(vmess_network)?;
+            if vmess_network.eq_ignore_ascii_case("ws") {
                 let opts = &v["ws-opts"];
                 o.ws_path = Some(
                     opts["path"]
