@@ -53,35 +53,71 @@ try {
   } else {
     Join-Path $RepoRoot $OutDir
   }
-  if (Test-Path $out) {
-    Remove-Item -LiteralPath $out -Recurse -Force
-  }
-  New-Item -ItemType Directory -Path $out -Force | Out-Null
 
-  Copy-Item -Path (Join-Path $FlutterRelease '*') -Destination $out -Recurse -Force
-  Copy-Item -Path (Join-Path $RepoRoot 'target\release\znetd.exe') -Destination $out -Force
-  Copy-Item -Path (Join-Path $RepoRoot 'target\release\znet-cli.exe') -Destination $out -Force
-  foreach ($oldBinary in @('easytier-core.exe', 'easytier-cli.exe', 'Packet.dll')) {
-    $stale = Join-Path $out $oldBinary
-    if (Test-Path -LiteralPath $stale) { Remove-Item -LiteralPath $stale -Force }
-  }
-
-  if (-not $WintunDll) {
-    $candidates = @(
-      (Join-Path $RepoRoot 'wintun.dll'),
-      (Join-Path $RepoRoot 'apps\flutter\windows\runner\wintun.dll'),
-      (Join-Path $out 'wintun.dll')
-    )
-    $WintunDll = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-  }
-  if ($WintunDll -and (Test-Path -LiteralPath $WintunDll)) {
-    $dest = Join-Path $out 'wintun.dll'
-    if ((Resolve-Path -LiteralPath $WintunDll).Path -ne $dest) {
-      Copy-Item -LiteralPath $WintunDll -Destination $dest -Force
+  $serviceWasRunning = $false
+  $svc = Get-Service -Name ZNetDaemon -ErrorAction SilentlyContinue
+  if ($svc -and $svc.Status -ne 'Stopped') {
+    $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+      throw 'ZNetDaemon service is running and locks the output directory. Re-run this script from an Administrator PowerShell.'
     }
-    Write-Host "==> wintun.dll <- $WintunDll"
-  } else {
-    throw 'wintun.dll not found. Pass -WintunDll <path>.'
+    Write-Host '==> stopping ZNetDaemon service'
+    & sc.exe stop ZNetDaemon | Out-Null
+    $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
+    $serviceWasRunning = $true
+  }
+
+  try {
+    if (-not $WintunDll) {
+      $candidates = @(
+        (Join-Path $RepoRoot 'wintun.dll'),
+        (Join-Path $RepoRoot 'apps\flutter\windows\runner\wintun.dll'),
+        (Join-Path $out 'wintun.dll')
+      )
+      $WintunDll = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    }
+    $stagedWintun = $null
+    if ($WintunDll -and (Test-Path -LiteralPath $WintunDll)) {
+      $resolvedWintun = (Resolve-Path -LiteralPath $WintunDll).Path
+      if ($resolvedWintun.StartsWith($out, [System.StringComparison]::OrdinalIgnoreCase)) {
+        $stagedWintun = Join-Path $env:TEMP ("znet-wintun-" + [guid]::NewGuid().ToString('N') + '.dll')
+        Copy-Item -LiteralPath $resolvedWintun -Destination $stagedWintun -Force
+        $WintunDll = $stagedWintun
+      }
+    }
+
+    if (Test-Path $out) {
+      Remove-Item -LiteralPath $out -Recurse -Force
+    }
+    New-Item -ItemType Directory -Path $out -Force | Out-Null
+
+    Copy-Item -Path (Join-Path $FlutterRelease '*') -Destination $out -Recurse -Force
+    Copy-Item -Path (Join-Path $RepoRoot 'target\release\znetd.exe') -Destination $out -Force
+    Copy-Item -Path (Join-Path $RepoRoot 'target\release\znet-cli.exe') -Destination $out -Force
+    foreach ($oldBinary in @('easytier-core.exe', 'easytier-cli.exe', 'Packet.dll')) {
+      $stale = Join-Path $out $oldBinary
+      if (Test-Path -LiteralPath $stale) { Remove-Item -LiteralPath $stale -Force }
+    }
+
+    if ($WintunDll -and (Test-Path -LiteralPath $WintunDll)) {
+      $dest = Join-Path $out 'wintun.dll'
+      if ((Resolve-Path -LiteralPath $WintunDll).Path -ne $dest) {
+        Copy-Item -LiteralPath $WintunDll -Destination $dest -Force
+      }
+      Write-Host "==> wintun.dll <- $WintunDll"
+      if ($stagedWintun -and (Test-Path -LiteralPath $stagedWintun)) {
+        Remove-Item -LiteralPath $stagedWintun -Force -ErrorAction SilentlyContinue
+      }
+    } else {
+      throw 'wintun.dll not found. Pass -WintunDll <path>.'
+    }
+  }
+  finally {
+    if ($serviceWasRunning) {
+      Write-Host '==> starting ZNetDaemon service'
+      & sc.exe start ZNetDaemon | Out-Null
+      (Get-Service -Name ZNetDaemon).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+    }
   }
 
   Write-Host ''
