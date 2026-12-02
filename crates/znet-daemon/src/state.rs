@@ -640,13 +640,22 @@ impl DaemonState {
         inner.peers = peers;
     }
 
-    /// 设置默认出口。名称必须在已注册线路表里。
+    /// 设置默认出口。名称必须在已注册线路表、URLTest 组或订阅组里。
     pub fn set_exit(&self, name: &str) -> NetResult<()> {
+        let known_in_runtime = self.runtime().is_some_and(|runtime| {
+            runtime.router().kind_of(name).is_some()
+                || runtime
+                    .config()
+                    .all_node_names()
+                    .iter()
+                    .any(|node| node == name)
+        });
         let mut inner = self.inner.lock().unwrap();
-        if !inner
-            .outbounds
-            .iter()
-            .any(|outbound| outbound.name() == name)
+        if !known_in_runtime
+            && !inner
+                .outbounds
+                .iter()
+                .any(|outbound| outbound.name() == name)
         {
             return Err(NetError::Config(format!(
                 "unknown outbound {name:?}; available: {:?}",

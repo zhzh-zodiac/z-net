@@ -196,6 +196,7 @@ fn references_validation_delete_and_masking() {
     let list = serde_json::to_string(&handle(&f.state, &Request::SubscriptionList)).unwrap();
     assert!(!list.contains("SECRET"));
     assert!(!list.contains("HIDDEN"));
+    assert!(f.state.set_exit("sub:demo").is_ok());
     assert!(
         handle(
             &f.state,
