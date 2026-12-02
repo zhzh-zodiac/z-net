@@ -67,6 +67,13 @@ try {
     $serviceWasRunning = $true
   }
 
+  $runningUi = Get-Process -Name z-net -ErrorAction SilentlyContinue
+  if ($runningUi) {
+    Write-Host '==> stopping running z-net.exe'
+    $runningUi | Stop-Process -Force
+    Start-Sleep -Milliseconds 500
+  }
+
   try {
     if (-not $WintunDll) {
       $candidates = @(

@@ -117,7 +117,7 @@ pub(super) fn physical_dns_upstreams(index: u32) -> Vec<SocketAddr> {
 }
 
 pub(super) async fn real_mode(
-    config: ZnetConfig,
+    _config: ZnetConfig,
     transport: Arc<dyn Transport>,
     runtime: Arc<Runtime>,
     state: Arc<DaemonState>,
