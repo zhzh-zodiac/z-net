@@ -24,11 +24,17 @@
 
 pub mod anytls;
 pub mod exit;
+pub mod hysteria2;
 pub mod http;
 pub mod relay;
 pub mod rules;
 pub mod socks5;
+pub mod ss;
+pub mod trojan;
+pub mod tls;
 pub mod urltest;
+pub mod vmess;
+pub mod ws;
 
 mod util;
 
@@ -36,3 +42,6 @@ pub use exit::{ExitDispatcher, ExitProtocol, ExitRoute};
 pub use http::{HttpConnectClient, HttpConnectServer, ProxyAuth};
 pub use relay::relay_bidirectional;
 pub use socks5::{Auth, Socks5Client, Socks5Request, Socks5Server, Socks5UdpAssociation};
+pub use ss::{CipherMethod, SsClient};
+pub use trojan::TrojanClient;
+pub use vmess::VmessClient;

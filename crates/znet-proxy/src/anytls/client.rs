@@ -21,8 +21,8 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, Mutex};
 use tokio_rustls::TlsConnector;
-use znet_core::{AnyTlsOutbound, Endpoint, NetError, NetResult, Target};
-use znet_transport::{BoxStreamConn, Transport};
+use znet_core::{AnyTlsOutbound, NetError, NetResult, ServerAddr, Target};
+use znet_transport::{resolve_server, BoxStreamConn, HostResolver, Transport};
 
 use super::padding::PaddingScheme;
 use super::session::{
@@ -46,7 +46,8 @@ const DEFAULT_SID: u32 = 1;
 #[derive(Clone)]
 pub struct AnyTlsClient {
     transport: Arc<dyn Transport>,
-    server: Endpoint,
+    server: ServerAddr,
+    resolver: Option<Arc<dyn HostResolver>>,
     sni: String,
     password: String,
     skip_cert_verify: bool,
@@ -54,16 +55,23 @@ pub struct AnyTlsClient {
 }
 
 impl AnyTlsClient {
+    pub fn with_resolver(mut self, resolver: Arc<dyn HostResolver>) -> Self {
+        self.resolver = Some(resolver);
+        self
+    }
+
     /// 以服务端 IP 作为 SNI。
     pub fn new(
         transport: Arc<dyn Transport>,
-        server: Endpoint,
+        server: impl Into<ServerAddr>,
         password: impl Into<String>,
     ) -> Self {
-        let sni = server.ip().to_string();
+        let server = server.into();
+        let sni = server.host_string();
         Self {
             transport,
             server,
+            resolver: None,
             sni,
             password: password.into(),
             skip_cert_verify: false,
@@ -73,12 +81,25 @@ impl AnyTlsClient {
 
     /// 从 `znet-core` 的线路配置构造。
     pub fn from_outbound(transport: Arc<dyn Transport>, outbound: &AnyTlsOutbound) -> Self {
-        let mut client = Self::new(transport, outbound.server, outbound.password.clone());
+        let mut client = Self::new(
+            transport,
+            outbound.server.clone(),
+            outbound.password.clone(),
+        );
         if let Some(sni) = &outbound.sni {
             client.sni = sni.clone();
         }
         client.skip_cert_verify = outbound.skip_cert_verify;
+        client.alpn = outbound.alpn.clone();
         client
+    }
+
+    pub fn from_outbound_with_resolver(
+        transport: Arc<dyn Transport>,
+        outbound: &AnyTlsOutbound,
+        resolver: Arc<dyn HostResolver>,
+    ) -> Self {
+        Self::from_outbound(transport, outbound).with_resolver(resolver)
     }
 
     /// 覆盖 SNI。
@@ -103,8 +124,8 @@ impl AnyTlsClient {
         self
     }
 
-    pub fn server(&self) -> Endpoint {
-        self.server
+    pub fn server(&self) -> ServerAddr {
+        self.server.clone()
     }
 
     pub fn sni(&self) -> &str {
@@ -151,7 +172,10 @@ impl AnyTlsClient {
 
     /// 建立 TLS 并完成首包认证。
     async fn open_tls(&self) -> NetResult<TlsStream> {
-        let conn = self.transport.dial(self.server).await?;
+        let conn = self
+            .transport
+            .dial(resolve_server(&self.server, self.resolver.as_deref()).await?)
+            .await?;
 
         // StreamConn ↔ AsyncRead/AsyncWrite 的桥：读 / 写各一个任务。
         let (tls_side, bridge_side) = tokio::io::duplex(BRIDGE_BUFFER);
@@ -337,6 +361,7 @@ pub fn encode_target(target: &Target) -> NetResult<Vec<u8>> {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+    use znet_core::Endpoint;
 
     #[test]
     fn ipv4_target_uses_atyp_one() {
@@ -390,6 +415,6 @@ mod tests {
         outbound.skip_cert_verify = true;
         let client = AnyTlsClient::from_outbound(transport, &outbound);
         assert_eq!(client.sni(), "node.example");
-        assert_eq!(client.server(), Endpoint::loopback(8443));
+        assert_eq!(client.server(), Endpoint::loopback(8443).into());
     }
 }

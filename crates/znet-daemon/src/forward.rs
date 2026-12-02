@@ -24,125 +24,29 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use smoltcp::iface::SocketHandle;
 use tokio::sync::mpsc;
-use znet_core::{Endpoint, NetError, NetResult, Outbound, Target};
+use znet_core::{Endpoint, NetError, NetResult, Outbound, ServerAddr, Target};
 use znet_proxy::anytls::AnyTlsClient;
+use znet_proxy::hysteria2::Hysteria2Client;
+use znet_proxy::ss::SsClient;
+use znet_proxy::trojan::TrojanClient;
 use znet_proxy::urltest::UrlTest;
+use znet_proxy::vmess::VmessClient;
 use znet_proxy::{Auth, HttpConnectClient, ProxyAuth, Socks5Client};
 use znet_stack::{TcpEvent, TcpTerminator, UdpDatagram, UdpKey, UdpNat};
-use znet_transport::{BoxDatagram, BoxFuture, BoxStreamConn, Datagram, StreamConn, Transport};
+use znet_transport::{
+    BoxDatagram, BoxFuture, BoxStreamConn, Datagram, HostResolver, StreamConn, Transport,
+};
 
 use crate::conns::{Cancellation, ConnectionId, ConnectionRecord, ConnectionRegistry};
 
-const DIRECT_DNS_ID: u16 = 0x5a4e;
-
-fn dns_a_query(host: &str) -> NetResult<Vec<u8>> {
-    let mut query = vec![0u8; 12];
-    query[..2].copy_from_slice(&DIRECT_DNS_ID.to_be_bytes());
-    query[2] = 1; // RD
-    query[5] = 1; // one question
-    let name = host.trim_end_matches('.');
-    if name.is_empty() || name.len() > 253 || !name.is_ascii() {
-        return Err(NetError::Dns(format!("invalid DNS name: {host}")));
-    }
-    for label in name.split('.') {
-        if label.is_empty() || label.len() > 63 {
-            return Err(NetError::Dns(format!("invalid DNS name: {host}")));
-        }
-        query.push(label.len() as u8);
-        query.extend_from_slice(label.as_bytes());
-    }
-    query.extend_from_slice(&[0, 0, 1, 0, 1]); // root, A, IN
-    Ok(query)
-}
-
-fn skip_dns_name(packet: &[u8], mut offset: usize) -> Option<usize> {
-    loop {
-        let len = *packet.get(offset)?;
-        offset += 1;
-        match len & 0xc0 {
-            0xc0 => {
-                let next = *packet.get(offset)? as usize;
-                let pointer = (((len & 0x3f) as usize) << 8) | next;
-                if pointer >= packet.len() {
-                    return None;
-                }
-                return Some(offset + 1);
-            }
-            0 => {
-                if len == 0 {
-                    return Some(offset);
-                }
-                offset = offset.checked_add(len as usize)?;
-                if offset > packet.len() {
-                    return None;
-                }
-            }
-            _ => return None,
-        }
-    }
-}
-
-fn dns_a_answer(packet: &[u8]) -> NetResult<Ipv4Addr> {
-    let malformed = || NetError::Dns("malformed DNS response".into());
-    if packet.len() < 12
-        || u16::from_be_bytes([packet[0], packet[1]]) != DIRECT_DNS_ID
-        || packet[2] & 0x80 == 0
-        || packet[3] & 0x0f != 0
-    {
-        return Err(malformed());
-    }
-    let questions = u16::from_be_bytes([packet[4], packet[5]]);
-    let answers = u16::from_be_bytes([packet[6], packet[7]]);
-    let mut offset = 12;
-    for _ in 0..questions {
-        offset = skip_dns_name(packet, offset).ok_or_else(malformed)?;
-        offset = offset
-            .checked_add(4)
-            .filter(|&n| n <= packet.len())
-            .ok_or_else(malformed)?;
-    }
-    for _ in 0..answers {
-        offset = skip_dns_name(packet, offset).ok_or_else(malformed)?;
-        let header = packet.get(offset..offset + 10).ok_or_else(malformed)?;
-        let kind = u16::from_be_bytes([header[0], header[1]]);
-        let class = u16::from_be_bytes([header[2], header[3]]);
-        let len = u16::from_be_bytes([header[8], header[9]]) as usize;
-        offset += 10;
-        let data = packet.get(offset..offset + len).ok_or_else(malformed)?;
-        if kind == 1 && class == 1 && len == 4 {
-            return Ok(Ipv4Addr::new(data[0], data[1], data[2], data[3]));
-        }
-        offset += len;
-    }
-    Err(NetError::Dns("DNS response has no IPv4 A answer".into()))
-}
-
-async fn resolve_direct_ipv4(
-    transport: &Arc<dyn Transport>,
-    host: &str,
-    upstream: SocketAddr,
-) -> NetResult<Ipv4Addr> {
-    let query = dns_a_query(host)?;
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        let mut socket = transport
-            .bind_udp(Endpoint::direct(SocketAddr::from(([0, 0, 0, 0], 0))))
-            .await?;
-        socket.send_to(&query, Endpoint::direct(upstream)).await?;
-        let mut response = [0u8; 4096];
-        let (len, source) = socket.recv_from(&mut response).await?;
-        if source != Endpoint::direct(upstream) {
-            return Err(NetError::Dns("DNS response from unexpected server".into()));
-        }
-        dns_a_answer(&response[..len])
-    })
-    .await
-    .map_err(|_| NetError::Timeout(format!("DNS lookup timed out for {host}")))?
-}
+use crate::dns_resolver::DirectDnsResolver;
+#[cfg(test)]
+use crate::dns_resolver::{dns_a_answer, dns_a_query};
 
 /// 单条线路的拨号方式。
 #[derive(Clone)]
@@ -152,31 +56,82 @@ pub enum Line {
     /// 直连（物理网卡 / 回环）。
     Direct {
         transport: Arc<dyn Transport>,
-        /// 按顺序尝试的 DNS 上游；为空表示不支持域名拨号。
-        ///
-        /// 真实模式会先填入物理网卡自己的 DNS（公司内网域名只有它能解析），
-        /// 再追加公共 DNS 作为兜底。
-        dns_upstreams: Vec<SocketAddr>,
+        /// 共享物理 DNS 解析器；为空表示不支持域名拨号。
+        resolver: Option<Arc<dyn HostResolver>>,
     },
     /// SOCKS5 出口（本机 `docker-atrust`、对端共享端口）。
     Socks5 {
         transport: Arc<dyn Transport>,
-        proxy: Endpoint,
+        proxy: ServerAddr,
+        resolver: Option<Arc<dyn HostResolver>>,
         auth: Auth,
     },
     /// HTTP CONNECT 出口（旁路由 OpenClash / mihomo）。
     Http {
         transport: Arc<dyn Transport>,
-        proxy: Endpoint,
+        proxy: ServerAddr,
+        resolver: Option<Arc<dyn HostResolver>>,
         auth: Option<ProxyAuth>,
     },
     /// AnyTLS 出口（TCP + UoT UDP），首期主用协议。
     AnyTls {
         transport: Arc<dyn Transport>,
-        server: Endpoint,
+        server: ServerAddr,
+        resolver: Option<Arc<dyn HostResolver>>,
         sni: Option<String>,
         password: String,
         skip_cert_verify: bool,
+        alpn: Vec<String>,
+        udp: bool,
+    },
+    /// Shadowsocks AEAD 出口。
+    Shadowsocks {
+        transport: Arc<dyn Transport>,
+        server: ServerAddr,
+        resolver: Option<Arc<dyn HostResolver>>,
+        cipher: String,
+        password: String,
+        udp: bool,
+    },
+    /// Trojan 出口（TLS + 可选 WebSocket）。
+    Trojan {
+        transport: Arc<dyn Transport>,
+        server: ServerAddr,
+        resolver: Option<Arc<dyn HostResolver>>,
+        password: String,
+        sni: Option<String>,
+        skip_cert_verify: bool,
+        alpn: Vec<String>,
+        ws_path: Option<String>,
+        ws_host: Option<String>,
+        udp: bool,
+    },
+    /// VMess 出口（AEAD，alterId = 0）。
+    Vmess {
+        transport: Arc<dyn Transport>,
+        server: ServerAddr,
+        resolver: Option<Arc<dyn HostResolver>>,
+        uuid: String,
+        security: String,
+        tls: bool,
+        sni: Option<String>,
+        skip_cert_verify: bool,
+        ws_path: Option<String>,
+        ws_host: Option<String>,
+        udp: bool,
+    },
+    /// Hysteria 2 出口（QUIC）。
+    Hysteria2 {
+        transport: Arc<dyn Transport>,
+        server: ServerAddr,
+        resolver: Option<Arc<dyn HostResolver>>,
+        password: String,
+        sni: Option<String>,
+        skip_cert_verify: bool,
+        obfs: Option<String>,
+        obfs_password: Option<String>,
+        up_mbps: Option<u32>,
+        down_mbps: Option<u32>,
     },
 }
 
@@ -188,7 +143,7 @@ impl Line {
     pub fn direct(transport: Arc<dyn Transport>) -> Self {
         Line::Direct {
             transport,
-            dns_upstreams: Vec::new(),
+            resolver: None,
         }
     }
 
@@ -197,35 +152,46 @@ impl Line {
     }
 
     pub fn direct_with_dns_list(transport: Arc<dyn Transport>, upstreams: Vec<SocketAddr>) -> Self {
+        let resolver = (!upstreams.is_empty()).then(|| {
+            Arc::new(DirectDnsResolver::new(Arc::clone(&transport), upstreams))
+                as Arc<dyn HostResolver>
+        });
         Line::Direct {
             transport,
-            dns_upstreams: upstreams,
+            resolver,
         }
     }
 
     /// SOCKS5 线路。
-    pub fn socks5(transport: Arc<dyn Transport>, proxy: Endpoint) -> Self {
+    pub fn socks5(transport: Arc<dyn Transport>, proxy: impl Into<ServerAddr>) -> Self {
         Line::Socks5 {
             transport,
-            proxy,
+            proxy: proxy.into(),
+            resolver: None,
             auth: Auth::None,
         }
     }
 
     /// 带认证的 SOCKS5 线路。
-    pub fn socks5_with_auth(transport: Arc<dyn Transport>, proxy: Endpoint, auth: Auth) -> Self {
+    pub fn socks5_with_auth(
+        transport: Arc<dyn Transport>,
+        proxy: impl Into<ServerAddr>,
+        auth: Auth,
+    ) -> Self {
         Line::Socks5 {
             transport,
-            proxy,
+            proxy: proxy.into(),
+            resolver: None,
             auth,
         }
     }
 
     /// HTTP CONNECT 线路。
-    pub fn http(transport: Arc<dyn Transport>, proxy: Endpoint) -> Self {
+    pub fn http(transport: Arc<dyn Transport>, proxy: impl Into<ServerAddr>) -> Self {
         Line::Http {
             transport,
-            proxy,
+            proxy: proxy.into(),
+            resolver: None,
             auth: None,
         }
     }
@@ -233,15 +199,18 @@ impl Line {
     /// AnyTLS 线路。
     pub fn anytls(
         transport: Arc<dyn Transport>,
-        server: Endpoint,
+        server: impl Into<ServerAddr>,
         password: impl Into<String>,
     ) -> Self {
         Line::AnyTls {
             transport,
-            server,
+            server: server.into(),
+            resolver: None,
             sni: None,
             password: password.into(),
             skip_cert_verify: false,
+            alpn: Vec::new(),
+            udp: true,
         }
     }
 
@@ -263,28 +232,95 @@ impl Line {
         outbound: &Outbound,
         direct_dns: Vec<SocketAddr>,
     ) -> NetResult<Self> {
+        let resolver = Arc::new(DirectDnsResolver::new(
+            Arc::clone(&transport),
+            direct_dns.clone(),
+        ));
+        Self::from_outbound_with_dns_and_resolver(transport, outbound, direct_dns, resolver)
+    }
+
+    pub fn from_outbound_with_dns_and_resolver(
+        transport: Arc<dyn Transport>,
+        outbound: &Outbound,
+        direct_dns: Vec<SocketAddr>,
+        resolver: Arc<dyn HostResolver>,
+    ) -> NetResult<Self> {
         Ok(match outbound {
-            Outbound::Direct(_) => Line::direct_with_dns_list(transport, direct_dns),
+            Outbound::Direct(_) => Line::Direct {
+                transport,
+                resolver: (!direct_dns.is_empty()).then(|| Arc::clone(&resolver)),
+            },
             Outbound::Socks5(o) => Line::Socks5 {
                 transport,
-                proxy: o.server,
+                proxy: o.server.clone(),
+                resolver: Some(Arc::clone(&resolver)),
                 auth: credentials(&o.username, &o.password),
             },
             Outbound::Http(o) => Line::Http {
                 transport,
-                proxy: o.server,
+                proxy: o.server.clone(),
+                resolver: Some(Arc::clone(&resolver)),
                 auth: optional_auth(&o.username, &o.password),
             },
             Outbound::AnyTls(o) => Line::AnyTls {
                 transport,
-                server: o.server,
+                server: o.server.clone(),
+                resolver: Some(Arc::clone(&resolver)),
                 sni: o.sni.clone(),
                 password: o.password.clone(),
                 skip_cert_verify: o.skip_cert_verify,
+                alpn: o.alpn.clone(),
+                udp: o.udp,
+            },
+            Outbound::Shadowsocks(o) => Line::Shadowsocks {
+                transport,
+                server: o.server.clone(),
+                resolver: Some(Arc::clone(&resolver)),
+                cipher: o.cipher.clone(),
+                password: o.password.clone(),
+                udp: o.udp,
+            },
+            Outbound::Trojan(o) => Line::Trojan {
+                transport,
+                server: o.server.clone(),
+                resolver: Some(Arc::clone(&resolver)),
+                password: o.password.clone(),
+                sni: o.sni.clone(),
+                skip_cert_verify: o.skip_cert_verify,
+                alpn: o.alpn.clone(),
+                ws_path: o.ws_path.clone(),
+                ws_host: o.ws_host.clone(),
+                udp: o.udp,
+            },
+            Outbound::Vmess(o) => Line::Vmess {
+                transport,
+                server: o.server.clone(),
+                resolver: Some(Arc::clone(&resolver)),
+                uuid: o.uuid.clone(),
+                security: o.security.clone(),
+                tls: o.tls,
+                sni: o.sni.clone(),
+                skip_cert_verify: o.skip_cert_verify,
+                ws_path: o.ws_path.clone(),
+                ws_host: o.ws_host.clone(),
+                udp: o.udp,
+            },
+            Outbound::Hysteria2(o) => Line::Hysteria2 {
+                transport,
+                server: o.server.clone(),
+                resolver: Some(Arc::clone(&resolver)),
+                password: o.password.clone(),
+                sni: o.sni.clone(),
+                skip_cert_verify: o.skip_cert_verify,
+                obfs: o.obfs.clone(),
+                obfs_password: o.obfs_password.clone(),
+                up_mbps: o.up_mbps,
+                down_mbps: o.down_mbps,
             },
             Outbound::PeerExit(o) => Line::Socks5 {
                 transport,
-                proxy: Endpoint::overlay(o.peer, o.port),
+                proxy: Endpoint::overlay(o.peer, o.port).into(),
+                resolver: Some(resolver),
                 auth: credentials(&o.username, &o.password),
             },
         })
@@ -298,6 +334,10 @@ impl Line {
             Line::Socks5 { .. } => "socks5",
             Line::Http { .. } => "http",
             Line::AnyTls { .. } => "anytls",
+            Line::Shadowsocks { .. } => "ss",
+            Line::Trojan { .. } => "trojan",
+            Line::Vmess { .. } => "vmess",
+            Line::Hysteria2 { .. } => "hysteria2",
         }
     }
 
@@ -321,64 +361,178 @@ impl Line {
             },
             Line::Direct {
                 transport,
-                dns_upstreams,
+                resolver,
             } => match target {
                 Target::Ip(addr) => transport.dial(Endpoint::direct(*addr)).await,
                 Target::Domain { host, port } => {
-                    if dns_upstreams.is_empty() {
-                        return Err(NetError::Unsupported(format!(
+                    let resolver = resolver.as_ref().ok_or_else(|| {
+                        NetError::Unsupported(format!(
                             "direct line cannot dial domain {host}:{port} without resolution"
-                        )));
-                    }
-                    // 按顺序尝试：物理网卡 DNS（公司内网）优先，公共 DNS 兜底。
-                    let mut last_err = None;
-                    for upstream in dns_upstreams {
-                        match resolve_direct_ipv4(transport, host, *upstream).await {
-                            Ok(ip) => {
-                                return transport
-                                    .dial(Endpoint::direct(SocketAddr::new(IpAddr::V4(ip), *port)))
-                                    .await;
-                            }
-                            Err(err) => last_err = Some(err),
-                        }
-                    }
-                    Err(last_err.unwrap_or_else(|| {
-                        NetError::Dns(format!("no DNS upstream resolved {host}"))
-                    }))
+                        ))
+                    })?;
+                    let ip = resolver.resolve(host).await?;
+                    transport
+                        .dial(Endpoint::direct(SocketAddr::new(ip, *port)))
+                        .await
                 }
             },
             Line::Socks5 {
                 transport,
                 proxy,
+                resolver,
                 auth,
             } => {
-                let client = Socks5Client::new(Arc::clone(transport), *proxy, auth.clone());
+                let mut client =
+                    Socks5Client::new(Arc::clone(transport), proxy.clone(), auth.clone());
+                if let Some(resolver) = resolver {
+                    client = client.with_resolver(Arc::clone(resolver));
+                }
                 client.connect(target).await
             }
             Line::Http {
                 transport,
                 proxy,
+                resolver,
                 auth,
             } => {
-                let client = HttpConnectClient::new(Arc::clone(transport), *proxy, auth.clone());
+                let mut client =
+                    HttpConnectClient::new(Arc::clone(transport), proxy.clone(), auth.clone());
+                if let Some(resolver) = resolver {
+                    client = client.with_resolver(Arc::clone(resolver));
+                }
                 client.connect(target).await
             }
             Line::AnyTls {
                 transport,
                 server,
+                resolver,
                 sni,
                 password,
                 skip_cert_verify,
+                alpn,
+                udp: _,
             } => {
                 let mut client =
-                    AnyTlsClient::new(Arc::clone(transport), *server, password.clone());
+                    AnyTlsClient::new(Arc::clone(transport), server.clone(), password.clone());
+                if let Some(resolver) = resolver {
+                    client = client.with_resolver(Arc::clone(resolver));
+                }
                 if let Some(sni) = sni {
                     client = client.with_sni(sni.clone());
+                }
+                client
+                    .with_alpn(alpn.clone())
+                    .with_skip_cert_verify(*skip_cert_verify)
+                    .connect(target)
+                    .await
+            }
+            Line::Shadowsocks {
+                transport,
+                server,
+                resolver,
+                cipher,
+                password,
+                udp: _,
+            } => {
+                let mut client = SsClient::new(
+                    Arc::clone(transport),
+                    server.clone(),
+                    cipher,
+                    password.clone(),
+                )?;
+                if let Some(resolver) = resolver {
+                    client = client.with_resolver(Arc::clone(resolver));
+                }
+                client.connect(target).await
+            }
+            Line::Trojan {
+                transport,
+                server,
+                resolver,
+                password,
+                sni,
+                skip_cert_verify,
+                alpn,
+                ws_path,
+                ws_host,
+                udp: _,
+            } => {
+                let mut client =
+                    TrojanClient::new(Arc::clone(transport), server.clone(), password.clone());
+                if let Some(resolver) = resolver {
+                    client = client.with_resolver(Arc::clone(resolver));
+                }
+                if let Some(sni) = sni {
+                    client = client.with_sni(sni.clone());
+                }
+                if let (Some(path), host) = (ws_path, ws_host.clone().unwrap_or_default()) {
+                    client = client.with_ws(path.clone(), host);
+                }
+                client
+                    .with_alpn(alpn.clone())
+                    .with_skip_cert_verify(*skip_cert_verify)
+                    .connect(target)
+                    .await
+            }
+            Line::Vmess {
+                transport,
+                server,
+                resolver,
+                uuid,
+                security,
+                tls,
+                sni,
+                skip_cert_verify,
+                ws_path,
+                ws_host,
+                udp: _,
+            } => {
+                let mut client =
+                    VmessClient::new(Arc::clone(transport), server.clone(), uuid, security)?;
+                client = client.with_tls(*tls);
+                if let Some(resolver) = resolver {
+                    client = client.with_resolver(Arc::clone(resolver));
+                }
+                if let Some(sni) = sni {
+                    client = client.with_sni(sni.clone());
+                }
+                if let Some(path) = ws_path {
+                    let host = ws_host.clone().unwrap_or_default();
+                    client = client.with_ws(path.clone(), host);
                 }
                 client
                     .with_skip_cert_verify(*skip_cert_verify)
                     .connect(target)
                     .await
+            }
+            Line::Hysteria2 {
+                transport,
+                server,
+                resolver,
+                password,
+                sni,
+                skip_cert_verify,
+                obfs,
+                obfs_password,
+                up_mbps,
+                down_mbps,
+            } => {
+                let mut outbound = znet_core::Hysteria2Outbound::new(
+                    "",
+                    server.clone(),
+                    password.clone(),
+                );
+                outbound.sni = sni.clone();
+                outbound.skip_cert_verify = *skip_cert_verify;
+                outbound.obfs = obfs.clone();
+                outbound.obfs_password = obfs_password.clone();
+                outbound.up_mbps = *up_mbps;
+                outbound.down_mbps = *down_mbps;
+                let mut client = Hysteria2Client::from_outbound(Arc::clone(transport), &outbound);
+                if let Some(resolver) = resolver {
+                    client = client.with_resolver(Arc::clone(resolver));
+                }
+                client.connect(target).await
             }
         }
     }
@@ -398,25 +552,40 @@ impl Line {
             Line::Socks5 {
                 transport,
                 proxy,
+                resolver,
                 auth,
             } => {
-                let client = Socks5Client::new(Arc::clone(transport), *proxy, auth.clone());
+                let mut client =
+                    Socks5Client::new(Arc::clone(transport), proxy.clone(), auth.clone());
+                if let Some(resolver) = resolver {
+                    client = client.with_resolver(Arc::clone(resolver));
+                }
                 let association = client.associate_udp().await?;
                 Ok(Box::new(Socks5Datagram { inner: association }))
             }
             Line::AnyTls {
                 transport,
                 server,
+                resolver,
                 sni,
                 password,
                 skip_cert_verify,
+                alpn,
+                udp,
             } => {
+                if !udp {
+                    return Err(NetError::Unsupported("AnyTLS node has UDP disabled".into()));
+                }
                 let mut client =
-                    AnyTlsClient::new(Arc::clone(transport), *server, password.clone());
+                    AnyTlsClient::new(Arc::clone(transport), server.clone(), password.clone());
+                if let Some(resolver) = resolver {
+                    client = client.with_resolver(Arc::clone(resolver));
+                }
                 if let Some(sni) = sni {
                     client = client.with_sni(sni.clone());
                 }
                 let socket = client
+                    .with_alpn(alpn.clone())
                     .with_skip_cert_verify(*skip_cert_verify)
                     .connect_udp(remote)
                     .await?;
@@ -424,6 +593,24 @@ impl Line {
             }
             Line::Http { .. } => Err(NetError::Unsupported(
                 "http connect lines do not support udp".into(),
+            )),
+            Line::Shadowsocks { udp, .. } => Err(NetError::Unsupported(if *udp {
+                "shadowsocks udp relay is not wired yet".into()
+            } else {
+                "shadowsocks node has UDP disabled".into()
+            })),
+            Line::Trojan { udp, .. } => Err(NetError::Unsupported(if *udp {
+                "trojan udp is not wired yet".into()
+            } else {
+                "trojan node has UDP disabled".into()
+            })),
+            Line::Vmess { udp, .. } => Err(NetError::Unsupported(if *udp {
+                "vmess udp is not wired yet".into()
+            } else {
+                "vmess node has UDP disabled".into()
+            })),
+            Line::Hysteria2 { .. } => Err(NetError::Unsupported(
+                "hysteria2 udp is not wired yet".into(),
             )),
         }
     }
@@ -498,11 +685,18 @@ pub struct UrlTestLine {
     pub test: Arc<UrlTest>,
 }
 
+#[derive(Clone)]
+struct SelectLine {
+    nodes: Vec<String>,
+    selected: Arc<RwLock<String>>,
+}
+
 /// 命名线路表（含 `URLTest` 节点组）。
 #[derive(Default, Clone)]
 pub struct LineRouter {
     lines: HashMap<String, Line>,
     urltest: HashMap<String, UrlTestLine>,
+    select: HashMap<String, SelectLine>,
     default: Option<String>,
 }
 
@@ -540,6 +734,34 @@ impl LineRouter {
         self
     }
 
+    pub fn insert_select(
+        &mut self,
+        name: impl Into<String>,
+        nodes: Vec<String>,
+        selected: impl Into<String>,
+    ) -> &mut Self {
+        self.select.insert(
+            name.into(),
+            SelectLine {
+                nodes,
+                selected: Arc::new(RwLock::new(selected.into())),
+            },
+        );
+        self
+    }
+
+    pub fn select_member(&self, group: &str, node: &str) -> NetResult<()> {
+        let group = self
+            .select
+            .get(group)
+            .ok_or_else(|| NetError::Config(format!("unknown select group {group:?}")))?;
+        if !group.nodes.iter().any(|member| member == node) || !self.lines.contains_key(node) {
+            return Err(NetError::Config(format!("unknown select member {node:?}")));
+        }
+        *group.selected.write().expect("select lock poisoned") = node.to_owned();
+        Ok(())
+    }
+
     /// 设置默认线路名。
     pub fn set_default(&mut self, name: impl Into<String>) {
         self.default = Some(name.into());
@@ -549,21 +771,24 @@ impl LineRouter {
     pub fn names(&self) -> Vec<String> {
         let mut names: Vec<String> = self.lines.keys().cloned().collect();
         names.extend(self.urltest.keys().cloned());
+        names.extend(self.select.keys().cloned());
         names.sort();
         names
     }
 
     pub fn len(&self) -> usize {
-        self.lines.len() + self.urltest.len()
+        self.lines.len() + self.urltest.len() + self.select.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.lines.is_empty() && self.urltest.is_empty()
+        self.lines.is_empty() && self.urltest.is_empty() && self.select.is_empty()
     }
 
     /// 线路 / 组是否存在。
     pub fn contains(&self, name: &str) -> bool {
-        self.lines.contains_key(name) || self.urltest.contains_key(name)
+        self.lines.contains_key(name)
+            || self.urltest.contains_key(name)
+            || self.select.contains_key(name)
     }
 
     /// 线路类型（用于把命中线路写进连接记录）。
@@ -572,6 +797,7 @@ impl LineRouter {
             .get(name)
             .map(Line::kind)
             .or_else(|| self.urltest.contains_key(name).then_some("urltest"))
+            .or_else(|| self.select.contains_key(name).then_some("select"))
     }
 
     /// `URLTest` 组快照（诊断 / 控制面）。
@@ -587,6 +813,17 @@ impl LineRouter {
     pub fn resolve_node(&self, name: &str) -> Option<String> {
         if self.lines.contains_key(name) {
             return Some(name.to_owned());
+        }
+        if let Some(group) = self.select.get(name) {
+            let selected = group.selected.read().expect("select lock poisoned");
+            if group.nodes.contains(&selected) && self.lines.contains_key(&*selected) {
+                return Some(selected.clone());
+            }
+            return group
+                .nodes
+                .iter()
+                .find(|node| self.lines.contains_key(*node))
+                .cloned();
         }
         let group = self.urltest.get(name)?;
         if let Some(fastest) = group.test.fastest() {
@@ -1127,6 +1364,32 @@ mod tests {
     }
 
     #[test]
+    fn select_switches_and_falls_back_to_first_registered_member() {
+        let transport = transport();
+        let mut router = LineRouter::new();
+        router.insert("a", Line::direct(transport.clone()));
+        router.insert("b", Line::direct(transport));
+        router.insert_select(
+            "select",
+            vec!["gone".into(), "a".into(), "b".into()],
+            "gone",
+        );
+        assert_eq!(router.resolve_node("select").as_deref(), Some("a"));
+        assert_eq!(router.kind_of("select"), Some("select"));
+        assert!(router.contains("select"));
+        assert_eq!(router.len(), 3);
+        assert!(router.names().contains(&"select".to_owned()));
+        let clone = router.clone();
+        router.select_member("select", "b").unwrap();
+        assert_eq!(clone.resolve_node("select").as_deref(), Some("b"));
+        assert!(router.select_member("select", "missing").is_err());
+        assert!(router.select_member("missing", "a").is_err());
+        assert_eq!(router.resolve_node("select").as_deref(), Some("b"));
+        router.insert_select("empty", vec![], "missing");
+        assert_eq!(router.resolve_node("empty"), None);
+    }
+
+    #[test]
     fn builds_rfc1035_a_query() {
         let query = dns_a_query("www.baidu.com").unwrap();
         assert_eq!(&query[..12], &[0x5a, 0x4e, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
@@ -1147,7 +1410,7 @@ mod tests {
             0, 4, 220, 181, 38, 150,
         ]);
         assert_eq!(
-            dns_a_answer(&response).unwrap(),
+            dns_a_answer(&response).unwrap().0,
             Ipv4Addr::new(220, 181, 38, 150)
         );
         assert!(dns_a_answer(&response[..response.len() - 1]).is_err());
@@ -1169,7 +1432,10 @@ mod tests {
             0, 0, 0, 30, // TTL
             0, 4, 1, 2, 3, 4,
         ]);
-        assert_eq!(dns_a_answer(&response).unwrap(), Ipv4Addr::new(1, 2, 3, 4));
+        assert_eq!(
+            dns_a_answer(&response).unwrap().0,
+            Ipv4Addr::new(1, 2, 3, 4)
+        );
     }
 
     fn transport() -> Arc<dyn Transport> {

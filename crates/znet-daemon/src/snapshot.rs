@@ -263,7 +263,17 @@ fn sanitize_outbound(outbound: &OutboundConfig) -> Option<OutboundConfig> {
             username: None,
             password: None,
         }),
-        _ => None,
+        // 订阅节点（SS / Trojan / VMess / Hysteria2 / AnyTLS）的凭据无法脱敏后仍然可用：
+        // 密码本身就是认证材料。快照既不能携带它们，导入侧也按「私有线路」拒绝
+        // （见 `apply` 的 `sanitize_outbound(o).as_ref() != Some(o)` 检查），
+        // 这样既不会泄漏密钥，也不会把无凭据的空壳线路写进别人的配置。
+        OutboundConfig::AnyTls { .. }
+        | OutboundConfig::Shadowsocks { .. }
+        | OutboundConfig::Trojan { .. }
+        | OutboundConfig::Vmess { .. }
+        | OutboundConfig::Hysteria2 { .. } => None,
+        // 物理承载的 SOCKS5 / HTTP 是本机私有出口，快照里同样不出现。
+        OutboundConfig::Socks5 { .. } | OutboundConfig::Http { .. } => None,
     }
 }
 
@@ -388,5 +398,92 @@ cidrs = ["192.168.9.0/24"]
         assert!(!serde_json::to_string(&snap)
             .unwrap()
             .contains("local-password"));
+    }
+
+    /// P3：新协议节点的凭据不得出现在快照里，且导入侧把它们当私有线路拒绝。
+    #[test]
+    fn subscription_protocols_are_excluded_from_snapshots() {
+        let mut source = config("source");
+        source.outbounds.extend([
+            OutboundConfig::Shadowsocks {
+                name: "ss1".into(),
+                server: "192.0.2.10:8388".into(),
+                transport: TransportKind::Direct,
+                cipher: "aes-256-gcm".into(),
+                password: "ss-credential".into(),
+                udp: true,
+            },
+            OutboundConfig::Trojan {
+                name: "tj1".into(),
+                server: "192.0.2.11:443".into(),
+                transport: TransportKind::Direct,
+                password: "tj-credential".into(),
+                sni: Some("tj.example".into()),
+                skip_cert_verify: false,
+                alpn: Vec::new(),
+                ws_path: None,
+                ws_host: None,
+                udp: true,
+            },
+            OutboundConfig::Vmess {
+                name: "vm1".into(),
+                server: "192.0.2.12:443".into(),
+                transport: TransportKind::Direct,
+                uuid: "b831381d-6324-4d53-ad4f-8cda48b30811".into(),
+                security: "auto".into(),
+                tls: true,
+                sni: None,
+                skip_cert_verify: false,
+                ws_path: None,
+                ws_host: None,
+                udp: true,
+            },
+            OutboundConfig::Hysteria2 {
+                name: "hy1".into(),
+                server: "192.0.2.13:443".into(),
+                transport: TransportKind::Direct,
+                password: "hy-credential".into(),
+                sni: Some("hy.example".into()),
+                skip_cert_verify: false,
+                obfs: None,
+                obfs_password: None,
+                up_mbps: None,
+                down_mbps: None,
+            },
+        ]);
+
+        let snap = ConfigSnapshot::export(&source);
+        let json = serde_json::to_string(&snap).unwrap();
+        for secret in [
+            "ss-credential",
+            "tj-credential",
+            "hy-credential",
+            "192.0.2.10:8388",
+            "192.0.2.11:443",
+            "192.0.2.12:443",
+            "192.0.2.13:443",
+        ] {
+            assert!(!json.contains(secret), "{secret} must not be exported");
+        }
+        assert!(snap
+            .outbounds
+            .iter()
+            .all(|o| o.kind() != "ss" && o.kind() != "trojan" && o.kind() != "vmess" && o.kind() != "hysteria2"));
+
+        // 导入侧：携带这些线路的快照必须整体被拒（它们是私有线路）。
+        let mut crafted = snap.clone();
+        crafted.outbounds.push(OutboundConfig::Trojan {
+            name: "evil".into(),
+            server: "192.0.2.99:443".into(),
+            transport: TransportKind::Direct,
+            password: "stolen".into(),
+            sni: None,
+            skip_cert_verify: false,
+            alpn: Vec::new(),
+            ws_path: None,
+            ws_host: None,
+            udp: true,
+        });
+        assert!(crafted.apply(&source, ImportMode::Merge).is_err());
     }
 }

@@ -317,6 +317,9 @@ async fn run(args: Args) -> Result<(), String> {
     );
     state.set_overlay_status(overlay_running, overlay_error);
     let state = Arc::new(state);
+    let _subscription_refresh = ExitServerTask(tokio::spawn(
+        znet_daemon::subscriptions::scheduled_refresh(Arc::clone(&state)),
+    ));
 
     for group in runtime.urltest_names() {
         if let Some(view) = runtime.urltest_view(&group) {

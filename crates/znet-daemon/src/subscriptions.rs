@@ -1,0 +1,332 @@
+//! Subscription control-plane operations. Network I/O runs outside the mutation lock.
+use crate::{
+    api::{Request, Response},
+    state::{subscription_matches, DaemonState},
+};
+use serde_json::json;
+use znet_core::{NetError, NetResult};
+use znet_sub::{parse_subscription, SelectMode, SubscriptionCache, SubscriptionConfig};
+
+fn missing() -> NetError {
+    NetError::Config("subscriptions require a runtime".into())
+}
+fn result(r: NetResult<crate::state::ReloadOutcome>) -> Response {
+    match r {
+        Ok(o) => Response::ok(serde_json::to_value(o).expect("serializable outcome")),
+        Err(e) => Response::err(e.to_string()),
+    }
+}
+fn upsert(config: &mut crate::config::ZnetConfig, sub: SubscriptionConfig) {
+    if let Some(s) = config.subscriptions.iter_mut().find(|s| s.id == sub.id) {
+        *s = sub;
+    } else {
+        config.subscriptions.push(sub);
+    }
+}
+pub fn handle(state: &DaemonState, request: &Request) -> Response {
+    match request {
+        Request::SubscriptionList => {
+            let Some(runtime) = state.runtime() else {
+                return Response::err(missing().to_string());
+            };
+            let subs=runtime.config().subscriptions.iter().map(|sub|{
+                let cache=runtime.subscriptions().get(&sub.id);
+                let mut view=serde_json::to_value(sub).expect("serializable subscription");
+                view.as_object_mut().unwrap().remove("url");
+                view["url_masked"]=json!(if sub.url.is_empty(){String::new()}else{znet_sub::redact_url(&sub.url)});
+                view["fetched_at_millis"]=json!(cache.map(|c|c.fetched_at_millis));
+                view["node_count"]=json!(cache.map_or(0,|c|c.nodes.len()));
+                view["skipped_count"]=json!(cache.map_or(0,|c|c.skipped.len()));
+                view["userinfo"]=json!(cache.and_then(|c|c.userinfo.as_ref()));
+                view["profile_title"]=json!(cache.and_then(|c|c.profile_title.as_ref()));
+                view["update_interval_hours"]=json!(cache.and_then(|c|c.update_interval_hours));
+                view["regions"]=json!(cache.map(|c|&c.regions).cloned().unwrap_or_default());
+                view["skipped"]=json!(cache.map(|c|&c.skipped).cloned().unwrap_or_default());
+                view["nodes"]=json!(cache.map(|c|c.nodes.iter().map(|n|{
+                    let latency=runtime.latency_cache().get(&n.outbound_name);
+                    json!({"raw_name":n.raw_name,"outbound_name":n.outbound_name,"region_code":n.region_code,"region_label":n.region_label,"protocol":n.outbound.kind(),"latency_ms":latency.as_ref().and_then(|l|l.latency_ms),"available":latency.as_ref().is_some_and(|l|l.available),"tested_at_millis":latency.map(|l|l.tested_at_millis)})
+                }).collect::<Vec<_>>()).unwrap_or_default());view
+            }).collect::<Vec<_>>();
+            Response::ok(json!({"subscriptions":subs}))
+        }
+        Request::SubscriptionUpsert {
+            subscription,
+            refresh: false,
+        } => result(
+            state.update_subscriptions(std::slice::from_ref(&subscription.id), |config| {
+                subscription.validate()?;
+                upsert(config, subscription.clone());
+                Ok(vec![])
+            }),
+        ),
+        Request::SubscriptionDelete { id } => {
+            let outcome = state.update_subscriptions(std::slice::from_ref(id), |config| {
+                if !config.subscriptions.iter().any(|s| s.id == *id) {
+                    return Err(NetError::Config("unknown subscription".into()));
+                }
+                let referenced = config
+                    .daemon
+                    .default_exit
+                    .as_ref()
+                    .is_some_and(|s| subscription_matches(s, id))
+                    || config
+                        .scenes
+                        .iter()
+                        .any(|s| subscription_matches(&s.outbound, id))
+                    || config
+                        .daemon
+                        .shared_exits
+                        .iter()
+                        .any(|s| subscription_matches(&s.outbound, id))
+                    || config.sharing.lines.iter().any(|s| {
+                        s.upstream_outbound
+                            .as_ref()
+                            .is_some_and(|n| subscription_matches(n, id))
+                    });
+                if referenced {
+                    return Err(NetError::Config(
+                        "subscription is referenced by default_exit, scenes or shared exits".into(),
+                    ));
+                }
+                config.subscriptions.retain(|s| s.id != *id);
+                Ok(vec![])
+            });
+            result(outcome)
+        }
+        Request::SubscriptionSelect {
+            id,
+            region,
+            mode,
+            node,
+        } => result(
+            state.update_subscriptions(std::slice::from_ref(id), |config| {
+                let sub = config
+                    .subscriptions
+                    .iter_mut()
+                    .find(|s| s.id == *id)
+                    .ok_or_else(|| NetError::Config("unknown subscription".into()))?;
+                if let Some(region) = region {
+                    if !sub.region_groups
+                        || !znet_sub::REGIONS.iter().any(|(code, _)| *code == region)
+                    {
+                        return Err(NetError::Config(
+                            "unknown or disabled subscription region".into(),
+                        ));
+                    }
+                }
+                let cache = SubscriptionCache::load(config_cache_path(state, id)?)?;
+                let members = cache
+                    .nodes
+                    .iter()
+                    .filter(|n| region.as_ref().is_none_or(|r| n.region_code == *r))
+                    .map(|n| n.outbound_name.clone())
+                    .collect::<Vec<_>>();
+                let selected = if *mode == SelectMode::ManualSelect {
+                    let selected = node
+                        .clone()
+                        .or_else(|| {
+                            if let Some(r) = region {
+                                sub.region_selections.get(r).cloned()
+                            } else {
+                                sub.selected_node.clone()
+                            }
+                        })
+                        .or_else(|| members.first().cloned())
+                        .ok_or_else(|| {
+                            NetError::Config("subscription group has no nodes".into())
+                        })?;
+                    if !members.contains(&selected) {
+                        return Err(NetError::Config(
+                            "selected node is not a member of this subscription group".into(),
+                        ));
+                    }
+                    Some(selected)
+                } else {
+                    None
+                };
+                if let Some(region) = region {
+                    if let Some(selected) = selected {
+                        sub.region_selections.insert(region.clone(), selected);
+                    } else {
+                        sub.region_selections.remove(region);
+                    }
+                } else {
+                    sub.select_mode = *mode;
+                    sub.selected_node = selected;
+                }
+                Ok(vec![])
+            }),
+        ),
+        Request::SubscriptionImportText { id, name, content } => result(
+            state.update_subscriptions(std::slice::from_ref(id), |config| {
+                let mut sub = config
+                    .subscriptions
+                    .iter()
+                    .find(|s| s.id == *id)
+                    .cloned()
+                    .unwrap_or_else(|| SubscriptionConfig {
+                        id: id.clone(),
+                        name: name.clone().unwrap_or_else(|| id.clone()),
+                        ..Default::default()
+                    });
+                if let Some(name) = name {
+                    sub.name = name.clone();
+                }
+                let cache = parse_subscription(&sub, content)?;
+                upsert(config, sub);
+                Ok(vec![cache])
+            }),
+        ),
+        _ => Response::err("subscription refresh requires the async API"),
+    }
+}
+fn config_cache_path(state: &DaemonState, id: &str) -> NetResult<std::path::PathBuf> {
+    let runtime = state.runtime().ok_or_else(missing)?;
+    Ok(runtime
+        .config()
+        .subscription_cache_dir()
+        .join(format!("{id}.json")))
+}
+pub async fn refresh(state: &DaemonState, request: &Request) -> Response {
+    let Some(runtime) = state.runtime() else {
+        return Response::err(missing().to_string());
+    };
+    let (subs, upsert_sub) = match request {
+        Request::SubscriptionRefresh { id } => {
+            let subs = runtime
+                .config()
+                .subscriptions
+                .iter()
+                .filter(|s| s.enabled && id.as_ref().is_none_or(|id| s.id == *id))
+                .cloned()
+                .collect::<Vec<_>>();
+            if id.is_some() && subs.is_empty() {
+                return Response::err("unknown or disabled subscription");
+            }
+            (subs, None)
+        }
+        Request::SubscriptionUpsert {
+            subscription,
+            refresh: true,
+        } => (vec![subscription.clone()], Some(subscription.clone())),
+        _ => return handle(state, request),
+    };
+    let mut caches = Vec::new();
+    let fetcher = runtime.subscription_fetcher();
+    for sub in &subs {
+        match fetcher
+            .fetch(sub)
+            .await
+            .and_then(|response| response.parse(sub))
+        {
+            Ok(cache) => caches.push(cache),
+            Err(e) => return Response::err(format!("subscription {} refresh failed: {e}", sub.id)),
+        }
+    }
+    let ids = subs.iter().map(|s| s.id.clone()).collect::<Vec<_>>();
+    result(state.update_subscriptions(&ids, |config| {
+        // Do not overwrite edits made while an HTTP request was in flight.
+        for sub in &subs {
+            let before = runtime
+                .config()
+                .subscriptions
+                .iter()
+                .find(|s| s.id == sub.id);
+            let now = config.subscriptions.iter().find(|s| s.id == sub.id);
+            if before != now {
+                return Err(NetError::Config(
+                    "subscription changed during fetch; retry refresh".into(),
+                ));
+            }
+        }
+        if let Some(sub) = upsert_sub {
+            upsert(config, sub);
+        }
+        Ok(caches)
+    }))
+}
+
+/// Checks current runtime snapshots, so reloads and subscription edits take effect immediately.
+/// Each subscription is retried at most once per five minutes, independently of other failures.
+pub async fn scheduled_refresh(state: std::sync::Arc<DaemonState>) {
+    use std::{
+        collections::HashMap,
+        time::{Duration, Instant},
+    };
+    let mut attempts = HashMap::<String, Instant>::new();
+    let mut tick = tokio::time::interval(Duration::from_secs(60));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        let Some(runtime) = state.runtime() else {
+            continue;
+        };
+        attempts.retain(|id, _| runtime.config().subscriptions.iter().any(|s| &s.id == id));
+        for sub in &runtime.config().subscriptions {
+            if !refresh_due(
+                sub,
+                runtime
+                    .subscriptions()
+                    .get(&sub.id)
+                    .map(|c| c.fetched_at_millis),
+                crate::pipeline::now_millis() as i64,
+            ) {
+                continue;
+            }
+            if attempts
+                .get(&sub.id)
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(300))
+            {
+                continue;
+            }
+            attempts.insert(sub.id.clone(), Instant::now());
+            let response = refresh(
+                &state,
+                &Request::SubscriptionRefresh {
+                    id: Some(sub.id.clone()),
+                },
+            )
+            .await;
+            if !response.is_ok() {
+                eprintln!(
+                    "znetd: scheduled subscription refresh: {}",
+                    response.error.unwrap_or_default()
+                );
+            }
+        }
+    }
+}
+
+fn refresh_due(sub: &SubscriptionConfig, fetched: Option<i64>, now: i64) -> bool {
+    sub.enabled
+        && !sub.url.is_empty()
+        && sub.update_interval_secs > 0
+        && fetched.is_none_or(|at| {
+            now.saturating_sub(at).max(0) as u64 >= sub.update_interval_secs.saturating_mul(1000)
+        })
+}
+
+#[cfg(test)]
+mod scheduler_tests {
+    use super::*;
+    #[test]
+    fn refresh_deadlines_and_offline_subscriptions() {
+        let mut sub = SubscriptionConfig {
+            url: "https://example.com/sub".into(),
+            update_interval_secs: 60,
+            ..Default::default()
+        };
+        assert!(refresh_due(&sub, None, 100));
+        assert!(!refresh_due(&sub, Some(1000), 60999));
+        assert!(refresh_due(&sub, Some(1000), 61000));
+        assert!(!refresh_due(&sub, Some(100000), 1000));
+        sub.enabled = false;
+        assert!(!refresh_due(&sub, None, 100));
+        sub.enabled = true;
+        sub.update_interval_secs = 0;
+        assert!(!refresh_due(&sub, None, 100));
+        sub.update_interval_secs = 60;
+        sub.url.clear();
+        assert!(!refresh_due(&sub, None, 100));
+    }
+}

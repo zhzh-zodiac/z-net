@@ -51,6 +51,25 @@ class DaemonProtocol {
 }
 
 abstract class DaemonClient {
+  Future<List<Map<String, dynamic>>> subscriptionList();
+  Future<Map<String, dynamic>> subscriptionUpsert(
+    Map<String, dynamic> subscription, {
+    bool refresh = true,
+  });
+  Future<Map<String, dynamic>> subscriptionDelete(String id);
+  Future<Map<String, dynamic>> subscriptionRefresh({String? id});
+  Future<Map<String, dynamic>> subscriptionSelect({
+    required String id,
+    String? region,
+    required String mode,
+    String? node,
+  });
+  Future<Map<String, dynamic>> subscriptionImportText({
+    required String id,
+    String? name,
+    required String content,
+  });
+
   Future<Map<String, dynamic>> status();
   Future<List<Map<String, dynamic>>> sceneList();
   Future<List<Map<String, dynamic>>> outboundList();
@@ -110,6 +129,56 @@ abstract class _SocketDaemonClient implements DaemonClient {
       socket.destroy();
     }
   }
+
+  @override
+  Future<List<Map<String, dynamic>>> subscriptionList() async =>
+      DaemonProtocol.objects(
+        DaemonProtocol.object(
+          await request('subscription-list'),
+        )['subscriptions'],
+      );
+  @override
+  Future<Map<String, dynamic>> subscriptionUpsert(
+    Map<String, dynamic> subscription, {
+    bool refresh = true,
+  }) async => DaemonProtocol.object(
+    await request('subscription-upsert', {
+      'subscription': subscription,
+      'refresh': refresh,
+    }),
+  );
+  @override
+  Future<Map<String, dynamic>> subscriptionDelete(String id) async =>
+      DaemonProtocol.object(await request('subscription-delete', {'id': id}));
+  @override
+  Future<Map<String, dynamic>> subscriptionRefresh({String? id}) async =>
+      DaemonProtocol.object(await request('subscription-refresh', {'id': id}));
+  @override
+  Future<Map<String, dynamic>> subscriptionSelect({
+    required String id,
+    String? region,
+    required String mode,
+    String? node,
+  }) async => DaemonProtocol.object(
+    await request('subscription-select', {
+      'id': id,
+      'region': region,
+      'mode': mode,
+      'node': node,
+    }),
+  );
+  @override
+  Future<Map<String, dynamic>> subscriptionImportText({
+    required String id,
+    String? name,
+    required String content,
+  }) async => DaemonProtocol.object(
+    await request('subscription-import-text', {
+      'id': id,
+      'name': name,
+      'content': content,
+    }),
+  );
 
   @override
   Future<Map<String, dynamic>> status() async {

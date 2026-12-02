@@ -2,7 +2,7 @@ use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::endpoint::Endpoint;
+use crate::{Endpoint, ServerAddr};
 
 /// Built-in SOCKS5 listener on a peer's encrypted overlay address.
 pub const DEFAULT_EXIT_DISCOVERY_PORT: u16 = 10800;
@@ -20,6 +20,14 @@ pub enum OutboundKind {
     Http,
     /// AnyTLS（首期主用协议）。
     AnyTls,
+    /// Shadowsocks AEAD（SIP004）。
+    Shadowsocks,
+    /// Trojan（TLS 承载）。
+    Trojan,
+    /// VMess（AEAD，alterId = 0）。
+    Vmess,
+    /// Hysteria 2（QUIC / HTTP3）。
+    Hysteria2,
     /// 组网内对端出口（经 EasyTier 虚拟 Socket 到对端代理端口）。
     PeerExit,
 }
@@ -31,6 +39,10 @@ impl OutboundKind {
             OutboundKind::Socks5 => "socks5",
             OutboundKind::Http => "http",
             OutboundKind::AnyTls => "anytls",
+            OutboundKind::Shadowsocks => "ss",
+            OutboundKind::Trojan => "trojan",
+            OutboundKind::Vmess => "vmess",
+            OutboundKind::Hysteria2 => "hysteria2",
             OutboundKind::PeerExit => "peer-exit",
         }
     }
@@ -49,6 +61,10 @@ pub enum Outbound {
     Socks5(Socks5Outbound),
     Http(HttpOutbound),
     AnyTls(AnyTlsOutbound),
+    Shadowsocks(ShadowsocksOutbound),
+    Trojan(TrojanOutbound),
+    Vmess(VmessOutbound),
+    Hysteria2(Hysteria2Outbound),
     PeerExit(PeerExitOutbound),
 }
 
@@ -60,6 +76,10 @@ impl Outbound {
             Outbound::Socks5(o) => &o.name,
             Outbound::Http(o) => &o.name,
             Outbound::AnyTls(o) => &o.name,
+            Outbound::Shadowsocks(o) => &o.name,
+            Outbound::Trojan(o) => &o.name,
+            Outbound::Vmess(o) => &o.name,
+            Outbound::Hysteria2(o) => &o.name,
             Outbound::PeerExit(o) => &o.name,
         }
     }
@@ -70,6 +90,10 @@ impl Outbound {
             Outbound::Socks5(_) => OutboundKind::Socks5,
             Outbound::Http(_) => OutboundKind::Http,
             Outbound::AnyTls(_) => OutboundKind::AnyTls,
+            Outbound::Shadowsocks(_) => OutboundKind::Shadowsocks,
+            Outbound::Trojan(_) => OutboundKind::Trojan,
+            Outbound::Vmess(_) => OutboundKind::Vmess,
+            Outbound::Hysteria2(_) => OutboundKind::Hysteria2,
             Outbound::PeerExit(_) => OutboundKind::PeerExit,
         }
     }
@@ -78,10 +102,42 @@ impl Outbound {
     pub fn server(&self) -> Option<Endpoint> {
         match self {
             Outbound::Direct(_) => None,
-            Outbound::Socks5(o) => Some(o.server),
-            Outbound::Http(o) => Some(o.server),
-            Outbound::AnyTls(o) => Some(o.server),
+            Outbound::Socks5(o) => o.server.as_endpoint(),
+            Outbound::Http(o) => o.server.as_endpoint(),
+            Outbound::AnyTls(o) => o.server.as_endpoint(),
+            Outbound::Shadowsocks(o) => o.server.as_endpoint(),
+            Outbound::Trojan(o) => o.server.as_endpoint(),
+            Outbound::Vmess(o) => o.server.as_endpoint(),
+            Outbound::Hysteria2(o) => o.server.as_endpoint(),
             Outbound::PeerExit(o) => Some(Endpoint::overlay(o.peer, o.port)),
+        }
+    }
+
+    /// 服务端地址，保留尚未解析的域名。
+    pub fn server_addr(&self) -> Option<ServerAddr> {
+        match self {
+            Self::Direct(_) => None,
+            Self::Socks5(o) => Some(o.server.clone()),
+            Self::Http(o) => Some(o.server.clone()),
+            Self::AnyTls(o) => Some(o.server.clone()),
+            Self::Shadowsocks(o) => Some(o.server.clone()),
+            Self::Trojan(o) => Some(o.server.clone()),
+            Self::Vmess(o) => Some(o.server.clone()),
+            Self::Hysteria2(o) => Some(o.server.clone()),
+            Self::PeerExit(o) => Some(Endpoint::overlay(o.peer, o.port).into()),
+        }
+    }
+
+    pub fn domain_host(&self) -> Option<&str> {
+        match self {
+            Self::Socks5(o) => o.server.domain_host(),
+            Self::Http(o) => o.server.domain_host(),
+            Self::AnyTls(o) => o.server.domain_host(),
+            Self::Shadowsocks(o) => o.server.domain_host(),
+            Self::Trojan(o) => o.server.domain_host(),
+            Self::Vmess(o) => o.server.domain_host(),
+            Self::Hysteria2(o) => o.server.domain_host(),
+            _ => None,
         }
     }
 
@@ -92,6 +148,10 @@ impl Outbound {
             Outbound::Socks5(o) => o.server.is_overlay(),
             Outbound::Http(o) => o.server.is_overlay(),
             Outbound::AnyTls(o) => o.server.is_overlay(),
+            Outbound::Shadowsocks(o) => o.server.is_overlay(),
+            Outbound::Trojan(o) => o.server.is_overlay(),
+            Outbound::Vmess(o) => o.server.is_overlay(),
+            Outbound::Hysteria2(o) => o.server.is_overlay(),
             Outbound::Direct(_) => false,
         }
     }
@@ -126,7 +186,7 @@ impl DirectOutbound {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Socks5Outbound {
     pub name: String,
-    pub server: Endpoint,
+    pub server: ServerAddr,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -137,10 +197,10 @@ pub struct Socks5Outbound {
 }
 
 impl Socks5Outbound {
-    pub fn new(name: impl Into<String>, server: Endpoint) -> Self {
+    pub fn new(name: impl Into<String>, server: impl Into<ServerAddr>) -> Self {
         Self {
             name: name.into(),
-            server,
+            server: server.into(),
             username: None,
             password: None,
             udp_associate: true,
@@ -157,7 +217,7 @@ impl Socks5Outbound {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HttpOutbound {
     pub name: String,
-    pub server: Endpoint,
+    pub server: ServerAddr,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -168,10 +228,10 @@ pub struct HttpOutbound {
 }
 
 impl HttpOutbound {
-    pub fn new(name: impl Into<String>, server: Endpoint) -> Self {
+    pub fn new(name: impl Into<String>, server: impl Into<ServerAddr>) -> Self {
         Self {
             name: name.into(),
-            server,
+            server: server.into(),
             username: None,
             password: None,
             tls: false,
@@ -183,7 +243,7 @@ impl HttpOutbound {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnyTlsOutbound {
     pub name: String,
-    pub server: Endpoint,
+    pub server: ServerAddr,
     /// TLS SNI；`None` 时由服务端地址推导。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sni: Option<String>,
@@ -192,16 +252,187 @@ pub struct AnyTlsOutbound {
     /// 跳过证书校验（自签证书的内网节点）。
     #[serde(default)]
     pub skip_cert_verify: bool,
+    #[serde(default)]
+    pub alpn: Vec<String>,
+    #[serde(default = "default_true")]
+    pub udp: bool,
 }
 
 impl AnyTlsOutbound {
-    pub fn new(name: impl Into<String>, server: Endpoint, password: impl Into<String>) -> Self {
+    pub fn new(
+        name: impl Into<String>,
+        server: impl Into<ServerAddr>,
+        password: impl Into<String>,
+    ) -> Self {
         Self {
             name: name.into(),
-            server,
+            server: server.into(),
             sni: None,
             password: password.into(),
             skip_cert_verify: false,
+            alpn: Vec::new(),
+            udp: true,
+        }
+    }
+}
+
+/// Shadowsocks AEAD 出口（SIP004）。
+///
+/// 只支持 AEAD 密码（`aes-128-gcm` / `aes-256-gcm` / `chacha20-ietf-poly1305`
+/// 与 SS2022 `2022-blake3-*`），明确拒绝 stream cipher 与 SSR 的混淆插件。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShadowsocksOutbound {
+    pub name: String,
+    pub server: ServerAddr,
+    /// AEAD 密码方法名（小写）。
+    pub cipher: String,
+    pub password: String,
+    /// 是否转发 UDP（SS UDP relay）。
+    #[serde(default = "default_true")]
+    pub udp: bool,
+}
+
+impl ShadowsocksOutbound {
+    pub fn new(
+        name: impl Into<String>,
+        server: impl Into<ServerAddr>,
+        cipher: impl Into<String>,
+        password: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            server: server.into(),
+            cipher: cipher.into(),
+            password: password.into(),
+            udp: true,
+        }
+    }
+}
+
+/// Trojan 出口：TLS 承载 + `sha224(password)` 请求头。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrojanOutbound {
+    pub name: String,
+    pub server: ServerAddr,
+    pub password: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sni: Option<String>,
+    #[serde(default)]
+    pub skip_cert_verify: bool,
+    #[serde(default)]
+    pub alpn: Vec<String>,
+    /// 走 WebSocket 时的路径；`None` 表示裸 TLS。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_path: Option<String>,
+    /// WebSocket 的 `Host:` 头。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_host: Option<String>,
+    #[serde(default = "default_true")]
+    pub udp: bool,
+}
+
+impl TrojanOutbound {
+    pub fn new(
+        name: impl Into<String>,
+        server: impl Into<ServerAddr>,
+        password: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            server: server.into(),
+            password: password.into(),
+            sni: None,
+            skip_cert_verify: false,
+            alpn: Vec::new(),
+            ws_path: None,
+            ws_host: None,
+            udp: true,
+        }
+    }
+}
+
+/// VMess 出口（AEAD 头，`alterId = 0`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmessOutbound {
+    pub name: String,
+    pub server: ServerAddr,
+    pub uuid: String,
+    /// 请求体密码：`"auto"` / `"aes-128-gcm"` / `"chacha20-poly1305"`。
+    #[serde(default = "default_vmess_security")]
+    pub security: String,
+    #[serde(default)]
+    pub tls: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sni: Option<String>,
+    #[serde(default)]
+    pub skip_cert_verify: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_host: Option<String>,
+    #[serde(default = "default_true")]
+    pub udp: bool,
+}
+
+impl VmessOutbound {
+    pub fn new(
+        name: impl Into<String>,
+        server: impl Into<ServerAddr>,
+        uuid: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            server: server.into(),
+            uuid: uuid.into(),
+            security: default_vmess_security(),
+            tls: false,
+            sni: None,
+            skip_cert_verify: false,
+            ws_path: None,
+            ws_host: None,
+            udp: true,
+        }
+    }
+}
+
+/// Hysteria 2 出口（QUIC + HTTP/3 认证）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hysteria2Outbound {
+    pub name: String,
+    pub server: ServerAddr,
+    pub password: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sni: Option<String>,
+    #[serde(default)]
+    pub skip_cert_verify: bool,
+    /// `salamander` 混淆类型；`None` 表示不混淆。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obfs: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obfs_password: Option<String>,
+    /// 声明上行带宽（Mbit/s），服务端据此选择 Brutal 拥塞控制。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub up_mbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub down_mbps: Option<u32>,
+}
+
+impl Hysteria2Outbound {
+    pub fn new(
+        name: impl Into<String>,
+        server: impl Into<ServerAddr>,
+        password: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            server: server.into(),
+            password: password.into(),
+            sni: None,
+            skip_cert_verify: false,
+            obfs: None,
+            obfs_password: None,
+            up_mbps: None,
+            down_mbps: None,
         }
     }
 }
@@ -237,4 +468,8 @@ impl PeerExitOutbound {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_vmess_security() -> String {
+    "auto".to_owned()
 }

@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use znet_core::{Endpoint, NetError, NetResult, Target};
-use znet_transport::{BoxStreamConn, PrefixedConn, Transport};
+use znet_core::{NetError, NetResult, ServerAddr, Target};
+use znet_transport::{resolve_server, BoxStreamConn, HostResolver, PrefixedConn, Transport};
 
 use super::{base64_encode, read_header};
 use crate::util::write_all;
@@ -28,24 +28,53 @@ impl ProxyAuth {
 #[derive(Clone)]
 pub struct HttpConnectClient {
     transport: Arc<dyn Transport>,
-    proxy: Endpoint,
+    proxy: ServerAddr,
+    resolver: Option<Arc<dyn HostResolver>>,
     auth: Option<ProxyAuth>,
 }
 
 impl HttpConnectClient {
-    pub fn new(transport: Arc<dyn Transport>, proxy: Endpoint, auth: Option<ProxyAuth>) -> Self {
+    pub fn new(
+        transport: Arc<dyn Transport>,
+        proxy: impl Into<ServerAddr>,
+        auth: Option<ProxyAuth>,
+    ) -> Self {
         Self {
             transport,
-            proxy,
+            proxy: proxy.into(),
+            resolver: None,
             auth,
         }
+    }
+
+    pub fn from_outbound_with_resolver(
+        transport: Arc<dyn Transport>,
+        outbound: &znet_core::HttpOutbound,
+        resolver: Arc<dyn HostResolver>,
+    ) -> Self {
+        Self::new(
+            transport,
+            outbound.server.clone(),
+            outbound.username.as_ref().map(|username| {
+                ProxyAuth::new(username, outbound.password.clone().unwrap_or_default())
+            }),
+        )
+        .with_resolver(resolver)
+    }
+
+    pub fn with_resolver(mut self, resolver: Arc<dyn HostResolver>) -> Self {
+        self.resolver = Some(resolver);
+        self
     }
 
     /// 建连并完成 CONNECT 握手。
     ///
     /// 返回的连接**已带上响应头之后的残余数据**（若代理紧跟响应推了数据）。
     pub async fn connect(&self, target: &Target) -> NetResult<BoxStreamConn> {
-        let mut conn = self.transport.dial(self.proxy).await?;
+        let mut conn = self
+            .transport
+            .dial(resolve_server(&self.proxy, self.resolver.as_deref()).await?)
+            .await?;
         let leftover = self.handshake(&mut conn, target).await?;
         Ok(Box::new(PrefixedConn::new(leftover, conn)))
     }

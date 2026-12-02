@@ -53,6 +53,9 @@ impl Outcome {
 /// 把子命令映射成控制请求；`Help` 不产生请求。
 pub fn request_for(command: &Command) -> Option<Request> {
     match command {
+        Command::Sub { request } => serde_json::from_str(request).ok(),
+        Command::SubImportFile { .. } => None,
+        Command::Json(command) => request_for(command),
         Command::Status => Some(Request::Status),
         Command::NetRoutes => Some(Request::NetRoutes),
         Command::SceneList => Some(Request::SceneList),
@@ -97,6 +100,34 @@ pub fn request_for(command: &Command) -> Option<Request> {
 /// 连接 / 协议失败返回 `Err`（进程退出码 1）；daemon 语义失败（`ok=false`）
 /// 返回 `Ok(Outcome { success: false })`，文本里带 daemon 的原始错误。
 pub fn run(parsed: &Parsed) -> NetResult<Outcome> {
+    if let Command::Json(command) = &parsed.command {
+        if matches!(
+            command.as_ref(),
+            Command::Sub { .. } | Command::SubImportFile { .. }
+        ) {
+            return run_subscription(parsed, command, true);
+        }
+        let request = request_for(command).ok_or_else(|| {
+            znet_core::NetError::Config("JSON unavailable for local command".into())
+        })?;
+        let client = Client::new(
+            parsed
+                .socket
+                .clone()
+                .unwrap_or_else(znet_daemon::default_socket_path),
+        );
+        let response = client.call(&request)?;
+        return Ok(Outcome {
+            text: serde_json::to_string_pretty(&response).unwrap_or_default(),
+            success: response.is_ok(),
+        });
+    }
+    if matches!(
+        parsed.command,
+        Command::Sub { .. } | Command::SubImportFile { .. }
+    ) {
+        return run_subscription(parsed, &parsed.command, false);
+    }
     if parsed.command == Command::Help {
         return Ok(Outcome::ok(USAGE.to_owned()));
     }
@@ -447,4 +478,60 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("cannot reach z-net daemon"));
     }
+}
+
+fn run_subscription(parsed: &Parsed, command: &Command, json: bool) -> NetResult<Outcome> {
+    let request = match command {
+        Command::SubImportFile { id, name, file } => Request::SubscriptionImportText {
+            id: id.clone(),
+            name: name.clone(),
+            content: std::fs::read_to_string(file)?,
+        },
+        _ => request_for(command).expect("subscription request"),
+    };
+    let client = Client::new(parsed.socket.clone().unwrap_or_else(|| {
+        #[cfg(unix)]
+        if std::env::var_os(znet_daemon::SOCKET_ENV).is_none()
+            && std::path::Path::new("/var/run/znetd.sock").exists()
+        {
+            return "/var/run/znetd.sock".into();
+        }
+        znet_daemon::default_socket_path()
+    }));
+    let mut response = client.call(&request)?;
+    // Mutation outcomes describe runtime rebuilds. Read the resulting inventory for useful counts.
+    if response.is_ok()
+        && !matches!(
+            request,
+            Request::SubscriptionList | Request::SubscriptionDelete { .. }
+        )
+    {
+        response = client.call(&Request::SubscriptionList)?;
+        let id = match &request {
+            Request::SubscriptionUpsert { subscription, .. } => Some(&subscription.id),
+            Request::SubscriptionRefresh { id } => id.as_ref(),
+            Request::SubscriptionSelect { id, .. } | Request::SubscriptionImportText { id, .. } => {
+                Some(id)
+            }
+            _ => None,
+        };
+        if let Some(id) = id {
+            if let Some(rows) = response
+                .data
+                .as_mut()
+                .and_then(|d| d.get_mut("subscriptions"))
+                .and_then(|d| d.as_array_mut())
+            {
+                rows.retain(|s| s["id"].as_str() == Some(id));
+            }
+        }
+    }
+    Ok(Outcome {
+        text: if json {
+            serde_json::to_string_pretty(&response).unwrap_or_default()
+        } else {
+            render::render_subscriptions(&response)
+        },
+        success: response.is_ok(),
+    })
 }

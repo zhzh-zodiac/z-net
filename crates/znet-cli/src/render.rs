@@ -22,6 +22,8 @@ pub fn render(command: &Command, response: &Response) -> String {
     }
     let data = response.data.clone().unwrap_or(serde_json::Value::Null);
     match command {
+        Command::Sub { .. } | Command::SubImportFile { .. } => render_subscriptions(response),
+        Command::Json(_) => serde_json::to_string_pretty(response).unwrap_or_default(),
         Command::Status => render_status(&data),
         Command::NetRoutes => render_routes(&data),
         Command::SceneList => render_scene_list(&data),
@@ -626,5 +628,59 @@ mod tests {
             },
         );
         assert!(text.contains("znet-cli status"));
+    }
+}
+
+pub fn render_subscriptions(response: &Response) -> String {
+    if !response.is_ok() {
+        return format!(
+            "error: {}",
+            response.error.as_deref().unwrap_or("subscription failed")
+        );
+    }
+    let Some(rows) = response
+        .data
+        .as_ref()
+        .and_then(|d| d["subscriptions"].as_array())
+    else {
+        return "subscription deleted".into();
+    };
+    let mut out =
+        "ID  NAME  URL  NODES  REGIONS  SKIPPED  MODE / NODE  TRAFFIC / EXPIRE\n".to_owned();
+    for s in rows {
+        out.push_str(&format!(
+            "{}  {}  {}  {}  {}  {}  {} / {}  {}\n",
+            s["id"].as_str().unwrap_or("?"),
+            s["name"].as_str().unwrap_or(""),
+            s["url_masked"].as_str().unwrap_or(""),
+            s["node_count"],
+            s["regions"].as_array().map_or(0, Vec::len),
+            s["skipped_count"],
+            s["select_mode"].as_str().unwrap_or("auto-urltest"),
+            s["selected_node"].as_str().unwrap_or("auto"),
+            s["userinfo"]
+        ));
+    }
+    out
+}
+#[cfg(test)]
+mod subscription_render_tests {
+    use super::*;
+    #[test]
+    fn inventory_contains_counts_and_masked_url() {
+        let r = Response::ok(
+            serde_json::json!({"subscriptions":[{"id":"demo","name":"Demo","url_masked":"https://x/***","node_count":3,"regions":[{}],"skipped_count":2,"select_mode":"manual-select","selected_node":"hk","userinfo":{"total":100,"expire":123}}]}),
+        );
+        let text = render_subscriptions(&r);
+        for expected in [
+            "demo",
+            "https://x/***",
+            "3  1  2",
+            "manual-select / hk",
+            "expire",
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
+        assert!(render_subscriptions(&Response::err("failed")).contains("failed"));
     }
 }

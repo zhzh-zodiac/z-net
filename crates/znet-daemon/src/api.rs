@@ -33,6 +33,33 @@ fn default_rounds() -> u32 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "kebab-case")]
 pub enum Request {
+    SubscriptionList,
+    SubscriptionUpsert {
+        subscription: znet_sub::SubscriptionConfig,
+        #[serde(default)]
+        refresh: bool,
+    },
+    SubscriptionDelete {
+        id: String,
+    },
+    SubscriptionRefresh {
+        #[serde(default)]
+        id: Option<String>,
+    },
+    SubscriptionSelect {
+        id: String,
+        #[serde(default)]
+        region: Option<String>,
+        mode: znet_sub::SelectMode,
+        #[serde(default)]
+        node: Option<String>,
+    },
+    SubscriptionImportText {
+        id: String,
+        #[serde(default)]
+        name: Option<String>,
+        content: String,
+    },
     /// 状态总览。
     Status,
     /// 覆盖网路由清单。
@@ -171,6 +198,12 @@ impl Response {
 /// 畸形命令就崩掉整条隧道。
 pub fn handle(state: &DaemonState, request: &Request) -> Response {
     match request {
+        Request::SubscriptionList
+        | Request::SubscriptionUpsert { .. }
+        | Request::SubscriptionDelete { .. }
+        | Request::SubscriptionRefresh { .. }
+        | Request::SubscriptionSelect { .. }
+        | Request::SubscriptionImportText { .. } => crate::subscriptions::handle(state, request),
         Request::Status => to_response(serde_json::to_value(state.status())),
         Request::NetRoutes => to_response(serde_json::to_value(state.route_entries())),
         Request::SceneList => to_response(serde_json::to_value(state.scenes())),
@@ -181,6 +214,15 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
                     .outbounds
                     .iter()
                     .map(outbound_view)
+                    .chain(runtime.config().subscriptions.iter().filter(|s| s.enabled).flat_map(|s| {
+                        let mut groups = vec![json!({"name": format!("sub:{}", s.id), "type": "subscription", "subscription_id": s.id})];
+                        if s.region_groups {
+                            if let Some(cache) = runtime.subscriptions().get(&s.id) {
+                                groups.extend(cache.regions.iter().map(|r| json!({"name": r.group_name, "type": "subscription", "subscription_id": s.id, "region": r.code})));
+                            }
+                        }
+                        groups
+                    }))
                     .collect(),
             )),
             None => Response::err("outbound list requires a runtime"),
@@ -487,6 +529,53 @@ fn outbound_view(outbound: &OutboundConfig) -> Value {
         } => {
             json!({"name": name, "type": outbound.kind(), "server": null, "peer": peer, "port": port, "sni": null, "skip_cert_verify": false, "has_auth": username.is_some() || password.is_some()})
         }
+        OutboundConfig::Shadowsocks {
+            name,
+            server,
+            cipher,
+            ..
+        } => {
+            let port = server
+                .rsplit_once(':')
+                .and_then(|(_, port)| port.parse::<u16>().ok());
+            json!({"name": name, "type": outbound.kind(), "server": server, "peer": null, "port": port, "sni": null, "skip_cert_verify": false, "has_auth": true, "cipher": cipher})
+        }
+        OutboundConfig::Trojan {
+            name,
+            server,
+            sni,
+            skip_cert_verify,
+            ..
+        } => {
+            let port = server
+                .rsplit_once(':')
+                .and_then(|(_, port)| port.parse::<u16>().ok());
+            json!({"name": name, "type": outbound.kind(), "server": server, "peer": null, "port": port, "sni": sni, "skip_cert_verify": skip_cert_verify, "has_auth": true})
+        }
+        OutboundConfig::Vmess {
+            name,
+            server,
+            sni,
+            skip_cert_verify,
+            ..
+        } => {
+            let port = server
+                .rsplit_once(':')
+                .and_then(|(_, port)| port.parse::<u16>().ok());
+            json!({"name": name, "type": outbound.kind(), "server": server, "peer": null, "port": port, "sni": sni, "skip_cert_verify": skip_cert_verify, "has_auth": true})
+        }
+        OutboundConfig::Hysteria2 {
+            name,
+            server,
+            sni,
+            skip_cert_verify,
+            ..
+        } => {
+            let port = server
+                .rsplit_once(':')
+                .and_then(|(_, port)| port.parse::<u16>().ok());
+            json!({"name": name, "type": outbound.kind(), "server": server, "peer": null, "port": port, "sni": sni, "skip_cert_verify": skip_cert_verify, "has_auth": true})
+        }
     }
 }
 
@@ -494,6 +583,12 @@ fn outbound_view(outbound: &OutboundConfig) -> Value {
 ///
 /// `server` 用这个入口；其它命令仍然走同步的 [`handle`]，保持既有行为不变。
 pub async fn handle_async(state: &DaemonState, request: &Request) -> Response {
+    if matches!(
+        request,
+        Request::SubscriptionRefresh { .. } | Request::SubscriptionUpsert { refresh: true, .. }
+    ) {
+        return crate::subscriptions::refresh(state, request).await;
+    }
     if let Request::PeerExitsDiscover { peer } = request {
         let exits = if state.status().overlay_running {
             if let Some(transport) = state.overlay_transport() {

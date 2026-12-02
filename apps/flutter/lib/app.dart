@@ -9,6 +9,7 @@ import 'package:flutter/services.dart';
 import 'daemon_client.dart';
 import 'daemon_launcher.dart';
 import 'theme.dart';
+import 'subscription_ui.dart';
 
 class ZnetApp extends StatefulWidget {
   const ZnetApp({
@@ -117,6 +118,7 @@ class _DashboardState extends State<Dashboard> {
   List<Map<String, dynamic>> _routes = [];
   List<Map<String, dynamic>> _conns = [];
   List<Map<String, dynamic>> _groups = [];
+  List<Map<String, dynamic>> _subscriptions = [];
   Map<String, dynamic>? _snapshot;
   Map<String, dynamic>? _editing;
   String _draftId = '';
@@ -183,6 +185,7 @@ class _DashboardState extends State<Dashboard> {
         _client.outboundList(),
         _client.netRoutes(),
         _client.conns(),
+        _client.subscriptionList(),
       ]);
       if (!mounted || version != _version) return;
       setState(() {
@@ -191,6 +194,7 @@ class _DashboardState extends State<Dashboard> {
         _lines = result[2] as List<Map<String, dynamic>>;
         _routes = result[3] as List<Map<String, dynamic>>;
         _conns = result[4] as List<Map<String, dynamic>>;
+        _subscriptions = result[5] as List<Map<String, dynamic>>;
         if (_takeoverPendingTarget != null) {
           final expected = _takeoverPendingTarget! ? 'running' : 'paused';
           if (_status['phase'] == expected) {
@@ -486,14 +490,22 @@ class _DashboardState extends State<Dashboard> {
   /// 一体化「默认出口与线路」的固定顺序行：配置里的 outbound 在前，
   /// 场景 / 默认出口引用的 URLTest 组补在末尾；永远不因选中而跳位。
   List<Map<String, dynamic>> get _routeRows {
-    final rows = _lines.map(Map<String, dynamic>.from).toList();
+    final rows = _lines
+        .where((l) => l['type'] != 'subscription')
+        .map(Map<String, dynamic>.from)
+        .toList();
     final seen = rows.map((row) => '${row['name']}').toSet();
     final referenced = <String>{
       ..._scenes.map((scene) => '${scene['outbound']}'),
       if (_status['exit'] is String) _status['exit'] as String,
     };
     for (final name in referenced) {
-      if (name.isEmpty || name == 'null' || seen.contains(name)) continue;
+      if (name.isEmpty ||
+          name == 'null' ||
+          name.startsWith('sub:') ||
+          seen.contains(name)) {
+        continue;
+      }
       seen.add(name);
       rows.add({'name': name, 'type': 'urltest'});
     }
@@ -1596,6 +1608,84 @@ class _DashboardState extends State<Dashboard> {
 
   // ------------------------------------------------- 一体化默认出口与线路面板
 
+  Widget _subscriptionRow(Map<String, dynamic> sub) {
+    final palette = ZnetColors.of(context);
+    final group = 'sub:${sub['id']}';
+    final selected =
+        '${_status['exit']}' == group ||
+        '${_status['exit']}'.startsWith('$group:');
+    final active = sub['selected_node'] ?? _groupOf(group)?['fastest'];
+    final nodes = DaemonProtocol.objects(sub['nodes'] ?? []);
+    final current = nodes
+        .where((n) => n['outbound_name'] == active)
+        .firstOrNull;
+    final ms = current?['latency_ms'];
+    return InkWell(
+      key: Key('exit-$group'),
+      onTap: _busy
+          ? null
+          : () =>
+                _action(() => _client.exitSet(group), (_) => '默认出口已切换为 $group'),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+        decoration: BoxDecoration(
+          color: selected ? palette.accentSoft : null,
+          border: Border(top: BorderSide(color: palette.border)),
+        ),
+        child: Row(
+          children: [
+            _radioCircle(selected, palette),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '${sub['name']}  ·  SUB · ${sub['node_count']} 节点',
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  Text(
+                    '${current?['raw_name'] ?? '自动选优'} · ${current?['region_label'] ?? '全部地区'}',
+                    style: monoStyle(fontSize: 10, color: palette.textMuted),
+                  ),
+                ],
+              ),
+            ),
+            Text(
+              ms == null ? '—' : '$ms ms',
+              style: monoStyle(
+                fontSize: 11,
+                color: latencyColor(context, ms as num?),
+              ),
+            ),
+            IconButton(
+              tooltip: '刷新 ${sub['name']}',
+              onPressed: _busy
+                  ? null
+                  : () => _action(
+                      () => _client.subscriptionRefresh(id: '${sub['id']}'),
+                      (_) => '订阅已刷新',
+                    ),
+              icon: const Icon(Icons.refresh, size: 16),
+            ),
+            IconButton(
+              key: Key('manage-subscription-${sub['id']}'),
+              tooltip: '管理订阅',
+              onPressed: () =>
+                  showSubscriptionDetail(context, _client, sub, () {
+                    _refresh(silent: true);
+                  }),
+              icon: const Icon(Icons.tune, size: 16),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _outboundPanel() {
     final palette = ZnetColors.of(context);
     final rows = _routeRows;
@@ -1607,6 +1697,19 @@ class _DashboardState extends State<Dashboard> {
       Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton.icon(
+              key: const Key('import-subscription'),
+              onPressed: () => showSubscriptionImport(context, _client, () {
+                _refresh(silent: true);
+              }),
+              icon: const Icon(Icons.playlist_add, size: 16),
+              label: const Text('导入订阅'),
+            ),
+          ),
+          for (final sub in _subscriptions.where((s) => s['enabled'] == true))
+            _subscriptionRow(sub),
           if (rows.isEmpty)
             Padding(
               padding: const EdgeInsets.all(16),

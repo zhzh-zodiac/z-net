@@ -275,6 +275,11 @@ impl DaemonState {
         persist: bool,
         scene: Option<&str>,
     ) -> NetResult<ReloadOutcome> {
+        let mut config = config.clone();
+        if let Some(path) = &self.config_path {
+            config.source_path = Some(path.clone());
+        }
+        let config = &config;
         config.validate()?;
         let outbounds = config.outbounds()?;
         let scenes = config.scenes();
@@ -302,6 +307,23 @@ impl DaemonState {
             runtime.dns().clear();
         }
         let cancelled = match scene {
+            Some(scope) if scope.starts_with("@subscriptions:") => {
+                let ids: Vec<_> = scope
+                    .trim_start_matches("@subscriptions:")
+                    .split(',')
+                    .collect();
+                let names: std::collections::HashSet<_> = self
+                    .registry
+                    .snapshot()
+                    .into_iter()
+                    .filter_map(|c| c.outbound)
+                    .filter(|name| ids.iter().any(|id| subscription_matches(name, id)))
+                    .collect();
+                names
+                    .iter()
+                    .map(|name| self.registry.converge_outbound(name))
+                    .sum()
+            }
             Some(id) => self.registry.converge_scene(id),
             None => self.registry.converge_all(),
         };
@@ -347,6 +369,98 @@ impl DaemonState {
         let mut config = runtime.config().clone();
         edit(&mut config)?;
         self.apply_config(&config, true, scene)
+    }
+
+    /// Serialize cache/config changes with the existing control-plane mutation lock.
+    /// Restore the old cache if runtime validation or config persistence fails.
+    pub fn update_subscriptions<F>(&self, ids: &[String], edit: F) -> NetResult<ReloadOutcome>
+    where
+        F: FnOnce(&mut crate::config::ZnetConfig) -> NetResult<Vec<znet_sub::SubscriptionCache>>,
+    {
+        let _guard = self.mutation.lock().unwrap();
+        let runtime = self
+            .runtime()
+            .ok_or_else(|| NetError::Config("subscriptions require a runtime".into()))?;
+        let mut config = runtime.config().clone();
+        if let Some(path) = &self.config_path {
+            config.source_path = Some(path.clone());
+        }
+        let caches = edit(&mut config)?;
+        config.validate()?;
+        let dir = config.subscription_cache_dir();
+        let mut backups = Vec::new();
+        let removed: Vec<_> = ids
+            .iter()
+            .filter(|id| {
+                runtime.config().subscriptions.iter().any(|s| s.id == **id)
+                    && !config.subscriptions.iter().any(|s| s.id == **id)
+            })
+            .cloned()
+            .collect();
+        for cache in &caches {
+            if !ids.contains(&cache.id) {
+                return Err(NetError::Config(
+                    "cache outside subscription mutation scope".into(),
+                ));
+            }
+        }
+        let changed: std::collections::HashSet<_> = caches
+            .iter()
+            .map(|c| c.id.as_str())
+            .chain(removed.iter().map(String::as_str))
+            .collect();
+        for id in changed {
+            let path = dir.join(format!("{id}.json"));
+            let previous = match std::fs::read(&path) {
+                Ok(bytes) => Some(bytes),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
+            };
+            backups.push((path, previous));
+        }
+        let result = (|| {
+            for cache in &caches {
+                cache.save_atomic(dir.join(format!("{}.json", cache.id)))?;
+            }
+            for id in &removed {
+                match std::fs::remove_file(dir.join(format!("{id}.json"))) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            self.apply_config(
+                &config,
+                true,
+                Some(&format!("@subscriptions:{}", ids.join(","))),
+            )
+        })();
+        if result.is_ok() {
+            for id in ids {
+                if caches.iter().any(|c| c.id == *id)
+                    || !config.subscriptions.iter().any(|s| s.id == *id)
+                {
+                    if let Some(cache) = runtime.subscriptions().get(id) {
+                        for node in &cache.nodes {
+                            runtime.latency_cache().remove(&node.outbound_name);
+                        }
+                    }
+                }
+            }
+        }
+        if result.is_err() {
+            for (path, bytes) in backups {
+                if let Some(bytes) = bytes {
+                    if let Ok(cache) = serde_json::from_slice::<znet_sub::SubscriptionCache>(&bytes)
+                    {
+                        let _ = cache.save_atomic(path);
+                    }
+                } else {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+        result
     }
 
     /// 注入连接注册表（共享给数据面）。
@@ -561,11 +675,7 @@ impl DaemonState {
             return Ok(());
         }
         self.update_config(None, |config| {
-            if !config
-                .outbounds
-                .iter()
-                .any(|outbound| outbound.name() == name)
-            {
+            if !config.all_node_names().iter().any(|node| node == name) {
                 return Err(NetError::Config(format!("unknown outbound {name:?}")));
             }
             config.daemon.default_exit = Some(name.to_owned());
@@ -777,6 +887,15 @@ pub fn normalize_virtual_cidr(cidr: IpNet) -> IpNet {
 /// 判断地址是否落在某个网段内（`status` 之外的分流逻辑共用）。
 pub fn cidr_contains(cidr: &IpNet, ip: IpAddr) -> bool {
     cidr.contains(&ip)
+}
+
+/// Match the main group, any region group or concrete node of one subscription.
+pub(crate) fn subscription_matches(name: &str, id: &str) -> bool {
+    let prefix = format!("sub:{id}");
+    name == prefix
+        || name
+            .strip_prefix(&prefix)
+            .is_some_and(|s| s.starts_with(':') || s.starts_with('/'))
 }
 
 #[cfg(test)]

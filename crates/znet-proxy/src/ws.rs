@@ -1,0 +1,385 @@
+//! WebSocket 传输层（RFC 6455）：把 Trojan / VMess 的字节流跑在 `ws://` 上。
+//!
+//! 移植自 `surge/surge-rs/crates/rea-proto-ws`，但直接基于 [`StreamConn`]：
+//! `StreamConn` 的读写是 `&mut self` 的 boxed future，套不进 `AsyncRead + AsyncWrite`，
+//! 因此这里按帧协议处理，而不是引入泛型 IO 适配器。
+//!
+//! 三件事：
+//!
+//! 1. 发 `GET … Upgrade: websocket` 握手并校验 `Sec-WebSocket-Accept`；
+//! 2. 写出的字节封成**带掩码的 binary 帧**（客户端到服务端必须掩码）；
+//! 3. 读入时解帧、跳过 ping/pong、把分片拼回字节流。
+
+use std::io;
+
+use base64::Engine;
+use sha1::{Digest, Sha1};
+use znet_core::{NetError, NetResult};
+use znet_transport::{BoxFuture, BoxStreamConn, StreamConn};
+
+/// RFC 6455 规定的握手 GUID。
+const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+const OP_CONTINUATION: u8 = 0x0;
+const OP_TEXT: u8 = 0x1;
+const OP_BINARY: u8 = 0x2;
+const OP_CLOSE: u8 = 0x8;
+const OP_PING: u8 = 0x9;
+const OP_PONG: u8 = 0xa;
+
+/// 响应头最大长度（防止对端发一个没有 `\r\n\r\n` 的无限流）。
+const MAX_HEAD: usize = 16 * 1024;
+
+/// WebSocket 握手参数。
+#[derive(Debug, Clone)]
+pub struct WsConfig {
+    /// `Host:` 头的值（含端口时也要带上）。
+    pub host: String,
+    /// 请求路径，必须带前导斜杠。
+    pub path: String,
+    /// 额外请求头（例如 CDN 需要的 `User-Agent`）。
+    pub headers: Vec<(String, String)>,
+}
+
+impl WsConfig {
+    pub fn new(host: impl Into<String>, path: impl Into<String>) -> Self {
+        let mut path = path.into();
+        if !path.starts_with('/') {
+            path.insert(0, '/');
+        }
+        Self {
+            host: host.into(),
+            path,
+            headers: Vec::new(),
+        }
+    }
+
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+}
+
+/// 跑在任意 [`StreamConn`] 之上的 WebSocket 连接。
+pub struct WsConn<I> {
+    inner: I,
+    /// 已解出、尚未交给调用方的字节
+    plain: Vec<u8>,
+    pos: usize,
+    /// 当前正在拼接的分片帧
+    fragment: Vec<u8>,
+    /// 已读入、尚未按帧切分的原始字节
+    pending_raw: Vec<u8>,
+    handshaked: bool,
+    eof: bool,
+}
+
+impl<I: std::fmt::Debug> std::fmt::Debug for WsConn<I> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WsConn")
+            .field("handshaked", &self.handshaked)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<I: StreamConn> WsConn<I> {
+    /// 在已建立的流上完成 HTTP Upgrade 握手。
+    pub async fn connect(mut inner: I, cfg: &WsConfig) -> NetResult<Self> {
+        let key = ws_key();
+        let mut request = format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\n",
+            cfg.path, cfg.host, key
+        );
+        for (name, value) in &cfg.headers {
+            request.push_str(&format!("{name}: {value}\r\n"));
+        }
+        request.push_str("\r\n");
+        inner
+            .write_all(request.as_bytes())
+            .await
+            .map_err(NetError::Io)?;
+
+        // 读到空行为止；响应头很小。
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            let n = inner.read(&mut byte).await.map_err(NetError::Io)?;
+            if n == 0 {
+                break;
+            }
+            head.push(byte[0]);
+            if head.len() >= 4 && &head[head.len() - 4..] == b"\r\n\r\n" {
+                break;
+            }
+            if head.len() > MAX_HEAD {
+                return Err(NetError::Protocol("WebSocket response head too large".into()));
+            }
+        }
+
+        let text = String::from_utf8_lossy(&head).to_string();
+        let mut lines = text.split("\r\n");
+        let status_line = lines.next().unwrap_or_default();
+        if !status_line.contains(" 101") {
+            return Err(NetError::Unsupported(format!(
+                "WebSocket upgrade rejected: {status_line}"
+            )));
+        }
+        let expected = ws_accept(&key);
+        let mut got_accept = None;
+        for line in lines {
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("sec-websocket-accept") {
+                    got_accept = Some(value.trim().to_string());
+                }
+            }
+        }
+        match got_accept {
+            Some(v) if v == expected => {}
+            Some(v) => {
+                return Err(NetError::Protocol(format!(
+                    "Sec-WebSocket-Accept mismatch: expected {expected}, got {v}"
+                )))
+            }
+            None => {
+                return Err(NetError::Protocol(
+                    "WebSocket response missing Sec-WebSocket-Accept".into(),
+                ))
+            }
+        }
+
+        Ok(Self {
+            inner,
+            plain: Vec::new(),
+            pos: 0,
+            fragment: Vec::new(),
+            pending_raw: Vec::new(),
+            handshaked: true,
+            eof: false,
+        })
+    }
+
+    /// 直接从底层读一段进缓冲；返回 `false` 表示 EOF。
+    async fn fill(&mut self) -> io::Result<bool> {
+        let mut chunk = vec![0u8; 16 * 1024];
+        let n = self.inner.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok(false);
+        }
+        self.pending_raw.extend_from_slice(&chunk[..n]);
+        Ok(true)
+    }
+
+    /// 从原始缓冲里解析出一帧，返回 (opcode, fin, payload)。
+    fn parse_frame(&mut self) -> Option<(u8, bool, Vec<u8>)> {
+        let buf = &self.pending_raw;
+        if buf.len() < 2 {
+            return None;
+        }
+        let fin = buf[0] & 0x80 != 0;
+        let opcode = buf[0] & 0x0f;
+        let masked = buf[1] & 0x80 != 0;
+        let len7 = (buf[1] & 0x7f) as usize;
+        let mut idx = 2;
+        let payload_len = match len7 {
+            126 => {
+                if buf.len() < idx + 2 {
+                    return None;
+                }
+                let v = u16::from_be_bytes([buf[idx], buf[idx + 1]]) as usize;
+                idx += 2;
+                v
+            }
+            127 => {
+                if buf.len() < idx + 8 {
+                    return None;
+                }
+                let mut v = 0u64;
+                for i in 0..8 {
+                    v = (v << 8) | buf[idx + i] as u64;
+                }
+                idx += 8;
+                v as usize
+            }
+            other => other,
+        };
+        let mask = if masked {
+            if buf.len() < idx + 4 {
+                return None;
+            }
+            let m = [buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]];
+            idx += 4;
+            Some(m)
+        } else {
+            None
+        };
+        if buf.len() < idx + payload_len {
+            return None;
+        }
+        let mut payload = buf[idx..idx + payload_len].to_vec();
+        if let Some(m) = mask {
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= m[i % 4];
+            }
+        }
+        self.pending_raw.drain(..idx + payload_len);
+        Some((opcode, fin, payload))
+    }
+}
+
+impl<I: StreamConn> StreamConn for WsConn<I> {
+    fn read<'a>(&'a mut self, buf: &'a mut [u8]) -> BoxFuture<'a, io::Result<usize>> {
+        Box::pin(async move {
+            loop {
+                if self.pos < self.plain.len() {
+                    let n = std::cmp::min(buf.len(), self.plain.len() - self.pos);
+                    buf[..n].copy_from_slice(&self.plain[self.pos..self.pos + n]);
+                    self.pos += n;
+                    if self.pos >= self.plain.len() {
+                        self.plain.clear();
+                        self.pos = 0;
+                    }
+                    return Ok(n);
+                }
+                if self.eof {
+                    return Ok(0);
+                }
+                // 解尽可能多的帧
+                while let Some((opcode, fin, payload)) = self.parse_frame() {
+                    match opcode {
+                        OP_BINARY | OP_TEXT | OP_CONTINUATION => {
+                            self.fragment.extend_from_slice(&payload);
+                            if !fin {
+                                continue;
+                            }
+                            let complete = std::mem::take(&mut self.fragment);
+                            if !complete.is_empty() {
+                                self.plain = complete;
+                                self.pos = 0;
+                                break;
+                            }
+                        }
+                        OP_PING => {
+                            // 回 pong，内容原样带回
+                            let frame = encode_frame(OP_PONG, &payload);
+                            self.inner.write_all(&frame).await?;
+                        }
+                        OP_PONG => {}
+                        OP_CLOSE => {
+                            self.eof = true;
+                            return Ok(0);
+                        }
+                        _ => {}
+                    }
+                }
+                if self.pos < self.plain.len() {
+                    continue;
+                }
+                if !self.fill().await? {
+                    self.eof = true;
+                    return Ok(0);
+                }
+            }
+        })
+    }
+
+    fn write_all<'a>(&'a mut self, buf: &'a [u8]) -> BoxFuture<'a, io::Result<()>> {
+        Box::pin(async move {
+            if buf.is_empty() {
+                return Ok(());
+            }
+            let frame = encode_frame(OP_BINARY, buf);
+            self.inner.write_all(&frame).await
+        })
+    }
+
+    fn shutdown(&mut self) -> BoxFuture<'_, io::Result<()>> {
+        Box::pin(async move {
+            // 先发 close 帧，再关底层
+            let frame = encode_frame(OP_CLOSE, &[]);
+            let _ = self.inner.write_all(&frame).await;
+            self.inner.shutdown().await
+        })
+    }
+}
+
+/// 在一条 [`BoxStreamConn`] 上完成 WebSocket 升级。
+pub async fn upgrade(conn: BoxStreamConn, cfg: &WsConfig) -> NetResult<BoxStreamConn> {
+    Ok(Box::new(WsConn::connect(conn, cfg).await?))
+}
+
+/// 生成 16 字节随机数并 base64，作为 `Sec-WebSocket-Key`。
+fn ws_key() -> String {
+    use rand::RngCore;
+    let mut raw = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut raw);
+    base64_encode(&raw)
+}
+
+/// `Sec-WebSocket-Accept = base64(sha1(key ‖ GUID))`。
+fn ws_accept(key: &str) -> String {
+    let mut h = Sha1::new();
+    h.update(key.as_bytes());
+    h.update(WS_GUID.as_bytes());
+    base64_encode(&h.finalize())
+}
+
+/// 把一段字节封成客户端帧（必须掩码）。
+fn encode_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+    use rand::RngCore;
+    let mut out = Vec::with_capacity(payload.len() + 14);
+    out.push(0x80 | opcode);
+    let len = payload.len();
+    if len < 126 {
+        out.push(0x80 | len as u8);
+    } else if len <= u16::MAX as usize {
+        out.push(0x80 | 126);
+        out.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        out.push(0x80 | 127);
+        out.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    let mut mask = [0u8; 4];
+    rand::rngs::OsRng.fill_bytes(&mut mask);
+    out.extend_from_slice(&mask);
+    for (i, b) in payload.iter().enumerate() {
+        out.push(b ^ mask[i % 4]);
+    }
+    out
+}
+
+/// 标准 base64（带 `=` 填充）。
+fn base64_encode(data: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accept_matches_rfc6455_example() {
+        // RFC 6455 §1.3 的示例 key 与期望值。
+        assert_eq!(ws_accept("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+    }
+
+    #[test]
+    fn masked_frames_round_trip_payload() {
+        let frame = encode_frame(OP_BINARY, b"hello");
+        assert_eq!(frame[0], 0x80 | OP_BINARY);
+        assert_eq!(frame[1] & 0x80, 0x80, "client frames must be masked");
+        let mask = [frame[2], frame[3], frame[4], frame[5]];
+        let decoded: Vec<u8> = frame[6..]
+            .iter()
+            .enumerate()
+            .map(|(i, b)| b ^ mask[i % 4])
+            .collect();
+        assert_eq!(decoded, b"hello");
+    }
+
+    #[test]
+    fn long_frames_use_16_bit_length() {
+        let frame = encode_frame(OP_BINARY, &[0u8; 300]);
+        assert_eq!(frame[1] & 0x7f, 126);
+        assert_eq!(u16::from_be_bytes([frame[2], frame[3]]), 300);
+    }
+}

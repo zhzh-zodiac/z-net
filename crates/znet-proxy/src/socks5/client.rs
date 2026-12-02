@@ -3,8 +3,8 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
-use znet_core::{Endpoint, NetError, NetResult, Target};
-use znet_transport::{BoxStreamConn, Transport};
+use znet_core::{Endpoint, NetError, NetResult, ServerAddr, Target};
+use znet_transport::{resolve_server, BoxStreamConn, HostResolver, Transport};
 
 use super::udp::Socks5UdpAssociation;
 use super::{
@@ -19,32 +19,62 @@ use super::{
 #[derive(Clone)]
 pub struct Socks5Client {
     transport: Arc<dyn Transport>,
-    proxy: Endpoint,
+    proxy: ServerAddr,
+    resolver: Option<Arc<dyn HostResolver>>,
     auth: Auth,
 }
 
 impl Socks5Client {
-    pub fn new(transport: Arc<dyn Transport>, proxy: Endpoint, auth: Auth) -> Self {
+    pub fn new(transport: Arc<dyn Transport>, proxy: impl Into<ServerAddr>, auth: Auth) -> Self {
         Self {
             transport,
-            proxy,
+            proxy: proxy.into(),
+            resolver: None,
             auth,
         }
     }
 
+    pub fn from_outbound_with_resolver(
+        transport: Arc<dyn Transport>,
+        outbound: &znet_core::Socks5Outbound,
+        resolver: Arc<dyn HostResolver>,
+    ) -> Self {
+        Self::new(
+            transport,
+            outbound.server.clone(),
+            outbound
+                .username
+                .as_ref()
+                .map(|username| Auth::UsernamePassword {
+                    username: username.clone(),
+                    password: outbound.password.clone().unwrap_or_default(),
+                })
+                .unwrap_or(Auth::None),
+        )
+        .with_resolver(resolver)
+    }
+
+    pub fn with_resolver(mut self, resolver: Arc<dyn HostResolver>) -> Self {
+        self.resolver = Some(resolver);
+        self
+    }
+
     /// 无认证客户端。
-    pub fn no_auth(transport: Arc<dyn Transport>, proxy: Endpoint) -> Self {
+    pub fn no_auth(transport: Arc<dyn Transport>, proxy: impl Into<ServerAddr>) -> Self {
         Self::new(transport, proxy, Auth::None)
     }
 
     /// 代理端点。
-    pub fn proxy(&self) -> Endpoint {
-        self.proxy
+    pub fn proxy(&self) -> ServerAddr {
+        self.proxy.clone()
     }
 
     /// 建立 TCP CONNECT 隧道，返回已完成握手的字节流。
     pub async fn connect(&self, target: &Target) -> NetResult<BoxStreamConn> {
-        let mut conn = self.transport.dial(self.proxy).await?;
+        let mut conn = self
+            .transport
+            .dial(resolve_server(&self.proxy, self.resolver.as_deref()).await?)
+            .await?;
         client_negotiate(&mut conn, &self.auth).await?;
         send_connect_request(&mut conn, target).await?;
 
@@ -62,7 +92,8 @@ impl Socks5Client {
     /// 控制连接在返回的 [`Socks5UdpAssociation`] 里保持存活——RFC 1928 规定
     /// 关联随控制连接关闭而结束。中继地址若为 `0.0.0.0`，按代理实际地址补齐。
     pub async fn associate_udp(&self) -> NetResult<Socks5UdpAssociation> {
-        let mut conn = self.transport.dial(self.proxy).await?;
+        let proxy = resolve_server(&self.proxy, self.resolver.as_deref()).await?;
+        let mut conn = self.transport.dial(proxy).await?;
         client_negotiate(&mut conn, &self.auth).await?;
 
         // 请求里的地址是本端预期发 UDP 的地址；`0.0.0.0:0` 表示由服务端决定。
@@ -80,7 +111,7 @@ impl Socks5Client {
                 "socks5 UDP ASSOCIATE rejected with code {rep}"
             )));
         }
-        let relay = relay_endpoint(self.proxy, &bind)?;
+        let relay = relay_endpoint(proxy, &bind)?;
         let local = unspecified_for(relay.ip());
         let datagram = self.transport.bind_udp(Endpoint::direct(local)).await?;
         Ok(Socks5UdpAssociation::new(conn, datagram, relay))

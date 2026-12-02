@@ -375,7 +375,9 @@ void main() {
     await tester.tap(find.byKey(const Key('save-outbound')));
     await tester.pumpAndSettle();
     expect(
-      (await client.outboundList()).last,
+      (await client.outboundList()).firstWhere(
+        (line) => line['name'] == 'custom-socks',
+      ),
       containsPair('server', '127.0.0.1:1081'),
     );
     await tester.tap(find.byKey(const Key('add-outbound')));
@@ -399,7 +401,12 @@ void main() {
     );
     await tester.tap(find.byKey(const Key('save-outbound')));
     await tester.pumpAndSettle();
-    expect((await client.outboundList()).last, containsPair('type', 'anytls'));
+    expect(
+      (await client.outboundList()).firstWhere(
+        (line) => line['name'] == 'custom-tls',
+      ),
+      containsPair('type', 'anytls'),
+    );
     await tester.ensureVisible(
       find.byKey(const Key('delete-outbound-custom-socks')),
     );

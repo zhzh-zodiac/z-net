@@ -26,6 +26,15 @@ use std::path::PathBuf;
 /// CLI 子命令。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
+    Sub {
+        request: String,
+    },
+    SubImportFile {
+        id: String,
+        name: Option<String>,
+        file: PathBuf,
+    },
+    Json(Box<Command>),
     /// 状态总览。
     Status,
     /// 加入组网。
@@ -137,6 +146,9 @@ pub const USAGE: &str = "\
 znet-cli - z-net 控制与压测工具
 
 用法:
+  znet-cli sub list | add <id> <url> [--name <name>] [--ua <ua>] [--policy auto|direct|proxy:<name>] [--no-refresh] [--no-regions]
+  znet-cli sub import <id> (--file <path> | --text <content>) [--name <name>]
+  znet-cli sub refresh [id] | select <id> [--region <code>] [--auto | --node <node>] | rm <id>
   znet-cli status                       查看守护进程状态
   znet-cli net join --network <名称> --ip <虚拟IP/CIDR> [--peer <uri>]...
                                         加入组网（生效需重启实例）
@@ -161,6 +173,7 @@ znet-cli - z-net 控制与压测工具
   znet-cli help                         显示本帮助
 
 全局选项:
+  --json           输出 JSON 响应
   --socket <路径>   覆盖控制 socket（默认取 ZNET_SOCKET、系统服务 socket 或临时目录）
 ";
 
@@ -185,10 +198,15 @@ where
     }
 
     let mut socket = None;
+    let mut json = false;
     let mut positional: Vec<String> = Vec::new();
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
+            "--json" => {
+                json = true;
+                index += 1;
+            }
             "--socket" => {
                 let value = args
                     .get(index + 1)
@@ -209,7 +227,10 @@ where
         }
     }
 
-    let command = parse_command(&positional)?;
+    let mut command = parse_command(&positional)?;
+    if json {
+        command = Command::Json(Box::new(command));
+    }
     Ok(Parsed { command, socket })
 }
 
@@ -219,6 +240,7 @@ fn parse_command(positional: &[String]) -> Result<Command, UsageError> {
     };
 
     match head.as_str() {
+        "sub" => parse_sub(&positional[1..]),
         "status" => {
             ensure_only(positional, 1, "status takes no arguments")?;
             Ok(Command::Status)
@@ -759,5 +781,144 @@ mod tests {
 
         let help = UsageError::help().to_string();
         assert!(help.starts_with("znet-cli"), "{help}");
+    }
+}
+
+fn parse_sub(rest: &[String]) -> Result<Command, UsageError> {
+    use serde_json::json;
+    let action = rest.first().map(String::as_str).unwrap_or("");
+    let id = || {
+        rest.get(1)
+            .filter(|v| !v.starts_with("--"))
+            .cloned()
+            .ok_or_else(|| UsageError::new("sub requires an ID"))
+    };
+    let req = match action {
+        "list" => {
+            ensure_only(rest, 1, "sub list takes no arguments")?;
+            json!({"cmd":"subscription-list"})
+        }
+        "rm" => {
+            ensure_only(rest, 2, "sub rm requires one ID")?;
+            json!({"cmd":"subscription-delete", "id":id()?})
+        }
+        "refresh" => {
+            if rest.len() > 2 {
+                return Err(UsageError::new("sub refresh accepts one optional ID"));
+            }
+            json!({"cmd":"subscription-refresh","id":rest.get(1)})
+        }
+        "add" => {
+            let id = id()?;
+            let url = rest
+                .get(2)
+                .filter(|v| !v.starts_with("--"))
+                .ok_or_else(|| UsageError::new("sub add requires a URL"))?;
+            let mut refresh = true;
+            let mut regions = true;
+            let mut options = Vec::new();
+            for value in &rest[3..] {
+                match value.as_str() {
+                    "--no-refresh" if refresh => refresh = false,
+                    "--no-regions" if regions => regions = false,
+                    _ => options.push(value.clone()),
+                }
+            }
+            let flags = Flags::parse(&options, &["--name", "--ua", "--policy"])?;
+            let policy = flags.single("--policy")?.unwrap_or_else(|| "auto".into());
+            if policy != "auto"
+                && policy != "direct"
+                && !policy.strip_prefix("proxy:").is_some_and(|n| !n.is_empty())
+            {
+                return Err(UsageError::new(
+                    "policy must be auto, direct or proxy:<name>",
+                ));
+            }
+            let mut sub = json!({"id":id,"url":url,"name":flags.single("--name")?.unwrap_or(id.clone()),"fetch_policy":policy,"region_groups":regions});
+            if let Some(ua) = flags.single("--ua")? {
+                sub["user_agent"] = json!(ua);
+            }
+            json!({"cmd":"subscription-upsert","subscription":sub,"refresh":refresh})
+        }
+        "import" => {
+            let id = id()?;
+            let flags = Flags::parse(&rest[2..], &["--name", "--file", "--text"])?;
+            let name = flags.single("--name")?;
+            match (flags.single("--file")?, flags.single("--text")?) {
+                (Some(file), None) => {
+                    return Ok(Command::SubImportFile {
+                        id,
+                        name,
+                        file: file.into(),
+                    })
+                }
+                (None, Some(content)) => {
+                    json!({"cmd":"subscription-import-text","id":id,"name":name,"content":content})
+                }
+                _ => {
+                    return Err(UsageError::new(
+                        "sub import requires exactly one of --file or --text",
+                    ))
+                }
+            }
+        }
+        "select" => {
+            let id = id()?;
+            let auto = rest[2..].iter().filter(|s| s.as_str() == "--auto").count();
+            let options = rest[2..]
+                .iter()
+                .filter(|s| s.as_str() != "--auto")
+                .cloned()
+                .collect::<Vec<_>>();
+            let flags = Flags::parse(&options, &["--region", "--node"])?;
+            let node = flags.single("--node")?;
+            if auto > 1 || (auto > 0 && node.is_some()) {
+                return Err(UsageError::new("choose --auto or --node"));
+            }
+            json!({"cmd":"subscription-select","id":id,"region":flags.single("--region")?,"mode":if node.is_some() {"manual-select"} else {"auto-urltest"},"node":node})
+        }
+        _ => {
+            return Err(UsageError::new(
+                "sub requires list / add / import / refresh / select / rm",
+            ))
+        }
+    };
+    Ok(Command::Sub {
+        request: req.to_string(),
+    })
+}
+
+#[cfg(test)]
+mod subscription_args_tests {
+    use super::*;
+    #[test]
+    fn parses_subscription_commands_and_rejects_conflicts() {
+        for args in [
+            vec!["sub", "list", "--json"],
+            vec![
+                "sub",
+                "add",
+                "demo",
+                "https://example.com",
+                "--policy",
+                "proxy:exit",
+                "--no-refresh",
+                "--no-regions",
+            ],
+            vec!["sub", "import", "demo", "--file", "x"],
+            vec!["sub", "refresh"],
+            vec!["sub", "refresh", "demo"],
+            vec!["sub", "select", "demo", "--region", "hk", "--node", "node"],
+            vec!["sub", "rm", "demo"],
+        ] {
+            assert!(parse_args(args).is_ok());
+        }
+        for args in [
+            vec!["sub", "select", "demo", "--auto", "--node", "x"],
+            vec!["sub", "import", "demo", "--file", "x", "--text", "y"],
+            vec!["sub", "add", "demo", "https://x", "--policy", "bad"],
+        ] {
+            assert!(parse_args(args).is_err());
+        }
     }
 }

@@ -335,3 +335,42 @@ async fn socks5_server_rejects_unsupported_command() {
     }
     assert_eq!(reply[1], 0x07, "BIND 应回 0x07 command not supported");
 }
+
+#[tokio::test]
+async fn domain_proxy_servers_resolve_before_tcp_and_udp_dial() {
+    use znet_core::ServerAddr;
+    use znet_transport::{HostResolver, StaticHostResolver};
+    let transport = transport();
+    let target: SocketAddr = "192.0.2.10:9000".parse().unwrap();
+    spawn_tcp_echo(&transport, target).await;
+    spawn_socks5(&transport, "10.10.0.1:1080".parse().unwrap(), Auth::None).await;
+    spawn_http(&transport, "10.10.0.1:8080".parse().unwrap()).await;
+    let resolver: Arc<dyn HostResolver> = Arc::new(StaticHostResolver::new([(
+        "proxy.example".into(),
+        "10.10.0.1".parse().unwrap(),
+    )]));
+    let socks = Socks5Client::no_auth(
+        Arc::clone(&transport),
+        ServerAddr::parse_direct("proxy.example:1080").unwrap(),
+    )
+    .with_resolver(Arc::clone(&resolver));
+    let mut conn = socks.connect(&Target::ip(target)).await.unwrap();
+    assert_echo(&mut conn, b"domain SOCKS5").await;
+    assert!(socks.associate_udp().await.is_ok());
+    let http = HttpConnectClient::new(
+        Arc::clone(&transport),
+        ServerAddr::parse_direct("proxy.example:8080").unwrap(),
+        None,
+    )
+    .with_resolver(resolver);
+    let mut conn = http.connect(&Target::ip(target)).await.unwrap();
+    assert_echo(&mut conn, b"domain HTTP").await;
+    let missing = Socks5Client::no_auth(
+        transport,
+        ServerAddr::parse_direct("proxy.example:1080").unwrap(),
+    );
+    assert!(matches!(
+        missing.connect(&Target::ip(target)).await,
+        Err(NetError::Dns(_))
+    ));
+}

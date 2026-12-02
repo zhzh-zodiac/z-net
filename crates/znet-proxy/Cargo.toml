@@ -10,7 +10,7 @@ publish.workspace = true
 [dependencies]
 znet-core.workspace = true
 znet-transport.workspace = true
-tokio = { workspace = true, features = ["net", "sync", "time", "rt"] }
+tokio = { workspace = true, features = ["net", "sync", "time", "rt", "macros"] }
 
 # AnyTLS：TLS 承载 + 首包 sha256(密码) 认证。
 rustls = { version = "0.23", default-features = false, features = [
@@ -23,6 +23,37 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 # 非 skip-cert-verify 节点使用系统根证书。
 rustls-native-certs = "0.8"
 sha2 = "0.10"
+
+# Shadowsocks AEAD（SIP004）：MD5 派生主密钥 + HKDF-SHA1 派生子密钥。
+aes-gcm = { version = "0.10", features = ["aes"] }
+aes = "0.8"
+chacha20poly1305 = "0.10"
+md-5 = "0.10"
+hkdf = "0.12"
+sha1 = "0.10"
+blake3 = "1.8"
+# AEAD salt / nonce 必须来自 CSPRNG。
+rand = "0.8"
+
+# Trojan：sha224(password) 请求头（sha2 的 Sha224）+ WebSocket 的 base64。
+base64 = "0.22"
+
+# VMess AEAD：嵌套 HMAC-SHA256 KDF、HMAC-MD5 头、AES-128-ECB、SHAKE128 掩码。
+hmac = "0.12"
+sha3 = "0.10"
+crc32fast = "1"
+
+# Hysteria 2：QUIC + HTTP/3 认证。
+quinn = { version = "0.11", default-features = false, features = [
+    "runtime-tokio",
+    "rustls-ring",
+] }
+quinn-proto = { version = "0.11", default-features = false }
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
+http = "1"
+bytes = "1"
+blake2 = "0.10"
 
 # 规则引擎的 PROCESS-PATH-REGEX。
 regex = "1"

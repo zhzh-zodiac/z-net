@@ -1,7 +1,184 @@
+import 'dart:convert';
 import 'daemon_client.dart';
 
 /// Local demo with the same response shapes as api.rs and state.rs.
 class MockDaemonClient implements DaemonClient {
+  final List<Map<String, dynamic>> _subscriptions = [
+    _demoSubscription('demo', 'AnyTLS 订阅'),
+  ];
+  static Map<String, dynamic> _demoSubscription(String id, String name) => {
+    'id': id,
+    'name': name,
+    'enabled': true,
+    'url_masked': 'https://demo.example/…',
+    'region_groups': true,
+    'select_mode': 'auto-urltest',
+    'selected_node': null,
+    'region_selections': <String, dynamic>{},
+    'fetched_at_millis': DateTime.now().millisecondsSinceEpoch,
+    'node_count': 3,
+    'skipped_count': 1,
+    'skipped': [
+      {'name': '旧节点', 'protocol': 'vmess', 'reason': 'unsupported protocol'},
+    ],
+    'userinfo': {
+      'upload': 1073741824,
+      'download': 21474836480,
+      'total': 107374182400,
+      'expire': 1893456000,
+    },
+    'regions': [
+      for (final r in [('hk', '香港'), ('sg', '新加坡'), ('tw', '台湾')])
+        {
+          'code': r.$1,
+          'label': r.$2,
+          'group_name': 'sub:$id:${r.$1}',
+          'nodes': ['sub:$id/${r.$1}-01'],
+        },
+    ],
+    'nodes': [
+      for (final r in [('hk', '香港', 32), ('sg', '新加坡', 46), ('tw', '台湾', 58)])
+        {
+          'raw_name': '${r.$2} 01',
+          'outbound_name': 'sub:$id/${r.$1}-01',
+          'region_code': r.$1,
+          'region_label': r.$2,
+          'protocol': 'anytls',
+          'latency_ms': r.$3,
+          'available': true,
+        },
+    ],
+  };
+  List<Map<String, dynamic>> get _subscriptionGroups => [
+    for (final sub in _subscriptions.where((s) => s['enabled'] == true)) ...[
+      {
+        'name': 'sub:${sub['id']}',
+        'type': 'subscription',
+        'subscription_id': sub['id'],
+      },
+      if (sub['region_groups'] == true)
+        for (final region in DaemonProtocol.objects(sub['regions']))
+          {
+            'name': region['group_name'],
+            'type': 'subscription',
+            'subscription_id': sub['id'],
+            'region': region['code'],
+          },
+    ],
+  ];
+  bool _isSubscriptionGroup(Object? name) =>
+      _subscriptionGroups.any((g) => g['name'] == name);
+  @override
+  Future<List<Map<String, dynamic>>> subscriptionList() async =>
+      DaemonProtocol.objects(jsonDecode(jsonEncode(_subscriptions)));
+  @override
+  Future<Map<String, dynamic>> subscriptionUpsert(
+    Map<String, dynamic> subscription, {
+    bool refresh = true,
+  }) async {
+    final id = '${subscription['id']}';
+    if (!RegExp(r'^[a-zA-Z0-9_-]+$').hasMatch(id)) {
+      throw DaemonException('invalid subscription ID');
+    }
+    final uri = Uri.tryParse('${subscription['url']}');
+    if (uri == null ||
+        !['http', 'https'].contains(uri.scheme) ||
+        uri.host.isEmpty) {
+      throw DaemonException('invalid subscription URL');
+    }
+    final index = _subscriptions.indexWhere((s) => s['id'] == id);
+    final value = {
+      ..._demoSubscription(id, '${subscription['name'] ?? id}'),
+      ...subscription,
+    };
+    value.remove('url');
+    value['url_masked'] = '${uri.scheme}://${uri.host}/…';
+    if (!refresh) {
+      value['nodes'] = [];
+      value['regions'] = [];
+      value['node_count'] = 0;
+    }
+    if (index < 0) {
+      _subscriptions.add(value);
+    } else {
+      _subscriptions[index] = value;
+    }
+    return {'epoch': ++_epoch};
+  }
+
+  @override
+  Future<Map<String, dynamic>> subscriptionDelete(String id) async {
+    bool references(Object? name) =>
+        name is String &&
+        (name == 'sub:$id' ||
+            name.startsWith('sub:$id:') ||
+            name.startsWith('sub:$id/'));
+    if (references(_exit) ||
+        _scenes.any((s) => references(s['outbound'])) ||
+        _sharedExits.any((s) => references(s['outbound']))) {
+      throw DaemonException(
+        'subscription is referenced by default_exit, scenes or shared exits',
+      );
+    }
+    _subscriptions.removeWhere((s) => s['id'] == id);
+    return {'epoch': ++_epoch};
+  }
+
+  @override
+  Future<Map<String, dynamic>> subscriptionRefresh({String? id}) async {
+    for (final sub in _subscriptions.where(
+      (s) => id == null || s['id'] == id,
+    )) {
+      sub['fetched_at_millis'] = DateTime.now().millisecondsSinceEpoch;
+    }
+    return {'epoch': ++_epoch};
+  }
+
+  @override
+  Future<Map<String, dynamic>> subscriptionSelect({
+    required String id,
+    String? region,
+    required String mode,
+    String? node,
+  }) async {
+    final sub = _subscriptions.firstWhere((s) => s['id'] == id);
+    if (node != null &&
+        !DaemonProtocol.objects(sub['nodes']).any(
+          (n) =>
+              n['outbound_name'] == node &&
+              (region == null || n['region_code'] == region),
+        )) {
+      throw DaemonException('node is not a member');
+    }
+    if (region == null) {
+      sub['select_mode'] = mode;
+      sub['selected_node'] = mode == 'manual-select' ? node : null;
+    } else {
+      final selections = sub['region_selections'] as Map<String, dynamic>;
+      if (mode == 'manual-select') {
+        selections[region] = node;
+      } else {
+        selections.remove(region);
+      }
+    }
+    return {'epoch': ++_epoch};
+  }
+
+  @override
+  Future<Map<String, dynamic>> subscriptionImportText({
+    required String id,
+    String? name,
+    required String content,
+  }) async {
+    if (content.trim().isEmpty) throw DaemonException('empty subscription');
+    _subscriptions.removeWhere((s) => s['id'] == id);
+    _subscriptions.add({
+      ..._demoSubscription(id, name ?? id),
+      'url_masked': '',
+    });
+    return {'epoch': ++_epoch};
+  }
+
   final List<Map<String, dynamic>> _sharedExits = [];
   final List<Map<String, dynamic>> _outbounds = [
     {'type': 'direct', 'name': 'Direct', 'no_resolve': false},
@@ -169,7 +346,7 @@ class MockDaemonClient implements DaemonClient {
               o['username'] != null ||
               o['password'] != null,
         };
-      }).toList();
+      }).toList()..addAll(_subscriptionGroups);
 
   @override
   Future<Map<String, dynamic>> sharedExitUpsert(
@@ -183,7 +360,8 @@ class MockDaemonClient implements DaemonClient {
         _sharedExits.any(
           (item) => item['id'] != exit['id'] && item['port'] == port,
         ) ||
-        !_outbounds.any((item) => item['name'] == exit['outbound'])) {
+        !(_outbounds.any((item) => item['name'] == exit['outbound']) ||
+            _isSubscriptionGroup(exit['outbound']))) {
       throw DaemonException('invalid shared exit');
     }
     final index = _sharedExits.indexWhere((item) => item['id'] == exit['id']);
@@ -275,7 +453,8 @@ class MockDaemonClient implements DaemonClient {
         id.trim().isEmpty ||
         scene['name'] is! String ||
         !(_outbounds.any((o) => o['name'] == target) ||
-            target == 'AnyTLS-URLTest')) {
+            target == 'AnyTLS-URLTest' ||
+            _isSubscriptionGroup(target))) {
       throw DaemonException('invalid scene or unknown outbound: $target');
     }
     final index = _scenes.indexWhere((s) => s['id'] == id);
@@ -334,7 +513,8 @@ class MockDaemonClient implements DaemonClient {
   @override
   Future<Map<String, dynamic>> exitSet(String outbound) async {
     if (!(_outbounds.any((o) => o['name'] == outbound) ||
-        outbound == 'AnyTLS-URLTest')) {
+        outbound == 'AnyTLS-URLTest' ||
+        _isSubscriptionGroup(outbound))) {
       throw DaemonException('unknown outbound: $outbound');
     }
     _exit = outbound;
@@ -345,13 +525,31 @@ class MockDaemonClient implements DaemonClient {
 
   @override
   Future<Map<String, dynamic>> urltest({String? group}) async {
-    if (group != null && group != 'AnyTLS-URLTest') {
+    if (group != null &&
+        group != 'AnyTLS-URLTest' &&
+        !_isSubscriptionGroup(group)) {
       throw DaemonException('unknown urltest group: $group');
     }
     testRuns++;
     return {
       'triggered': true,
       'groups': [
+        for (final sub in _subscriptions)
+          for (final g in _subscriptionGroups.where(
+            (g) =>
+                g['subscription_id'] == sub['id'] &&
+                (group == null || g['name'] == group),
+          ))
+            {
+              'name': g['name'],
+              'fastest': sub['selected_node'] ?? 'sub:${sub['id']}/hk-01',
+              'nodes': [
+                for (final n in DaemonProtocol.objects(sub['nodes']).where(
+                  (n) => g['region'] == null || n['region_code'] == g['region'],
+                ))
+                  {...n, 'name': n['outbound_name']},
+              ],
+            },
         {
           'name': 'AnyTLS-URLTest',
           'fastest': 'AnyTLS · 新加坡',

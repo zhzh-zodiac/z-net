@@ -25,6 +25,7 @@ mod datagram;
 mod mock;
 mod os;
 mod prefixed;
+mod resolver;
 mod stream;
 mod transport;
 
@@ -32,6 +33,7 @@ pub use datagram::{require_endpoint, Datagram};
 pub use mock::{MockNet, MockTransport};
 pub use os::{InterfaceBinding, OsTransport, DEFAULT_LISTEN_BACKLOG};
 pub use prefixed::PrefixedConn;
+pub use resolver::{resolve_server, HostResolver, StaticHostResolver};
 pub use stream::{
     BoxStreamAcceptor, BoxStreamConn, ReadHalfConn, StreamAcceptor, StreamConn, WriteHalfConn,
 };

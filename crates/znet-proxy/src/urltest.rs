@@ -16,7 +16,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use znet_core::{Endpoint, NetError, NetResult, Outbound};
-use znet_transport::{BoxFuture, Transport};
+use znet_transport::{resolve_server, BoxFuture, HostResolver, Transport};
 
 /// 探测接口。
 pub trait Prober: Send + Sync {
@@ -104,12 +104,99 @@ impl UrlTestSnapshot {
     }
 }
 
+/// 多个测速组共享的单节点测量。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeLatency {
+    pub latency_ms: Option<u64>,
+    pub available: bool,
+    pub tested_at_millis: i64,
+}
+
+#[derive(Default)]
+pub struct NodeLatencyCache {
+    entries: RwLock<HashMap<String, NodeLatency>>,
+    /// 同一节点的并发探测串行仲裁；等待者复用刚完成的结果。
+    probes: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl NodeLatencyCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get(&self, node: &str) -> Option<NodeLatency> {
+        self.entries
+            .read()
+            .expect("latency cache lock poisoned")
+            .get(node)
+            .cloned()
+    }
+
+    pub fn remove(&self, node: &str) {
+        self.entries
+            .write()
+            .expect("latency cache lock poisoned")
+            .remove(node);
+    }
+
+    pub fn insert(&self, node: impl Into<String>, entry: NodeLatency) {
+        self.entries
+            .write()
+            .expect("latency cache lock poisoned")
+            .insert(node.into(), entry);
+    }
+
+    async fn probe(
+        &self,
+        name: &str,
+        prober: &dyn Prober,
+        config: &UrlTestConfig,
+    ) -> NetResult<Duration> {
+        let lock = self
+            .probes
+            .lock()
+            .expect("probe lock poisoned")
+            .entry(name.to_owned())
+            .or_default()
+            .clone();
+        let _guard = lock.lock().await;
+        if let Some(entry) = self.get(name) {
+            let age = now_millis().saturating_sub(entry.tested_at_millis);
+            if age >= 0 && (age as u128) < config.interval.as_millis() {
+                return match (entry.available, entry.latency_ms) {
+                    (true, Some(ms)) => Ok(Duration::from_millis(ms)),
+                    _ => Err(NetError::Other(format!("cached probe failure for {name}"))),
+                };
+            }
+        }
+        let result = match tokio::time::timeout(config.timeout, prober.probe(name)).await {
+            Ok(result) => result,
+            Err(_) => Err(NetError::Timeout(format!(
+                "urltest probe for {name} timed out"
+            ))),
+        };
+        self.insert(
+            name,
+            NodeLatency {
+                latency_ms: result
+                    .as_ref()
+                    .ok()
+                    .map(|latency| latency.as_millis() as u64),
+                available: result.is_ok(),
+                tested_at_millis: now_millis(),
+            },
+        );
+        result
+    }
+}
+
 /// URLTest 组。
 pub struct UrlTest {
     config: UrlTestConfig,
     nodes: Vec<String>,
     prober: Arc<dyn Prober>,
     state: RwLock<UrlTestSnapshot>,
+    latency_cache: Option<Arc<NodeLatencyCache>>,
 }
 
 impl UrlTest {
@@ -125,7 +212,13 @@ impl UrlTest {
             nodes,
             prober,
             state: RwLock::new(initial),
+            latency_cache: None,
         }
+    }
+
+    pub fn with_latency_cache(mut self, cache: Arc<NodeLatencyCache>) -> Self {
+        self.latency_cache = Some(cache);
+        self
     }
 
     pub fn config(&self) -> &UrlTestConfig {
@@ -166,7 +259,13 @@ impl UrlTest {
             let prober = Arc::clone(&self.prober);
             let name = node.clone();
             let timeout = self.config.timeout;
+            let config = self.config.clone();
+            let cache = self.latency_cache.clone();
             set.spawn(async move {
+                if let Some(cache) = cache {
+                    let outcome = cache.probe(&name, prober.as_ref(), &config).await;
+                    return (name, outcome);
+                }
                 let result = tokio::time::timeout(timeout, prober.probe(&name)).await;
                 let outcome = match result {
                     Ok(result) => result,
@@ -309,6 +408,7 @@ pub struct TransportProber {
     outbounds: HashMap<String, Outbound>,
     /// `Direct` 线路没有服务器端点，用它作为直连探测目标。
     direct_probe: std::net::SocketAddr,
+    resolver: Option<Arc<dyn HostResolver>>,
 }
 
 impl TransportProber {
@@ -324,7 +424,12 @@ impl TransportProber {
                 .map(|outbound| (outbound.name().to_string(), outbound))
                 .collect(),
             direct_probe,
+            resolver: None,
         }
+    }
+    pub fn with_resolver(mut self, resolver: Arc<dyn HostResolver>) -> Self {
+        self.resolver = Some(resolver);
+        self
     }
 }
 
@@ -336,8 +441,8 @@ impl Prober for TransportProber {
                     "urltest references unknown outbound {node:?}"
                 )));
             };
-            let endpoint = match outbound.server() {
-                Some(endpoint) => endpoint,
+            let endpoint = match outbound.server_addr() {
+                Some(server) => resolve_server(&server, self.resolver.as_deref()).await?,
                 None => Endpoint::direct(self.direct_probe),
             };
             let start = Instant::now();
@@ -352,6 +457,52 @@ impl Prober for TransportProber {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn overlapping_groups_share_probes_and_refresh_stale_measurements() {
+        let prober = FakeProber::new(&[("a", Some(10)), ("b", Some(20))]);
+        let cache = Arc::new(NodeLatencyCache::new());
+        let main = UrlTest::new(nodes(&["a", "b"]), prober.clone(), UrlTestConfig::default())
+            .with_latency_cache(cache.clone());
+        let region = UrlTest::new(nodes(&["a"]), prober.clone(), UrlTestConfig::default())
+            .with_latency_cache(cache.clone());
+        let (main_result, region_result) = tokio::join!(main.run_once(), region.run_once());
+        assert_eq!(main_result.fastest.as_deref(), Some("a"));
+        assert_eq!(region_result.fastest.as_deref(), Some("a"));
+        assert_eq!(prober.calls().len(), 2);
+        region.run_once().await;
+        assert_eq!(prober.calls().len(), 2);
+        cache.insert(
+            "a",
+            NodeLatency {
+                latency_ms: Some(10),
+                available: true,
+                tested_at_millis: now_millis() - 301_000,
+            },
+        );
+        region.run_once().await;
+        assert_eq!(prober.calls().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn domain_transport_probe_uses_resolver_instead_of_direct_probe() {
+        let transport = Arc::new(znet_transport::MockTransport::new());
+        let _listener = transport
+            .listen_addr("192.0.2.1:443".parse().unwrap())
+            .await
+            .unwrap();
+        let outbound = Outbound::Socks5(znet_core::Socks5Outbound::new(
+            "domain",
+            znet_core::ServerAddr::parse_direct("proxy.example:443").unwrap(),
+        ));
+        let prober =
+            TransportProber::new(transport, vec![outbound], "192.0.2.2:80".parse().unwrap())
+                .with_resolver(Arc::new(znet_transport::StaticHostResolver::new([(
+                    "proxy.example".into(),
+                    "192.0.2.1".parse().unwrap(),
+                )])));
+        assert!(prober.probe("domain").await.is_ok());
+    }
 
     /// 固定延迟 / 失败的探测器。
     struct FakeProber {

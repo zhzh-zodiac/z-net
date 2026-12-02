@@ -14,17 +14,19 @@ use znet_platform::MacProcessResolver;
 use znet_platform::{MockProcessResolver, ProcessResolver};
 use znet_proxy::exit::ExitProtocol;
 use znet_proxy::rules::{RuleEngine, RuleTable};
-use znet_proxy::urltest::{TransportProber, UrlTest, UrlTestConfig};
-use znet_transport::Transport;
+use znet_proxy::urltest::{NodeLatencyCache, Prober, UrlTest, UrlTestConfig};
 use znet_transport::{BoxDatagram, BoxFuture, BoxStreamAcceptor, BoxStreamConn};
+use znet_transport::{HostResolver, Transport};
 
 use crate::config::{SharedProtocol, ZnetConfig};
+use crate::dns_resolver::DirectDnsResolver;
 use crate::forward::{Line, LineRouter};
 use crate::pipeline::{DnsInterceptor, SceneRouter, SharedDns};
 use crate::sharing::{SharedLine, SharingPlan};
 
 /// URLTest 直连探测目标（`Direct` 线路没有服务端端点时用它测 RTT）。
 pub const DIRECT_PROBE: &str = "1.1.1.1:80";
+pub const DEFAULT_PROBE_CONCURRENCY: usize = 8;
 
 /// 一次 URLTest 的快照（控制面 JSON 用）。
 #[derive(Debug, Clone, PartialEq)]
@@ -50,11 +52,15 @@ pub struct Runtime {
     /// 直连线路使用的 DNS 上游（Windows 真实模式来自物理网卡）。
     direct_dns: Vec<SocketAddr>,
     dns: Arc<SharedDns>,
+    host_resolver: Arc<DirectDnsResolver>,
+    latency_cache: Arc<NodeLatencyCache>,
     rules: Arc<RuleEngine>,
     process: Arc<dyn ProcessResolver>,
     router: Arc<LineRouter>,
     urltests: HashMap<String, Arc<UrlTest>>,
     sharing: Option<SharingPlan>,
+    subscriptions: HashMap<String, znet_sub::SubscriptionCache>,
+    probe_limit: Arc<tokio::sync::Semaphore>,
 }
 
 impl Runtime {
@@ -94,8 +100,51 @@ impl Runtime {
         transport: Arc<dyn Transport>,
         direct_dns: Vec<SocketAddr>,
     ) -> NetResult<Self> {
+        Self::build_inner(
+            config,
+            transport,
+            direct_dns,
+            Arc::new(NodeLatencyCache::new()),
+            Arc::new(tokio::sync::Semaphore::new(DEFAULT_PROBE_CONCURRENCY)),
+        )
+    }
+
+    fn build_inner(
+        config: ZnetConfig,
+        transport: Arc<dyn Transport>,
+        direct_dns: Vec<SocketAddr>,
+        latency_cache: Arc<NodeLatencyCache>,
+        probe_limit: Arc<tokio::sync::Semaphore>,
+    ) -> NetResult<Self> {
         config.validate()?;
-        let outbounds = config.outbounds()?;
+        let mut outbounds = config.outbounds()?;
+        let mut subscriptions = HashMap::new();
+        for sub in &config.subscriptions {
+            let path = config
+                .subscription_cache_dir()
+                .join(format!("{}.json", sub.id));
+            if path.exists() {
+                let cache = znet_sub::SubscriptionCache::load(&path)?;
+                if cache.id != sub.id || cache.nodes.len() > znet_sub::MAX_NODES {
+                    return Err(NetError::Config(
+                        "subscription cache identity or node limit mismatch".into(),
+                    ));
+                }
+                for node in &cache.nodes {
+                    if !node.outbound_name.starts_with(&format!("sub:{}/", sub.id))
+                        || node.outbound.name() != node.outbound_name
+                    {
+                        return Err(NetError::Config(
+                            "invalid cached subscription node name".into(),
+                        ));
+                    }
+                }
+                if sub.enabled {
+                    outbounds.extend(cache.nodes.iter().map(|n| n.outbound.clone()));
+                }
+                subscriptions.insert(sub.id.clone(), cache);
+            }
+        }
         let direct_dns = if direct_dns.is_empty() {
             config
                 .dns
@@ -114,34 +163,102 @@ impl Runtime {
             }
         }
 
+        let host_resolver = Arc::new(DirectDnsResolver::new(
+            Arc::clone(&transport),
+            direct_dns.clone(),
+        ));
+        let resolver: Arc<dyn HostResolver> = host_resolver.clone();
         let mut router = LineRouter::new();
         for outbound in &outbounds {
             router.insert(
                 outbound.name().to_owned(),
-                Line::from_outbound_with_dns(Arc::clone(&transport), outbound, direct_dns.clone())?,
+                Line::from_outbound_with_dns_and_resolver(
+                    Arc::clone(&transport),
+                    outbound,
+                    direct_dns.clone(),
+                    Arc::clone(&resolver),
+                )?,
             );
         }
-        let direct_probe: SocketAddr = DIRECT_PROBE
-            .parse()
-            .expect("static direct probe address is valid");
         let mut urltests = HashMap::new();
         for group in &config.urltest {
-            let prober = Arc::new(TransportProber::new(
+            let prober = Arc::new(ProxyHttpProber::new(
                 Arc::clone(&transport),
                 outbounds.clone(),
-                direct_probe,
-            ));
-            let test = Arc::new(UrlTest::new(
-                group.nodes.clone(),
-                prober,
-                UrlTestConfig {
-                    interval: group.interval(),
-                    timeout: group.timeout(),
-                    max_failures: group.max_failures,
-                },
-            ));
+                Arc::clone(&resolver),
+                &group.url,
+                Arc::clone(&probe_limit),
+            )?);
+            let test = Arc::new(
+                UrlTest::new(
+                    group.nodes.clone(),
+                    prober,
+                    UrlTestConfig {
+                        interval: group.interval(),
+                        timeout: group.timeout(),
+                        max_failures: group.max_failures,
+                    },
+                )
+                .with_latency_cache(Arc::clone(&latency_cache)),
+            );
             router.insert_urltest(group.name.clone(), group.nodes.clone(), Arc::clone(&test));
             urltests.insert(group.name.clone(), test);
+        }
+        let sub_prober = Arc::new(ProxyHttpProber::new(
+            Arc::clone(&transport),
+            outbounds.clone(),
+            Arc::clone(&resolver),
+            "http://www.gstatic.com/generate_204",
+            Arc::clone(&probe_limit),
+        )?);
+        for sub in config.subscriptions.iter().filter(|s| s.enabled) {
+            let Some(cache) = subscriptions.get(&sub.id) else {
+                continue;
+            };
+            let mut groups = vec![(
+                format!("sub:{}", sub.id),
+                cache
+                    .nodes
+                    .iter()
+                    .map(|n| n.outbound_name.clone())
+                    .collect::<Vec<_>>(),
+                if sub.select_mode == znet_sub::SelectMode::ManualSelect {
+                    sub.selected_node
+                        .clone()
+                        .or_else(|| cache.nodes.first().map(|n| n.outbound_name.clone()))
+                } else {
+                    None
+                },
+            )];
+            if sub.region_groups {
+                for region in &cache.regions {
+                    groups.push((
+                        region.group_name.clone(),
+                        region.nodes.clone(),
+                        sub.region_selections.get(&region.code).cloned(),
+                    ));
+                }
+            }
+            for (name, nodes, selected) in groups {
+                if nodes.is_empty() {
+                    continue;
+                }
+                if let Some(selected) = selected {
+                    let selected = if nodes.contains(&selected) {
+                        selected
+                    } else {
+                        nodes[0].clone()
+                    };
+                    router.insert_select(name, nodes, selected);
+                } else {
+                    let test = Arc::new(
+                        UrlTest::new(nodes.clone(), sub_prober.clone(), UrlTestConfig::default())
+                            .with_latency_cache(Arc::clone(&latency_cache)),
+                    );
+                    router.insert_urltest(name.clone(), nodes, Arc::clone(&test));
+                    urltests.insert(name, test);
+                }
+            }
         }
         if let Some(name) = &default_exit {
             router.set_default(name.clone());
@@ -154,6 +271,12 @@ impl Runtime {
         let dns = Arc::new(SharedDns::from_config(&config.dns));
         // 场景组自带的 `fake_ip_filter` 只有启用时才生效；启动时并入 DNS 白名单。
         dns.extend_filter(&rules.snapshot().active_fake_ip_filter());
+        dns.extend_filter(
+            &outbounds
+                .iter()
+                .filter_map(|outbound| outbound.domain_host().map(str::to_owned))
+                .collect::<Vec<_>>(),
+        );
         let process: Arc<dyn ProcessResolver> = if config.daemon.process_matching {
             #[cfg(target_os = "windows")]
             let resolver: Arc<dyn ProcessResolver> =
@@ -173,26 +296,73 @@ impl Runtime {
             transport,
             direct_dns: direct_dns.clone(),
             dns,
+            host_resolver,
+            latency_cache,
             rules,
             process,
             router: Arc::new(router),
             urltests,
             sharing,
+            subscriptions,
+            probe_limit,
         })
     }
 
     /// 用新配置重建（`reload` 用）；任何校验失败都保留旧运行期。
-    pub fn rebuild(&self, config: ZnetConfig) -> NetResult<Self> {
+    pub fn rebuild(&self, mut config: ZnetConfig) -> NetResult<Self> {
+        if config.source_path.is_none() {
+            config.source_path = self.config.source_path.clone();
+        }
         // 直连 DNS 来自物理网卡（或启动配置），重建时必须延续而不是退回公共 DNS。
-        Self::build_with_dns(config, Arc::clone(&self.transport), self.direct_dns.clone())
+        Self::build_inner(
+            config,
+            Arc::clone(&self.transport),
+            self.direct_dns.clone(),
+            Arc::clone(&self.latency_cache),
+            Arc::clone(&self.probe_limit),
+        )
     }
 
+    pub fn subscriptions(&self) -> &HashMap<String, znet_sub::SubscriptionCache> {
+        &self.subscriptions
+    }
+    pub fn all_outbounds(&self) -> NetResult<Vec<Outbound>> {
+        let mut out = self.config.outbounds()?;
+        out.extend(
+            self.subscriptions
+                .values()
+                .filter(|c| {
+                    self.config
+                        .subscriptions
+                        .iter()
+                        .any(|s| s.id == c.id && s.enabled)
+                })
+                .flat_map(|c| c.nodes.iter().map(|n| n.outbound.clone())),
+        );
+        Ok(out)
+    }
+    pub fn subscription_fetcher(&self) -> znet_sub::SubscriptionFetcher {
+        znet_sub::SubscriptionFetcher::new(Arc::clone(&self.transport), self.host_resolver.clone())
+            .with_proxy(
+                Arc::new(RouterDialer(Arc::clone(&self.router))),
+                self.config.default_exit(),
+            )
+    }
     /// 原始配置。
     pub fn config(&self) -> &ZnetConfig {
         &self.config
     }
 
-    /// 内置 DNS。
+    /// 绕过 TUN 的服务端域名解析器。
+    pub fn host_resolver(&self) -> &Arc<DirectDnsResolver> {
+        &self.host_resolver
+    }
+
+    pub fn latency_cache(&self) -> &Arc<NodeLatencyCache> {
+        &self.latency_cache
+    }
+
+    /// 内置 fake-ip DNS。
     pub fn dns(&self) -> &Arc<SharedDns> {
         &self.dns
     }
@@ -270,21 +440,19 @@ impl Runtime {
                 .flat_map(|view| view.nodes.iter().map(|node| node.name.as_str()))
                 .collect();
             let uncovered: Vec<String> = self
-                .config
-                .outbounds()?
+                .all_outbounds()?
                 .into_iter()
                 .map(|outbound| outbound.name().to_owned())
                 .filter(|name| !covered.contains(name.as_str()))
                 .collect();
             if !uncovered.is_empty() {
-                let direct_probe: SocketAddr = DIRECT_PROBE
-                    .parse()
-                    .expect("static direct probe address is valid");
-                let prober = Arc::new(TransportProber::new(
+                let prober = Arc::new(ProxyHttpProber::new(
                     Arc::clone(&self.transport),
-                    self.config.outbounds()?,
-                    direct_probe,
-                ));
+                    self.all_outbounds()?,
+                    self.host_resolver.clone(),
+                    "http://www.gstatic.com/generate_204",
+                    Arc::clone(&self.probe_limit),
+                )?);
                 let test = UrlTest::new(
                     uncovered,
                     prober,
@@ -293,12 +461,99 @@ impl Runtime {
                         timeout: std::time::Duration::from_secs(3),
                         max_failures: UrlTestConfig::default().max_failures,
                     },
-                );
+                )
+                .with_latency_cache(Arc::clone(&self.latency_cache));
                 test.run_once().await;
                 out.push(view_of("outbounds", &test));
             }
         }
         Ok(out)
+    }
+}
+
+struct RouterDialer(Arc<LineRouter>);
+impl znet_sub::ProxyDialer for RouterDialer {
+    fn dial<'a>(
+        &'a self,
+        name: &'a str,
+        target: &'a znet_core::Target,
+    ) -> BoxFuture<'a, NetResult<BoxStreamConn>> {
+        Box::pin(async move { self.0.dial(Some(name), target).await.map(|(_, conn)| conn) })
+    }
+}
+
+/// Measures an HTTP 204 round trip through the actual outbound protocol.
+pub struct ProxyHttpProber {
+    lines: HashMap<String, Line>,
+    target: znet_core::Target,
+    host: String,
+    path: String,
+    tls: bool,
+    limit: Arc<tokio::sync::Semaphore>,
+}
+impl ProxyHttpProber {
+    pub fn new(
+        transport: Arc<dyn Transport>,
+        outbounds: Vec<Outbound>,
+        resolver: Arc<dyn HostResolver>,
+        probe_url: &str,
+        limit: Arc<tokio::sync::Semaphore>,
+    ) -> NetResult<Self> {
+        let url =
+            url::Url::parse(probe_url).map_err(|_| NetError::Config("invalid probe URL".into()))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(NetError::Config("probe URL must be HTTP(S)".into()));
+        }
+        let host = url
+            .host_str()
+            .ok_or_else(|| NetError::Config("probe URL missing host".into()))?
+            .to_owned();
+        let port = url
+            .port_or_known_default()
+            .ok_or_else(|| NetError::Config("probe URL missing port".into()))?;
+        let target = match host.parse::<std::net::IpAddr>() {
+            Ok(ip) => znet_core::Target::ip(SocketAddr::new(ip, port)),
+            Err(_) => znet_core::Target::domain(&host, port)?,
+        };
+        let mut lines = HashMap::new();
+        for outbound in outbounds {
+            lines.insert(
+                outbound.name().to_owned(),
+                Line::from_outbound_with_dns_and_resolver(
+                    Arc::clone(&transport),
+                    &outbound,
+                    vec!["223.5.5.5:53".parse().unwrap()],
+                    Arc::clone(&resolver),
+                )?,
+            );
+        }
+        let path = match url.query() {
+            Some(q) => format!("{}?{q}", url.path()),
+            None => url.path().to_owned(),
+        };
+        Ok(Self {
+            lines,
+            target,
+            host,
+            path,
+            tls: url.scheme() == "https",
+            limit,
+        })
+    }
+}
+impl Prober for ProxyHttpProber {
+    fn probe<'a>(&'a self, node: &'a str) -> BoxFuture<'a, NetResult<std::time::Duration>> {
+        Box::pin(async move {
+            let _permit = self.limit.acquire().await.map_err(|_| NetError::Closed)?;
+            let line = self
+                .lines
+                .get(node)
+                .ok_or_else(|| NetError::Config("unknown probe node".into()))?;
+            let start = std::time::Instant::now();
+            let conn = line.connect(&self.target).await?;
+            znet_sub::probe_http_204(conn, &self.host, &self.path, self.tls).await?;
+            Ok(start.elapsed())
+        })
     }
 }
 
@@ -509,17 +764,14 @@ upstream_outbound = "atrust"
         assert!(err.is_err());
     }
 
-    #[test]
-    fn urltest_without_groups_probes_every_outbound() {
-        // 默认 Windows 配置没有 [[urltest]]：`run_urltest(None)` 必须补测所有出站，
-        // 否则「一键测速」返回空组、UI 上每条线路都显示 `-`。
-        let toml = r#"
+    #[tokio::test]
+    async fn urltest_without_groups_probes_every_outbound() {
+        let config = ZnetConfig::parse(
+            r#"
 [network]
 instance_name = "test"
 network_name = "net"
 virtual_ipv4 = "10.144.0.3/24"
-[daemon]
-default_exit = "atrust"
 [[outbounds]]
 name = "direct"
 type = "direct"
@@ -527,29 +779,73 @@ type = "direct"
 name = "atrust"
 type = "socks5"
 server = "127.0.0.1:1080"
-"#;
+"#,
+        )
+        .unwrap();
         let transport = Arc::new(MockTransport::new());
-        // 让两路探测都能建连，断言拿到的是真实测量值而非失败占位。
-        let _direct = block_on(transport.listen_addr(DIRECT_PROBE.parse().unwrap())).unwrap();
-        let _atrust = block_on(transport.listen_addr("127.0.0.1:1080".parse().unwrap())).unwrap();
-        let runtime = Runtime::build(ZnetConfig::parse(toml).unwrap(), transport).unwrap();
-        assert!(runtime.urltest_names().is_empty());
+        // Exercise HTTP through the actual SOCKS5 handshake and the direct route.
+        let mut proxy = transport
+            .listen_addr("127.0.0.1:1080".parse().unwrap())
+            .await
+            .unwrap();
+        let proxy_task = tokio::spawn(async move {
+            let (mut conn, _) = proxy.accept().await.unwrap();
+            let server = znet_proxy::Socks5Server::no_auth(Arc::new(MockTransport::new()));
+            let request = server.negotiate(&mut conn).await.unwrap();
+            assert_eq!(
+                request.target,
+                znet_core::Target::domain("www.gstatic.com", 80).unwrap()
+            );
+            conn.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            reply_204(conn).await;
+        });
+        let mut direct = transport
+            .listen_addr("192.0.2.1:80".parse().unwrap())
+            .await
+            .unwrap();
+        let direct_task = tokio::spawn(async move {
+            let (conn, _) = direct.accept().await.unwrap();
+            reply_204(conn).await;
+        });
+        let resolver = Arc::new(znet_transport::StaticHostResolver::new([(
+            "www.gstatic.com".into(),
+            "192.0.2.1".parse().unwrap(),
+        )]));
+        let probe = ProxyHttpProber::new(
+            transport,
+            config.outbounds().unwrap(),
+            resolver,
+            "http://www.gstatic.com/generate_204",
+            Arc::new(tokio::sync::Semaphore::new(8)),
+        )
+        .unwrap();
+        let test = UrlTest::new(
+            vec!["direct".into(), "atrust".into()],
+            Arc::new(probe),
+            UrlTestConfig::default(),
+        );
+        let view = test.run_once().await;
+        assert!(view
+            .nodes
+            .iter()
+            .all(|n| n.available && n.latency.is_some()));
+        proxy_task.await.unwrap();
+        direct_task.await.unwrap();
+    }
 
-        let views = block_on(runtime.run_urltest(None)).unwrap();
-        assert_eq!(views.len(), 1);
-        assert_eq!(views[0].name, "outbounds");
-        let mut names: Vec<&str> = views[0]
-            .nodes
-            .iter()
-            .map(|node| node.name.as_str())
-            .collect();
-        names.sort();
-        assert_eq!(names, vec!["atrust", "direct"]);
-        assert!(views[0]
-            .nodes
-            .iter()
-            .all(|node| node.available && node.latency_ms.is_some()));
-        assert!(views[0].tested_at_millis.is_some());
+    async fn reply_204(mut conn: BoxStreamConn) {
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            let mut b = [0];
+            assert_eq!(conn.read(&mut b).await.unwrap(), 1);
+            request.push(b[0]);
+        }
+        assert!(request.starts_with(b"GET /generate_204 HTTP/1.1\r\n"));
+        conn.write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+            .await
+            .unwrap();
     }
 
     // 该测试只需同步路径；避免引入额外依赖，用当前线程 runtime 驱动。
@@ -568,6 +864,43 @@ server = "127.0.0.1:1080"
         let transport: Arc<dyn Transport> = Arc::new(MockTransport::new());
         let err = Runtime::build(config, transport).err().expect("must fail");
         assert!(err.to_string().contains("missing"), "{err}");
+    }
+
+    #[test]
+    fn domain_servers_are_validated_and_excluded_from_fake_ip() {
+        let source = r#"
+[network]
+instance_name = "test"
+network_name = "net"
+virtual_ipv4 = "10.144.0.3/24"
+[[outbounds]]
+name = "proxy"
+type = "socks5"
+server = "Proxy.Example:1080"
+transport = "direct"
+[[urltest]]
+name = "region"
+nodes = ["proxy"]
+"#;
+        let config = ZnetConfig::parse(source).unwrap();
+        let runtime = Runtime::build(config, Arc::new(MockTransport::new())).unwrap();
+        let query = crate::dns_resolver::dns_a_query("proxy.example").unwrap();
+        assert!(matches!(
+            runtime.dns().handle_query(&query, 0).unwrap(),
+            znet_stack::dns::DnsDecision::Bypass
+        ));
+        assert!(ZnetConfig::parse(
+            &source.replace(r#"transport = "direct""#, r#"transport = "overlay""#)
+        )
+        .unwrap()
+        .validate()
+        .is_err());
+        assert!(
+            ZnetConfig::parse(&source.replace("Proxy.Example:1080", "bad..name:1080"))
+                .unwrap()
+                .validate()
+                .is_err()
+        );
     }
 
     #[test]

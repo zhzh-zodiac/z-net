@@ -229,3 +229,44 @@ async fn anytls_rejects_self_signed_certificate_without_skip_verify() {
         "unexpected error: {err}"
     );
 }
+
+#[tokio::test]
+async fn anytls_domain_server_defaults_sni_and_dials_resolved_ip() {
+    use znet_core::ServerAddr;
+    use znet_transport::StaticHostResolver;
+    let addr = start_server(Mode::Tcp, vec![]).await;
+    let client = AnyTlsClient::new(
+        Arc::new(OsTransport::new()),
+        ServerAddr::parse_direct(&format!("localhost:{}", addr.port())).unwrap(),
+        "secret",
+    )
+    .with_resolver(Arc::new(StaticHostResolver::new([(
+        "localhost".into(),
+        addr.ip(),
+    )])))
+    .with_skip_cert_verify(true);
+    assert_eq!(client.sni(), "localhost");
+    let mut conn = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.connect(&Target::domain("echo.example", 80).unwrap()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    conn.write_all(b"domain").await.unwrap();
+    let mut buf = [0u8; 6];
+    let mut filled = 0;
+    while filled < buf.len() {
+        let n = tokio::time::timeout(Duration::from_secs(5), conn.read(&mut buf[filled..]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(n, 0);
+        filled += n;
+    }
+    assert_eq!(&buf, b"domain");
+    assert_eq!(
+        client.with_sni("explicit.example").sni(),
+        "explicit.example"
+    );
+}

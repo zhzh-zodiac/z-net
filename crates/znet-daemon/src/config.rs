@@ -37,9 +37,9 @@ use std::path::{Path, PathBuf};
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use znet_core::{
-    AnyTlsOutbound, DirectOutbound, Endpoint, HttpOutbound, NetError, NetResult, Outbound,
-    PeerExitOutbound, SceneRuleGroup, Socks5Outbound, DEFAULT_EXIT_DISCOVERY_PORT,
-    DEFAULT_PEER_EXIT_PORT,
+    AnyTlsOutbound, DirectOutbound, HttpOutbound, Hysteria2Outbound, NetError, NetResult, Outbound,
+    PeerExitOutbound, SceneRuleGroup, ShadowsocksOutbound, Socks5Outbound, TrojanOutbound,
+    VmessOutbound, DEFAULT_EXIT_DISCOVERY_PORT, DEFAULT_PEER_EXIT_PORT,
 };
 use znet_overlay::{EasyTierConfig, PeerUri};
 
@@ -79,6 +79,10 @@ pub const DEFAULT_NETWORK_PORT: u16 = 11020;
 pub struct ZnetConfig {
     /// EasyTier 组网配置（必填）。
     pub network: NetworkConfig,
+    #[serde(default)]
+    pub subscriptions: Vec<znet_sub::SubscriptionConfig>,
+    #[serde(skip)]
+    pub source_path: Option<PathBuf>,
     /// 命名线路表；名字在文件内唯一。
     #[serde(default)]
     pub outbounds: Vec<OutboundConfig>,
@@ -181,8 +185,10 @@ impl ZnetConfig {
         let text = std::fs::read_to_string(path).map_err(|err| {
             NetError::Config(format!("cannot read config {}: {err}", path.display()))
         })?;
-        Self::parse(&text)
-            .map_err(|err| NetError::Config(format!("invalid config {}: {err}", path.display())))
+        let mut config = Self::parse(&text)
+            .map_err(|err| NetError::Config(format!("invalid config {}: {err}", path.display())))?;
+        config.source_path = Some(path.to_path_buf());
+        Ok(config)
     }
 
     /// 解析 TOML 文本（不做校验）。
@@ -200,6 +206,23 @@ impl ZnetConfig {
     /// 全量校验。任何一条不合格都返回 `NetError::Config`。
     pub fn validate(&self) -> NetResult<()> {
         self.network.validate()?;
+        let mut sub_ids = std::collections::HashSet::new();
+        for sub in &self.subscriptions {
+            sub.validate()?;
+            if !sub_ids.insert(&sub.id) {
+                return Err(NetError::Config(format!(
+                    "duplicate subscription id {:?}",
+                    sub.id
+                )));
+            }
+        }
+        if self.outbounds.iter().any(|o| o.name().starts_with("sub:"))
+            || self.urltest.iter().any(|g| g.name.starts_with("sub:"))
+        {
+            return Err(NetError::Config(
+                "sub: namespace is reserved for subscriptions".into(),
+            ));
+        }
 
         // 1) 线路名唯一且非空。
         let mut names: Vec<&str> = Vec::with_capacity(self.outbounds.len());
@@ -213,6 +236,7 @@ impl ZnetConfig {
                     "duplicate outbound name {name:?}"
                 )));
             }
+            outbound.to_outbound()?;
             names.push(name);
         }
         if names.is_empty() {
@@ -238,7 +262,7 @@ impl ZnetConfig {
             // 普通线路，也可以指向 URLTest 节点组。
         }
 
-        // 3) URLTest 节点组：至少两个节点，且全部是已配置线路。
+        // 3) URLTest 节点组：至少一个节点，且全部是已配置线路。
         let mut group_names: Vec<&str> = Vec::with_capacity(self.urltest.len());
         for group in &self.urltest {
             if group.name.trim().is_empty() {
@@ -253,9 +277,9 @@ impl ZnetConfig {
                 )));
             }
             group_names.push(&group.name);
-            if group.nodes.len() < 2 {
+            if group.nodes.is_empty() {
                 return Err(NetError::Config(format!(
-                    "urltest group {:?} needs at least 2 nodes, got {}",
+                    "urltest group {:?} needs at least 1 node, got {}",
                     group.name,
                     group.nodes.len()
                 )));
@@ -284,7 +308,10 @@ impl ZnetConfig {
         // 4) 场景若指向 URLTest 组，组必须存在（否则 runtime 找不到可拨号的线路）。
         for scene in &self.scenes {
             let target = scene.outbound.as_str();
-            if !names.contains(&target) && !group_names.contains(&target) {
+            if !names.contains(&target)
+                && !group_names.contains(&target)
+                && !self.subscription_target(target)
+            {
                 return Err(NetError::Config(format!(
                     "scene {:?} references unknown outbound/urltest group {target:?}",
                     scene.id
@@ -294,7 +321,10 @@ impl ZnetConfig {
         // 上面的「必须存在」放宽后，逐个场景再确认一次不落到空引用。
         for scene in &self.scenes {
             let target = scene.outbound.as_str();
-            if !names.contains(&target) && !group_names.contains(&target) {
+            if !names.contains(&target)
+                && !group_names.contains(&target)
+                && !self.subscription_target(target)
+            {
                 return Err(NetError::Config(format!(
                     "scene {:?} target {target:?} is neither an outbound nor a urltest group",
                     scene.id
@@ -305,10 +335,37 @@ impl ZnetConfig {
         self.dns.validate()?;
         self.bypass.validate()?;
         self.sharing.validate(&names)?;
-        self.daemon.validate(&self.outbounds)?;
+        self.daemon
+            .validate_targets(&self.outbounds, &self.subscription_names())?;
+        if let Some(target) = &self.daemon.default_exit {
+            if !self.all_node_names().contains(target) {
+                return Err(NetError::Config(format!("unknown default exit {target:?}")));
+            }
+        }
         Ok(())
     }
 
+    pub fn subscription_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        for sub in self.subscriptions.iter().filter(|s| s.enabled) {
+            names.push(format!("sub:{}", sub.id));
+            if sub.region_groups {
+                for (code, _) in znet_sub::REGIONS {
+                    names.push(format!("sub:{}:{code}", sub.id));
+                }
+            }
+        }
+        names
+    }
+    pub fn subscription_target(&self, name: &str) -> bool {
+        self.subscription_names().iter().any(|n| n == name)
+    }
+    pub fn subscription_cache_dir(&self) -> PathBuf {
+        self.source_path
+            .as_deref()
+            .map(|p| p.parent().unwrap_or(Path::new(".")).join("subscriptions"))
+            .unwrap_or_else(|| std::env::temp_dir().join("z-net").join("subscriptions"))
+    }
     /// 转成 `znet-core` 的线路表。
     pub fn outbounds(&self) -> NetResult<Vec<Outbound>> {
         self.outbounds
@@ -340,6 +397,7 @@ impl ZnetConfig {
             .map(|outbound| outbound.name().to_owned())
             .collect();
         names.extend(self.urltest.iter().map(|group| group.name.clone()));
+        names.extend(self.subscription_names());
         names
     }
 
@@ -614,6 +672,82 @@ pub enum OutboundConfig {
         #[serde(default)]
         skip_cert_verify: bool,
     },
+    /// Shadowsocks AEAD 出口（SIP004）。
+    Shadowsocks {
+        name: String,
+        server: String,
+        #[serde(default)]
+        transport: TransportKind,
+        /// AEAD 密码方法名（`aes-128-gcm` / `aes-256-gcm` / `chacha20-ietf-poly1305` / SS2022）。
+        cipher: String,
+        password: String,
+        #[serde(default = "default_true")]
+        udp: bool,
+    },
+    /// Trojan 出口（TLS 承载）。
+    Trojan {
+        name: String,
+        server: String,
+        #[serde(default)]
+        transport: TransportKind,
+        password: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sni: Option<String>,
+        #[serde(default)]
+        skip_cert_verify: bool,
+        #[serde(default)]
+        alpn: Vec<String>,
+        /// 可选的 WebSocket 承载。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ws_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ws_host: Option<String>,
+        #[serde(default = "default_true")]
+        udp: bool,
+    },
+    /// VMess 出口（AEAD，`alterId = 0`）。
+    Vmess {
+        name: String,
+        server: String,
+        #[serde(default)]
+        transport: TransportKind,
+        uuid: String,
+        /// `auto` / `aes-128-gcm` / `chacha20-poly1305`。
+        #[serde(default = "default_vmess_security")]
+        security: String,
+        #[serde(default)]
+        tls: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sni: Option<String>,
+        #[serde(default)]
+        skip_cert_verify: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ws_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ws_host: Option<String>,
+        #[serde(default = "default_true")]
+        udp: bool,
+    },
+    /// Hysteria 2 出口（QUIC + HTTP/3）。
+    Hysteria2 {
+        name: String,
+        server: String,
+        #[serde(default)]
+        transport: TransportKind,
+        password: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sni: Option<String>,
+        #[serde(default)]
+        skip_cert_verify: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        obfs: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        obfs_password: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        up_mbps: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        down_mbps: Option<u32>,
+    },
     /// 组网内对端出口（经 EasyTier 到对端映射端口）。
     PeerExit {
         name: String,
@@ -655,6 +789,10 @@ impl OutboundConfig {
             | OutboundConfig::Socks5 { name, .. }
             | OutboundConfig::Http { name, .. }
             | OutboundConfig::AnyTls { name, .. }
+            | OutboundConfig::Shadowsocks { name, .. }
+            | OutboundConfig::Trojan { name, .. }
+            | OutboundConfig::Vmess { name, .. }
+            | OutboundConfig::Hysteria2 { name, .. }
             | OutboundConfig::PeerExit { name, .. } => name,
         }
     }
@@ -666,6 +804,10 @@ impl OutboundConfig {
             OutboundConfig::Socks5 { .. } => "socks5",
             OutboundConfig::Http { .. } => "http",
             OutboundConfig::AnyTls { .. } => "anytls",
+            OutboundConfig::Shadowsocks { .. } => "ss",
+            OutboundConfig::Trojan { .. } => "trojan",
+            OutboundConfig::Vmess { .. } => "vmess",
+            OutboundConfig::Hysteria2 { .. } => "hysteria2",
             OutboundConfig::PeerExit { .. } => "peer-exit",
         }
     }
@@ -676,7 +818,13 @@ impl OutboundConfig {
             OutboundConfig::Direct { .. } => false,
             OutboundConfig::Socks5 { transport, .. }
             | OutboundConfig::Http { transport, .. }
-            | OutboundConfig::AnyTls { transport, .. } => *transport == TransportKind::Overlay,
+            | OutboundConfig::AnyTls { transport, .. }
+            | OutboundConfig::Shadowsocks { transport, .. }
+            | OutboundConfig::Trojan { transport, .. }
+            | OutboundConfig::Vmess { transport, .. }
+            | OutboundConfig::Hysteria2 { transport, .. } => {
+                *transport == TransportKind::Overlay
+            }
             OutboundConfig::PeerExit { .. } => true,
         }
     }
@@ -744,6 +892,131 @@ impl OutboundConfig {
                     sni: sni.clone(),
                     password: password.clone(),
                     skip_cert_verify: *skip_cert_verify,
+                    alpn: Vec::new(),
+                    udp: true,
+                })
+            }
+            OutboundConfig::Shadowsocks {
+                name,
+                server,
+                transport,
+                cipher,
+                password,
+                udp,
+            } => {
+                if password.is_empty() {
+                    return Err(NetError::Config(format!(
+                        "shadowsocks outbound {name:?} requires a password"
+                    )));
+                }
+                if !matches!(
+                    cipher.trim().to_ascii_lowercase().as_str(),
+                    "aes-128-gcm"
+                        | "aes-256-gcm"
+                        | "chacha20-ietf-poly1305"
+                        | "chacha20-poly1305"
+                        | "2022-blake3-aes-128-gcm"
+                        | "2022-blake3-aes-256-gcm"
+                ) {
+                    return Err(NetError::Unsupported(format!(
+                        "shadowsocks outbound {name:?} cipher {cipher:?}"
+                    )));
+                }
+                Outbound::Shadowsocks(ShadowsocksOutbound {
+                    name: name.clone(),
+                    server: endpoint_of(*transport, server)?,
+                    cipher: cipher.clone(),
+                    password: password.clone(),
+                    udp: *udp,
+                })
+            }
+            OutboundConfig::Trojan {
+                name,
+                server,
+                transport,
+                password,
+                sni,
+                skip_cert_verify,
+                alpn,
+                ws_path,
+                ws_host,
+                udp,
+            } => {
+                if password.is_empty() {
+                    return Err(NetError::Config(format!(
+                        "trojan outbound {name:?} requires a password"
+                    )));
+                }
+                Outbound::Trojan(TrojanOutbound {
+                    name: name.clone(),
+                    server: endpoint_of(*transport, server)?,
+                    password: password.clone(),
+                    sni: sni.clone(),
+                    skip_cert_verify: *skip_cert_verify,
+                    alpn: alpn.clone(),
+                    ws_path: ws_path.clone(),
+                    ws_host: ws_host.clone(),
+                    udp: *udp,
+                })
+            }
+            OutboundConfig::Vmess {
+                name,
+                server,
+                transport,
+                uuid,
+                security,
+                tls,
+                sni,
+                skip_cert_verify,
+                ws_path,
+                ws_host,
+                udp,
+            } => {
+                if uuid.trim().is_empty() {
+                    return Err(NetError::Config(format!(
+                        "vmess outbound {name:?} requires a uuid"
+                    )));
+                }
+                Outbound::Vmess(VmessOutbound {
+                    name: name.clone(),
+                    server: endpoint_of(*transport, server)?,
+                    uuid: uuid.clone(),
+                    security: security.clone(),
+                    tls: *tls,
+                    sni: sni.clone(),
+                    skip_cert_verify: *skip_cert_verify,
+                    ws_path: ws_path.clone(),
+                    ws_host: ws_host.clone(),
+                    udp: *udp,
+                })
+            }
+            OutboundConfig::Hysteria2 {
+                name,
+                server,
+                transport,
+                password,
+                sni,
+                skip_cert_verify,
+                obfs,
+                obfs_password,
+                up_mbps,
+                down_mbps,
+            } => {
+                if password.is_empty() {
+                    return Err(NetError::Config(format!(
+                        "hysteria2 outbound {name:?} requires a password"
+                    )));
+                }
+                Outbound::Hysteria2(Hysteria2Outbound {
+                    name: name.clone(),
+                    server: endpoint_of(*transport, server)?,
+                    password: password.clone(),
+                    sni: sni.clone(),
+                    skip_cert_verify: *skip_cert_verify,
+                    obfs: obfs.clone(),
+                    obfs_password: obfs_password.clone(),
+                    up_mbps: *up_mbps,
+                    down_mbps: *down_mbps,
                 })
             }
             OutboundConfig::PeerExit {
@@ -1265,6 +1538,14 @@ impl Default for DaemonConfig {
 impl DaemonConfig {
     /// 校验。
     pub fn validate(&self, outbounds: &[OutboundConfig]) -> NetResult<()> {
+        self.validate_targets(outbounds, &[])
+    }
+
+    fn validate_targets(
+        &self,
+        outbounds: &[OutboundConfig],
+        subscription_names: &[String],
+    ) -> NetResult<()> {
         if self
             .easytier_bin
             .as_ref()
@@ -1306,7 +1587,9 @@ impl DaemonConfig {
                     "shared exit id, name and outbound must be nonempty".into(),
                 ));
             }
-            if !outbounds.iter().any(|item| item.name() == exit.outbound) {
+            if !outbounds.iter().any(|item| item.name() == exit.outbound)
+                && !subscription_names.contains(&exit.outbound)
+            {
                 return Err(NetError::Config(format!(
                     "shared exit {:?} references unknown outbound {:?}",
                     exit.id, exit.outbound
@@ -1381,19 +1664,20 @@ pub fn resolve_easytier_bin(configured: Option<&Path>) -> PathBuf {
     PathBuf::from(sibling_name)
 }
 
-fn endpoint_of(kind: TransportKind, addr: &str) -> NetResult<Endpoint> {
-    let addr: SocketAddr = addr
-        .trim()
-        .parse()
-        .map_err(|_| NetError::Config(format!("bad endpoint {addr:?} (expected host:port)")))?;
-    Ok(match kind {
-        TransportKind::Direct => Endpoint::direct(addr),
-        TransportKind::Overlay => Endpoint::overlay(addr.ip(), addr.port()),
-    })
+fn endpoint_of(kind: TransportKind, addr: &str) -> NetResult<znet_core::ServerAddr> {
+    match kind {
+        TransportKind::Direct => znet_core::ServerAddr::parse_direct(addr.trim()),
+        TransportKind::Overlay => znet_core::ServerAddr::parse_overlay(addr.trim()),
+    }
+    .map_err(|err| NetError::Config(err.to_string()))
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_vmess_security() -> String {
+    "auto".to_owned()
 }
 
 fn default_mtu() -> u16 {
@@ -1640,5 +1924,105 @@ rpc_portal = "127.0.0.1:26888"
             // 没有兄弟二进制时交给 PATH 解析。
             assert_eq!(resolved, PathBuf::from(name));
         }
+    }
+
+    /// P3：四种订阅协议都能从 TOML 解析成 `znet-core` 线路。
+    #[test]
+    fn new_protocol_outbounds_convert_to_core() {
+        let cfg = ZnetConfig::parse(
+            r#"
+[network]
+instance_name = "node"
+network_name = "net"
+virtual_ipv4 = "10.144.0.3/24"
+[[outbounds]]
+name = "ss1"
+type = "shadowsocks"
+server = "192.0.2.10:8388"
+cipher = "aes-256-gcm"
+password = "ss-secret"
+[[outbounds]]
+name = "tj1"
+type = "trojan"
+server = "192.0.2.11:443"
+password = "tj-secret"
+sni = "tj.example"
+skip_cert_verify = true
+alpn = ["h2"]
+ws_path = "/tj"
+ws_host = "cdn.example"
+[[outbounds]]
+name = "vm1"
+type = "vmess"
+server = "192.0.2.12:443"
+uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
+tls = true
+sni = "vm.example"
+ws_path = "/vm"
+[[outbounds]]
+name = "hy1"
+type = "hysteria2"
+server = "192.0.2.13:443"
+password = "hy-secret"
+sni = "hy.example"
+obfs = "salamander"
+obfs_password = "obfs-secret"
+up_mbps = 50
+down_mbps = 100
+"#,
+        )
+        .unwrap();
+
+        let outbounds = cfg.outbounds().unwrap();
+        assert_eq!(outbounds.len(), 4);
+
+        let ss = &outbounds[0];
+        assert_eq!(ss.kind().as_str(), "ss");
+        assert_eq!(ss.server().unwrap().port(), 8388);
+        let Outbound::Shadowsocks(ss) = ss else { panic!() };
+        assert_eq!(ss.cipher, "aes-256-gcm");
+        assert!(ss.udp);
+
+        let Outbound::Trojan(tj) = &outbounds[1] else { panic!() };
+        assert_eq!(tj.sni.as_deref(), Some("tj.example"));
+        assert!(tj.skip_cert_verify);
+        assert_eq!(tj.alpn, vec!["h2"]);
+        assert_eq!(tj.ws_path.as_deref(), Some("/tj"));
+        assert_eq!(tj.ws_host.as_deref(), Some("cdn.example"));
+
+        let Outbound::Vmess(vm) = &outbounds[2] else { panic!() };
+        assert_eq!(vm.security, "auto", "default security");
+        assert!(vm.tls);
+        assert_eq!(vm.ws_path.as_deref(), Some("/vm"));
+
+        let Outbound::Hysteria2(hy) = &outbounds[3] else { panic!() };
+        assert_eq!(hy.obfs.as_deref(), Some("salamander"));
+        assert_eq!(hy.up_mbps, Some(50));
+        assert_eq!(hy.down_mbps, Some(100));
+        assert!(!hy.skip_cert_verify);
+
+        // 空密码 / 不支持的密码方法必须在配置层被拒绝。
+        let bad_ss = OutboundConfig::Shadowsocks {
+            name: "bad".into(),
+            server: "192.0.2.1:8388".into(),
+            transport: TransportKind::Direct,
+            cipher: "rc4-md5".into(),
+            password: "pw".into(),
+            udp: true,
+        };
+        assert!(bad_ss.to_outbound().is_err());
+        let empty_pw = OutboundConfig::Trojan {
+            name: "bad".into(),
+            server: "192.0.2.1:443".into(),
+            transport: TransportKind::Direct,
+            password: String::new(),
+            sni: None,
+            skip_cert_verify: false,
+            alpn: Vec::new(),
+            ws_path: None,
+            ws_host: None,
+            udp: true,
+        };
+        assert!(empty_pw.to_outbound().is_err());
     }
 }
