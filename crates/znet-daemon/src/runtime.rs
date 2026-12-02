@@ -243,6 +243,11 @@ impl Runtime {
                 if nodes.is_empty() {
                     continue;
                 }
+                let test = Arc::new(
+                    UrlTest::new(nodes.clone(), sub_prober.clone(), UrlTestConfig::default())
+                        .with_latency_cache(Arc::clone(&latency_cache)),
+                );
+                urltests.insert(name.clone(), Arc::clone(&test));
                 if let Some(selected) = selected {
                     let selected = if nodes.contains(&selected) {
                         selected
@@ -251,12 +256,7 @@ impl Runtime {
                     };
                     router.insert_select(name, nodes, selected);
                 } else {
-                    let test = Arc::new(
-                        UrlTest::new(nodes.clone(), sub_prober.clone(), UrlTestConfig::default())
-                            .with_latency_cache(Arc::clone(&latency_cache)),
-                    );
-                    router.insert_urltest(name.clone(), nodes, Arc::clone(&test));
-                    urltests.insert(name, test);
+                    router.insert_urltest(name, nodes, test);
                 }
             }
         }

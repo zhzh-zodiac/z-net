@@ -1028,11 +1028,17 @@ impl TcpRelay {
                     self.establish(handle, tuple);
                 }
                 TcpEvent::Data { handle, data } => {
+                    let mut should_teardown = false;
                     if let Some(session) = self.sessions.get(&handle) {
                         self.stats.bytes_up += data.len() as u64;
-                        // 发送端 task 已退出时 send 会失败：说明上游刚断，
-                        // 此时让 terminator 看到 Close 事件即可，不算协议错误。
-                        let _ = session.upstream_tx.send(data).await;
+                        // 绝不在 TUN 主循环里 `.await` 阻塞：单条慢连接/卡死连接写满通道时
+                        // 直接断开该连接，避免把整个 data_loop 与 fake-ip DNS 拖死。
+                        if session.upstream_tx.try_send(data).is_err() {
+                            should_teardown = true;
+                        }
+                    }
+                    if should_teardown {
+                        self.teardown(handle);
                     }
                 }
                 TcpEvent::Closed { handle } => {
@@ -1093,8 +1099,8 @@ impl TcpRelay {
             }
             record
         };
-        let (upstream_tx, upstream_rx) = mpsc::channel::<Vec<u8>>(64);
-        let (inbound_tx, inbound_rx) = mpsc::channel::<Vec<u8>>(64);
+        let (upstream_tx, upstream_rx) = mpsc::channel::<Vec<u8>>(256);
+        let (inbound_tx, inbound_rx) = mpsc::channel::<Vec<u8>>(256);
         let (id, cancellation) = self.registry.register(record);
         self.sessions.insert(
             handle,

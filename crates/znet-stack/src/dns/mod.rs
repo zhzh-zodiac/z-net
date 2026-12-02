@@ -146,7 +146,9 @@ impl FakeIpDns {
                 let response = encode_a_response(&query, ip, self.ttl_secs);
                 Ok(DnsDecision::FakeIp { ip, response })
             }
-            TYPE_AAAA => Ok(DnsDecision::EmptyAnswer {
+            // AAAA(28) / SVCB(64) / HTTPS(65)：返回空 NOERROR 让浏览器立刻走 IPv4 A 假 IP，
+            // 避免 Chrome 的 HTTPS/SVCB 查询穿透到国内物理 DNS 导致境外域名超时。
+            TYPE_AAAA | 64 | 65 => Ok(DnsDecision::EmptyAnswer {
                 response: encode_empty_response(&query, message::RCODE_NOERROR),
             }),
             _ => Ok(DnsDecision::Bypass),
