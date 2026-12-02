@@ -28,10 +28,19 @@ class DaemonLauncher {
     final config = _psQuote(configPath);
     return '''
 \$ErrorActionPreference = 'Stop'
-\$target = 'C:\\ProgramData\\z-net\\znet.toml'
-New-Item -ItemType Directory -Force -Path 'C:\\ProgramData\\z-net' | Out-Null
-if (-not (Test-Path -LiteralPath \$target)) {
-  Copy-Item -LiteralPath '$config' -Destination \$target
+\$targetDir = 'C:\\ProgramData\\z-net'
+\$target = Join-Path \$targetDir 'znet.toml'
+\$source = '$config'
+\$sourceDir = Split-Path -Parent \$source
+New-Item -ItemType Directory -Force -Path \$targetDir | Out-Null
+if (-not (Test-Path -LiteralPath \$target) -or ((Test-Path -LiteralPath \$source) -and ((Get-Item -LiteralPath \$source).LastWriteTimeUtc -gt (Get-Item -LiteralPath \$target).LastWriteTimeUtc))) {
+  Copy-Item -LiteralPath \$source -Destination \$target -Force
+  \$sourceSubs = Join-Path \$sourceDir 'subscriptions'
+  if (Test-Path -LiteralPath \$sourceSubs) {
+    \$targetSubs = Join-Path \$targetDir 'subscriptions'
+    New-Item -ItemType Directory -Force -Path \$targetSubs | Out-Null
+    Copy-Item -Path (Join-Path \$sourceSubs '*') -Destination \$targetSubs -Recurse -Force -ErrorAction SilentlyContinue
+  }
 }
 if (Get-Service -Name ZNetDaemon -ErrorAction SilentlyContinue) {
   sc.exe stop ZNetDaemon | Out-Null

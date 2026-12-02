@@ -13,6 +13,8 @@ void main() {
     expect(script, contains('sc.exe create ZNetDaemon'));
     expect(script, contains('--service'));
     expect(script, contains(r'C:\ProgramData\z-net\znet.toml'));
+    expect(script, contains('LastWriteTimeUtc'));
+    expect(script, contains('subscriptions'));
     expect(script, contains('127.0.0.1:17777'));
     expect(script, contains("O''Brien"));
     expect(script, contains('obj= LocalSystem'));
