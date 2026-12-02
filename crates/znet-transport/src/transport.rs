@@ -26,6 +26,14 @@ pub trait Transport: Send + Sync {
 
     /// 绑定 UDP 通道。
     fn bind_udp(&self, local: Endpoint) -> BoxFuture<'_, NetResult<Box<dyn Datagram>>>;
+
+    /// 绑定一个已应用物理接口策略（`IP_BOUND_IF` / `IP_UNICAST_IF`）的非阻塞标准 UDP Socket，
+    /// 供 QUIC（如 Hysteria2）直接交给 `quinn::Endpoint::new` 使用，避免单 TUN 下回环。
+    fn bind_std_udp(&self, local: std::net::SocketAddr) -> NetResult<std::net::UdpSocket> {
+        let sock = std::net::UdpSocket::bind(local)?;
+        sock.set_nonblocking(true)?;
+        Ok(sock)
+    }
 }
 
 impl Transport for Box<dyn Transport> {
@@ -43,5 +51,9 @@ impl Transport for Box<dyn Transport> {
 
     fn bind_udp(&self, local: Endpoint) -> BoxFuture<'_, NetResult<Box<dyn Datagram>>> {
         (**self).bind_udp(local)
+    }
+
+    fn bind_std_udp(&self, local: std::net::SocketAddr) -> NetResult<std::net::UdpSocket> {
+        (**self).bind_std_udp(local)
     }
 }

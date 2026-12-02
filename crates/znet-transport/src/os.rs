@@ -208,7 +208,7 @@ impl OsTransport {
         Ok(Box::new(TcpAcceptor { listener }))
     }
 
-    async fn bind_udp_direct(&self, addr: SocketAddr) -> NetResult<Box<dyn Datagram>> {
+    fn bind_std_udp_direct(&self, addr: SocketAddr) -> NetResult<std::net::UdpSocket> {
         let index = self.index_for(addr)?;
         let domain = if addr.is_ipv4() {
             Domain::IPV4
@@ -219,7 +219,11 @@ impl OsTransport {
         apply_binding(&sock, index, addr.is_ipv4())?;
         sock.bind(&addr.into())?;
         sock.set_nonblocking(true)?;
-        let std_sock: std::net::UdpSocket = sock.into();
+        Ok(sock.into())
+    }
+
+    async fn bind_udp_direct(&self, addr: SocketAddr) -> NetResult<Box<dyn Datagram>> {
+        let std_sock = self.bind_std_udp_direct(addr)?;
         let udp = UdpSocket::from_std(std_sock)?;
         Ok(Box::new(OsDatagram { udp }))
     }
@@ -249,6 +253,10 @@ impl crate::Transport for OsTransport {
     fn bind_udp(&self, local: Endpoint) -> BoxFuture<'_, NetResult<Box<dyn Datagram>>> {
         let addr = require_direct(local);
         Box::pin(async move { self.bind_udp_direct(addr?).await })
+    }
+
+    fn bind_std_udp(&self, local: SocketAddr) -> NetResult<std::net::UdpSocket> {
+        self.bind_std_udp_direct(local)
     }
 }
 

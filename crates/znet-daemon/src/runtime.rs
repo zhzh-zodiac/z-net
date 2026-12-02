@@ -603,6 +603,9 @@ impl Transport for RoutedTransport {
     fn bind_udp(&self, endpoint: Endpoint) -> BoxFuture<'_, NetResult<BoxDatagram>> {
         Box::pin(async move { self.select(endpoint)?.bind_udp(endpoint).await })
     }
+    fn bind_std_udp(&self, local: SocketAddr) -> NetResult<std::net::UdpSocket> {
+        self.physical.bind_std_udp(local)
+    }
 }
 
 fn view_of(name: &str, test: &UrlTest) -> UrlTestView {

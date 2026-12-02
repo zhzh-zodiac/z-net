@@ -605,8 +605,17 @@ impl Hysteria2Client {
         } else {
             "[::]:0".parse().expect("static bind addr")
         };
-        let mut endpoint = quinn::Endpoint::client(bind)
+        let std_sock = self
+            .transport
+            .bind_std_udp(bind)
             .map_err(|e| NetError::Config(format!("bind local udp failed: {e}")))?;
+        let mut endpoint = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            None,
+            std_sock,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .map_err(|e| NetError::Config(format!("create QUIC endpoint failed: {e}")))?;
         endpoint.set_default_client_config(client_cfg);
 
         let server_name = ServerName::try_from(sni.to_owned())
