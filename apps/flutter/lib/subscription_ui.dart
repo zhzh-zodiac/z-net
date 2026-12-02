@@ -10,7 +10,9 @@ Future<void> showSubscriptionImport(
   DaemonClient client,
   VoidCallback changed,
 ) async {
+  final messenger = ScaffoldMessenger.maybeOf(context);
   var offline = false;
+  var showAdvanced = false;
   var id = '';
   var name = '';
   var content = '';
@@ -20,165 +22,470 @@ Future<void> showSubscriptionImport(
   var exclude = '';
   var regions = true;
   var busy = false;
-  String? message;
+  String? error;
+
+  InputDecoration fieldDecoration(
+    BuildContext context, {
+    required String label,
+    String? hint,
+  }) {
+    final c = ZnetColors.of(context);
+    return InputDecoration(
+      labelText: label,
+      hintText: hint,
+      isDense: true,
+      filled: true,
+      fillColor: c.bg.withValues(alpha: 0.65),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+      floatingLabelBehavior: FloatingLabelBehavior.always,
+      labelStyle: TextStyle(fontSize: 12, color: c.textSecondary),
+      hintStyle: TextStyle(fontSize: 12.5, color: c.textMuted),
+      enabledBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(8),
+        borderSide: BorderSide(color: c.border),
+      ),
+      focusedBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(8),
+        borderSide: BorderSide(color: c.accent, width: 1.2),
+      ),
+    );
+  }
+
   await showDialog<void>(
     context: context,
-    builder: (context) => StatefulBuilder(
-      builder: (context, update) => AlertDialog(
-        key: const Key('subscription-import-dialog'),
-        title: const Text('导入订阅'),
-        content: SizedBox(
-          width: 480,
-          child: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
+    barrierDismissible: !busy,
+    builder: (dialogContext) => StatefulBuilder(
+      builder: (dialogContext, update) {
+        final c = ZnetColors.of(dialogContext);
+        return Dialog(
+          key: const Key('subscription-import-dialog'),
+          backgroundColor: c.surface,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+            side: BorderSide(color: c.border),
+          ),
+          insetPadding: const EdgeInsets.symmetric(
+            horizontal: 24,
+            vertical: 24,
+          ),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 500),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(22, 18, 22, 18),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    for (final item in [(false, '订阅链接'), (true, '离线文本 / 单节点')])
-                      TextButton(
-                        onPressed: busy
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                '导入订阅',
+                                style: TextStyle(
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w600,
+                                  color: c.textPrimary,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                '支持 Clash YAML、Base64 订阅链接或单节点 URI',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: c.textMuted,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: '关闭',
+                          visualDensity: VisualDensity.compact,
+                          onPressed: busy
+                              ? null
+                              : () => Navigator.of(dialogContext).pop(),
+                          icon: Icon(Icons.close, size: 18, color: c.textMuted),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 16),
+                    Container(
+                      padding: const EdgeInsets.all(3),
+                      decoration: BoxDecoration(
+                        color: c.bg,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: c.border),
+                      ),
+                      child: Row(
+                        children: [
+                          for (final item in [
+                            (false, '订阅链接'),
+                            (true, '离线文本 / 单节点'),
+                          ])
+                            Expanded(
+                              child: InkWell(
+                                borderRadius: BorderRadius.circular(7),
+                                onTap: busy
+                                    ? null
+                                    : () => update(() {
+                                        offline = item.$1;
+                                        error = null;
+                                      }),
+                                child: AnimatedContainer(
+                                  duration: const Duration(milliseconds: 140),
+                                  padding: const EdgeInsets.symmetric(
+                                    vertical: 7,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: offline == item.$1
+                                        ? c.accentSoft
+                                        : Colors.transparent,
+                                    borderRadius: BorderRadius.circular(7),
+                                    border: Border.all(
+                                      color: offline == item.$1
+                                          ? c.accentBorder
+                                          : Colors.transparent,
+                                    ),
+                                  ),
+                                  child: Text(
+                                    item.$2,
+                                    textAlign: TextAlign.center,
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      fontWeight: offline == item.$1
+                                          ? FontWeight.w600
+                                          : FontWeight.w500,
+                                      color: offline == item.$1
+                                          ? c.accent
+                                          : c.textSecondary,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 18),
+                    TextFormField(
+                      key: ValueKey('subscription-content-$offline'),
+                      minLines: offline ? 5 : 1,
+                      maxLines: offline ? 8 : 1,
+                      style: monoStyle(fontSize: 12.5, color: c.textPrimary),
+                      decoration: fieldDecoration(
+                        dialogContext,
+                        label: offline ? '订阅内容 / 节点链接' : '订阅 URL',
+                        hint: offline
+                            ? '粘贴 Base64 / Clash YAML / anytls:// / ss:// / trojan://'
+                            : 'https://example.com/sub/...',
+                      ),
+                      onChanged: (v) => content = v,
+                    ),
+                    const SizedBox(height: 14),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextFormField(
+                            key: const Key('subscription-name'),
+                            style: TextStyle(
+                              fontSize: 13,
+                              color: c.textPrimary,
+                            ),
+                            decoration: fieldDecoration(
+                              dialogContext,
+                              label: '名称（可选）',
+                              hint: '如 一帆云',
+                            ),
+                            onChanged: (v) => name = v,
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: TextFormField(
+                            key: const Key('subscription-id'),
+                            style: monoStyle(
+                              fontSize: 12.5,
+                              color: c.textPrimary,
+                            ),
+                            decoration: fieldDecoration(
+                              dialogContext,
+                              label: 'ID（可选）',
+                              hint: '字母/数字/-/_',
+                            ),
+                            onChanged: (v) => id = v,
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (!offline) ...[
+                      const SizedBox(height: 14),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 10,
+                        ),
+                        decoration: BoxDecoration(
+                          color: c.bg.withValues(alpha: 0.55),
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: c.border),
+                        ),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    '按地区自动分组',
+                                    style: TextStyle(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w500,
+                                      color: c.textPrimary,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    '自动拆分香港 / 新加坡 / 台湾等地区子组供场景绑定',
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      color: c.textMuted,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            ZnetSwitch(
+                              value: regions,
+                              onChanged: busy
+                                  ? null
+                                  : (v) => update(() => regions = v),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      InkWell(
+                        borderRadius: BorderRadius.circular(8),
+                        onTap: busy
                             ? null
-                            : () => update(() => offline = item.$1),
-                        child: Text(
-                          item.$2,
-                          style: TextStyle(
-                            color: offline == item.$1
-                                ? ZnetColors.of(context).accent
-                                : ZnetColors.of(context).textMuted,
+                            : () => update(() => showAdvanced = !showAdvanced),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 4,
+                            vertical: 6,
+                          ),
+                          child: Row(
+                            children: [
+                              Icon(
+                                showAdvanced
+                                    ? Icons.expand_more
+                                    : Icons.chevron_right,
+                                size: 16,
+                                color: c.textSecondary,
+                              ),
+                              const SizedBox(width: 4),
+                              Text(
+                                '高级选项（拉取策略 · 正则过滤）',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: c.textSecondary,
+                                ),
+                              ),
+                            ],
                           ),
                         ),
                       ),
-                  ],
-                ),
-                TextFormField(
-                  key: const Key('subscription-id'),
-                  decoration: const InputDecoration(
-                    labelText: 'ID（可选，仅字母、数字、-、_）',
-                  ),
-                  onChanged: (v) => id = v,
-                ),
-                TextFormField(
-                  key: const Key('subscription-name'),
-                  decoration: const InputDecoration(labelText: '名称（可选）'),
-                  onChanged: (v) => name = v,
-                ),
-                TextFormField(
-                  key: ValueKey('subscription-content-$offline'),
-                  minLines: offline ? 4 : 1,
-                  maxLines: offline ? 8 : 1,
-                  decoration: InputDecoration(
-                    labelText: offline
-                        ? 'Base64 / Clash YAML / anytls://'
-                        : '订阅 URL',
-                  ),
-                  onChanged: (v) => content = v,
-                ),
-                if (!offline) ...[
-                  DropdownButtonFormField<String>(
-                    initialValue: policy,
-                    decoration: const InputDecoration(labelText: '拉取策略'),
-                    items: [
-                      for (final p in ['auto', 'direct', 'proxy'])
-                        DropdownMenuItem(value: p, child: Text(p)),
+                      if (showAdvanced) ...[
+                        const SizedBox(height: 10),
+                        DropdownButtonFormField<String>(
+                          initialValue: policy,
+                          style: TextStyle(fontSize: 13, color: c.textPrimary),
+                          dropdownColor: c.surface,
+                          decoration: fieldDecoration(
+                            dialogContext,
+                            label: '拉取策略',
+                          ),
+                          items: const [
+                            DropdownMenuItem(
+                              value: 'auto',
+                              child: Text('auto（直连优先，失败回退代理）'),
+                            ),
+                            DropdownMenuItem(
+                              value: 'direct',
+                              child: Text('direct（仅物理网卡直连）'),
+                            ),
+                            DropdownMenuItem(
+                              value: 'proxy',
+                              child: Text('proxy（指定前置代理线路）'),
+                            ),
+                          ],
+                          onChanged: busy
+                              ? null
+                              : (v) => update(() => policy = v!),
+                        ),
+                        if (policy == 'proxy') ...[
+                          const SizedBox(height: 12),
+                          TextFormField(
+                            style: monoStyle(
+                              fontSize: 12.5,
+                              color: c.textPrimary,
+                            ),
+                            decoration: fieldDecoration(
+                              dialogContext,
+                              label: '代理线路名',
+                              hint: '如 openclash',
+                            ),
+                            onChanged: (v) => proxy = v,
+                          ),
+                        ],
+                        const SizedBox(height: 12),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: TextFormField(
+                                style: monoStyle(
+                                  fontSize: 12,
+                                  color: c.textPrimary,
+                                ),
+                                decoration: fieldDecoration(
+                                  dialogContext,
+                                  label: '包含正则（可选）',
+                                  hint: '如 香港|新加坡',
+                                ),
+                                onChanged: (v) => include = v,
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: TextFormField(
+                                style: monoStyle(
+                                  fontSize: 12,
+                                  color: c.textPrimary,
+                                ),
+                                decoration: fieldDecoration(
+                                  dialogContext,
+                                  label: '排除正则（可选）',
+                                  hint: '默认过滤流量/到期',
+                                ),
+                                onChanged: (v) => exclude = v,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
                     ],
-                    onChanged: busy ? null : (v) => update(() => policy = v!),
-                  ),
-                  if (policy == 'proxy')
-                    TextFormField(
-                      decoration: const InputDecoration(labelText: '代理线路名'),
-                      onChanged: (v) => proxy = v,
-                    ),
-                  Row(
-                    children: [
-                      const Expanded(child: Text('按地区自动分组')),
-                      ZnetSwitch(
-                        value: regions,
-                        onChanged: busy
-                            ? null
-                            : (v) => update(() => regions = v),
+                    if (error != null) ...[
+                      const SizedBox(height: 12),
+                      Container(
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          color: Colors.redAccent.withValues(alpha: 0.10),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(
+                            color: Colors.redAccent.withValues(alpha: 0.35),
+                          ),
+                        ),
+                        child: SelectableText(
+                          error!,
+                          style: monoStyle(
+                            fontSize: 12,
+                            color: Colors.redAccent,
+                          ),
+                        ),
                       ),
                     ],
-                  ),
-                  TextFormField(
-                    decoration: const InputDecoration(labelText: '包含正则（可选）'),
-                    onChanged: (v) => include = v,
-                  ),
-                  TextFormField(
-                    decoration: const InputDecoration(labelText: '排除正则（可选）'),
-                    onChanged: (v) => exclude = v,
-                  ),
-                ],
-                if (message != null)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 12),
-                    child: SelectableText(
-                      message!,
-                      style: monoStyle(fontSize: 12),
+                    const SizedBox(height: 18),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.end,
+                      children: [
+                        TextButton(
+                          onPressed: busy
+                              ? null
+                              : () => Navigator.of(dialogContext).pop(),
+                          child: const Text('取消'),
+                        ),
+                        const SizedBox(width: 8),
+                        FilledButton(
+                          key: const Key('subscription-import-submit'),
+                          onPressed: busy
+                              ? null
+                              : () async {
+                                  update(() {
+                                    busy = true;
+                                    error = null;
+                                  });
+                                  try {
+                                    final key = id.trim().isEmpty
+                                        ? 'import-${DateTime.now().millisecondsSinceEpoch}'
+                                        : id.trim();
+                                    if (offline) {
+                                      await client.subscriptionImportText(
+                                        id: key,
+                                        name: name.trim().isEmpty
+                                            ? null
+                                            : name.trim(),
+                                        content: content,
+                                      );
+                                    } else {
+                                      await client.subscriptionUpsert({
+                                        'id': key,
+                                        'name': name.trim().isEmpty
+                                            ? key
+                                            : name.trim(),
+                                        'url': content.trim(),
+                                        'fetch_policy': policy == 'proxy'
+                                            ? 'proxy:${proxy.trim()}'
+                                            : policy,
+                                        'region_groups': regions,
+                                        if (include.isNotEmpty)
+                                          'include_regex': include,
+                                        if (exclude.isNotEmpty)
+                                          'exclude_regex': exclude,
+                                      });
+                                    }
+                                    final sub = (await client.subscriptionList())
+                                        .firstWhere((s) => s['id'] == key);
+                                    changed();
+                                    final skipped = DaemonProtocol.objects(
+                                      sub['skipped'] ?? [],
+                                    );
+                                    final detail = skipped.isEmpty
+                                        ? subscriptionSummary(sub)
+                                        : '${subscriptionSummary(sub)}（${skipped.map((s) => '${s['protocol']}: ${s['reason']}').join('；')}）';
+                                    if (dialogContext.mounted) {
+                                      Navigator.of(dialogContext).pop();
+                                    }
+                                    messenger?.showSnackBar(
+                                      SnackBar(
+                                        content: Text(detail),
+                                        behavior: SnackBarBehavior.floating,
+                                      ),
+                                    );
+                                  } catch (e) {
+                                    if (dialogContext.mounted) {
+                                      update(() {
+                                        error = '$e';
+                                        busy = false;
+                                      });
+                                    }
+                                  }
+                                },
+                          child: Text(busy ? '导入中…' : '导入'),
+                        ),
+                      ],
                     ),
-                  ),
-              ],
+                  ],
+                ),
+              ),
             ),
           ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: busy ? null : () => Navigator.pop(context),
-            child: const Text('关闭'),
-          ),
-          FilledButton(
-            key: const Key('subscription-import-submit'),
-            onPressed: busy
-                ? null
-                : () async {
-                    update(() {
-                      busy = true;
-                      message = null;
-                    });
-                    try {
-                      final key = id.trim().isEmpty
-                          ? 'import-${DateTime.now().millisecondsSinceEpoch}'
-                          : id.trim();
-                      if (offline) {
-                        await client.subscriptionImportText(
-                          id: key,
-                          name: name.trim().isEmpty ? null : name.trim(),
-                          content: content,
-                        );
-                      } else {
-                        await client.subscriptionUpsert({
-                          'id': key,
-                          'name': name.trim().isEmpty ? key : name.trim(),
-                          'url': content.trim(),
-                          'fetch_policy': policy == 'proxy'
-                              ? 'proxy:${proxy.trim()}'
-                              : policy,
-                          'region_groups': regions,
-                          if (include.isNotEmpty) 'include_regex': include,
-                          if (exclude.isNotEmpty) 'exclude_regex': exclude,
-                        });
-                      }
-                      final sub = (await client.subscriptionList()).firstWhere(
-                        (s) => s['id'] == key,
-                      );
-                      changed();
-                      if (context.mounted) {
-                        update(
-                          () => message =
-                              '${subscriptionSummary(sub)}\n${DaemonProtocol.objects(sub['skipped'] ?? []).map((s) => '${s['protocol']}: ${s['reason']}').join('\n')}',
-                        );
-                      }
-                    } catch (e) {
-                      if (context.mounted) update(() => message = '$e');
-                    } finally {
-                      if (context.mounted) update(() => busy = false);
-                    }
-                  },
-            child: Text(busy ? '导入中…' : '导入'),
-          ),
-        ],
-      ),
+        );
+      },
     ),
   );
 }

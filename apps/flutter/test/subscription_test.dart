@@ -60,6 +60,7 @@ void main() {
     await tester.enterText(find.byKey(const Key('subscription-id')), 'offline');
     await tester.enterText(find.byKey(const Key('subscription-content-true')), 'anytls://pass@sg.example:443#SG');
     await tap(tester, find.byKey(const Key('subscription-import-submit')));
+    expect(find.byKey(const Key('subscription-import-dialog')), findsNothing);
     expect(find.textContaining('已导入 3 节点 · 3 地区 · 跳过 1'), findsOneWidget);
     expect(find.textContaining('unsupported protocol'), findsOneWidget);
     expect((await client.subscriptionList()).last['id'], 'offline');
