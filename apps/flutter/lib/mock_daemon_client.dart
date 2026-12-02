@@ -113,12 +113,12 @@ class MockDaemonClient implements DaemonClient {
         (name == 'sub:$id' ||
             name.startsWith('sub:$id:') ||
             name.startsWith('sub:$id/'));
-    if (references(_exit) ||
-        _scenes.any((s) => references(s['outbound'])) ||
+    if (_scenes.any((s) => references(s['outbound'])) ||
         _sharedExits.any((s) => references(s['outbound']))) {
-      throw DaemonException(
-        'subscription is referenced by default_exit, scenes or shared exits',
-      );
+      throw DaemonException('订阅正在被场景或共享出口使用，请先修改对应引用');
+    }
+    if (references(_exit)) {
+      _exit = 'direct';
     }
     _subscriptions.removeWhere((s) => s['id'] == id);
     return {'epoch': ++_epoch};

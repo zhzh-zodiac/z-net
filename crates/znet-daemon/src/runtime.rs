@@ -26,7 +26,7 @@ use crate::sharing::{SharedLine, SharingPlan};
 
 /// URLTest 直连探测目标（`Direct` 线路没有服务端端点时用它测 RTT）。
 pub const DIRECT_PROBE: &str = "1.1.1.1:80";
-pub const DEFAULT_PROBE_CONCURRENCY: usize = 8;
+pub const DEFAULT_PROBE_CONCURRENCY: usize = 16;
 
 /// 一次 URLTest 的快照（控制面 JSON 用）。
 #[derive(Debug, Clone, PartialEq)]

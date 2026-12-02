@@ -205,9 +205,7 @@ fn references_validation_delete_and_masking() {
         )
         .ok
     );
-    assert!(!handle(&f.state, &Request::SubscriptionDelete { id: "demo".into() }).ok);
     let mut config = f.state.runtime().unwrap().config().clone();
-    config.daemon.default_exit = Some("direct".into());
     config
         .daemon
         .shared_exits
@@ -224,7 +222,12 @@ fn references_validation_delete_and_masking() {
     assert!(!handle(&f.state, &Request::SubscriptionDelete { id: "demo".into() }).ok);
     config.daemon.shared_exits.clear();
     f.state.reload_config(&config).unwrap();
+    // Deleting the active default_exit subscription succeeds and falls back to `direct`.
     assert!(handle(&f.state, &Request::SubscriptionDelete { id: "demo".into() }).ok);
+    assert_eq!(
+        f.state.runtime().unwrap().config().daemon.default_exit.as_deref(),
+        Some("direct")
+    );
     assert!(!f.dir.join("subscriptions/demo.json").exists());
     config.subscriptions.push(sub.clone());
     assert!(config.validate().is_err());

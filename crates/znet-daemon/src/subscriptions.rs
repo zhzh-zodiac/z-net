@@ -64,29 +64,50 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
                 if !config.subscriptions.iter().any(|s| s.id == *id) {
                     return Err(NetError::Config("unknown subscription".into()));
                 }
-                let referenced = config
+                if let Some(scene) = config
+                    .scenes
+                    .iter()
+                    .find(|s| subscription_matches(&s.outbound, id))
+                {
+                    return Err(NetError::Config(format!(
+                        "订阅正在被场景「{}」使用，请先修改该场景的出口线路",
+                        scene.name
+                    )));
+                }
+                if let Some(exit) = config
+                    .daemon
+                    .shared_exits
+                    .iter()
+                    .find(|s| subscription_matches(&s.outbound, id))
+                {
+                    return Err(NetError::Config(format!(
+                        "订阅正在被共享出口「{}」使用，请先修改或删除该共享出口",
+                        exit.name
+                    )));
+                }
+                if let Some(line) = config.sharing.lines.iter().find(|s| {
+                    s.upstream_outbound
+                        .as_ref()
+                        .is_some_and(|n| subscription_matches(n, id))
+                }) {
+                    return Err(NetError::Config(format!(
+                        "订阅正在被共享线路「{}」使用，请先修改该共享线路",
+                        line.name
+                    )));
+                }
+                if config
                     .daemon
                     .default_exit
                     .as_ref()
                     .is_some_and(|s| subscription_matches(s, id))
-                    || config
-                        .scenes
+                {
+                    let fallback = config
+                        .outbounds
                         .iter()
-                        .any(|s| subscription_matches(&s.outbound, id))
-                    || config
-                        .daemon
-                        .shared_exits
-                        .iter()
-                        .any(|s| subscription_matches(&s.outbound, id))
-                    || config.sharing.lines.iter().any(|s| {
-                        s.upstream_outbound
-                            .as_ref()
-                            .is_some_and(|n| subscription_matches(n, id))
-                    });
-                if referenced {
-                    return Err(NetError::Config(
-                        "subscription is referenced by default_exit, scenes or shared exits".into(),
-                    ));
+                        .find(|o| matches!(o, crate::config::OutboundConfig::Direct { .. }))
+                        .or_else(|| config.outbounds.first())
+                        .map(|o| o.name().to_owned());
+                    config.daemon.default_exit = fallback;
                 }
                 config.subscriptions.retain(|s| s.id != *id);
                 Ok(vec![])

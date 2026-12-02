@@ -113,6 +113,7 @@ abstract class _SocketDaemonClient implements DaemonClient {
   Future<Object?> request(
     String command, [
     Map<String, Object?> fields = const {},
+    Duration? requestTimeout,
   ]) async {
     final socket = await connectSocket();
     try {
@@ -121,7 +122,7 @@ abstract class _SocketDaemonClient implements DaemonClient {
           .transform(utf8.decoder)
           .transform(const LineSplitter())
           .first
-          .timeout(timeout);
+          .timeout(requestTimeout ?? timeout);
       socket.add(utf8.encode(DaemonProtocol.encode(command, fields)));
       await socket.flush();
       return DaemonProtocol.decode(await reply);
@@ -145,14 +146,20 @@ abstract class _SocketDaemonClient implements DaemonClient {
     await request('subscription-upsert', {
       'subscription': subscription,
       'refresh': refresh,
-    }),
+    }, const Duration(seconds: 30)),
   );
   @override
   Future<Map<String, dynamic>> subscriptionDelete(String id) async =>
       DaemonProtocol.object(await request('subscription-delete', {'id': id}));
   @override
   Future<Map<String, dynamic>> subscriptionRefresh({String? id}) async =>
-      DaemonProtocol.object(await request('subscription-refresh', {'id': id}));
+      DaemonProtocol.object(
+        await request(
+          'subscription-refresh',
+          {'id': id},
+          const Duration(seconds: 30),
+        ),
+      );
   @override
   Future<Map<String, dynamic>> subscriptionSelect({
     required String id,
@@ -242,7 +249,9 @@ abstract class _SocketDaemonClient implements DaemonClient {
   Future<Map<String, dynamic>> urltest({String? group}) async {
     final fields = <String, Object?>{};
     if (group != null) fields['group'] = group;
-    return DaemonProtocol.object(await request('url-test', fields));
+    return DaemonProtocol.object(
+      await request('url-test', fields, const Duration(seconds: 60)),
+    );
   }
 
   @override

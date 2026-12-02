@@ -496,18 +496,31 @@ Future<void> showSubscriptionDetail(
   Map<String, dynamic> initial,
   VoidCallback changed,
 ) async {
-  await showModalBottomSheet<void>(
+  await showDialog<void>(
     context: context,
-    isScrollControlled: true,
-    showDragHandle: true,
-    builder: (context) => FractionallySizedBox(
-      heightFactor: .88,
-      child: SubscriptionDetail(
-        client: client,
-        initial: initial,
-        changed: changed,
-      ),
-    ),
+    builder: (dialogContext) {
+      final c = ZnetColors.of(dialogContext);
+      final screen = MediaQuery.sizeOf(dialogContext);
+      return Dialog(
+        backgroundColor: c.surface,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(16),
+          side: BorderSide(color: c.border),
+        ),
+        insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxWidth: 680,
+            maxHeight: (screen.height * 0.84).clamp(420.0, 780.0),
+          ),
+          child: SubscriptionDetail(
+            client: client,
+            initial: initial,
+            changed: changed,
+          ),
+        ),
+      );
+    },
   );
 }
 
@@ -526,12 +539,20 @@ class SubscriptionDetail extends StatefulWidget {
 }
 
 class _SubscriptionDetailState extends State<SubscriptionDetail> {
+  final ScrollController _scrollController = ScrollController();
   late Map<String, dynamic> sub = widget.initial;
   String? region;
   String query = '';
   String? error;
   bool busy = false;
   final Map<String, num?> latencies = {};
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
+
   String get group => 'sub:${sub['id']}${region == null ? '' : ':$region'}';
   bool get manual => region == null
       ? sub['select_mode'] == 'manual-select'
@@ -571,7 +592,8 @@ class _SubscriptionDetailState extends State<SubscriptionDetail> {
     final used =
         ((info['upload'] as num?) ?? 0) + ((info['download'] as num?) ?? 0);
     final total = info['total'] as num?;
-    final nodes = DaemonProtocol.objects(sub['nodes'] ?? [])
+    final allNodes = DaemonProtocol.objects(sub['nodes'] ?? []);
+    final nodes = allNodes
         .where(
           (n) =>
               (region == null || n['region_code'] == region) &&
@@ -579,31 +601,39 @@ class _SubscriptionDetailState extends State<SubscriptionDetail> {
         )
         .toList();
     return Padding(
-      padding: const EdgeInsets.all(20),
+      padding: const EdgeInsets.fromLTRB(20, 18, 20, 14),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Row(
             children: [
               Expanded(
-                child: Text(
-                  '${sub['name']}',
-                  style: const TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.w600,
-                  ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '${sub['name']}',
+                      style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600,
+                        color: palette.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '${sub['url_masked']}',
+                      style: monoStyle(fontSize: 11, color: palette.textMuted),
+                    ),
+                  ],
                 ),
               ),
               IconButton(
                 tooltip: '关闭详情',
+                visualDensity: VisualDensity.compact,
                 onPressed: () => Navigator.pop(context),
-                icon: const Icon(Icons.close, size: 18),
+                icon: Icon(Icons.close, size: 18, color: palette.textMuted),
               ),
             ],
-          ),
-          Text(
-            '${sub['url_masked']}',
-            style: monoStyle(fontSize: 11, color: palette.textMuted),
           ),
           const SizedBox(height: 10),
           if (total != null && total > 0) ...[
@@ -621,6 +651,7 @@ class _SubscriptionDetailState extends State<SubscriptionDetail> {
             '更新 ${date(sub['fetched_at_millis'])}',
             style: monoStyle(fontSize: 11, color: palette.textMuted),
           ),
+          const SizedBox(height: 6),
           Wrap(
             spacing: 8,
             children: [
@@ -653,7 +684,7 @@ class _SubscriptionDetailState extends State<SubscriptionDetail> {
                         }
                       }),
                 icon: const Icon(Icons.speed, size: 16),
-                label: const Text('测试延迟'),
+                label: Text(busy ? '测速中…' : '测试延迟'),
               ),
               TextButton(
                 onPressed: busy
@@ -664,6 +695,9 @@ class _SubscriptionDetailState extends State<SubscriptionDetail> {
                 child: const Text('设为默认出口'),
               ),
               TextButton(
+                style: TextButton.styleFrom(
+                  foregroundColor: Colors.redAccent.shade100,
+                ),
                 onPressed: busy
                     ? null
                     : () async {
@@ -681,8 +715,10 @@ class _SubscriptionDetailState extends State<SubscriptionDetail> {
               ),
             ],
           ),
+          const SizedBox(height: 4),
           Wrap(
             spacing: 6,
+            runSpacing: 4,
             children: [
               for (final r in [
                 {'code': null, 'label': '全部'},
@@ -692,6 +728,7 @@ class _SubscriptionDetailState extends State<SubscriptionDetail> {
                 TextButton(
                   key: Key('subscription-region-${r['code'] ?? 'all'}'),
                   style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
                     backgroundColor: region == r['code']
                         ? palette.accentSoft
                         : null,
@@ -706,14 +743,31 @@ class _SubscriptionDetailState extends State<SubscriptionDetail> {
                 ),
             ],
           ),
+          const SizedBox(height: 8),
           TextField(
             key: const Key('subscription-search'),
-            decoration: const InputDecoration(
+            decoration: InputDecoration(
               hintText: '搜索节点',
-              prefixIcon: Icon(Icons.search, size: 16),
+              isDense: true,
+              filled: true,
+              fillColor: palette.bg.withValues(alpha: 0.65),
+              prefixIcon: const Icon(Icons.search, size: 16),
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: 12,
+                vertical: 10,
+              ),
+              enabledBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(8),
+                borderSide: BorderSide(color: palette.border),
+              ),
+              focusedBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(8),
+                borderSide: BorderSide(color: palette.accent, width: 1.2),
+              ),
             ),
             onChanged: (v) => setState(() => query = v),
           ),
+          const SizedBox(height: 6),
           Row(
             children: [
               for (final m in [
@@ -721,6 +775,9 @@ class _SubscriptionDetailState extends State<SubscriptionDetail> {
                 ('manual-select', '手动指定'),
               ])
                 TextButton(
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                  ),
                   onPressed: busy
                       ? null
                       : () => act(() async {
@@ -744,50 +801,101 @@ class _SubscriptionDetailState extends State<SubscriptionDetail> {
                 ),
             ],
           ),
-          if (error != null)
-            Text(error!, style: TextStyle(color: palette.amber)),
-          Expanded(
-            child: ListView.builder(
-              itemCount: nodes.length,
-              itemBuilder: (context, index) {
-                final node = nodes[index];
-                final name = '${node['outbound_name']}';
-                final ms = latencies.containsKey(name)
-                    ? latencies[name]
-                    : node['latency_ms'];
-                return ListTile(
-                  key: Key('subscription-node-$name'),
-                  dense: true,
-                  selected: selected == name,
-                  selectedTileColor: palette.accentSoft,
-                  title: Text(
-                    '${node['raw_name']}',
-                    style: const TextStyle(fontSize: 12),
-                  ),
-                  subtitle: Text(
-                    '${node['region_label']} · ${node['protocol']}',
-                    style: TextStyle(fontSize: 10, color: palette.textMuted),
-                  ),
-                  trailing: Text(
-                    ms == null ? '—' : '$ms ms',
-                    style: monoStyle(
-                      fontSize: 11,
-                      color: latencyColor(context, ms as num?),
-                    ),
-                  ),
-                  onTap: busy
-                      ? null
-                      : () => act(() async {
-                          await widget.client.subscriptionSelect(
-                            id: '${sub['id']}',
-                            region: region,
-                            mode: 'manual-select',
-                            node: name,
-                          );
-                        }),
-                );
-              },
+          if (error != null) ...[
+            const SizedBox(height: 6),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              decoration: BoxDecoration(
+                color: palette.amber.withValues(alpha: 0.12),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: palette.amber.withValues(alpha: 0.35)),
+              ),
+              child: SelectableText(
+                error!,
+                style: monoStyle(fontSize: 11.5, color: palette.amber),
+              ),
             ),
+          ],
+          const SizedBox(height: 8),
+          Expanded(
+            child: Material(
+              color: palette.bg.withValues(alpha: 0.6),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(10),
+                side: BorderSide(color: palette.border),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: Scrollbar(
+                controller: _scrollController,
+                thumbVisibility: true,
+                child: ListView.separated(
+                    controller: _scrollController,
+                    padding: const EdgeInsets.symmetric(vertical: 4),
+                    itemCount: nodes.length,
+                    separatorBuilder: (_, _) =>
+                        Divider(height: 1, color: palette.border),
+                    itemBuilder: (context, index) {
+                      final node = nodes[index];
+                      final name = '${node['outbound_name']}';
+                      final ms = latencies.containsKey(name)
+                          ? latencies[name]
+                          : node['latency_ms'];
+                      return ListTile(
+                        key: Key('subscription-node-$name'),
+                        dense: true,
+                        selected: selected == name,
+                        selectedTileColor: palette.accentSoft,
+                        title: Text(
+                          '${node['raw_name']}',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            color: palette.textPrimary,
+                          ),
+                        ),
+                        subtitle: Text(
+                          '${node['region_label']} · ${node['protocol']}',
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            color: palette.textMuted,
+                          ),
+                        ),
+                        trailing: Text(
+                          ms == null ? '—' : '$ms ms',
+                          style: monoStyle(
+                            fontSize: 11.5,
+                            color: latencyColor(context, ms as num?),
+                          ),
+                        ),
+                        onTap: busy
+                            ? null
+                            : () => act(() async {
+                                await widget.client.subscriptionSelect(
+                                  id: '${sub['id']}',
+                                  region: region,
+                                  mode: 'manual-select',
+                                  node: name,
+                                );
+                              }),
+                      );
+                    },
+                  ),
+                ),
+              ),
+            ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '共 ${nodes.length} / ${allNodes.length} 个节点 · ${manual ? '手动指定' : '自动选优'}',
+                  style: monoStyle(fontSize: 11.5, color: palette.textMuted),
+                ),
+              ),
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('关闭'),
+              ),
+            ],
           ),
         ],
       ),
