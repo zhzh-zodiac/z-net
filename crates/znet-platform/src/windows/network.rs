@@ -18,6 +18,36 @@ pub fn unicast_if_value(index: u32) -> Result<[u8; 4], PlatformError> {
 /// The /1 capture routes are deliberately ignored, so the selected index
 /// remains the physical default interface after takeover.
 pub fn parse_default_route_table(bytes: &[u8]) -> Result<Option<u32>, PlatformError> {
+    Ok(decode_routes(bytes)?.into_iter().filter(|r| r.default).min_by_key(|r| r.metric).map(|r| r.index))
+}
+
+#[derive(Debug,Clone,Copy)]
+pub struct InterfaceRoute {
+    pub index: u32,
+    pub metric: u32,
+    pub default: bool,
+}
+pub struct AdapterInfo {
+    pub index: u32,
+    pub alias: String,
+    pub description: String,
+    pub if_type: u32,
+    pub up: bool,
+}
+
+pub fn select_best_physical_interface(routes: &[InterfaceRoute], adapters: &[AdapterInfo]) -> Option<u32> {
+    const VIRTUAL: &[&str] = &["wintun","tap","wireguard","clash","mihomo","tailscale","zerotier","hyper-v","vethernet","vmware","virtualbox","wsl","sangfor","atrust"];
+    let mut candidates = adapters.iter().filter_map(|a| {
+        let name = format!("{} {}",a.alias,a.description).to_lowercase();
+        if !a.up || a.index == 0 || a.if_type == 24 || name.contains("loopback") || name.contains("znet0") { return None; }
+        let metric = routes.iter().filter(|r| r.default && r.index == a.index).map(|r| r.metric).min()?;
+        let virtual_nic = a.if_type == 131 || VIRTUAL.iter().any(|kind| name.contains(kind));
+        Some((virtual_nic,metric,a.index))
+    });
+    candidates.by_ref().min().map(|(_,_,index)| index)
+}
+
+fn decode_routes(bytes: &[u8]) -> Result<Vec<InterfaceRoute>, PlatformError> {
     const ROW_LEN: usize = 56;
     if bytes.len() < 4 {
         return Err(PlatformError::Plan("truncated IP forward table".into()));
@@ -26,16 +56,16 @@ pub fn parse_default_route_table(bytes: &[u8]) -> Result<Option<u32>, PlatformEr
     if count > (bytes.len() - 4) / ROW_LEN {
         return Err(PlatformError::Plan("invalid IP forward row count".into()));
     }
-    let mut best: Option<(u32, u32)> = None;
+    let mut routes = Vec::new();
     for row in bytes[4..].chunks_exact(ROW_LEN).take(count) {
         let field =
             |offset: usize| u32::from_ne_bytes(row[offset..offset + 4].try_into().expect("DWORD"));
         let (destination, mask, index, metric) = (field(0), field(4), field(16), field(36));
-        if destination == 0 && mask == 0 && index != 0 && best.is_none_or(|(_, old)| metric < old) {
-            best = Some((index, metric));
+        if index != 0 {
+            routes.push(InterfaceRoute { index, metric, default: destination == 0 && mask == 0 });
         }
     }
-    Ok(best.map(|(index, _)| index))
+    Ok(routes)
 }
 
 /// Read-only seam for IP Helper physical interface discovery.
@@ -101,6 +131,19 @@ mod tests {
         fn on_event(&self, event: NetworkEvent) {
             self.0.lock().unwrap().push(event);
         }
+    }
+    #[test]
+    fn physical_default_beats_virtual_and_excludes_self_even_in_fallback() {
+        let mut adapters:Vec<_> = ["znet0","Loopback","Clash","Ethernet","Wi-Fi"].iter().enumerate().map(|(i,name)|
+            AdapterInfo { index:i as u32+1,alias:name.to_string(),description:String::new(),if_type:6,up:true }).collect();
+        let routes:Vec<_> = adapters.iter().map(|a| InterfaceRoute {index:a.index, metric:a.index, default:true}).collect();
+        assert_eq!(select_best_physical_interface(&routes,&adapters),Some(4));
+        adapters[3].up=false;
+        assert_eq!(select_best_physical_interface(&routes,&adapters),Some(5));
+        adapters[4].up=false;
+        assert_eq!(select_best_physical_interface(&routes,&adapters),Some(3));
+        adapters[2].up=false;
+        assert_eq!(select_best_physical_interface(&routes,&adapters),None);
     }
     #[test]
     fn default_route_ignores_capture_halves() {
@@ -194,15 +237,21 @@ mod system {
                 )));
             }
             bytes.truncate(size as usize);
-            let Some(index) = parse_default_route_table(&bytes)? else {
-                return Ok(None);
-            };
-            Ok(Some(PhysicalInterface::new(
-                format!("if{index}"),
-                index,
-                InterfaceKind::Other,
-                None,
-            )))
+            let routes = decode_routes(&bytes)?;
+            use windows_sys::Win32::NetworkManagement::IpHelper::{GetIfEntry2,MIB_IF_ROW2};
+            let mut indices:Vec<_> = routes.iter().filter(|r| r.default).map(|r|r.index).collect();
+            indices.sort_unstable();
+            indices.dedup();
+            let adapters: Vec<_> = indices.into_iter().filter_map(|index| {
+                let mut row = MIB_IF_ROW2 {InterfaceIndex:index,..Default::default()};
+                // SAFETY: row is a correctly sized, initialized IP Helper in/out structure.
+                if unsafe {GetIfEntry2(&mut row)} != 0 { return None; }
+                let decode = |s:&[u16]| String::from_utf16_lossy(&s[..s.iter().position(|&c|c==0).unwrap_or(s.len())]);
+                Some(AdapterInfo{index, alias:decode(&row.Alias), description:decode(&row.Description), if_type:row.Type, up:row.OperStatus==1})
+            }).collect();
+            Ok(select_best_physical_interface(&routes,&adapters).and_then(|index|
+                adapters.into_iter().find(|a|a.index==index)
+            ).map(|a|PhysicalInterface::new(a.alias,a.index,InterfaceKind::Other,None)))
         }
     }
     struct CallbackState {

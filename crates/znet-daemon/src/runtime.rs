@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc,RwLock};
 
 use znet_core::{Endpoint, NetError, NetResult, Outbound};
 #[cfg(not(target_os = "windows"))]
@@ -50,7 +50,6 @@ pub struct Runtime {
     config: ZnetConfig,
     transport: Arc<dyn Transport>,
     /// 直连线路使用的 DNS 上游（Windows 真实模式来自物理网卡）。
-    direct_dns: Vec<SocketAddr>,
     dns: Arc<SharedDns>,
     host_resolver: Arc<DirectDnsResolver>,
     latency_cache: Arc<NodeLatencyCache>,
@@ -82,6 +81,10 @@ impl Runtime {
         overlay: Option<Arc<dyn Transport>>,
         direct_dns: Vec<SocketAddr>,
     ) -> NetResult<Self> {
+        Self::build_with_overlay_slot(config,physical,Arc::new(RwLock::new(overlay)),direct_dns)
+    }
+
+    pub fn build_with_overlay_slot(config: ZnetConfig, physical: Arc<dyn Transport>, overlay: OverlaySlot, direct_dns: Vec<SocketAddr>) -> NetResult<Self> {
         Self::build_with_dns(
             config,
             Arc::new(RoutedTransport { physical, overlay }),
@@ -119,7 +122,7 @@ impl Runtime {
         direct_dns: Vec<SocketAddr>,
         latency_cache: Arc<NodeLatencyCache>,
         probe_limit: Arc<tokio::sync::Semaphore>,
-        reuse_dns: Option<Arc<SharedDns>>,
+        reuse_dns: Option<(Arc<SharedDns>,Arc<DirectDnsResolver>)>,
     ) -> NetResult<Self> {
         config.validate()?;
         let mut outbounds = config.outbounds()?;
@@ -158,7 +161,40 @@ impl Runtime {
         } else {
             direct_dns
         };
-        let scenes = config.scenes();
+        let direct_key = if config.outbounds.iter().any(|outbound| {
+            outbound.name() == "direct" && !matches!(outbound, crate::config::OutboundConfig::Direct { .. })
+        }) || config.urltest.iter().any(|group| group.name == "direct") {
+            // Keep existing named routes intact when a legacy config uses this name for a proxy.
+            "\0bypass-direct"
+        } else {
+            "direct"
+        };
+        let mut cidrs = config.bypass.effective_cidrs();
+        for cidr in crate::dispatch::DEFAULT_BYPASS {
+            let cidr = cidr.parse().expect("valid built-in bypass CIDR");
+            if !cidrs.contains(&cidr) {
+                cidrs.push(cidr);
+            }
+        }
+        let mut scenes = vec![znet_core::SceneRuleGroup::enabled("__bypass__", "旁路直连", direct_key)
+            .with_rules(cidrs.iter().map(|cidr| {
+                let kind = if cidr.addr().is_ipv6() { "IP-CIDR6" } else { "IP-CIDR" };
+                format!("{kind},{cidr},no-resolve")
+            }))];
+        scenes.extend(config.scenes());
+        for subscription in [false, true] {
+            for group in config.scene_groups.iter().filter(|group| group.is_subscription() == subscription) {
+                scenes.extend(group.effective_scenes().map(|scene| {
+                    let mut scene = scene.clone();
+                    scene.id = format!("{}/{}", group.id, scene.id);
+                    scene.name = format!("{} · {}", group.name, scene.name);
+                    if subscription && scene.outbound == "direct" {
+                        scene.outbound = direct_key.into();
+                    }
+                    scene
+                }));
+            }
+        }
         let default_exit = config.default_exit();
         if let Some(name) = &default_exit {
             if !config.all_node_names().iter().any(|node| node == name) {
@@ -168,10 +204,10 @@ impl Runtime {
             }
         }
 
-        let host_resolver = Arc::new(DirectDnsResolver::new(
+        let host_resolver = reuse_dns.as_ref().map(|(_,r)| r.clone()).unwrap_or_else(|| Arc::new(DirectDnsResolver::new(
             Arc::clone(&transport),
             direct_dns.clone(),
-        ));
+        )));
         let resolver: Arc<dyn HostResolver> = host_resolver.clone();
         let mut router = LineRouter::new();
         for outbound in &outbounds {
@@ -180,6 +216,17 @@ impl Runtime {
                 Line::from_outbound_with_dns_and_resolver(
                     Arc::clone(&transport),
                     outbound,
+                    direct_dns.clone(),
+                    Arc::clone(&resolver),
+                )?,
+            );
+        }
+        if !outbounds.iter().any(|outbound| outbound.name() == direct_key) {
+            router.insert(
+                direct_key.to_owned(),
+                Line::from_outbound_with_dns_and_resolver(
+                    Arc::clone(&transport),
+                    &Outbound::Direct(znet_core::DirectOutbound::new(direct_key)),
                     direct_dns.clone(),
                     Arc::clone(&resolver),
                 )?,
@@ -276,7 +323,7 @@ impl Runtime {
         // `reload` 复用同一个 `SharedDns`：地址池与反查表必须留着，否则重建后
         // 存量连接「假 IP -> 域名」全部失效。新配置只追加白名单。
         let dns = match reuse_dns {
-            Some(dns) => {
+            Some((dns,_)) => {
                 // `from_config` 会把 `dns.fake_ip_filter` 内联进池子，复用路径
                 // 必须显式补上，否则 reload 新增的白名单不会生效。
                 dns.extend_filter(&config.dns.fake_ip_filter);
@@ -309,7 +356,6 @@ impl Runtime {
         Ok(Self {
             config,
             transport,
-            direct_dns: direct_dns.clone(),
             dns,
             host_resolver,
             latency_cache,
@@ -332,10 +378,10 @@ impl Runtime {
         Self::build_inner(
             config,
             Arc::clone(&self.transport),
-            self.direct_dns.clone(),
+            self.host_resolver.upstreams(),
             Arc::clone(&self.latency_cache),
             Arc::clone(&self.probe_limit),
-            Some(Arc::clone(&self.dns)),
+            Some((Arc::clone(&self.dns),self.host_resolver.clone())),
         )
     }
 
@@ -370,6 +416,8 @@ impl Runtime {
     }
 
     /// 绕过 TUN 的服务端域名解析器。
+    pub fn transport(&self) -> &Arc<dyn Transport> { &self.transport }
+
     pub fn host_resolver(&self) -> &Arc<DirectDnsResolver> {
         &self.host_resolver
     }
@@ -573,18 +621,20 @@ impl Prober for ProxyHttpProber {
     }
 }
 
+pub type OverlaySlot = Arc<RwLock<Option<Arc<dyn Transport>>>>;
+
 struct RoutedTransport {
     physical: Arc<dyn Transport>,
-    overlay: Option<Arc<dyn Transport>>,
+    overlay: OverlaySlot,
 }
 
 impl RoutedTransport {
-    fn select(&self, endpoint: Endpoint) -> NetResult<&Arc<dyn Transport>> {
+    fn select(&self, endpoint: Endpoint) -> NetResult<Arc<dyn Transport>> {
         match endpoint {
-            Endpoint::Direct { .. } => Ok(&self.physical),
+            Endpoint::Direct { .. } => Ok(self.physical.clone()),
             Endpoint::Overlay { .. } => self
                 .overlay
-                .as_ref()
+                .read().expect("overlay lock poisoned").clone()
                 .ok_or_else(|| NetError::Unsupported("EasyTier overlay is not running".into())),
         }
     }
@@ -690,9 +740,13 @@ mod tests {
         let _listener = overlay.listen(endpoint).await.unwrap();
         let routed = RoutedTransport {
             physical,
-            overlay: Some(overlay),
+            overlay: Default::default(),
         };
+        assert!(routed.dial(endpoint).await.is_err());
+        *routed.overlay.write().unwrap() = Some(overlay);
         assert!(routed.dial(endpoint).await.is_ok());
+        *routed.overlay.write().unwrap() = None;
+        assert!(routed.dial(endpoint).await.is_err());
         assert_eq!(plane.last_dial(), Some("10.144.0.4:1080".parse().unwrap()));
         assert!(routed
             .dial(Endpoint::direct(

@@ -38,6 +38,9 @@ smoltcp = { version = "0.14", default-features = false, features = [
     "socket-tcp",
 ] }
 
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.31", default-features = false, features = ["fs"] }
+
 [lints]
 workspace = true
 

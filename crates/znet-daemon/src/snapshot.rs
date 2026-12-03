@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
-use znet_core::{NetError, NetResult, SceneRuleGroup};
+use znet_core::{NetError, NetResult, SceneGroup, SceneRuleGroup};
 
 use crate::config::{BypassConfig, OutboundConfig, TransportKind, UrlTestGroupConfig, ZnetConfig};
 
@@ -13,6 +13,8 @@ pub struct ConfigSnapshot {
     pub outbounds: Vec<OutboundConfig>,
     pub urltest: Vec<UrlTestGroupConfig>,
     pub scenes: Vec<SceneRuleGroup>,
+    #[serde(default)]
+    pub scene_groups: Vec<SceneGroup>,
     pub fake_ip_filter: Vec<String>,
     pub bypass: BypassConfig,
     /// Advertised application exits. Credentials and local bridge details are excluded.
@@ -81,29 +83,30 @@ impl ConfigSnapshot {
             })
             .collect();
         let groups: Vec<_> = urltest.iter().map(|g| g.name.as_str()).collect();
-        let scenes = config
-            .scenes
-            .iter()
-            .filter(|s| {
-                names.contains(&s.outbound.as_str()) || groups.contains(&s.outbound.as_str())
+        let portable_scenes = |scenes: &[SceneRuleGroup]| {
+            scenes.iter()
+                .filter(|s| names.contains(&s.outbound.as_str()) || groups.contains(&s.outbound.as_str()))
+                .map(|s| {
+                    let mut scene = s.clone();
+                    scene.rules.retain(|rule| !local_process_rule(rule));
+                    scene
+                })
+                .filter(|s| !s.rules.is_empty())
+                .collect::<Vec<_>>()
+        };
+        let scenes = portable_scenes(&config.scenes);
+        let scene_groups = config.scene_groups.iter().filter(|group| !group.is_subscription())
+            .filter_map(|group| {
+                let scenes = portable_scenes(&group.scenes);
+                (!scenes.is_empty()).then(|| SceneGroup { scenes, ..group.clone() })
             })
-            .map(|s| {
-                let mut scene = s.clone();
-                scene.rules.retain(|rule| {
-                    !rule
-                        .trim()
-                        .to_ascii_uppercase()
-                        .starts_with("PROCESS-PATH,")
-                });
-                scene
-            })
-            .filter(|s| !s.rules.is_empty())
             .collect();
         Self {
             version: 1,
             outbounds,
             urltest,
             scenes,
+            scene_groups,
             fake_ip_filter: config.dns.fake_ip_filter.clone(),
             bypass: config.bypass.clone(),
             shared_lines,
@@ -127,10 +130,15 @@ impl ConfigSnapshot {
                 "snapshot contains a private or local outbound".into(),
             ));
         }
-        if self.scenes.iter().any(|s| {
+        if self.scene_groups.iter().any(|group| {
+            group.is_subscription() || local.scene_groups.iter().any(|existing| existing.is_subscription() && existing.id == group.id)
+        }) {
+            return Err(NetError::Config("snapshot conflicts with subscription-managed scene groups".into()));
+        }
+        if self.scenes.iter().chain(self.scene_groups.iter().flat_map(|group| &group.scenes)).any(|s| {
             s.rules
                 .iter()
-                .any(|r| r.trim().to_ascii_uppercase().starts_with("PROCESS-PATH,"))
+                .any(|r| local_process_rule(r))
         }) {
             return Err(NetError::Config(
                 "snapshot contains a local process path".into(),
@@ -169,6 +177,7 @@ impl ConfigSnapshot {
             next.outbounds.retain(|o| sanitize_outbound(o).is_none());
             next.urltest.clear();
             next.scenes.clear();
+            next.scene_groups.retain(SceneGroup::is_subscription);
             next.dns.fake_ip_filter.clear();
             next.bypass = BypassConfig::default();
         }
@@ -182,6 +191,9 @@ impl ConfigSnapshot {
         }
         for scene in &self.scenes {
             upsert(&mut next.scenes, scene.clone(), |s| s.id.clone());
+        }
+        for group in &self.scene_groups {
+            upsert(&mut next.scene_groups, group.clone(), |g| g.id.clone());
         }
         for filter in &self.fake_ip_filter {
             if !next.dns.fake_ip_filter.contains(filter) {
@@ -486,4 +498,11 @@ cidrs = ["192.168.9.0/24"]
         });
         assert!(crafted.apply(&source, ImportMode::Merge).is_err());
     }
+}
+
+fn local_process_rule(rule: &str) -> bool {
+    rule.split_once(',').is_some_and(|(kind, _)| {
+        kind.trim().eq_ignore_ascii_case("PROCESS-PATH")
+            || kind.trim().eq_ignore_ascii_case("PROCESS-PATH-REGEX")
+    })
 }

@@ -25,6 +25,6 @@ pub use outbound::{
     PeerExitOutbound, ShadowsocksOutbound, Socks5Outbound, TrojanOutbound, VmessOutbound,
     DEFAULT_EXIT_DISCOVERY_PORT, DEFAULT_PEER_EXIT_PORT,
 };
-pub use scene::SceneRuleGroup;
+pub use scene::{SceneGroup, SceneGroupSource, SceneRuleGroup};
 pub use server_addr::ServerAddr;
 pub use target::Target;

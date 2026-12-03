@@ -136,15 +136,16 @@ impl Dispatcher {
 
     /// 决定出站方向。
     pub fn decide(&self, dst: IpAddr) -> Egress {
+        let route = self.routes.lookup(dst);
+        if self.routes.is_virtual(dst)
+            || route.is_some_and(|route| route.kind != znet_overlay::RouteKind::ExitNode)
+        {
+            return Egress::Overlay;
+        }
         if dst.is_loopback() || self.is_bypass(dst) {
             return Egress::Stack;
         }
-        // 虚拟网内地址：直接走 EasyTier 虚拟 Socket。
-        if self.routes.is_virtual(dst) {
-            return Egress::Overlay;
-        }
-        // 对端发布的家庭子网 / 出口接管路由。
-        if self.routes.lookup(dst).is_some() {
+        if route.is_some() {
             return Egress::Overlay;
         }
         if self.capture_internet {

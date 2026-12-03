@@ -15,27 +15,24 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(not(windows))]
+mod macos_mode;
+mod tun_common;
+mod tun_runner;
 #[cfg(windows)]
 mod windows_mode;
 #[cfg(windows)]
 mod windows_service;
 use std::time::Duration;
 
-use znet_core::{Endpoint, DEFAULT_EXIT_DISCOVERY_PORT, DEFAULT_PEER_EXIT_PORT};
-#[cfg(not(windows))]
-use znet_daemon::bypass::BypassList;
+use znet_core::{DEFAULT_EXIT_DISCOVERY_PORT, DEFAULT_PEER_EXIT_PORT};
 use znet_daemon::config::ZnetConfig;
 use znet_daemon::conns::{ConnectionRegistry, DnsCachePurge};
-#[cfg(not(windows))]
-use znet_daemon::dispatch::{Dispatcher, Egress};
-#[cfg(not(windows))]
-use znet_daemon::forward::{Line, LineRouter};
-use znet_daemon::forward::{TcpRelay, UdpRelay};
-#[cfg(not(windows))]
-use znet_daemon::packet;
+use znet_daemon::forward::TcpRelay;
 use znet_daemon::pipeline::DnsAction;
 use znet_daemon::runtime::Runtime;
 use znet_daemon::state::normalize_virtual_cidr;
+use znet_daemon::server::BoundControlServer;
 use znet_daemon::{ControlServer, DaemonState, Phase};
 #[cfg(feature = "easytier-native")]
 use znet_overlay::NativeEasyTierProvider;
@@ -44,12 +41,9 @@ use znet_overlay::SubprocessEasyTierProvider;
 #[cfg(all(test, unix, feature = "easytier-native"))]
 use znet_overlay::SubprocessEasyTierProvider;
 use znet_overlay::{EasyTierConfig, EasyTierProvider, OverlayTransport, PeerInfo, SubnetRoute};
-use znet_platform::{DnsPlan, RoutePlan, SystemRunner, TakeoverPlan};
-#[cfg(not(windows))]
-use znet_platform::{TunDevice, FRAME_HEADER_LEN, MAX_PACKET_LEN};
-use znet_stack::parse_udp;
-#[cfg(not(windows))]
-use znet_transport::{BoxDatagram, BoxFuture, BoxStreamAcceptor, BoxStreamConn, Datagram};
+#[cfg(windows)]
+use znet_platform::SystemRunner;
+use znet_platform::{DnsPlan, RoutePlan, TakeoverPlan};
 use znet_transport::{OsTransport, Transport};
 
 const USAGE: &str = "\
@@ -163,7 +157,15 @@ async fn run(args: Args) -> Result<(), String> {
     let config = ZnetConfig::load_validated(&args.config)
         .map_err(|err| format!("config {}: {err}", args.config.display()))?;
 
+    let log_path = default_log_path(&args.config, args.service);
+    znet_daemon::logging::init(config.daemon.debug_logging, Some(log_path.clone()));
+
     println!("config       {}", args.config.display());
+    println!(
+        "logging      {} ({})",
+        if config.daemon.debug_logging { "on" } else { "off" },
+        log_path.display()
+    );
     let summary = config.summary();
     println!(
         "network      {} {}",
@@ -177,22 +179,92 @@ async fn run(args: Args) -> Result<(), String> {
         config.scenes.len()
     );
 
+    let socket = args
+        .socket
+        .clone()
+        .or_else(|| config.daemon.socket.clone())
+        .unwrap_or_else(znet_daemon::default_socket_path);
+
+    let server = ControlServer::new(&socket).allow_non_root(args.service).bind().await
+        .map_err(|e| format!("bind control endpoint {}: {e}",socket.display()))?;
+
     #[cfg(windows)]
-    let (transport, direct_dns): (Arc<dyn Transport>, Vec<std::net::SocketAddr>) = if args.dry_run {
-        (Arc::new(OsTransport::new()), Vec::new())
+    let (os_transport, transport, direct_dns): (
+        Arc<OsTransport>,
+        Arc<dyn Transport>,
+        Vec<std::net::SocketAddr>,
+    ) = if args.dry_run {
+        let os = Arc::new(OsTransport::new());
+        let t: Arc<dyn Transport> = os.clone();
+        (os, t, Vec::new())
     } else {
         let source = Arc::new(znet_platform::windows::SystemInterfaceSource);
         let monitor = znet_platform::windows::WindowsNetworkMonitor::new(source);
         use znet_platform::NetworkMonitor;
-        let interface = monitor
-            .probe()
-            .map_err(|e| format!("physical interface: {e}"))?
-            .ok_or("no physical default IPv4 interface found")?;
-        let index =
-            std::num::NonZeroU32::new(interface.index).ok_or("physical interface index is zero")?;
-        println!("physical     {} (index {})", interface.name, index);
-        // 接管前先抓住物理网卡的 DNS：公司内网域名只有它能解析。
-        let dns = windows_mode::physical_dns_upstreams(index.get());
+        match monitor.probe() {
+            Ok(Some(interface)) => {
+                if let Some(index) = std::num::NonZeroU32::new(interface.index) {
+                    println!("physical     {} (index {})", interface.name, index);
+                    // 接管前先抓住物理网卡的 DNS：公司内网域名只有它能解析。
+                    let dns = windows_mode::physical_dns_upstreams(index.get());
+                    println!(
+                        "direct dns   {}",
+                        dns.iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(" -> ")
+                    );
+                    let os = Arc::new(OsTransport::with_interface_index(index));
+                    let t: Arc<dyn Transport> = os.clone();
+                    (os, t, dns)
+                } else {
+                    eprintln!("znetd: warning: physical interface index is zero; starting unbound");
+                    let os = Arc::new(OsTransport::new());
+                    let t: Arc<dyn Transport> = os.clone();
+                    (os, t, vec![std::net::SocketAddr::from(([223, 5, 5, 5], 53))])
+                }
+            }
+            Ok(None) => {
+                eprintln!("znetd: warning: no physical default IPv4 interface found at startup; will re-probe on takeover");
+                let os = Arc::new(OsTransport::new());
+                let t: Arc<dyn Transport> = os.clone();
+                (os, t, vec![std::net::SocketAddr::from(([223, 5, 5, 5], 53))])
+            }
+            Err(err) => {
+                eprintln!("znetd: warning: physical interface probe failed at startup: {err}");
+                let os = Arc::new(OsTransport::new());
+                let t: Arc<dyn Transport> = os.clone();
+                (os, t, vec![std::net::SocketAddr::from(([223, 5, 5, 5], 53))])
+            }
+        }
+    };
+    #[cfg(not(windows))]
+    let (os_transport, transport, direct_dns, physical_device): (
+        Arc<OsTransport>,
+        Arc<dyn Transport>,
+        Vec<std::net::SocketAddr>,
+        Option<String>,
+    ) = if args.dry_run {
+        let os = Arc::new(OsTransport::new());
+        let t: Arc<dyn Transport> = os.clone();
+        (os, t, Vec::new(), None)
+    } else {
+        let iface = macos_mode::probe_physical_interface();
+        let (os, dev_name): (Arc<OsTransport>, Option<String>) = match iface {
+            Some(iface) => {
+                println!("physical     {} (index {})", iface.name, iface.index);
+                let t = match std::num::NonZeroU32::new(iface.index) {
+                    Some(index) => OsTransport::with_interface_index(index),
+                    None => OsTransport::with_interface_name(iface.name.clone()),
+                };
+                (Arc::new(t), Some(iface.name))
+            }
+            None => {
+                eprintln!("znetd: warning: no physical default IPv4 interface found");
+                (Arc::new(OsTransport::new()), None)
+            }
+        };
+        let dns = macos_mode::physical_dns_upstreams();
         println!(
             "direct dns   {}",
             dns.iter()
@@ -200,11 +272,9 @@ async fn run(args: Args) -> Result<(), String> {
                 .collect::<Vec<_>>()
                 .join(" -> ")
         );
-        (Arc::new(OsTransport::with_interface_index(index)), dns)
+        let t: Arc<dyn Transport> = os.clone();
+        (os, t, dns, dev_name)
     };
-    #[cfg(not(windows))]
-    let (transport, direct_dns): (Arc<dyn Transport>, Vec<std::net::SocketAddr>) =
-        (Arc::new(OsTransport::new()), Vec::new());
 
     // 真实模式总是构造 provider；是否启动由配置和后台 supervisor 决定。
     #[cfg(not(feature = "easytier-native"))]
@@ -260,21 +330,16 @@ async fn run(args: Args) -> Result<(), String> {
         })
         .transpose()
         .map_err(|e| e.to_string())?;
+    let overlay_slot = Arc::new(std::sync::RwLock::new(overlay_transport));
     let runtime = Arc::new(
-        Runtime::build_with_overlay_and_dns(
+        Runtime::build_with_overlay_slot(
             config.clone(),
             Arc::clone(&transport),
-            overlay_transport,
+            overlay_slot.clone(),
             direct_dns.clone(),
         )
         .map_err(|err| format!("runtime assembly failed: {err}"))?,
     );
-
-    let socket = args
-        .socket
-        .clone()
-        .or_else(|| config.daemon.socket.clone())
-        .unwrap_or_else(znet_daemon::default_socket_path);
 
     let registry = Arc::new(ConnectionRegistry::with_purge(
         Arc::clone(runtime.dns()) as Arc<dyn DnsCachePurge>
@@ -283,6 +348,7 @@ async fn run(args: Args) -> Result<(), String> {
         .outbounds()
         .map_err(|err| format!("outbounds: {err}"))?;
     let state = DaemonState::new()
+        .with_overlay_slot(overlay_slot)
         .with_config_path(args.config.clone())
         .with_runtime(Arc::clone(&runtime))
         .with_registry(registry)
@@ -336,7 +402,7 @@ async fn run(args: Args) -> Result<(), String> {
     }
 
     if args.dry_run {
-        return dry_run(config, runtime, state, socket, args.service).await;
+        return dry_run(config, runtime, state, socket, server).await;
     }
     // 后台覆盖网监督：配置世代变化时热重启 EasyTier，并每 3 秒同步实时对端 / 子网。
     let supervisor = spawn_overlay_supervisor(
@@ -347,19 +413,21 @@ async fn run(args: Args) -> Result<(), String> {
     );
     let shutdown_provider = provider;
     #[cfg(windows)]
-    let outcome = windows_mode::real_mode(
-        config, transport, runtime, state, socket, overlay, direct_dns,
-    )
-    .await;
+    let backend: Arc<dyn tun_runner::PlatformBackend> =
+        Arc::new(windows_mode::WindowsBackend::new());
     #[cfg(not(windows))]
-    let outcome = real_mode(
-        config,
+    let backend: Arc<dyn tun_runner::PlatformBackend> =
+        Arc::new(macos_mode::MacosBackend::new(physical_device));
+
+    let outcome = tun_runner::real_mode(
+        backend,
+        os_transport,
         transport,
         runtime,
         state,
-        socket,
+        server,
         overlay,
-        args.service,
+        direct_dns,
     )
     .await;
     supervisor.abort();
@@ -668,79 +736,13 @@ impl Drop for OverlaySession {
     }
 }
 
-/// Adapt the NAT's direct-address UDP contract to EasyTier's SOCKS5 data plane.
-#[cfg(not(windows))]
-struct OverlayNatTransport(Arc<dyn znet_overlay::OverlayDataPlane>);
-
-#[cfg(not(windows))]
-impl Transport for OverlayNatTransport {
-    fn name(&self) -> &str {
-        "overlay-nat"
-    }
-    fn dial(&self, _: Endpoint) -> BoxFuture<'_, znet_core::NetResult<BoxStreamConn>> {
-        Box::pin(async {
-            Err(znet_core::NetError::Unsupported(
-                "TCP not supported by UDP adapter".into(),
-            ))
-        })
-    }
-    fn listen(&self, _: Endpoint) -> BoxFuture<'_, znet_core::NetResult<BoxStreamAcceptor>> {
-        Box::pin(async {
-            Err(znet_core::NetError::Unsupported(
-                "listen not supported by UDP adapter".into(),
-            ))
-        })
-    }
-    fn bind_udp(&self, endpoint: Endpoint) -> BoxFuture<'_, znet_core::NetResult<BoxDatagram>> {
-        Box::pin(async move {
-            let Endpoint::Direct { addr } = endpoint else {
-                return Err(znet_core::NetError::InvalidEndpoint(
-                    "UDP NAT expects direct local endpoint".into(),
-                ));
-            };
-            let socket = self
-                .0
-                .bind_udp(addr)
-                .await
-                .map_err(znet_core::NetError::Io)?;
-            Ok(Box::new(OverlayNatDatagram(socket)) as BoxDatagram)
-        })
-    }
-}
-
-#[cfg(not(windows))]
-struct OverlayNatDatagram(BoxDatagram);
-#[cfg(not(windows))]
-impl Datagram for OverlayNatDatagram {
-    fn send_to<'a>(
-        &'a mut self,
-        buf: &'a [u8],
-        dst: Endpoint,
-    ) -> BoxFuture<'a, std::io::Result<usize>> {
-        let endpoint = match dst {
-            Endpoint::Direct { addr } => Endpoint::overlay(addr.ip(), addr.port()),
-            other => other,
-        };
-        self.0.send_to(buf, endpoint)
-    }
-    fn recv_from<'a>(
-        &'a mut self,
-        buf: &'a mut [u8],
-    ) -> BoxFuture<'a, std::io::Result<(usize, Endpoint)>> {
-        self.0.recv_from(buf)
-    }
-    fn local_endpoint(&self) -> Option<Endpoint> {
-        self.0.local_endpoint()
-    }
-}
-
 /// 空跑：不建 TUN、不改路由 / DNS，只验证装配 + 提供控制面。
 async fn dry_run(
     config: ZnetConfig,
     runtime: Arc<Runtime>,
     state: Arc<DaemonState>,
     socket: PathBuf,
-    service: bool,
+    server: BoundControlServer,
 ) -> Result<(), String> {
     // 预览接管命令（用假接口名，不执行）。
     let route_plan = RoutePlan::build(
@@ -787,7 +789,6 @@ async fn dry_run(
     );
 
     state.set_phase(Phase::Degraded);
-    let server = ControlServer::new(&socket).allow_non_root(service);
     eprintln!("znetd: dry-run ready (no root, no system changes); Ctrl-C to quit");
     tokio::select! {
         result = server.serve(Arc::clone(&state)) => {
@@ -796,259 +797,6 @@ async fn dry_run(
         _ = shutdown_signal() => {
             state.set_phase(Phase::Stopped);
             Ok(())
-        }
-    }
-}
-
-/// 真实模式：打开 utun、下发路由 / DNS、跑数据面；退出前逆序回滚。
-#[cfg(not(windows))]
-async fn real_mode(
-    config: ZnetConfig,
-    transport: Arc<dyn Transport>,
-    runtime: Arc<Runtime>,
-    state: Arc<DaemonState>,
-    socket: PathBuf,
-    overlay: Option<OverlaySession>,
-    service: bool,
-) -> Result<(), String> {
-    if !znet_platform::tun_available() {
-        return Err("real TUN is not available on this platform; use --dry-run".into());
-    }
-
-    let tun =
-        Arc::new(TunDevice::open(None).map_err(|err| format!("open utun (need root): {err}"))?);
-    state.set_tun(tun.name());
-    state.set_phase(Phase::Starting);
-    println!("tun          {}", tun.name());
-
-    let route_plan = RoutePlan::build(
-        tun.name(),
-        [normalize_virtual_cidr(config.network.virtual_ipv4)],
-        config.network.subnets.clone(),
-        config.daemon.capture_internet,
-    )
-    .map_err(|err| format!("route plan: {err}"))?;
-    let dns_plan = if config.dns.enabled {
-        Some(
-            DnsPlan::new(
-                config.daemon.dns_service.clone(),
-                vec![config
-                    .dns
-                    .listen_addr()
-                    .map_err(|err| err.to_string())?
-                    .ip()],
-            )
-            .map_err(|err| format!("dns plan: {err}"))?,
-        )
-    } else {
-        None
-    };
-    let plan = TakeoverPlan::new(route_plan, dns_plan);
-    let mut runner = SystemRunner;
-    let server = ControlServer::new(&socket).allow_non_root(service);
-    let server_state = Arc::clone(&state);
-    let server_task = tokio::spawn(async move { server.serve(server_state).await });
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, String>>(256);
-    let reader = Arc::clone(&tun);
-    std::thread::spawn(move || {
-        let mut buf = vec![0u8; FRAME_HEADER_LEN + MAX_PACKET_LEN];
-        loop {
-            match reader.read_frame(&mut buf) {
-                Ok((_, len)) => {
-                    if tx
-                        .blocking_send(Ok(buf[FRAME_HEADER_LEN..FRAME_HEADER_LEN + len].to_vec()))
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                Err(err) => {
-                    let _ = tx.blocking_send(Err(err.to_string()));
-                    break;
-                }
-            }
-        }
-    });
-    let mut outcome = Ok(());
-    while state.phase() != Phase::Stopping {
-        if !state.takeover_desired() {
-            state.set_phase(Phase::Paused);
-            tokio::select! {
-                _ = shutdown_signal() => state.set_phase(Phase::Stopping),
-                _ = tokio::time::sleep(Duration::from_millis(120)) => {}
-            }
-            continue;
-        }
-        let mut takeover = match plan.apply(&mut runner) {
-            Ok(takeover) => takeover,
-            Err(err) => {
-                outcome = Err(format!("system takeover failed: {err}"));
-                break;
-            }
-        };
-        state.set_phase(Phase::Running);
-        println!("takeover     {} command(s) applied", plan.pairs().len());
-        let cycle = data_loop(
-            &config,
-            Arc::clone(&transport),
-            Arc::clone(&runtime),
-            Arc::clone(&state),
-            &tun,
-            overlay.as_ref(),
-            &mut rx,
-        )
-        .await;
-        let restore = takeover
-            .restore(&mut runner)
-            .map_err(|err| format!("system restore failed: {err}"));
-        if let Err(err) = cycle {
-            outcome = Err(err);
-            break;
-        }
-        if let Err(err) = restore {
-            outcome = Err(err);
-            break;
-        }
-    }
-    server_task.abort();
-    state.set_phase(Phase::Stopped);
-    drop(overlay);
-    outcome
-}
-
-#[cfg(not(windows))]
-async fn data_loop(
-    config: &ZnetConfig,
-    transport: Arc<dyn Transport>,
-    runtime: Arc<Runtime>,
-    state: Arc<DaemonState>,
-    tun: &Arc<TunDevice>,
-    overlay: Option<&OverlaySession>,
-    rx: &mut tokio::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
-) -> Result<(), String> {
-    let mut bypass = BypassList::new();
-    for cidr in config.bypass.effective_cidrs() {
-        bypass = bypass.with_custom(&cidr.to_string());
-    }
-    let mut tcp = TcpRelay::new(Arc::clone(runtime.router()), Arc::clone(state.registry()))
-        .with_scene_router(Arc::new(runtime.scene_router()));
-    let mut overlay_router = LineRouter::new();
-    let overlay_transport: Arc<dyn Transport> = match overlay {
-        Some(session) => Arc::new(
-            OverlayTransport::from_provider(session.0.as_ref()).map_err(|e| e.to_string())?,
-        ),
-        None => Arc::clone(&transport),
-    };
-    overlay_router.insert("overlay", Line::overlay_direct(overlay_transport));
-    overlay_router.set_default("overlay");
-    let mut overlay_tcp = TcpRelay::new(Arc::new(overlay_router), Arc::clone(state.registry()));
-    let mut udp = UdpRelay::new(Arc::clone(&transport));
-    let mut overlay_udp = overlay
-        .and_then(|session| session.0.data_plane())
-        .map(|plane| UdpRelay::new(Arc::new(OverlayNatTransport(plane))));
-    let mut dns = runtime.dns_interceptor();
-    let mut scene_router = runtime.scene_router();
-    let mut active_epoch = state.epoch();
-    let mut capture_internet = config.daemon.capture_internet;
-
-    let mut tick = tokio::time::interval(Duration::from_millis(100));
-    loop {
-        tokio::select! {
-            _ = shutdown_signal() => { state.set_phase(Phase::Stopping); return Ok(()); },
-            _ = tick.tick() => {
-                if state.phase() == Phase::Stopping || !state.takeover_desired() { return Ok(()); }
-                if state.epoch() != active_epoch {
-                    if let Some(current) = state.runtime() {
-                        // 只换选路，不重建 relay：重建会丢掉存量会话与 smoltcp 状态。
-                        tcp.update_routing(
-                            Arc::clone(current.router()),
-                            Arc::new(current.scene_router()),
-                        );
-                        dns = current.dns_interceptor();
-                        scene_router = current.scene_router();
-                        bypass = BypassList::new();
-                        for cidr in current.config().bypass.effective_cidrs() {
-                            bypass = bypass.with_custom(&cidr.to_string());
-                        }
-                        capture_internet = current.config().daemon.capture_internet;
-                    }
-                    active_epoch = state.epoch();
-                }
-                let now = znet_daemon::pipeline::now_millis();
-                for packet in tcp.pump(now).await.map_err(|err| err.to_string())? {
-                    tun.write_packet(&packet).map_err(|err| err.to_string())?;
-                }
-                for packet in overlay_tcp.pump(now).await.map_err(|err| err.to_string())? {
-                    tun.write_packet(&packet).map_err(|err| err.to_string())?;
-                }
-                udp.purge_idle(now);
-                if let Some(relay) = &mut overlay_udp { relay.purge_idle(now); }
-            }
-            frame = rx.recv() => {
-                let Some(frame) = frame else {
-                    return Err("tun reader stopped".into());
-                };
-                let packet = frame?;
-                let now = znet_daemon::pipeline::now_millis();
-
-                // 1) 内置 DNS 优先：UDP:53 直接应答，不进 NAT。
-                if let DnsAction::Respond(reply) = dns.handle(&packet, now) {
-                    tun.write_packet(&reply).map_err(|err| err.to_string())?;
-                    continue;
-                }
-
-                // 2) 分流：覆盖网方向当前未接入，如实计数丢弃。
-                let Some(dst) = packet::dst_ip(
-                    if packet.first().map(|byte| byte >> 4) == Some(6) {
-                        znet_platform::IpFamily::V6
-                    } else {
-                        znet_platform::IpFamily::V4
-                    },
-                    &packet,
-                ) else {
-                    continue;
-                };
-                let dispatcher = Dispatcher::new(state.overlay_routes(), capture_internet).with_default_bypass().with_bypass_list(bypass.clone());
-                match dispatcher.decide(dst) {
-                    Egress::Overlay => {
-                        if let Ok(datagram) = parse_udp(&packet) {
-                            if let Some(relay) = &mut overlay_udp {
-                                relay.outbound(&datagram, now).await.map_err(|e| e.to_string())?;
-                                let key = znet_stack::UdpKey::new(datagram.src, datagram.dst);
-                                if let Ok(reply) = relay.inbound(key, now).await { tun.write_packet(&reply).map_err(|e| e.to_string())?; }
-                            }
-                        } else {
-                            for packet in overlay_tcp.on_packet(packet, now).await.map_err(|err| err.to_string())? {
-                                tun.write_packet(&packet).map_err(|err| err.to_string())?;
-                            }
-                        }
-                    }
-                    Egress::Stack => {
-                        if let Ok(datagram) = parse_udp(&packet) {
-                            // 让规则引擎有机会为 UDP 流量选线路（诊断 / 未来 UoT）。
-                            let _ = scene_router.decide(
-                                &znet_core::Target::Ip(datagram.dst),
-                                datagram.src,
-                                datagram.dst,
-                                znet_platform::SocketProto::Udp,
-                            );
-            let _ = udp.outbound(&datagram, now).await;
-                            let key = znet_stack::UdpKey::new(datagram.src, datagram.dst);
-                            if let Ok(reply) = udp.inbound(key, now).await {
-                                tun.write_packet(&reply).map_err(|err| err.to_string())?;
-                            }
-                        } else {
-                            for packet in tcp
-                                .on_packet(packet, now)
-                                .await
-                                .map_err(|err| err.to_string())?
-                            {
-                                tun.write_packet(&packet).map_err(|err| err.to_string())?;
-                            }
-                        }
-                    }
-                }
-            }
         }
     }
 }
@@ -1083,6 +831,20 @@ async fn shutdown_signal() {
     } else {
         let _ = tokio::signal::ctrl_c().await;
     }
+}
+
+fn default_log_path(config_path: &std::path::Path, service: bool) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    if service {
+        return PathBuf::from("/Library/Logs/z-net/znetd.log");
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = service;
+    config_path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join("znetd.log"))
+        .unwrap_or_else(|| std::env::temp_dir().join("znetd.log"))
 }
 
 #[cfg(test)]

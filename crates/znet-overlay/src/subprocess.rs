@@ -43,7 +43,9 @@ use std::time::{Duration, Instant};
 use znet_core::{NetError, NetResult};
 use znet_transport::{BoxDatagram, BoxFuture, BoxStreamAcceptor, BoxStreamConn};
 
-use crate::cli_json::{attach_subnets, mark_exit_nodes, parse_peers_json, parse_routes_json};
+use crate::cli_json::{
+    attach_next_hops, attach_subnets, mark_exit_nodes, parse_peers_json, parse_routes_json,
+};
 use crate::config::EasyTierConfig;
 use crate::provider::{EasyTierProvider, OverlayDataPlane, OverlayStatus, PeerInfo};
 use crate::routes::SubnetRoute;
@@ -406,6 +408,7 @@ impl SubprocessEasyTierProvider {
         // route 查询失败不该让整份对端列表作废：路由只是附加值。
         if let Ok(route_json) = self.cli.route_json(rpc) {
             if let Ok(routes) = parse_routes_json(&route_json, &peers) {
+                let _ = attach_next_hops(&route_json, &mut peers);
                 mark_exit_nodes(&mut peers, &routes);
                 attach_subnets(&mut peers, &routes);
             }

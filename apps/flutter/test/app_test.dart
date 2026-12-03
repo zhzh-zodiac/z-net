@@ -24,15 +24,37 @@ class AdministratorTakeoverClient extends MockDaemonClient {
   }
 }
 
+class DegradedTakeoverClient extends MockDaemonClient {
+  bool installed = false;
+  int enableAttempts = 0;
+
+  @override
+  Future<Map<String, dynamic>> status() async => {
+    ...await super.status(),
+    'platform': 'macos-utun',
+    'tun_available': true,
+    'phase': installed && enableAttempts > 0 ? 'running' : 'degraded',
+    'takeover': installed && enableAttempts > 0,
+  };
+
+  @override
+  Future<Map<String, dynamic>> setTakeover(bool enabled) async {
+    if (enabled) enableAttempts++;
+    return {'enabled': enabled};
+  }
+}
+
 class PeerExitClient extends MockDaemonClient {
   PeerExitClient(this.onlinePeers);
 
   final List<Map<String, dynamic>> onlinePeers;
   Map<String, dynamic>? submittedOutbound;
+  String? submittedInstanceName;
   bool? submittedEnableExitNode;
 
   @override
   Future<Map<String, dynamic>> netJoin({
+    String? instanceName,
     required String networkName,
     String? networkSecret,
     required String virtualIpv4,
@@ -40,8 +62,10 @@ class PeerExitClient extends MockDaemonClient {
     List<String>? subnets,
     bool? enableExitNode,
   }) async {
+    submittedInstanceName = instanceName;
     submittedEnableExitNode = enableExitNode;
     return super.netJoin(
+      instanceName: instanceName,
       networkName: networkName,
       networkSecret: networkSecret,
       virtualIpv4: virtualIpv4,
@@ -92,6 +116,103 @@ void main() {
     await tester.tap(find.text('组网对端出口 PeerExit').last);
     await tester.pumpAndSettle();
   }
+
+  testWidgets(
+    'subscription scene groups switch exclusively and expose child controls',
+    (tester) async {
+      size(tester);
+      final client = MockDaemonClient();
+      await client.subscriptionUpsert({
+        'id': 'second',
+        'name': '第二订阅',
+        'url': 'https://example.test/sub',
+      });
+      await client.exitSet('sub:demo');
+      await tester.pumpWidget(ZnetApp(client: client));
+      await tester.pumpAndSettle();
+
+      Finder cardFor(Finder child) =>
+          find.ancestor(of: child, matching: find.byType(Card)).first;
+
+      void expectSceneGroupStyle(Finder group, {required bool enabled}) {
+        final finder = cardFor(group);
+        final card = tester.widget<Card>(finder);
+        final palette = ZnetColors.of(tester.element(finder));
+        expect(card.color, enabled ? palette.accentSoft : palette.surface);
+        expect(
+          (card.shape! as RoundedRectangleBorder).side.color,
+          enabled ? palette.accentBorder : palette.border,
+        );
+      }
+
+      final first = find.byKey(const Key('scene-group-sub:demo'));
+      expectSceneGroupStyle(first, enabled: false);
+      await tester.ensureVisible(first);
+      await tester.tap(first);
+      await tester.pumpAndSettle();
+      expect(
+        (await client.listSceneGroups())
+            .where((group) => group.enabled)
+            .single
+            .id,
+        'sub:demo',
+      );
+
+      expectSceneGroupStyle(first, enabled: true);
+
+      final second = find.byKey(const Key('scene-group-sub:second'));
+      await tester.ensureVisible(second);
+      await tester.tap(second);
+      await tester.pumpAndSettle();
+      expect(
+        (await client.listSceneGroups())
+            .where((group) => group.enabled)
+            .single
+            .id,
+        'sub:second',
+      );
+      expect(
+        find.descendant(of: first, matching: find.text('未开启')),
+        findsOneWidget,
+      );
+
+      final details = find.byKey(const Key('scene-group-details-sub:second'));
+      await tester.ensureVisible(details);
+      await tester.tap(details);
+      await tester.pumpAndSettle();
+      expect(find.text('跳过规则 1 条'), findsOneWidget);
+      expect(find.text('MATCH,节点选择'), findsOneWidget);
+      await tester.tap(
+        find.byKey(const Key('scene-group-sub-sub:second-direct')),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        (await client.listSceneGroups()).last.scenes.first.enabled,
+        isFalse,
+      );
+
+      await tester.tap(find.byTooltip('关闭'));
+      await tester.pumpAndSettle();
+      final direct = find.byKey(const Key('scene-group-direct-exit'));
+      final suggestion = cardFor(direct);
+      final console = tester.widget<Column>(
+        find.ancestor(of: suggestion, matching: find.byType(Column)).first,
+      );
+      final suggestionIndex = console.children.indexOf(
+        tester.widget<Card>(suggestion),
+      );
+      expect(suggestionIndex, greaterThanOrEqualTo(0));
+      expect(
+        console.children[suggestionIndex + 1],
+        isA<SizedBox>().having((box) => box.height, 'height', 12),
+      );
+      await tester.ensureVisible(direct);
+      await tester.tap(direct);
+      await tester.pumpAndSettle();
+      expect((await client.status())['exit'], 'Direct');
+      expect(direct, findsNothing);
+    },
+  );
 
   testWidgets('EasyTier mesh switch disconnects and reconnects', (
     tester,
@@ -175,6 +296,56 @@ void main() {
       false,
     );
     expect(find.textContaining('已取消授权'), findsOneWidget);
+  });
+
+  testWidgets('degraded dry-run installs macOS helper and enables takeover', (
+    tester,
+  ) async {
+    size(tester);
+    final client = DegradedTakeoverClient();
+    var installations = 0;
+    await tester.pumpWidget(
+      ZnetApp(
+        client: client,
+        onInstallService: () async {
+          installations++;
+          client.installed = true;
+          return true;
+        },
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('takeover-switch')));
+    await tester.pumpAndSettle();
+    expect(installations, 1);
+    expect(client.enableAttempts, 1);
+    expect((await client.status())['phase'], 'running');
+    expect(
+      tester
+          .widget<ZnetSwitch>(find.byKey(const Key('takeover-switch')))
+          .loading,
+      false,
+    );
+    expect(find.textContaining('已自动安装系统服务并开启单 TUN 接管'), findsOneWidget);
+  });
+
+  testWidgets('degraded dry-run without installer clears loading state', (
+    tester,
+  ) async {
+    size(tester);
+    final client = DegradedTakeoverClient();
+    await tester.pumpWidget(ZnetApp(client: client));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('takeover-switch')));
+    await tester.pumpAndSettle();
+    expect(client.enableAttempts, 0);
+    expect(
+      tester
+          .widget<ZnetSwitch>(find.byKey(const Key('takeover-switch')))
+          .loading,
+      false,
+    );
+    expect(find.textContaining('当前为空跑模式'), findsOneWidget);
   });
 
   testWidgets('adds, toggles and deletes a local shared exit', (tester) async {

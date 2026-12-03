@@ -51,6 +51,40 @@ class DaemonProtocol {
       : throw const FormatException('Expected list');
 }
 
+class SubSceneSummary {
+  SubSceneSummary.fromJson(Map<String, dynamic> json)
+    : id = json['id'] as String,
+      name = json['name'] as String,
+      outbound = json['outbound'] as String,
+      enabled = json['enabled'] == true,
+      ruleCount = (json['rule_count'] as num?)?.toInt() ?? 0,
+      rules = List<String>.from(json['rules'] ?? const []);
+
+  final String id, name, outbound;
+  final bool enabled;
+  final int ruleCount;
+  final List<String> rules;
+}
+
+class SceneGroupSummary {
+  SceneGroupSummary.fromJson(Map<String, dynamic> json)
+    : id = json['id'] as String,
+      name = json['name'] as String,
+      enabled = json['enabled'] == true,
+      isSubscription = (json['source'] as Map?)?['kind'] == 'subscription',
+      scenes = DaemonProtocol.objects(
+        json['scenes'] ?? const [],
+      ).map(SubSceneSummary.fromJson).toList(),
+      skippedRuleCount = (json['skipped_rule_count'] as num?)?.toInt() ?? 0,
+      skippedSamples = List<String>.from(json['skipped_samples'] ?? const []);
+
+  final String id, name;
+  final bool enabled, isSubscription;
+  final List<SubSceneSummary> scenes;
+  final int skippedRuleCount;
+  final List<String> skippedSamples;
+}
+
 abstract class DaemonClient {
   Future<List<Map<String, dynamic>>> subscriptionList();
   Future<Map<String, dynamic>> subscriptionUpsert(
@@ -69,6 +103,19 @@ abstract class DaemonClient {
     required String id,
     String? name,
     required String content,
+    bool? importRules,
+  });
+
+  Future<Map<String, dynamic>> subscriptionSetImportRules(
+    String id,
+    bool enabled,
+  );
+  Future<List<SceneGroupSummary>> listSceneGroups({bool includeRules = false});
+  Future<Map<String, dynamic>> toggleSceneGroup(String id, {bool? enabled});
+  Future<Map<String, dynamic>> toggleSceneGroupSub(
+    String groupId,
+    String sceneId, {
+    bool? enabled,
   });
 
   Future<Map<String, dynamic>> status();
@@ -94,7 +141,10 @@ abstract class DaemonClient {
   });
   Future<Map<String, dynamic>> setTakeover(bool enabled);
   Future<Map<String, dynamic>> setOverlay(bool enabled);
+  Future<Map<String, dynamic>> setLogging(bool enabled);
+  Future<Map<String, dynamic>> logs({int limit = 200, bool clear = false});
   Future<Map<String, dynamic>> netJoin({
+    String? instanceName,
     required String networkName,
     String? networkSecret,
     required String virtualIpv4,
@@ -155,11 +205,9 @@ abstract class _SocketDaemonClient implements DaemonClient {
   @override
   Future<Map<String, dynamic>> subscriptionRefresh({String? id}) async =>
       DaemonProtocol.object(
-        await request(
-          'subscription-refresh',
-          {'id': id},
-          const Duration(seconds: 30),
-        ),
+        await request('subscription-refresh', {
+          'id': id,
+        }, const Duration(seconds: 30)),
       );
   @override
   Future<Map<String, dynamic>> subscriptionSelect({
@@ -180,11 +228,52 @@ abstract class _SocketDaemonClient implements DaemonClient {
     required String id,
     String? name,
     required String content,
+    bool? importRules,
   }) async => DaemonProtocol.object(
     await request('subscription-import-text', {
       'id': id,
       'name': name,
       'content': content,
+      'import_rules': ?importRules,
+    }),
+  );
+
+  @override
+  Future<Map<String, dynamic>> subscriptionSetImportRules(
+    String id,
+    bool enabled,
+  ) async => DaemonProtocol.object(
+    await request('subscription-set-import-rules', {
+      'id': id,
+      'enabled': enabled,
+    }),
+  );
+
+  @override
+  Future<List<SceneGroupSummary>> listSceneGroups({
+    bool includeRules = false,
+  }) async => DaemonProtocol.objects(
+    await request('scene-group-list', {'include_rules': includeRules}),
+  ).map(SceneGroupSummary.fromJson).toList();
+
+  @override
+  Future<Map<String, dynamic>> toggleSceneGroup(
+    String id, {
+    bool? enabled,
+  }) async => DaemonProtocol.object(
+    await request('scene-group-toggle', {'id': id, 'enabled': ?enabled}),
+  );
+
+  @override
+  Future<Map<String, dynamic>> toggleSceneGroupSub(
+    String groupId,
+    String sceneId, {
+    bool? enabled,
+  }) async => DaemonProtocol.object(
+    await request('scene-group-sub-toggle', {
+      'group_id': groupId,
+      'scene_id': sceneId,
+      'enabled': ?enabled,
     }),
   );
 
@@ -285,7 +374,20 @@ abstract class _SocketDaemonClient implements DaemonClient {
       DaemonProtocol.object(await request('set-overlay', {'enabled': enabled}));
 
   @override
+  Future<Map<String, dynamic>> setLogging(bool enabled) async =>
+      DaemonProtocol.object(await request('set-logging', {'enabled': enabled}));
+
+  @override
+  Future<Map<String, dynamic>> logs({
+    int limit = 200,
+    bool clear = false,
+  }) async => DaemonProtocol.object(
+    await request('logs', {'limit': limit, 'clear': clear}),
+  );
+
+  @override
   Future<Map<String, dynamic>> netJoin({
+    String? instanceName,
     required String networkName,
     String? networkSecret,
     required String virtualIpv4,
@@ -294,6 +396,8 @@ abstract class _SocketDaemonClient implements DaemonClient {
     bool? enableExitNode,
   }) async => DaemonProtocol.object(
     await request('net-join', {
+      if (instanceName != null && instanceName.trim().isNotEmpty)
+        'instance_name': instanceName.trim(),
       'network_name': networkName,
       if (networkSecret != null && networkSecret.isNotEmpty)
         'network_secret': networkSecret,
@@ -308,7 +412,7 @@ abstract class _SocketDaemonClient implements DaemonClient {
 /// One JSON request and one JSON response per Unix socket connection.
 class UdsDaemonClient extends _SocketDaemonClient {
   UdsDaemonClient(this.path, {super.timeout});
-  final String path;
+  String path;
 
   @override
   Future<Socket> connectSocket() => Socket.connect(

@@ -3,7 +3,8 @@ import 'daemon_client.dart';
 import 'theme.dart';
 
 String subscriptionSummary(Map<String, dynamic> sub) =>
-    '已导入 ${sub['node_count']} 节点 · ${DaemonProtocol.objects(sub['regions'] ?? []).length} 地区 · 跳过 ${sub['skipped_count']}';
+    '已导入 ${sub['node_count']} 节点 · ${DaemonProtocol.objects(sub['regions'] ?? []).length} 地区 · 跳过 ${sub['skipped_count']}'
+    '${sub['import_rules'] == false ? '' : ' · 规则: 直连 ${sub['direct_rule_count'] ?? 0} / 代理 ${sub['proxy_rule_count'] ?? 0}'}';
 
 Future<void> showSubscriptionImport(
   BuildContext context,
@@ -21,6 +22,7 @@ Future<void> showSubscriptionImport(
   var include = '';
   var exclude = '';
   var regions = true;
+  var importRules = true;
   var busy = false;
   String? error;
 
@@ -384,6 +386,15 @@ Future<void> showSubscriptionImport(
                         ),
                       ],
                     ],
+                    SwitchListTile(
+                      key: const Key('subscription-import-rules'),
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('导入订阅分流规则'),
+                      value: importRules,
+                      onChanged: busy
+                          ? null
+                          : (value) => update(() => importRules = value),
+                    ),
                     if (error != null) ...[
                       const SizedBox(height: 12),
                       Container(
@@ -435,6 +446,7 @@ Future<void> showSubscriptionImport(
                                             ? null
                                             : name.trim(),
                                         content: content,
+                                        importRules: importRules,
                                       );
                                     } else {
                                       await client.subscriptionUpsert({
@@ -447,6 +459,7 @@ Future<void> showSubscriptionImport(
                                             ? 'proxy:${proxy.trim()}'
                                             : policy,
                                         'region_groups': regions,
+                                        'import_rules': importRules,
                                         if (include.isNotEmpty)
                                           'include_regex': include,
                                         if (exclude.isNotEmpty)
@@ -665,6 +678,19 @@ class _SubscriptionDetailState extends State<SubscriptionDetail> {
           Text(
             '更新 ${date(sub['fetched_at_millis'])}',
             style: monoStyle(fontSize: 11, color: palette.textMuted),
+          ),
+          SwitchListTile(
+            key: const Key('subscription-edit-import-rules'),
+            contentPadding: EdgeInsets.zero,
+            title: const Text('导入订阅分流规则'),
+            value: sub['import_rules'] != false,
+            onChanged: busy
+                ? null
+                : (enabled) => act(() async {
+                    await widget.client.subscriptionSetImportRules(
+                      '${sub['id']}', enabled,
+                    );
+                  }),
           ),
           const SizedBox(height: 6),
           Wrap(

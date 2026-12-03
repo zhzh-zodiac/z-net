@@ -181,11 +181,9 @@ impl Takeover {
         let mut takeover = Self::default();
         for pair in pairs {
             if let Err(error) = runner.run(&pair.apply) {
-                let rollback_failed = takeover.rollback(runner).is_err();
-                let note = if rollback_failed {
-                    "; rollback also failed, system may be partially configured"
-                } else {
-                    "; rolled back applied changes"
+                let note = match takeover.rollback(runner) {
+                    Ok(()) => "; rolled back applied changes".to_owned(),
+                    Err(e) => format!("; rollback also failed: {e}"),
                 };
                 return Err(PlatformError::Plan(format!("{error}{note}")));
             }
@@ -224,13 +222,19 @@ impl Takeover {
         Ok(())
     }
 
-    /// 逆序执行还原清单（失败即中断，保留未还原部分供上层重试）。
+    /// 逆序执行还原清单（尝试全部命令，仅保留失败项供重试）。
     fn rollback(&mut self, runner: &mut dyn CommandRunner) -> Result<(), PlatformError> {
-        while let Some(command) = self.restore.last() {
-            runner.run(command)?;
-            self.restore.pop();
+        let mut errors = Vec::new();
+        let mut failed = Vec::new();
+        while let Some(command) = self.restore.pop() {
+            if let Err(err) = runner.run(&command) {
+                errors.push(format!("{}: {err}", command.display_line()));
+                failed.push(command);
+            }
         }
-        Ok(())
+        failed.reverse();
+        self.restore = failed;
+        if errors.is_empty() { Ok(()) } else { Err(PlatformError::Plan(errors.join("; "))) }
     }
 }
 
@@ -331,6 +335,18 @@ mod tests {
         assert!(takeover.is_empty());
     }
 
+    #[test]
+    fn restore_continues_after_failure_and_retries_only_failed_commands() {
+        let mut takeover = Takeover::apply(&pairs(), &mut DryRun::new()).unwrap();
+        let expected = takeover.restore_plan();
+        let mut runner = DryRun::failing_at(0);
+        let err = takeover.restore(&mut runner).unwrap_err();
+        assert!(err.to_string().contains(&expected[0].display_line()));
+        assert_eq!(runner.executed(), &expected[1..]);
+        assert_eq!(takeover.restore_plan(),expected[..1]);
+        takeover.restore(&mut runner).unwrap();
+        assert!(takeover.is_empty());
+    }
     #[test]
     fn restore_is_idempotent() {
         let mut runner = DryRun::new();

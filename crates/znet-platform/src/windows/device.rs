@@ -14,9 +14,20 @@ pub fn decode_packet(packet: &[u8]) -> Result<IpFamily, FrameError> {
     IpFamily::from_packet(packet)
 }
 
+#[cfg(any(windows,test))]
+pub(super) fn send_allocation_error(error: std::io::Error) -> Result<(), PlatformError> {
+    if error.raw_os_error() == Some(111) { Ok(()) } else { Err(error.into()) }
+}
+
 /// Packet boundary preserving I/O used by the daemon's TUN loop.
 pub trait PacketIo: Send + Sync {
     fn read_packet(&self) -> Result<Vec<u8>, PlatformError>;
+    fn read_packet_into(&self, buf: &mut [u8]) -> Result<usize, PlatformError> {
+        let packet = self.read_packet()?;
+        let dst = buf.get_mut(..packet.len()).ok_or_else(|| PlatformError::Tun("packet buffer too small".into()))?;
+        dst.copy_from_slice(&packet);
+        Ok(packet.len())
+    }
     fn write_packet(&self, packet: &[u8]) -> Result<(), PlatformError>;
     /// Ends the session so a reader blocked in [`Self::read_packet`] returns; idempotent.
     fn close(&self) {}
@@ -59,16 +70,9 @@ impl WintunDevice {
         self.interface_index
     }
     pub fn read_packet(&self, buf: &mut [u8]) -> Result<usize, PlatformError> {
-        let packet = self.io.read_packet()?;
-        decode_packet(&packet)?;
-        if packet.len() > buf.len() {
-            return Err(PlatformError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "packet buffer too small",
-            )));
-        }
-        buf[..packet.len()].copy_from_slice(&packet);
-        Ok(packet.len())
+        let size = self.io.read_packet_into(buf)?;
+        decode_packet(buf.get(..size).ok_or_else(|| PlatformError::Tun("invalid packet length".into()))?)?;
+        Ok(size)
     }
     /// End the session so a reader blocked in [`Self::read_packet`] returns.
     pub fn close(&self) {
@@ -203,6 +207,21 @@ impl PacketIo for MemoryWintun {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn full_ring_drops_only_that_packet() {
+        assert!(send_allocation_error(std::io::Error::from_raw_os_error(111)).is_ok());
+        assert!(send_allocation_error(std::io::Error::from_raw_os_error(6)).is_err());
+    }
+    #[test]
+    fn read_uses_callers_buffer() {
+        struct Into;
+        impl PacketIo for Into {
+            fn read_packet(&self) -> Result<Vec<u8>,PlatformError>{ panic!("unexpected allocation") }
+            fn read_packet_into(&self, buf:&mut [u8])->Result<usize,PlatformError>{ buf[0]=0x45; Ok(1) }
+            fn write_packet(&self,_:&[u8])->Result<(),PlatformError>{Ok(())}
+        }
+        assert_eq!(WintunDevice::from_session(Arc::new(Into)).read_packet(&mut [0;2]).unwrap(),1);
+    }
     #[test]
     fn raw_ipv4_ipv6_packets_roundtrip() {
         let (driver, app) = MemoryWintun::pair();

@@ -41,8 +41,12 @@ Future<void> main() async {
       onEnsureDaemon: launcher == null
           ? null
           : () => launcher.ensureRunning(client),
-      onInstallService: Platform.isWindows && launcher != null
+      onInstallService: launcher == null
+          ? null
+          : Platform.isWindows
           ? () => launcher.installWindowsService(client)
+          : Platform.isMacOS
+          ? () => launcher.installMacosHelper(client)
           : null,
       onDisposeDaemon: launcher?.dispose,
     ),

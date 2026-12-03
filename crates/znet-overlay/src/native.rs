@@ -71,7 +71,7 @@ fn toml_config(config: &EasyTierConfig) -> NetResult<TomlConfig> {
         ));
     }
     source.push_str(&format!(
-        "[network_identity]\nnetwork_name = {}\nnetwork_secret = {}\n[flags]\nno_tun = true\nuse_smoltcp = true\nenable_exit_node = {}\nproxy_forward_by_system = false\nmtu = {}\n",
+        "[network_identity]\nnetwork_name = {}\nnetwork_secret = {}\n[flags]\nbind_device = true\nno_tun = true\nuse_smoltcp = true\nenable_exit_node = {}\nproxy_forward_by_system = false\nmtu = {}\n",
         quoted(&config.network_name), quoted(&config.network_secret), config.enable_exit_node, config.mtu
     ));
     // The native manager has no RPC portal; none is opened.
@@ -213,6 +213,21 @@ impl EasyTierProvider for NativeEasyTierProvider {
                 } else {
                     PeerCost::Relay
                 };
+                let hop = route.next_hop_peer_id;
+                if peer.cost == PeerCost::Relay
+                    && hop != 0
+                    && hop != route.peer_id
+                    && info
+                        .my_node_info
+                        .as_ref()
+                        .is_none_or(|me| hop != me.peer_id)
+                {
+                    peer.next_hop_peer_id = Some(hop as u64);
+                    peer.next_hop_hostname =
+                        info.routes.iter().find(|r| r.peer_id == hop).and_then(|r| {
+                            (!r.hostname.trim().is_empty()).then(|| r.hostname.clone())
+                        });
+                }
                 peer.latency_ms =
                     (route.path_latency >= 0).then_some(route.path_latency.max(0) as u32);
                 peer.loss_rate = conn
@@ -378,6 +393,7 @@ mod tests {
         let native = toml_config(&config).unwrap();
         let flags = native.get_flags();
         assert!(flags.no_tun);
+        assert!(flags.bind_device);
         assert!(flags.use_smoltcp);
         assert!(flags.enable_exit_node);
         assert!(!flags.proxy_forward_by_system);

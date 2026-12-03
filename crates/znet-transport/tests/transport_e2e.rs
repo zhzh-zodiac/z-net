@@ -153,8 +153,11 @@ async fn os_transport_interface_index_skips_loopback() {
     let transport = OsTransport::with_interface_index(NonZeroU32::new(4242).unwrap());
     assert_eq!(
         transport.interface(),
-        Some(&InterfaceBinding::Index(NonZeroU32::new(4242).unwrap()))
+        Some(InterfaceBinding::Index(NonZeroU32::new(4242).unwrap()))
     );
+    let other = transport.clone();
+    other.update_interface(Some(InterfaceBinding::Index(NonZeroU32::new(4243).unwrap())));
+    assert_eq!(transport.interface(),other.interface());
     let (_, addr) = spawn_os_echo().await;
     let conn = transport.dial(Endpoint::direct(addr)).await;
     assert!(conn.is_ok(), "loopback dial should bypass binding");

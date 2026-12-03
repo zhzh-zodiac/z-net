@@ -240,7 +240,7 @@ impl WintunSession {
         let ptr =
             unsafe { (self.adapter.api.allocate)(self.handle as *mut c_void, packet.len() as u32) };
         if ptr.is_null() {
-            return Err(io::Error::last_os_error().into());
+            return super::device::send_allocation_error(io::Error::last_os_error());
         }
         // SAFETY: Allocation owns `packet.len()` writable bytes and send consumes it.
         unsafe {
@@ -251,6 +251,9 @@ impl WintunSession {
     }
 }
 impl PacketIo for WintunSession {
+    fn read_packet_into(&self, buf: &mut [u8]) -> Result<usize, PlatformError> {
+        self.read_packet(buf)
+    }
     fn read_packet(&self) -> Result<Vec<u8>, PlatformError> {
         let mut buf = vec![0; MAX_PACKET_LEN];
         let len = self.read_packet(&mut buf)?;

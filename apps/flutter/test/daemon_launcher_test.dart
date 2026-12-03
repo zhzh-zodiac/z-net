@@ -20,6 +20,20 @@ void main() {
     expect(script, contains('obj= LocalSystem'));
   });
 
+  test('macOS helper script installs the bundled daemon via launchd', () {
+    final script = DaemonLauncher.macosHelperInstallScript(
+      "/Applications/z-net.app/Contents/MacOS/znetd",
+      "/Users/O'Brien/Library/Application Support/z-net/znet.toml",
+    );
+    expect(script, contains('com.znet.daemon'));
+    expect(script, contains('/usr/local/libexec/znet/znetd'));
+    expect(script, contains('/var/run/znetd.sock'));
+    expect(script, contains('--service'));
+    expect(script, contains('subscriptions'));
+    expect(script, contains("O'\\''Brien"));
+    expect(script, contains('launchctl bootstrap system'));
+  });
+
   test('external TCP daemon receives pause request on graceful exit', () async {
     final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     final received = <String>[];
@@ -40,5 +54,25 @@ void main() {
     await serving;
     await server.close();
     expect(received.single, '{"cmd":"set-takeover","enabled":false}');
+  });
+
+  test('buildDefaultConfig uses sanitized hostname as instance_name', () {
+    expect(
+      DaemonLauncher.defaultInstanceName(rawHostname: 'My-MacBook.local'),
+      'My-MacBook',
+    );
+    expect(
+      DaemonLauncher.defaultInstanceName(rawHostname: '  "bad\\name"\n '),
+      'badname',
+    );
+    expect(
+      DaemonLauncher.defaultInstanceName(rawHostname: '   '),
+      'znet-desktop',
+    );
+    final config = DaemonLauncher.buildDefaultConfig(
+      instanceName: 'Office-PC.local',
+    );
+    expect(config, contains('instance_name = "Office-PC"'));
+    expect(config, isNot(contains('instance_name = "znet-desktop"')));
   });
 }

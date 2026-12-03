@@ -13,11 +13,209 @@ class DaemonLauncher {
   DaemonLauncher({required this.endpoint, DaemonCommandRunner? commandRunner})
     : _commandRunner = commandRunner ?? Process.run;
 
-  final String endpoint;
+  String endpoint;
   final DaemonCommandRunner _commandRunner;
   Process? _ownedProcess;
 
+  static const String macosHelperSocket = '/var/run/znetd.sock';
+  static const String macosHelperBinary = '/usr/local/libexec/znet/znetd';
+  static const String macosHelperLogPath = '/Library/Logs/z-net/znetd.log';
+
+  /// Computes `<size>:<mtime_secs>` for the bundled `znetd` binary.
+  String? bundledDaemonFingerprint() {
+    final bundledPath = _findDaemonBinary();
+    if (bundledPath == null) return null;
+    final bundled = File(bundledPath);
+    if (!bundled.existsSync()) return null;
+    try {
+      final stat = bundled.statSync();
+      final mtimeSecs = stat.modified.toUtc().millisecondsSinceEpoch ~/ 1000;
+      return '${stat.size}:$mtimeSecs';
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Cross-platform check: returns true when the running background daemon
+  /// differs from the bundled `znetd` (prefers `status['daemon_fingerprint']`,
+  /// falling back to the macOS helper file stat check for older daemons).
+  bool isServiceOutdated(Map<String, dynamic> status) {
+    final runningFp = status['daemon_fingerprint']?.toString().trim() ?? '';
+    final bundledFp = bundledDaemonFingerprint();
+    if (runningFp.isNotEmpty && bundledFp != null) {
+      // 比较大小即可兼容 `install` 复制后 mtime 变化的情况；若大小不同一定版本不一致。
+      final runningSize = runningFp.split(':').first;
+      final bundledSize = bundledFp.split(':').first;
+      if (runningSize != bundledSize) return true;
+      if (Platform.isMacOS) return isMacosHelperOutdated();
+      return false;
+    }
+    return isMacosHelperOutdated();
+  }
+
+  /// Returns true when a macOS root helper is installed but differs from the
+  /// newer `znetd` bundled with this app (so the UI can prompt a 1-click update).
+  bool isMacosHelperOutdated() {
+    if (!Platform.isMacOS) return false;
+    final installed = File(macosHelperBinary);
+    if (!installed.existsSync()) return false;
+    final bundledPath = _findDaemonBinary();
+    if (bundledPath == null || bundledPath == macosHelperBinary) return false;
+    final bundled = File(bundledPath);
+    if (!bundled.existsSync()) return false;
+    try {
+      final installedStat = installed.statSync();
+      final bundledStat = bundled.statSync();
+      return bundledStat.size != installedStat.size ||
+          bundledStat.modified.isAfter(installedStat.modified);
+    } catch (_) {
+      return false;
+    }
+  }
+
   static String _psQuote(String value) => value.replaceAll("'", "''");
+
+  static String _shQuote(String value) =>
+      "'${value.replaceAll("'", "'\\''")}'";
+
+  static String _appleScriptQuote(String value) =>
+      value.replaceAll('\\', '\\\\').replaceAll('"', '\\"');
+
+  /// Script run by the single elevated shell child process on macOS.
+  static String macosHelperInstallScript(
+    String daemonPath,
+    String configPath,
+  ) {
+    final daemon = _shQuote(daemonPath);
+    final config = _shQuote(configPath);
+    return '''
+#!/bin/bash
+set -euo pipefail
+source_bin=$daemon
+source_cfg=$config
+source_dir="\$(dirname "\$source_cfg")"
+helper=/usr/local/libexec/znet/znetd
+target_dir='/Library/Application Support/z-net'
+target_cfg="\$target_dir/znet.toml"
+log_dir='/Library/Logs/z-net'
+plist=/Library/LaunchDaemons/com.znet.daemon.plist
+
+install -d -m 755 "\$(dirname "\$helper")" "\$target_dir" "\$log_dir"
+
+# 先卸载旧服务并等待其彻底退出，避免 bootout 异步清理导致紧接的 bootstrap 报 I/O error (5)
+launchctl bootout system/com.znet.daemon 2>/dev/null || true
+for ((i=0; i<20; i++)); do
+  if ! launchctl print system/com.znet.daemon >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.5
+done
+rm -f /var/run/znetd.sock
+
+# 先删除旧文件再安装，确保 Apple Silicon 使用全新 inode 避免 AMFI 缓存冲突
+rm -f "\$helper"
+install -m 755 "\$source_bin" "\$helper"
+
+if [[ ! -f "\$target_cfg" || ( -f "\$source_cfg" && "\$source_cfg" -nt "\$target_cfg" ) ]]; then
+  install -m 600 "\$source_cfg" "\$target_cfg"
+  if [[ -d "\$source_dir/subscriptions" ]]; then
+    install -d -m 700 "\$target_dir/subscriptions"
+    cp -R "\$source_dir/subscriptions/." "\$target_dir/subscriptions/" 2>/dev/null || true
+  fi
+fi
+
+cat > "\$plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.znet.daemon</string>
+  <key>ProgramArguments</key><array>
+    <string>/usr/local/libexec/znet/znetd</string><string>--service</string>
+    <string>--config</string><string>/Library/Application Support/z-net/znet.toml</string>
+    <string>--socket</string><string>/var/run/znetd.sock</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>/Library/Logs/z-net/znetd.log</string>
+  <key>StandardErrorPath</key><string>/Library/Logs/z-net/znetd.log</string>
+</dict></plist>
+PLIST
+chown root:wheel "\$plist"
+chmod 644 "\$plist"
+
+launchctl enable system/com.znet.daemon 2>/dev/null || true
+bootstrapped=0
+for ((i=0; i<6; i++)); do
+  if launchctl bootstrap system "\$plist" 2>/dev/null; then
+    bootstrapped=1
+    break
+  fi
+  sleep 1
+done
+if [[ \$bootstrapped -eq 0 ]]; then
+  launchctl bootstrap system "\$plist"
+fi
+launchctl kickstart -k system/com.znet.daemon 2>/dev/null || true
+
+for ((i=0; i<30; i++)); do
+  if [[ -S /var/run/znetd.sock ]]; then exit 0; fi
+  sleep 0.5
+done
+echo 'Helper did not create /var/run/znetd.sock' >&2
+exit 1
+''';
+  }
+
+  /// Installs or repairs the macOS root launchd helper after one admin prompt.
+  Future<bool> installMacosHelper(DaemonClient client) async {
+    if (!Platform.isMacOS) return false;
+    final daemonPath = _findDaemonBinary();
+    if (daemonPath == null) return false;
+    final configPath = await _ensureConfigFile();
+    if (_ownedProcess != null) await shutdownGracefully();
+
+    Directory? tempDir;
+    try {
+      tempDir = await Directory.systemTemp.createTemp('znet-macos-helper-');
+      final script = File('${tempDir.path}/install.sh');
+      await script.writeAsString(
+        macosHelperInstallScript(daemonPath, configPath),
+      );
+      final escapedPath = _appleScriptQuote(script.path);
+      final appleScript =
+          'do shell script "/bin/bash " & quoted form of "$escapedPath" '
+          'with administrator privileges';
+      final result = await _commandRunner('osascript', ['-e', appleScript]);
+      if (result.exitCode == 0) {
+        final previousEndpoint = endpoint;
+        endpoint = macosHelperSocket;
+        if (client is UdsDaemonClient) {
+          client.path = macosHelperSocket;
+        }
+        final deadline = DateTime.now().add(const Duration(seconds: 15));
+        while (DateTime.now().isBefore(deadline)) {
+          if (await _isAlive(client)) return true;
+          await Future<void>.delayed(const Duration(milliseconds: 250));
+        }
+        endpoint = previousEndpoint;
+        if (client is UdsDaemonClient) {
+          client.path = previousEndpoint;
+        }
+      }
+    } catch (_) {
+      // Prompt cancellation or osascript errors fall back to the unprivileged daemon.
+    } finally {
+      if (tempDir != null) {
+        try {
+          await tempDir.delete(recursive: true);
+        } catch (_) {}
+      }
+    }
+    try {
+      await ensureRunning(client);
+    } catch (_) {}
+    return false;
+  }
 
   /// Script run by the single elevated PowerShell child process.
   static String windowsServiceInstallScript(
@@ -110,6 +308,25 @@ if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
       await ensureRunning(client);
     } catch (_) {}
     return false;
+  }
+
+  /// Derives a safe default EasyTier `instance_name` from the OS hostname.
+  static String defaultInstanceName({String? rawHostname}) {
+    var name = (rawHostname ?? Platform.localHostname).trim();
+    if (name.toLowerCase().endsWith('.local')) {
+      name = name.substring(0, name.length - 6).trim();
+    }
+    name = name.replaceAll(RegExp(r'["\\\r\n\t]'), '').trim();
+    return name.isEmpty ? 'znet-desktop' : name;
+  }
+
+  /// Builds the initial `znet.toml` populated with the local machine hostname.
+  static String buildDefaultConfig({String? instanceName}) {
+    final safeName = defaultInstanceName(rawHostname: instanceName);
+    return defaultConfigTemplate.replaceFirst(
+      'instance_name = "znet-desktop"',
+      'instance_name = "$safeName"',
+    );
   }
 
   static const String defaultConfigTemplate = '''
@@ -395,7 +612,7 @@ auto_takeover = false
       }
     }
     if (!configFile.existsSync()) {
-      await configFile.writeAsString(defaultConfigTemplate);
+      await configFile.writeAsString(buildDefaultConfig());
     }
     return configFile.path;
   }

@@ -27,6 +27,8 @@ pub fn render(command: &Command, response: &Response) -> String {
         Command::Status => render_status(&data),
         Command::NetRoutes => render_routes(&data),
         Command::SceneList => render_scene_list(&data),
+        Command::SceneGroupList { .. } => render_scene_groups(&data),
+        Command::SceneGroupToggle { .. } | Command::SceneGroupSubToggle { .. } => render_reload(response),
         Command::OutboundList => serde_json::to_string_pretty(&data).unwrap_or_default(),
         Command::UpsertOutbound { .. }
         | Command::DeleteOutbound { .. }
@@ -42,6 +44,53 @@ pub fn render(command: &Command, response: &Response) -> String {
         Command::Reload { .. } => render_reload(response),
         Command::SnapshotExport { .. } => serde_json::to_string_pretty(&data).unwrap_or_default(),
         Command::SnapshotImport { .. } => render_reload(response),
+        Command::LogSet { .. } => {
+            let enabled = data.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+            let path = data
+                .get("log_path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("-");
+            format!(
+                "诊断日志已{}（文件：{}）",
+                if enabled { "开启" } else { "关闭" },
+                path
+            )
+        }
+        Command::LogTail { clear, .. } => {
+            if *clear {
+                "诊断日志已清空".to_owned()
+            } else {
+                let enabled = data.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+                let path = data
+                    .get("log_path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-");
+                let lines = data
+                    .get("lines")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default();
+                if lines.is_empty() {
+                    format!(
+                        "诊断日志：{}（文件：{}）\n（暂无日志）",
+                        if enabled { "开启" } else { "关闭" },
+                        path
+                    )
+                } else {
+                    format!(
+                        "诊断日志：{}（文件：{}）\n{}",
+                        if enabled { "开启" } else { "关闭" },
+                        path,
+                        lines
+                    )
+                }
+            }
+        }
         Command::Help => crate::args::USAGE.to_owned(),
     }
 }
@@ -229,6 +278,31 @@ pub fn render_status(data: &serde_json::Value) -> String {
                 .and_then(|v| v.as_str())
                 .unwrap_or("-"),
         ));
+    }
+    out.push_str(&render_scene_groups(&data["scene_groups"]));
+    out
+}
+
+fn render_scene_groups(data: &serde_json::Value) -> String {
+    use std::fmt::Write;
+    let mut out = String::from("scene groups\n");
+    let groups = data.as_array().map(Vec::as_slice).unwrap_or_default();
+    if groups.is_empty() {
+        out.push_str("  (none)\n");
+    }
+    for group in groups {
+        let state = |value: &serde_json::Value| if value["enabled"] == true { "on" } else { "off" };
+        let _ = writeln!(out, "  [{}] {} {} ({}, skipped {})",
+            state(group), group["id"].as_str().unwrap_or("?"), group["name"].as_str().unwrap_or("?"),
+            group["source"]["kind"].as_str().unwrap_or("?"), number(group, "skipped_rule_count"));
+        for scene in group["scenes"].as_array().into_iter().flatten() {
+            let _ = writeln!(out, "    [{}] {} -> {} ({} rules)",
+                state(scene), scene["id"].as_str().unwrap_or("?"),
+                scene["outbound"].as_str().unwrap_or("?"), number(scene, "rule_count"));
+            for rule in scene["rules"].as_array().into_iter().flatten().filter_map(|rule| rule.as_str()) {
+                let _ = writeln!(out, "      {rule}");
+            }
+        }
     }
     out
 }
@@ -580,6 +654,7 @@ mod tests {
         });
         let text = render(
             &Command::NetJoin {
+                instance_name: None,
                 network_name: "rea-home".into(),
                 virtual_ipv4: "10.144.0.3/24".into(),
                 peers: vec![],

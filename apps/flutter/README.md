@@ -17,4 +17,29 @@ flutter test
 flutter run -d macos
 ```
 
+## macOS 本地打包与测试
+
+在仓库根目录执行打包脚本 `scripts/package-macos.sh`，会自动编译 Rust 后端（`znetd`、`znet-cli`）与 Flutter macOS Release，将二进制内置到 `z-net.app/Contents/MacOS/` 并完成 ad-hoc 重签：
+
+```sh
+# 一键构建便携包（输出到 dist/z-net-macos-<arch>/），加 --dmg 同时生成 .dmg
+./scripts/package-macos.sh --dmg
+```
+
+运行测试：
+
+```sh
+# 方式 A：直接打开便携版（无 root 权限，默认以 --dry-run 空跑模式启动，仅控制面）
+open dist/z-net-macos-arm64/z-net.app
+
+# 方式 B：测试真实单 TUN 接管（需 root 权限），先安装系统 launchd helper 再打开应用
+sudo dist/z-net-macos-arm64/install-macos-helper.sh dist/z-net-macos-arm64/znetd
+open dist/z-net-macos-arm64/z-net.app
+
+# 卸载 macOS 系统 helper
+sudo dist/z-net-macos-arm64/uninstall-macos-helper.sh
+```
+
+> 说明：Windows 打包使用 `powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1`，产物输出到 `dist\z-net-windows-x64\`。
+
 无需第三方运行时包。`MockDaemonClient` 提供四个场景、对端设备、家庭子网、连接和快照同步示例数据。

@@ -363,6 +363,7 @@ pub struct RouteDecision {
 #[derive(Debug, Clone, Default)]
 pub struct RuleTable {
     groups: Vec<CompiledGroup>,
+    active_process_rules: bool,
     default_outbound: Option<String>,
 }
 
@@ -391,10 +392,13 @@ impl RuleTable {
             });
         }
         Ok(Self {
+            active_process_rules: compiled.iter().any(|g| g.enabled && g.rules.iter().any(|r| matches!(r.kind, RuleKind::ProcessName | RuleKind::ProcessPathRegex))),
             groups: compiled,
             default_outbound,
         })
     }
+
+    pub fn has_active_process_rules(&self) -> bool { self.active_process_rules }
 
     pub fn groups(&self) -> &[CompiledGroup] {
         &self.groups
@@ -464,6 +468,8 @@ impl RuleEngine {
             table: RwLock::new(Arc::new(table)),
         }
     }
+
+    pub fn has_active_process_rules(&self) -> bool { self.snapshot().has_active_process_rules() }
 
     /// 空表。
     pub fn empty() -> Self {

@@ -38,7 +38,7 @@ use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use znet_core::{
     AnyTlsOutbound, DirectOutbound, HttpOutbound, Hysteria2Outbound, NetError, NetResult, Outbound,
-    PeerExitOutbound, SceneRuleGroup, ShadowsocksOutbound, Socks5Outbound, TrojanOutbound,
+    PeerExitOutbound, SceneGroup, SceneRuleGroup, ShadowsocksOutbound, Socks5Outbound, TrojanOutbound,
     VmessOutbound, DEFAULT_EXIT_DISCOVERY_PORT, DEFAULT_PEER_EXIT_PORT,
 };
 use znet_overlay::{EasyTierConfig, PeerUri};
@@ -92,6 +92,8 @@ pub struct ZnetConfig {
     /// 场景规则组（含 `enabled` 开关）。
     #[serde(default)]
     pub scenes: Vec<SceneRuleGroup>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scene_groups: Vec<SceneGroup>,
     /// 内置 fake-ip DNS。
     #[serde(default)]
     pub dns: DnsConfig,
@@ -318,18 +320,42 @@ impl ZnetConfig {
                 )));
             }
         }
-        // 上面的「必须存在」放宽后，逐个场景再确认一次不落到空引用。
-        for scene in &self.scenes {
-            let target = scene.outbound.as_str();
-            if !names.contains(&target)
-                && !group_names.contains(&target)
-                && !self.subscription_target(target)
-            {
-                return Err(NetError::Config(format!(
-                    "scene {:?} target {target:?} is neither an outbound nor a urltest group",
-                    scene.id
-                )));
+        let mut scene_group_ids = std::collections::HashSet::new();
+        let mut active_subscription = false;
+        for group in &self.scene_groups {
+            if group.id.trim().is_empty() || !scene_group_ids.insert(&group.id) {
+                return Err(NetError::Config(format!("empty or duplicate scene group ID {:?}", group.id)));
             }
+            if let Some(id) = group.subscription_id() {
+                if group.id != format!("sub:{id}")
+                    || !self.subscriptions.iter().any(|sub| sub.id == id && sub.enabled && sub.import_rules)
+                {
+                    return Err(NetError::Config(format!("invalid subscription scene group {:?}", group.id)));
+                }
+                if group.enabled && std::mem::replace(&mut active_subscription, true) {
+                    return Err(NetError::Config("only one subscription scene group may be enabled".into()));
+                }
+            }
+            let mut child_ids = std::collections::HashSet::new();
+            for scene in &group.scenes {
+                if scene.id.trim().is_empty() || !child_ids.insert(&scene.id) {
+                    return Err(NetError::Config(format!(
+                        "empty or duplicate scene ID {:?} in group {:?}", scene.id, group.id
+                    )));
+                }
+                let target = scene.outbound.as_str();
+                if !names.contains(&target)
+                    && !group_names.contains(&target)
+                    && !self.subscription_target(target)
+                    && !self.cached_subscription_node(target)
+                    && !(group.is_subscription() && target == "direct")
+                {
+                    return Err(NetError::Config(format!(
+                        "scene {}/{} references unknown outbound {target:?}", group.id, scene.id
+                    )));
+                }
+            }
+            znet_proxy::rules::RuleTable::compile(&group.scenes, None)?;
         }
 
         self.dns.validate()?;
@@ -360,6 +386,15 @@ impl ZnetConfig {
     pub fn subscription_target(&self, name: &str) -> bool {
         self.subscription_names().iter().any(|n| n == name)
     }
+    fn cached_subscription_node(&self, name: &str) -> bool {
+        let Some((id, _)) = name.strip_prefix("sub:").and_then(|name| name.split_once('/')) else {
+            return false;
+        };
+        self.subscriptions.iter().any(|sub| sub.enabled && sub.id == id)
+            && znet_sub::SubscriptionCache::load(self.subscription_cache_dir().join(format!("{id}.json")))
+                .is_ok_and(|cache| cache.nodes.iter().any(|node| node.outbound_name == name))
+    }
+
     pub fn subscription_cache_dir(&self) -> PathBuf {
         self.source_path
             .as_deref()
@@ -1252,6 +1287,9 @@ impl BypassConfig {
 /// 默认旁路网段（与 [`crate::bypass`] 的默认清单保持一致）。
 fn znet_core_bypass_defaults() -> Vec<IpNet> {
     [
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
         "192.168.65.0/24", // docker vpnkit
         "100.64.0.0/10",   // aTrust 容器隧道网关
         "127.0.0.0/8",
@@ -1515,6 +1553,9 @@ pub struct DaemonConfig {
     pub auto_takeover: bool,
     #[serde(default)]
     pub shared_exits: Vec<SharedExitConfig>,
+    /// 是否开启详细诊断日志（默认关闭，可通过控制面实时开关）。
+    #[serde(default)]
+    pub debug_logging: bool,
 }
 
 impl Default for DaemonConfig {
@@ -1531,6 +1572,7 @@ impl Default for DaemonConfig {
             dns_service: default_dns_service(),
             auto_takeover: false,
             shared_exits: Vec::new(),
+            debug_logging: false,
         }
     }
 }

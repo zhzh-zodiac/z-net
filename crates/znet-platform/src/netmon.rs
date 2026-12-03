@@ -378,6 +378,44 @@ pub fn hardware_port_kind(output: &str, device: &str) -> InterfaceKind {
         .unwrap_or(InterfaceKind::Other)
 }
 
+/// 解析 `networksetup -listnetworkserviceorder`，由 BSD 设备名（如 `en8`）反查网络服务名（如 `USB 10/100/1000 LAN`）。
+///
+/// 跳过带 `(*)` 标记的已禁用服务。
+pub fn parse_network_service_for_device(output: &str, device: &str) -> Option<String> {
+    let mut current_service: Option<String> = None;
+    for raw in output.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            current_service = None;
+            continue;
+        }
+        if line.starts_with("(*)") {
+            current_service = None;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('(') {
+            if let Some((prefix, tail)) = rest.split_once(')') {
+                if !prefix.is_empty() && prefix.chars().all(|c| c.is_ascii_digit()) {
+                    let name = tail.trim();
+                    if !name.is_empty() {
+                        current_service = Some(name.to_owned());
+                    }
+                    continue;
+                }
+            }
+        }
+        if let Some(service) = &current_service {
+            if let Some(after_device) = line.split("Device:").nth(1) {
+                let dev = after_device.trim().trim_end_matches(')').trim();
+                if dev == device {
+                    return Some(service.clone());
+                }
+            }
+        }
+    }
+    None
+}
+
 /// 无硬件端口表时按接口名猜：`en0` 在 Mac 笔记本上默认是 Wi-Fi。
 fn kind_from_interface_name(name: &str) -> InterfaceKind {
     match name {
@@ -874,5 +912,32 @@ mod tests {
             }
             results.remove(0)
         }
+    }
+
+    #[test]
+    fn parse_network_service_for_device_maps_active_and_skips_disabled() {
+        let sample = "\
+An asterisk (*) denotes that a network service is disabled.
+(*) Disabled LAN
+(Hardware Port: Disabled LAN, Device: en8)
+
+(1) AX88179A
+(Hardware Port: AX88179A, Device: en7)
+
+(2) USB 10/100/1000 LAN
+(Hardware Port: USB 10/100/1000 LAN, Device: en8)
+
+(3) Wi-Fi
+(Hardware Port: Wi-Fi, Device: en0)
+";
+        assert_eq!(
+            parse_network_service_for_device(sample, "en8").as_deref(),
+            Some("USB 10/100/1000 LAN")
+        );
+        assert_eq!(
+            parse_network_service_for_device(sample, "en0").as_deref(),
+            Some("Wi-Fi")
+        );
+        assert_eq!(parse_network_service_for_device(sample, "en99"), None);
     }
 }

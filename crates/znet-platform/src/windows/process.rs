@@ -16,6 +16,9 @@ pub struct IpHelperConnection {
 /// use GetExtendedTcpTable/GetExtendedUdpTable and QueryFullProcessImageNameW.
 pub trait IpHelperSource: Send + Sync {
     fn connections(&self, proto: SocketProto) -> Result<Vec<IpHelperConnection>, PlatformError>;
+    fn connections_for_family(&self, proto: SocketProto, ip: std::net::IpAddr) -> Result<Vec<IpHelperConnection>, PlatformError> {
+        Ok(self.connections(proto)?.into_iter().filter(|r| r.local.is_ipv4() == ip.is_ipv4()).collect())
+    }
     fn image_path(&self, pid: u32) -> Result<Option<String>, PlatformError>;
 }
 
@@ -62,7 +65,7 @@ impl WindowsProcessResolver {
 }
 impl ProcessResolver for WindowsProcessResolver {
     fn resolve(&self, key: &SocketKey) -> Result<Option<ProcessMatch>, PlatformError> {
-        let rows = self.source.connections(key.proto)?;
+        let rows = self.source.connections_for_family(key.proto, key.local.ip())?;
         let row = if key.proto == SocketProto::Udp {
             rows.iter().find(|r| {
                 r.local == key.local
@@ -309,9 +312,14 @@ mod system {
             &self,
             proto: SocketProto,
         ) -> Result<Vec<IpHelperConnection>, PlatformError> {
+            let mut out = self.connections_for_family(proto, Ipv4Addr::UNSPECIFIED.into())?;
+            out.extend(self.connections_for_family(proto, Ipv6Addr::UNSPECIFIED.into())?);
+            Ok(out)
+        }
+        fn connections_for_family(&self, proto: SocketProto, ip: std::net::IpAddr) -> Result<Vec<IpHelperConnection>, PlatformError> {
             let mut out = Vec::new();
-            match proto {
-                SocketProto::Tcp => {
+            match (proto, ip.is_ipv4()) {
+                (SocketProto::Tcp, true) => {
                     for r in rows::<Tcp4>(&table(proto, 2)?)? {
                         out.push(IpHelperConnection {
                             proto,
@@ -320,6 +328,8 @@ mod system {
                             pid: r.pid,
                         });
                     }
+                }
+                (SocketProto::Tcp, false) => {
                     for r in rows::<Tcp6>(&table(proto, 23)?)? {
                         out.push(IpHelperConnection {
                             proto,
@@ -329,7 +339,7 @@ mod system {
                         });
                     }
                 }
-                SocketProto::Udp => {
+                (SocketProto::Udp, true) => {
                     for r in rows::<Udp4>(&table(proto, 2)?)? {
                         out.push(IpHelperConnection {
                             proto,
@@ -338,6 +348,8 @@ mod system {
                             pid: r.pid,
                         });
                     }
+                }
+                (SocketProto::Udp, false) => {
                     for r in rows::<Udp6>(&table(proto, 23)?)? {
                         out.push(IpHelperConnection {
                             proto,
@@ -355,17 +367,19 @@ mod system {
             if handle.is_null() {
                 return Ok(None);
             }
-            let mut image = vec![0u16; 32768];
-            let mut size = image.len() as u32;
-            let ok =
-                unsafe { QueryFullProcessImageNameW(handle, 0, image.as_mut_ptr(), &mut size) };
+            let mut image = vec![0u16; 1024];
+            let path = loop {
+                let mut size = image.len() as u32;
+                if unsafe { QueryFullProcessImageNameW(handle, 0, image.as_mut_ptr(), &mut size) } != 0 {
+                    break Some(String::from_utf16_lossy(&image[..size as usize]));
+                }
+                if std::io::Error::last_os_error().raw_os_error() != Some(122) || image.len() >= 32768 { break None; }
+                image.resize(image.len() * 2, 0);
+            };
             unsafe {
                 CloseHandle(handle);
             }
-            if ok == 0 {
-                return Ok(None);
-            }
-            Ok(Some(String::from_utf16_lossy(&image[..size as usize])))
+            Ok(path)
         }
     }
 }

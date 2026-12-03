@@ -43,7 +43,7 @@ pub fn normalize_domain(domain: &str) -> String {
     domain.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
-/// 条目索引 → 假 IP。索引从 1 开始，跳过网段地址本身。
+/// 条目索引 → 假 IP。索引从 2 开始，跳过网段地址和虚拟 DNS。
 fn ip_for_index(index: u32) -> Ipv4Addr {
     Ipv4Addr::from(u32::from(FAKE_IP_BASE) + index)
 }
@@ -78,7 +78,7 @@ impl FakeIpPool {
 
     /// 指定 LRU 上限；超出网段容量时自动收敛到可用上限。
     pub fn with_capacity(capacity: usize) -> Self {
-        let max_usable = (FAKE_IP_ADDRESS_COUNT - 1) as usize;
+        let max_usable = (FAKE_IP_ADDRESS_COUNT - 2) as usize;
         Self {
             capacity: capacity.clamp(1, max_usable),
             ttl_millis: DEFAULT_TTL_SECS as i64 * 1000,
@@ -86,7 +86,7 @@ impl FakeIpPool {
             by_ip: HashMap::new(),
             order: VecDeque::new(),
             free: Vec::new(),
-            next_index: 0,
+            next_index: 1,
             tick: 0,
         }
     }
@@ -149,13 +149,21 @@ impl FakeIpPool {
         let ip = match self.free.pop() {
             Some(ip) => ip,
             None => {
-                if self.next_index + 1 >= FAKE_IP_ADDRESS_COUNT {
-                    return Err(StackError::Malformed(
-                        "fake ip pool exhausted the 198.18.0.0/15 range".into(),
-                    ));
+                let mut allocated = None;
+                for _ in 0..(FAKE_IP_ADDRESS_COUNT - 2) {
+                    if self.next_index + 1 >= FAKE_IP_ADDRESS_COUNT {
+                        self.next_index = 1;
+                    }
+                    self.next_index += 1;
+                    let candidate = ip_for_index(self.next_index);
+                    if !self.by_ip.contains_key(&candidate) {
+                        allocated = Some(candidate);
+                        break;
+                    }
                 }
-                self.next_index += 1;
-                ip_for_index(self.next_index)
+                allocated.ok_or_else(|| {
+                    StackError::Malformed("fake ip pool exhausted the 198.18.0.0/15 range".into())
+                })?
             }
         };
 
@@ -198,7 +206,6 @@ impl FakeIpPool {
         self.by_ip.clear();
         self.order.clear();
         self.free.clear();
-        self.next_index = 0;
         removed
     }
 
@@ -272,7 +279,7 @@ mod tests {
         let mut pool = FakeIpPool::new();
         let ip = pool.allocate("example.com", 0).unwrap();
         assert_eq!(ip.octets()[0..2], [198, 18]);
-        assert_eq!(ip, ip_for_index(1));
+        assert_eq!(ip, ip_for_index(2));
         assert_eq!(pool.len(), 1);
     }
 
@@ -372,6 +379,14 @@ mod tests {
         assert_eq!(pool.clear(), 2);
         assert!(pool.is_empty());
         assert_eq!(pool.lookup_domain(ip), None);
+        assert_eq!(pool.allocate("three.example",0).unwrap(),ip_for_index(4));
+        pool.clear();
+        pool.next_index = FAKE_IP_ADDRESS_COUNT - 1;
+        assert_eq!(pool.allocate("wrap.example",0).unwrap(),ip_for_index(2));
+        // Wrap around again while 198.18.0.2 is still active: must skip it.
+        pool.next_index = FAKE_IP_ADDRESS_COUNT - 1;
+        assert_eq!(pool.allocate("wrap2.example",0).unwrap(),ip_for_index(3));
+        assert_eq!(pool.lookup_domain(ip_for_index(2)), Some("wrap.example"));
     }
 
     #[test]

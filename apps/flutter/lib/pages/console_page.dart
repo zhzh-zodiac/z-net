@@ -1,0 +1,1796 @@
+part of '../app.dart';
+
+extension _ConsolePageExt on _DashboardState {
+  // -------------------------------------------------------------- 主控台 Hero
+
+  Widget _takeoverControls(ZnetPalette palette) => Row(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      Column(
+        crossAxisAlignment: CrossAxisAlignment.end,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            '系统接管',
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+              color: palette.textPrimary,
+            ),
+          ),
+          const SizedBox(height: 2),
+          Text(
+            _effectiveTakeoverPending == null
+                ? '关闭将还原路由与 DNS'
+                : _effectiveTakeoverPending!
+                ? '正在创建 znet0 与下发路由...'
+                : '正在撤销路由与 NRPT DNS...',
+            style: TextStyle(fontSize: 10, color: palette.textMuted),
+          ),
+        ],
+      ),
+      const SizedBox(width: 12),
+      ZnetSwitch(
+        key: const Key('takeover-switch'),
+        value: _effectiveTakeoverPending ?? _takeoverOn,
+        loading: _effectiveTakeoverPending != null,
+        activeColor: _effectiveTakeoverPending == false ? palette.amber : null,
+        width: 42,
+        height: 24,
+        onChanged: _busy || _effectiveTakeoverPending != null
+            ? null
+            : _toggleTakeover,
+      ),
+    ],
+  );
+
+  Widget _hero() {
+    final palette = ZnetColors.of(context);
+    final phase = _status['phase'];
+    final pending = _effectiveTakeoverPending;
+    final running = phase == 'running';
+    final paused = phase == 'paused';
+    final accent = pending != null
+        ? (pending ? palette.accent : palette.amber)
+        : running
+        ? palette.accent
+        : paused
+        ? palette.textMuted
+        : palette.amber;
+    final title = pending != null
+        ? (pending ? '正在开启单 TUN 接管...' : '正在暂停并还原系统网络...')
+        : running
+        ? '单 TUN 接管运行中'
+        : paused
+        ? '已暂停接管（系统直连）'
+        : phase == 'degraded'
+        ? '仅控制面（空跑）'
+        : '未连接';
+    final summary =
+        '虚拟 IP ${_status['virtual_ipv4'] ?? '未分配'} · '
+        '活跃连接 ${_conns.length} · '
+        '默认出口 ${_status['exit'] ?? '未设置'}';
+    final left = Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Container(
+          width: 40,
+          height: 40,
+          decoration: BoxDecoration(
+            color: pending == true || (pending == null && running)
+                ? palette.accentSoft
+                : palette.surfaceHover,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(
+              color: pending == true || (pending == null && running)
+                  ? palette.accentBorder
+                  : palette.border,
+            ),
+          ),
+          child: Center(
+            child: pending == null
+                ? Icon(Icons.shield_outlined, size: 19, color: accent)
+                : SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: accent,
+                    ),
+                  ),
+          ),
+        ),
+        const SizedBox(width: 12),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 14.5,
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: -0.2,
+                  color: palette.textPrimary,
+                ),
+              ),
+              const SizedBox(height: 5),
+              Row(
+                children: [
+                  _microTag(
+                    '${_status['platform']}' == 'macos-utun'
+                        ? '${_status['tun'] ?? 'utun'} · utun'
+                        : 'znet0 · Wintun',
+                    palette.textSecondary,
+                  ),
+                  const SizedBox(width: 6),
+                  _pill(
+                    pending != null
+                        ? (pending ? '开启中' : '还原中')
+                        : paused
+                        ? '系统直连'
+                        : running
+                        ? '运行中'
+                        : '空跑',
+                    accent,
+                  ),
+                ],
+              ),
+              const SizedBox(height: 7),
+              Text(
+                summary,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: monoStyle(fontSize: 10.5, color: palette.textSecondary),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 220),
+      curve: Curves.easeOutCubic,
+      clipBehavior: Clip.antiAlias,
+      decoration: BoxDecoration(
+        color: palette.surface,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(
+          color: running ? palette.accentBorder : palette.border,
+        ),
+        boxShadow: running
+            ? [
+                BoxShadow(
+                  color: palette.accent.withValues(alpha: 0.07),
+                  blurRadius: 22,
+                  offset: const Offset(0, 6),
+                ),
+              ]
+            : null,
+      ),
+      child: Stack(
+        children: [
+          Padding(
+            padding: const EdgeInsets.all(16),
+            child: LayoutBuilder(
+              builder: (context, size) {
+                if (!_showTakeoverSwitch) return left;
+                final controls = _takeoverControls(palette);
+                if (size.maxWidth < 460) {
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      left,
+                      const SizedBox(height: 12),
+                      Align(alignment: Alignment.centerRight, child: controls),
+                    ],
+                  );
+                }
+                return Row(
+                  children: [
+                    Expanded(child: left),
+                    const SizedBox(width: 14),
+                    controls,
+                  ],
+                );
+              },
+            ),
+          ),
+          if (pending != null)
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 0,
+              child: LinearProgressIndicator(
+                minHeight: 2,
+                color: accent,
+                backgroundColor: pending
+                    ? palette.accentSoft
+                    : palette.amber.withValues(alpha: 0.13),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _console(bool desktop) {
+    final palette = ZnetColors.of(context);
+    final directNames = _lines
+        .where((line) => line['type'] == 'direct')
+        .map((line) => line['name'] as String)
+        .toList();
+    final showExitSuggestion =
+        _sceneGroups.any((group) => group.isSubscription && group.enabled) &&
+        !directNames.contains(_status['exit']) &&
+        _status['exit'] != 'direct';
+    final direct = directNames.contains('direct') || directNames.isEmpty
+        ? 'direct'
+        : directNames.first;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _hero(),
+        const SizedBox(height: 18),
+        if (showExitSuggestion)
+          Card(
+            color: palette.accentSoft,
+            child: ListTile(
+              title: const Text('已启用订阅分流规则，建议将默认出口切换为直连，避免国内应用绕行。'),
+              trailing: TextButton(
+                key: const Key('scene-group-direct-exit'),
+                onPressed: _busy
+                    ? null
+                    : () => _action(
+                        () => _client.exitSet(direct),
+                        (_) => '默认出口已切换为直连',
+                      ),
+                child: const Text('一键切换为直连'),
+              ),
+            ),
+          ),
+        if (showExitSuggestion) const SizedBox(height: 12),
+        _section(
+          '快捷场景',
+          LayoutBuilder(
+            builder: (context, size) {
+              final columns = size.maxWidth >= 470 ? 2 : 1;
+              final gap = 10.0;
+              return Wrap(
+                spacing: gap,
+                runSpacing: gap,
+                children: [
+                  for (final scene in _scenes)
+                    SizedBox(
+                      width: (size.maxWidth - gap * (columns - 1)) / columns,
+                      child: _sceneCard(scene),
+                    ),
+                  for (final group in _sceneGroups)
+                    SizedBox(
+                      width: (size.maxWidth - gap * (columns - 1)) / columns,
+                      child: _sceneGroupCard(group),
+                    ),
+                ],
+              );
+            },
+          ),
+          action: TextButton.icon(
+            key: const Key('add-scene'),
+            onPressed: _busy ? null : () => _openEditor(null),
+            icon: const Icon(Icons.add_rounded, size: 15),
+            label: const Text('新增场景'),
+            style: TextButton.styleFrom(foregroundColor: palette.textSecondary),
+          ),
+        ),
+        _section(
+          '默认出口与线路',
+          _outboundPanel(),
+          action: Wrap(
+            spacing: 2,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              TextButton.icon(
+                key: const Key('urltest-button'),
+                onPressed: _busy ? null : _runTest,
+                icon: _testing
+                    ? SizedBox(
+                        width: 13,
+                        height: 13,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 1.8,
+                          color: palette.accent,
+                        ),
+                      )
+                    : const Icon(Icons.bolt_rounded, size: 15),
+                label: const Text('一键测速'),
+                style: TextButton.styleFrom(foregroundColor: palette.accent),
+              ),
+              TextButton.icon(
+                key: const Key('add-outbound'),
+                onPressed: _busy ? null : _openOutboundDialog,
+                icon: const Icon(Icons.add_rounded, size: 15),
+                label: const Text('新增线路'),
+                style: TextButton.styleFrom(
+                  foregroundColor: palette.textSecondary,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  List<SceneGroupSummary> get _sceneGroups => DaemonProtocol.objects(
+    _status['scene_groups'] ?? const [],
+  ).map(SceneGroupSummary.fromJson).toList();
+
+  Widget _sceneGroupCard(SceneGroupSummary group) {
+    final palette = ZnetColors.of(context);
+    return Card(
+      margin: EdgeInsets.zero,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(
+          color: group.enabled ? palette.accentBorder : palette.border,
+        ),
+      ),
+      color: group.enabled ? palette.accentSoft : palette.surface,
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        key: Key('scene-group-${group.id}'),
+        onTap: _busy
+            ? null
+            : () => _action(
+                () =>
+                    _client.toggleSceneGroup(group.id, enabled: !group.enabled),
+                (_) => '已${group.enabled ? '关闭' : '开启'}「${group.name}」',
+              ),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(14, 10, 10, 4),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(group.name, overflow: TextOverflow.ellipsis),
+                  ),
+                  const SizedBox(width: 6),
+                  if (group.isSubscription)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 6),
+                      child: Text(
+                        '订阅',
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: palette.textMuted,
+                        ),
+                      ),
+                    ),
+                  Text(
+                    group.enabled ? '已开启' : '未开启',
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: group.enabled ? palette.accent : palette.textMuted,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Text(
+                group.scenes
+                    .map((scene) {
+                      final label = switch (scene.id) {
+                        'direct' when group.isSubscription => '直连',
+                        'proxy' when group.isSubscription => '代理',
+                        _ => scene.name,
+                      };
+                      return '$label ${scene.ruleCount}';
+                    })
+                    .join(' · '),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: monoStyle(fontSize: 12, color: palette.textSecondary),
+              ),
+              Align(
+                alignment: Alignment.centerRight,
+                child: TextButton(
+                  key: Key('scene-group-details-${group.id}'),
+                  onPressed: () => _openSceneGroupDrawer(group.id),
+                  child: const Text('详情 ↗'),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openSceneGroupDrawer(String id) async {
+    _updateState(() {
+      _editing = null;
+      _inspectedSceneGroup = id;
+      _inspectedSkippedSamples = const [];
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _inspectedSceneGroup == id) {
+        _scaffold.currentState?.openEndDrawer();
+      }
+    });
+    try {
+      final groups = await _client.listSceneGroups();
+      if (!mounted || _inspectedSceneGroup != id) return;
+      _updateState(() {
+        _inspectedSkippedSamples = groups
+            .where((group) => group.id == id)
+            .expand((group) => group.skippedSamples)
+            .toList();
+      });
+    } catch (error) {
+      if (mounted) _toast('读取场景组详情失败：$error');
+    }
+  }
+
+  Widget _sceneGroupDrawer(String id) {
+    final groups = _sceneGroups.where((group) => group.id == id);
+    final group = groups.firstOrNull;
+    return Drawer(
+      child: SafeArea(
+        child: ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            ListTile(
+              title: Text(group?.name ?? '场景组已移除'),
+              trailing: IconButton(
+                tooltip: '关闭',
+                onPressed: () => _scaffold.currentState?.closeEndDrawer(),
+                icon: const Icon(Icons.close),
+              ),
+            ),
+            if (group != null) ...[
+              for (final scene in group.scenes)
+                SwitchListTile(
+                  key: Key('scene-group-sub-${group.id}-${scene.id}'),
+                  title: Text(scene.name),
+                  subtitle: Text('${scene.outbound} · ${scene.ruleCount} 条规则'),
+                  value: scene.enabled,
+                  onChanged: _busy
+                      ? null
+                      : (enabled) => _action(
+                          () => _client.toggleSceneGroupSub(
+                            group.id,
+                            scene.id,
+                            enabled: enabled,
+                          ),
+                          (_) => '已${enabled ? '开启' : '关闭'}「${scene.name}」',
+                        ),
+                ),
+              ListTile(title: Text('跳过规则 ${group.skippedRuleCount} 条')),
+              for (final sample in _inspectedSkippedSamples)
+                Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 4,
+                  ),
+                  child: SelectableText(sample),
+                ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  // ---------------------------------------------------------- 2×2 场景磁贴
+
+  Widget _sceneCard(Map<String, dynamic> scene) {
+    final palette = ZnetColors.of(context);
+    final enabled = scene['enabled'] == true;
+    final active = _activeFor(scene['id']);
+    final paused = _status['phase'] == 'paused';
+    // `enabled` 是配置态，`paused` 是总闸：两者都为真时必须显示「已开启 ·
+    // 待接管」，否则用户点了卡片却仍看到「未开启」。
+    final lit = enabled && !paused;
+    final pending = enabled && paused;
+    final dotColor = lit
+        ? palette.accent
+        : pending
+        ? palette.accent.withValues(alpha: 0.65)
+        : palette.textMuted;
+    final rules = (scene['rules'] as List?)?.length ?? 0;
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        key: Key('scene-${scene['id']}'),
+        borderRadius: BorderRadius.circular(16),
+        onTap: _busy
+            ? null
+            : () => _action(
+                () => _client.sceneToggle('${scene['id']}', enabled: !enabled),
+                (result) =>
+                    '已${enabled ? '关闭' : '开启'}「${scene['name']}」，'
+                    '断开 ${result['connections_cancelled'] ?? 0} 条旧连接',
+              ),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 180),
+          curve: Curves.easeOutCubic,
+          padding: const EdgeInsets.all(13),
+          decoration: BoxDecoration(
+            color: lit || pending ? palette.accentSoft : palette.surface,
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(
+              color: lit
+                  ? palette.accentBorder
+                  : pending
+                  ? palette.accentBorder.withValues(alpha: 0.35)
+                  : palette.border,
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    width: 6,
+                    height: 6,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: dotColor,
+                      boxShadow: lit
+                          ? [
+                              BoxShadow(
+                                color: palette.accent.withValues(alpha: 0.5),
+                                blurRadius: 6,
+                              ),
+                            ]
+                          : null,
+                    ),
+                  ),
+                  const SizedBox(width: 7),
+                  Expanded(
+                    child: Text(
+                      '${scene['name']}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                        color: enabled
+                            ? palette.textPrimary
+                            : palette.textSecondary,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 7,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: lit
+                          ? palette.accent
+                          : pending
+                          ? palette.accentSoft
+                          : palette.surfaceHover,
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(
+                        color: lit
+                            ? palette.accent
+                            : pending
+                            ? palette.accentBorder
+                            : palette.border,
+                      ),
+                    ),
+                    child: Text(
+                      !enabled
+                          ? '未开启'
+                          : pending
+                          ? '已开启 · 待接管'
+                          : '已开启',
+                      style: TextStyle(
+                        fontSize: 9,
+                        fontWeight: FontWeight.w600,
+                        letterSpacing: 0.2,
+                        color: lit
+                            ? Colors.white
+                            : pending
+                            ? palette.accent
+                            : palette.textMuted,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 9),
+              Row(
+                children: [
+                  Expanded(
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: _routePill('→ ${scene['outbound']}', palette),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    '$rules 条规则',
+                    style: monoStyle(fontSize: 10, color: palette.textMuted),
+                  ),
+                ],
+              ),
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 9),
+                child: Container(height: 1, color: palette.border),
+              ),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      !enabled
+                          ? '点击卡片开启'
+                          : pending
+                          ? '恢复接管后生效'
+                          : '$active 条活跃连接',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: monoStyle(
+                        fontSize: 10.5,
+                        color: lit && active > 0
+                            ? palette.accent
+                            : palette.textMuted,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Material(
+                    color: Colors.transparent,
+                    child: InkWell(
+                      key: Key('edit-scene-${scene['id']}'),
+                      borderRadius: BorderRadius.circular(6),
+                      onTap: () => _openEditor(scene),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
+                        child: Text(
+                          '编辑 ↗',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            color: palette.accent,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _routePill(String text, ZnetPalette palette) => Container(
+    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+    decoration: BoxDecoration(
+      color: palette.surfaceHover,
+      borderRadius: BorderRadius.circular(5),
+      border: Border.all(color: palette.border),
+    ),
+    child: Text(
+      text,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: monoStyle(fontSize: 10, color: palette.textSecondary),
+    ),
+  );
+
+  // ------------------------------------------------- 一体化默认出口与线路面板
+
+  Widget _subscriptionRow(Map<String, dynamic> sub) {
+    final palette = ZnetColors.of(context);
+    final group = 'sub:${sub['id']}';
+    final currentExit = '${_status['exit'] ?? ''}';
+    final selected = currentExit == group || currentExit.startsWith('$group:');
+    final activeRegion = currentExit.startsWith('$group:')
+        ? currentExit.substring(group.length + 1)
+        : null;
+    final activeGroup = activeRegion == null ? group : '$group:$activeRegion';
+    final regionSelections = sub['region_selections'] as Map? ?? {};
+    final active =
+        (activeRegion == null
+            ? sub['selected_node']
+            : regionSelections[activeRegion]) ??
+        _groupOf(activeGroup)?['fastest'] ??
+        _groupOf(group)?['fastest'];
+    final nodes = DaemonProtocol.objects(sub['nodes'] ?? []);
+    final current = nodes
+        .where((n) => n['outbound_name'] == active)
+        .firstOrNull;
+    final regions = DaemonProtocol.objects(sub['regions'] ?? []);
+    final regionLabel = activeRegion == null
+        ? (current?['region_label'] ?? '全部地区')
+        : (regions
+                  .where((r) => r['code'] == activeRegion)
+                  .firstOrNull?['label'] ??
+              activeRegion);
+    final ms = current?['latency_ms'];
+    return InkWell(
+      key: Key('exit-$group'),
+      onTap: _busy
+          ? null
+          : () =>
+                _action(() => _client.exitSet(group), (_) => '默认出口已切换为 $group'),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+        decoration: BoxDecoration(
+          color: selected ? palette.accentSoft : null,
+          border: Border(top: BorderSide(color: palette.border)),
+        ),
+        child: Row(
+          children: [
+            _radioCircle(selected, palette),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '${sub['name']}  ·  SUB · ${sub['node_count']} 节点',
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  Text(
+                    '${current?['raw_name'] ?? '自动选优'} · $regionLabel',
+                    style: monoStyle(fontSize: 10, color: palette.textMuted),
+                  ),
+                ],
+              ),
+            ),
+            Text(
+              ms == null ? '—' : '$ms ms',
+              style: monoStyle(
+                fontSize: 11,
+                color: latencyColor(context, ms as num?),
+              ),
+            ),
+            IconButton(
+              tooltip: '刷新 ${sub['name']}',
+              onPressed: _busy
+                  ? null
+                  : () => _action(
+                      () => _client.subscriptionRefresh(id: '${sub['id']}'),
+                      (_) => '订阅已刷新',
+                    ),
+              icon: const Icon(Icons.refresh, size: 16),
+            ),
+            IconButton(
+              key: Key('manage-subscription-${sub['id']}'),
+              tooltip: '管理订阅',
+              onPressed: () =>
+                  showSubscriptionDetail(context, _client, sub, () {
+                    _refresh(silent: true);
+                  }),
+              icon: const Icon(Icons.tune, size: 16),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _outboundPanel() {
+    final palette = ZnetColors.of(context);
+    final rows = _routeRows;
+    final latency = _nodeLatency;
+    final nodes = _groups
+        .where((group) => !'${group['name'] ?? ''}'.startsWith('sub:'))
+        .expand((group) => DaemonProtocol.objects(group['nodes'] ?? []))
+        .toList();
+    return _card(
+      Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton.icon(
+              key: const Key('import-subscription'),
+              onPressed: () => showSubscriptionImport(context, _client, () {
+                _refresh(silent: true);
+              }),
+              icon: const Icon(Icons.playlist_add, size: 16),
+              label: const Text('导入订阅'),
+            ),
+          ),
+          for (final sub in _subscriptions.where((s) => s['enabled'] == true))
+            _subscriptionRow(sub),
+          if (rows.isEmpty)
+            Padding(
+              padding: const EdgeInsets.all(16),
+              child: Text(
+                '暂无可用线路，点击右上角新增',
+                style: TextStyle(fontSize: 11.5, color: palette.textMuted),
+              ),
+            ),
+          ...rows.asMap().entries.map((entry) {
+            final line = entry.value;
+            final name = '${line['name']}';
+            final selected = _status['exit'] == name;
+            final deletable =
+                !_isBuiltinLine(line) && line['type'] != 'urltest';
+            final measured = latency.containsKey(name);
+            final ms = latency[name];
+            final latencyText = !measured
+                ? '—'
+                : ms is num
+                ? '$ms ms'
+                : '不可用';
+            final latencyTint = !measured
+                ? latencyColor(context, null)
+                : ms is num
+                ? latencyColor(context, ms)
+                : palette.amber;
+            return Container(
+              decoration: BoxDecoration(
+                color: selected ? palette.accentSoft : Colors.transparent,
+                border: entry.key == 0
+                    ? null
+                    : Border(top: BorderSide(color: palette.border)),
+                borderRadius: entry.key == 0
+                    ? const BorderRadius.vertical(top: Radius.circular(16))
+                    : entry.key == rows.length - 1
+                    ? const BorderRadius.vertical(bottom: Radius.circular(16))
+                    : null,
+              ),
+              child: Material(
+                color: Colors.transparent,
+                child: InkWell(
+                  key: Key('exit-$name'),
+                  borderRadius: BorderRadius.circular(10),
+                  onTap: _busy
+                      ? null
+                      : () => _action(
+                          () => _client.exitSet(name),
+                          (_) => '默认出口已切换为 $name',
+                        ),
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(14, 10, 8, 10),
+                    child: Row(
+                      children: [
+                        _radioCircle(selected, palette),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Row(
+                                children: [
+                                  Flexible(
+                                    child: Text(
+                                      name,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 12.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: palette.textPrimary,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  _microTag(
+                                    _protocolTag(line),
+                                    selected
+                                        ? palette.accent
+                                        : palette.textSecondary,
+                                    border: selected
+                                        ? palette.accentBorder
+                                        : palette.border,
+                                    fill: selected
+                                        ? palette.accentSoft
+                                        : palette.surfaceHover,
+                                  ),
+                                  if (selected) ...[
+                                    const SizedBox(width: 6),
+                                    _microTag(
+                                      '当前默认',
+                                      palette.accent,
+                                      border: palette.accentBorder,
+                                      fill: palette.accentSoft,
+                                    ),
+                                  ],
+                                ],
+                              ),
+                              const SizedBox(height: 3),
+                              Text(
+                                _lineAddress(line),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: monoStyle(
+                                  fontSize: 10,
+                                  color: palette.textMuted,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        SizedBox(
+                          width: 62,
+                          child: Text(
+                            latencyText,
+                            textAlign: TextAlign.right,
+                            style: monoStyle(
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w600,
+                              color: latencyTint,
+                            ),
+                          ),
+                        ),
+                        SizedBox(
+                          width: 30,
+                          child: deletable
+                              ? IconButton(
+                                  key: Key('delete-outbound-$name'),
+                                  tooltip: '删除线路',
+                                  padding: EdgeInsets.zero,
+                                  constraints: const BoxConstraints(
+                                    minWidth: 28,
+                                    minHeight: 28,
+                                  ),
+                                  iconSize: 15,
+                                  onPressed: _busy
+                                      ? null
+                                      : () => _action(
+                                          () => _client.deleteOutbound(name),
+                                          (_) => '已删除线路「$name」',
+                                        ),
+                                  icon: Icon(
+                                    Icons.delete_outline_rounded,
+                                    color: palette.textMuted,
+                                  ),
+                                )
+                              : null,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            );
+          }),
+          if (nodes.isNotEmpty) ...[
+            Container(height: 1, color: palette.border),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(14, 9, 14, 11),
+              child: Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Text(
+                    'URLTest',
+                    style: monoStyle(
+                      fontSize: 9,
+                      fontWeight: FontWeight.w600,
+                      letterSpacing: 0.3,
+                      color: palette.textMuted,
+                    ),
+                  ),
+                  ...nodes.map((node) {
+                    final available = node['available'] != false;
+                    final ms = available ? node['latency_ms'] : null;
+                    return Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: palette.surfaceHover,
+                        borderRadius: BorderRadius.circular(5),
+                        border: Border.all(color: palette.border),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            width: 4,
+                            height: 4,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: latencyColor(context, ms),
+                            ),
+                          ),
+                          const SizedBox(width: 5),
+                          Text(
+                            '${node['name']}',
+                            style: monoStyle(
+                              fontSize: 9.5,
+                              color: palette.textSecondary,
+                            ),
+                          ),
+                          const SizedBox(width: 5),
+                          Text(
+                            ms is num ? '$ms ms' : '不可用',
+                            style: monoStyle(
+                              fontSize: 9.5,
+                              fontWeight: FontWeight.w600,
+                              color: latencyColor(context, ms),
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  }),
+                ],
+              ),
+            ),
+          ],
+        ],
+      ),
+      padding: EdgeInsets.zero,
+    );
+  }
+
+  Widget _radioCircle(bool selected, ZnetPalette palette) => AnimatedContainer(
+    duration: const Duration(milliseconds: 160),
+    width: 16,
+    height: 16,
+    decoration: BoxDecoration(
+      shape: BoxShape.circle,
+      color: selected ? palette.accent : Colors.transparent,
+      border: Border.all(
+        color: selected ? palette.accent : palette.borderStrong,
+        width: 1.5,
+      ),
+    ),
+    child: selected
+        ? Center(
+            child: Container(
+              width: 5,
+              height: 5,
+              decoration: const BoxDecoration(
+                shape: BoxShape.circle,
+                color: Colors.white,
+              ),
+            ),
+          )
+        : null,
+  );
+
+  // -------------------------------------------------------------- 新增线路
+
+  Future<void> _openOutboundDialog({Map<String, dynamic>? peer}) async {
+    final palette = ZnetColors.of(context);
+    var type = peer == null ? 'socks5' : 'peer-exit';
+    final nameController = TextEditingController(
+      text: peer == null ? '' : '${peer['hostname'] ?? ''}'.toLowerCase(),
+    );
+    final hostController = TextEditingController(
+      text: peer == null ? '' : '${peer['vip'] ?? peer['virtualIp'] ?? ''}',
+    );
+    String? autoFilledName;
+    var host = hostController.text;
+    var port = '';
+    var username = '';
+    var password = '';
+    var sni = '';
+    var skipVerify = false;
+    var peerExitAdvanced = false;
+    var discoveryLoading = false;
+    var discoveredExits = <Map<String, dynamic>>[];
+    var selectedPeerName = '';
+    final peers = DaemonProtocol.objects(_status['peers'] ?? const []).where((
+      peer,
+    ) {
+      final vip = '${peer['virtualIp'] ?? peer['vip'] ?? ''}'.trim();
+      return vip.isNotEmpty && InternetAddress.tryParse(vip) != null;
+    }).toList();
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => _DisposeOnUnmount(
+        controllers: [nameController, hostController],
+        child: StatefulBuilder(
+          builder: (dialogContext, update) => AlertDialog(
+            title: const Text(
+              '新增线路',
+              style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+            ),
+            content: SizedBox(
+              width: 400,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    DropdownButtonFormField<String>(
+                      key: const Key('outbound-type'),
+                      initialValue: type,
+                      decoration: const InputDecoration(labelText: '线路类型'),
+                      items: const [
+                        DropdownMenuItem(
+                          value: 'socks5',
+                          child: Text('SOCKS5'),
+                        ),
+                        DropdownMenuItem(value: 'http', child: Text('HTTP')),
+                        DropdownMenuItem(
+                          value: 'peer-exit',
+                          child: Text('组网对端出口 PeerExit'),
+                        ),
+                        DropdownMenuItem(
+                          value: 'anytls',
+                          child: Text('AnyTLS'),
+                        ),
+                      ],
+                      onChanged: (value) => update(() => type = value ?? type),
+                    ),
+                    if (type == 'peer-exit') ...[
+                      const SizedBox(height: 12),
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: Text(
+                          '在线对端设备',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: palette.textSecondary,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 7),
+                      if (peers.isEmpty)
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: palette.surfaceHover,
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: palette.border),
+                          ),
+                          child: Text(
+                            '暂无带虚拟 IP 的在线对端设备，可在下方手动填写对端 VIP',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: palette.textMuted,
+                            ),
+                          ),
+                        )
+                      else
+                        ...peers.map((peer) {
+                          final vip = '${peer['virtualIp'] ?? peer['vip']}'
+                              .trim();
+                          final hostname = '${peer['hostname'] ?? ''}'.trim();
+                          final selected = hostController.text.trim() == vip;
+                          final relay =
+                              peer['direct'] == false ||
+                              peer['cost'] == 'relay';
+                          final latency =
+                              peer['latencyMs'] ?? peer['latency_ms'];
+                          final isExitNode =
+                              peer['is_exit_node'] == true ||
+                              peer['isExitNode'] == true;
+                          return Padding(
+                            padding: const EdgeInsets.only(bottom: 6),
+                            child: InkWell(
+                              key: Key('peer-exit-pick-$vip'),
+                              borderRadius: BorderRadius.circular(8),
+                              onTap: () {
+                                update(() {
+                                  discoveryLoading = true;
+                                  discoveredExits = [];
+                                  port = '';
+                                  selectedPeerName = hostname.isEmpty
+                                      ? 'peer-$vip'
+                                      : hostname.toLowerCase();
+                                });
+                                _client
+                                    .discoverPeerExits(vip)
+                                    .then((result) {
+                                      if (!dialogContext.mounted ||
+                                          hostController.text.trim() != vip) {
+                                        return;
+                                      }
+                                      update(() {
+                                        discoveredExits =
+                                            DaemonProtocol.objects(
+                                              result['exits'] ?? [],
+                                            );
+                                        discoveryLoading = false;
+                                      });
+                                    })
+                                    .catchError((Object _) {
+                                      if (dialogContext.mounted) {
+                                        update(() {
+                                          discoveryLoading = false;
+                                          discoveredExits = [];
+                                        });
+                                      }
+                                    });
+                                update(() {
+                                  final defaultName = hostname.isEmpty
+                                      ? 'peer-$vip'
+                                      : hostname.toLowerCase();
+                                  if (nameController.text.trim().isEmpty ||
+                                      nameController.text.trim() ==
+                                          autoFilledName) {
+                                    nameController.text = defaultName;
+                                    autoFilledName = defaultName;
+                                  }
+                                  hostController.text = vip;
+                                  host = vip;
+                                });
+                              },
+                              child: Container(
+                                width: double.infinity,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 9,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: selected
+                                      ? palette.accentSoft
+                                      : palette.surfaceHover,
+                                  borderRadius: BorderRadius.circular(8),
+                                  border: Border.all(
+                                    color: selected
+                                        ? palette.accentBorder
+                                        : palette.border,
+                                  ),
+                                ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Row(
+                                      children: [
+                                        Flexible(
+                                          child: Text(
+                                            hostname.isEmpty
+                                                ? 'peer-$vip'
+                                                : hostname,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              fontSize: 12.5,
+                                              fontWeight: FontWeight.w600,
+                                              color: selected
+                                                  ? palette.accent
+                                                  : palette.textPrimary,
+                                            ),
+                                          ),
+                                        ),
+                                        if (isExitNode) ...[
+                                          const SizedBox(width: 8),
+                                          Text(
+                                            '共享出口',
+                                            style: TextStyle(
+                                              fontSize: 10,
+                                              color: palette.accent,
+                                            ),
+                                          ),
+                                        ],
+                                      ],
+                                    ),
+                                    const SizedBox(height: 3),
+                                    Text(
+                                      '$vip  ·  ${relay ? '中继' : 'P2P'}${latency == null ? '' : '  ·  $latency ms'}',
+                                      style: monoStyle(
+                                        fontSize: 10.5,
+                                        color: palette.textSecondary,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          );
+                        }),
+                    ],
+                    if (type == 'peer-exit' && discoveryLoading)
+                      const Padding(
+                        padding: EdgeInsets.all(6),
+                        child: Text('正在探测该设备的共享出口...'),
+                      ),
+                    if (type == 'peer-exit' && discoveredExits.isNotEmpty)
+                      Wrap(
+                        spacing: 6,
+                        children: discoveredExits
+                            .map(
+                              (exit) => ActionChip(
+                                key: Key(
+                                  'peer-exit-discovered-${exit['port']}',
+                                ),
+                                label: Text(
+                                  '${exit['name']} (${exit['port']})',
+                                ),
+                                onPressed: () => update(() {
+                                  port = '${exit['port']}';
+                                  final suffix = exit['id'] == 'default'
+                                      ? ''
+                                      : '-${exit['id']}';
+                                  final nextName = '$selectedPeerName$suffix';
+                                  if (nameController.text.trim().isEmpty ||
+                                      nameController.text.trim() ==
+                                          autoFilledName) {
+                                    nameController.text = nextName;
+                                    autoFilledName = nextName;
+                                  }
+                                }),
+                              ),
+                            )
+                            .toList(),
+                      ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      key: const Key('outbound-name'),
+                      controller: nameController,
+                      decoration: const InputDecoration(labelText: '名称'),
+                    ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      key: const Key('outbound-host'),
+                      controller: hostController,
+                      decoration: InputDecoration(
+                        labelText: type == 'peer-exit' ? '对端 VIP' : '地址',
+                        hintText: type == 'peer-exit'
+                            ? '例如 10.144.144.11'
+                            : null,
+                      ),
+                      onChanged: (value) => update(() => host = value),
+                    ),
+                    const SizedBox(height: 10),
+                    if (type == 'peer-exit') ...[
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: Text(
+                          '默认使用 z-net 内置共享出口，无需填写端口',
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: palette.textMuted,
+                          ),
+                        ),
+                      ),
+                      TextButton.icon(
+                        key: const Key('peer-exit-advanced-toggle'),
+                        onPressed: () =>
+                            update(() => peerExitAdvanced = !peerExitAdvanced),
+                        icon: Icon(
+                          peerExitAdvanced
+                              ? Icons.expand_less
+                              : Icons.expand_more,
+                          size: 16,
+                        ),
+                        label: const Text('高级选项（自定义端口 / 第三方 SOCKS5 代理）'),
+                      ),
+                    ],
+                    if (type != 'peer-exit' || peerExitAdvanced)
+                      TextField(
+                        key: const Key('outbound-port'),
+                        keyboardType: TextInputType.number,
+                        decoration: InputDecoration(
+                          labelText: '端口',
+                          hintText: type == 'peer-exit'
+                              ? '对端 SOCKS5 代理端口，如 7890 / 1080'
+                              : null,
+                        ),
+                        onChanged: (value) => port = value,
+                      ),
+                    if (type == 'socks5' ||
+                        type == 'http' ||
+                        (type == 'peer-exit' && peerExitAdvanced)) ...[
+                      const SizedBox(height: 10),
+                      TextField(
+                        key: const Key('outbound-username'),
+                        decoration: const InputDecoration(labelText: '用户名（可选）'),
+                        onChanged: (value) => username = value,
+                      ),
+                      const SizedBox(height: 10),
+                      TextField(
+                        key: const Key('outbound-password'),
+                        decoration: const InputDecoration(labelText: '密码（可选）'),
+                        obscureText: true,
+                        onChanged: (value) => password = value,
+                      ),
+                    ],
+                    if (type == 'anytls') ...[
+                      const SizedBox(height: 10),
+                      TextField(
+                        key: const Key('outbound-sni'),
+                        decoration: const InputDecoration(labelText: 'SNI（可选）'),
+                        onChanged: (value) => sni = value,
+                      ),
+                      const SizedBox(height: 10),
+                      TextField(
+                        key: const Key('outbound-password'),
+                        decoration: const InputDecoration(labelText: '密码'),
+                        obscureText: true,
+                        onChanged: (value) => password = value,
+                      ),
+                      const SizedBox(height: 6),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              '跳过证书校验',
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                color: palette.textSecondary,
+                              ),
+                            ),
+                          ),
+                          ZnetSwitch(
+                            key: const Key('outbound-skip-cert'),
+                            value: skipVerify,
+                            onChanged: (value) =>
+                                update(() => skipVerify = value),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                key: const Key('save-outbound'),
+                onPressed: () async {
+                  final name = nameController.text;
+                  host = hostController.text;
+                  final parsedPort = type == 'peer-exit' && port.trim().isEmpty
+                      ? _DashboardState._defaultPeerExitPort
+                      : int.tryParse(port.trim());
+                  if (name.trim().isEmpty ||
+                      host.trim().isEmpty ||
+                      parsedPort == null ||
+                      parsedPort < 1 ||
+                      parsedPort > 65535 ||
+                      (type == 'anytls' && password.isEmpty)) {
+                    _toast('请填写有效的名称、地址、端口及必需密码');
+                    return;
+                  }
+                  final outbound = <String, dynamic>{
+                    'type': type,
+                    'name': name.trim(),
+                  };
+                  if (type == 'peer-exit') {
+                    outbound['peer'] = host.trim();
+                    outbound['port'] = parsedPort;
+                  } else {
+                    outbound['server'] = '${host.trim()}:$parsedPort';
+                  }
+                  if (type == 'anytls') {
+                    outbound['password'] = password;
+                    if (sni.trim().isNotEmpty) outbound['sni'] = sni.trim();
+                    outbound['skip_cert_verify'] = skipVerify;
+                  } else {
+                    if (username.trim().isNotEmpty) {
+                      outbound['username'] = username.trim();
+                    }
+                    if (password.isNotEmpty) outbound['password'] = password;
+                  }
+                  Navigator.pop(dialogContext);
+                  await _action(
+                    () => _client.upsertOutbound(outbound),
+                    (_) => '已新增线路「${name.trim()}」',
+                  );
+                },
+                child: const Text('保存并热生效'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  // ---------------------------------------------------------------- 编辑抽屉
+
+  void _openEditor(Map<String, dynamic>? scene) {
+    _updateState(() {
+      _inspectedSceneGroup = null;
+      _editing = scene ?? <String, dynamic>{};
+      _draftId = '${scene?['id'] ?? ''}';
+      _draftName = '${scene?['name'] ?? ''}';
+      _draftEnabled = scene?['enabled'] == true;
+      _draftOutbound =
+          '${scene?['outbound'] ?? (_outbounds.isEmpty ? '' : _outbounds.first)}';
+      _draftRules = List<String>.from(scene?['rules'] ?? []);
+      _ruleInput.clear();
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _scaffold.currentState?.openEndDrawer();
+    });
+  }
+
+  Widget _editDrawer() {
+    final palette = ZnetColors.of(context);
+    final scene = _editing!;
+    final options = <String>{_draftOutbound, ..._outbounds}.toList();
+    return Material(
+      color: palette.surface,
+      child: SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.all(20),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      scene.isEmpty ? '新增场景' : '编辑「${scene['name']}」',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                        letterSpacing: -0.2,
+                        color: palette.textPrimary,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    onPressed: () => Navigator.pop(context),
+                    iconSize: 18,
+                    icon: const Icon(Icons.close_rounded),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 16),
+              TextFormField(
+                key: const Key('scene-id'),
+                initialValue: _draftId,
+                enabled: scene.isEmpty,
+                decoration: const InputDecoration(labelText: '场景 ID'),
+                onChanged: (value) => _draftId = value,
+              ),
+              const SizedBox(height: 10),
+              TextFormField(
+                key: const Key('scene-name'),
+                initialValue: _draftName,
+                decoration: const InputDecoration(labelText: '场景名称'),
+                onChanged: (value) => _draftName = value,
+              ),
+              const SizedBox(height: 6),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      '启用场景',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: palette.textSecondary,
+                      ),
+                    ),
+                  ),
+                  ZnetSwitch(
+                    value: _draftEnabled,
+                    onChanged: (value) =>
+                        _updateState(() => _draftEnabled = value),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Text(
+                '目标线路',
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                  color: palette.textSecondary,
+                ),
+              ),
+              const SizedBox(height: 6),
+              DropdownButtonFormField<String>(
+                key: const Key('edit-outbound'),
+                isExpanded: true,
+                initialValue: _draftOutbound,
+                items: options
+                    .map(
+                      (name) =>
+                          DropdownMenuItem(value: name, child: Text(name)),
+                    )
+                    .toList(),
+                onChanged: (value) => _updateState(
+                  () => _draftOutbound = value ?? _draftOutbound,
+                ),
+              ),
+              const SizedBox(height: 14),
+              Text(
+                '域名后缀 / 进程名 / 规则',
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                  color: palette.textSecondary,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Expanded(
+                child: ListView(
+                  children: _draftRules
+                      .asMap()
+                      .entries
+                      .map(
+                        (entry) => Container(
+                          margin: const EdgeInsets.only(bottom: 4),
+                          padding: const EdgeInsets.fromLTRB(8, 2, 2, 2),
+                          decoration: BoxDecoration(
+                            color: palette.surfaceHover,
+                            borderRadius: BorderRadius.circular(6),
+                            border: Border.all(color: palette.border),
+                          ),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  entry.value,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: monoStyle(
+                                    fontSize: 11,
+                                    color: palette.textPrimary,
+                                  ),
+                                ),
+                              ),
+                              IconButton(
+                                tooltip: '删除规则',
+                                padding: EdgeInsets.zero,
+                                constraints: const BoxConstraints(
+                                  minWidth: 26,
+                                  minHeight: 26,
+                                ),
+                                iconSize: 14,
+                                onPressed: () => _updateState(
+                                  () => _draftRules.removeAt(entry.key),
+                                ),
+                                icon: const Icon(Icons.close_rounded),
+                              ),
+                            ],
+                          ),
+                        ),
+                      )
+                      .toList(),
+                ),
+              ),
+              const SizedBox(height: 6),
+              Row(
+                children: [
+                  SizedBox(
+                    width: 138,
+                    child: DropdownButtonFormField<String>(
+                      key: const Key('rule-type'),
+                      isExpanded: true,
+                      initialValue: _draftRuleType,
+                      items:
+                          const [
+                                'DOMAIN-SUFFIX',
+                                'DOMAIN',
+                                'IP-CIDR',
+                                'PROCESS-PATH',
+                                'PROCESS-NAME',
+                                'GEOIP',
+                              ]
+                              .map(
+                                (type) => DropdownMenuItem(
+                                  value: type,
+                                  child: Text(
+                                    type,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(fontSize: 11),
+                                  ),
+                                ),
+                              )
+                              .toList(),
+                      onChanged: (value) => _updateState(
+                        () => _draftRuleType = value ?? _draftRuleType,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: TextField(
+                      key: const Key('new-rule'),
+                      controller: _ruleInput,
+                      decoration: const InputDecoration(
+                        hintText: 'example.com',
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  IconButton(
+                    key: const Key('add-rule'),
+                    onPressed: () {
+                      final value = _ruleInput.text.trim();
+                      if (value.isEmpty) return;
+                      _updateState(() {
+                        _draftRules.add(
+                          value.contains(',')
+                              ? value
+                              : '$_draftRuleType,$value',
+                        );
+                        _ruleInput.clear();
+                      });
+                    },
+                    icon: const Icon(Icons.add_rounded, size: 18),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              SizedBox(
+                width: double.infinity,
+                child: FilledButton(
+                  key: const Key('save-scene'),
+                  onPressed: _busy ? null : _saveScene,
+                  child: const Text('保存并热生效'),
+                ),
+              ),
+              if (scene.isNotEmpty)
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton.icon(
+                    key: const Key('delete-scene'),
+                    onPressed: _busy
+                        ? null
+                        : () async {
+                            final id = '${scene['id']}';
+                            Navigator.pop(context);
+                            _updateState(() => _editing = null);
+                            await _action(
+                              () => _client.deleteScene(id),
+                              (_) => '已删除场景「${scene['name']}」',
+                            );
+                          },
+                    icon: const Icon(Icons.delete_outline_rounded, size: 16),
+                    label: const Text('删除场景'),
+                    style: TextButton.styleFrom(
+                      foregroundColor: const Color(0xFFF87171),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _saveScene() async {
+    final editing = _editing;
+    if (editing == null) return;
+    if (_draftId.trim().isEmpty ||
+        _draftName.trim().isEmpty ||
+        _draftOutbound.isEmpty) {
+      _toast('请填写场景 ID、名称并选择目标线路');
+      return;
+    }
+    final scene = <String, dynamic>{
+      'id': _draftId.trim(),
+      'name': _draftName.trim(),
+      'enabled': _draftEnabled,
+      'outbound': _draftOutbound,
+      'rules': List<String>.from(_draftRules),
+      'fake_ip_filter': List<String>.from(editing['fake_ip_filter'] ?? []),
+    };
+    Navigator.pop(context);
+    _updateState(() => _editing = null);
+    await _action(
+      () => _client.upsertScene(scene),
+      (_) => '「${scene['name']}」已保存并热生效',
+    );
+  }
+}

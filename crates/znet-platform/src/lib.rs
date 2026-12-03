@@ -23,38 +23,36 @@
 //!
 //! 顶层拓扑（`znet-daemon`）拿到的是 [`TakeoverPlan`]，落盘/执行由特权 helper 完成。
 
-mod dns;
 mod error;
 mod frame;
+pub mod macos;
 mod netmon;
-mod plan;
 mod process;
 mod restore;
-mod route;
-mod tun;
 pub mod windows;
 
-pub use dns::{flush_cache_pairs, parse_networksetup_dnsservers, DnsPlan, DEFAULT_SERVICE};
 pub use error::PlatformError;
 pub use frame::{
     decode_frame, encode_frame, FrameError, IpFamily, FRAME_HEADER_LEN, HEADER_IPV4, HEADER_IPV6,
     MAX_PACKET_LEN,
 };
+pub use macos::{
+    flush_cache_pairs, macos_ifscope_default_pair, parse_networksetup_dnsservers,
+    parse_scutil_dns_ipv4, utun_address_pair, DnsPlan, RouteKind, RoutePlan, RouteSpec,
+    TakeoverPlan, TunDevice, CAPTURE_ROUTE_A, CAPTURE_ROUTE_B, DEFAULT_SERVICE,
+};
 pub use netmon::{
     kind_for_port_label, parse_default_route_interface, parse_hardware_ports, parse_ifconfig_inet,
-    InterfaceKind, MacNetworkMonitor, MockNetworkMonitor, MonitorHandle, NetworkEvent,
-    NetworkEventSink, NetworkMonitor, PhysicalInterface, RecoveryLog, RecoverySink,
-    RecoverySnapshot, RecoverySupervisor, DEFAULT_POLL_INTERVAL,
+    parse_network_service_for_device, InterfaceKind, MacNetworkMonitor, MockNetworkMonitor,
+    MonitorHandle, NetworkEvent, NetworkEventSink, NetworkMonitor, PhysicalInterface, RecoveryLog,
+    RecoverySink, RecoverySnapshot, RecoverySupervisor, DEFAULT_POLL_INTERVAL,
 };
-pub use plan::TakeoverPlan;
 pub use process::{
     app_bundle_of, parse_lsof_path, parse_lsof_sockets, CommandExecutor, LsofSocket,
     MacProcessResolver, MockProcessResolver, ProcessMatch, ProcessResolver, SocketKey, SocketProto,
     SystemExecutor,
 };
 pub use restore::{CommandPair, CommandRunner, DryRun, SystemCommand, SystemRunner, Takeover};
-pub use route::{RouteKind, RoutePlan, RouteSpec, CAPTURE_ROUTE_A, CAPTURE_ROUTE_B};
-pub use tun::TunDevice;
 
 /// 本 crate 当前实现的平台形态。
 pub const PLATFORM_IMPL: &str = "macos-utun";

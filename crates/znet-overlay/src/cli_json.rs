@@ -90,6 +90,36 @@ pub fn parse_routes_json(input: &str, peers: &[PeerInfo]) -> NetResult<Vec<Subne
     Ok(routes_from_rows(rows, peers))
 }
 
+/// 将 route 表中的下一跳信息合并到对端列表。
+pub(crate) fn attach_next_hops(input: &str, peers: &mut [PeerInfo]) -> NetResult<()> {
+    let rows: Vec<RouteRow> = parse_rows(input, "route")?;
+    for row in rows {
+        let hop = row.next_hop_hostname.trim();
+        if row.path_len <= 0
+            || hop.is_empty()
+            || ["-", "local", "direct"]
+                .iter()
+                .any(|v| hop.eq_ignore_ascii_case(v))
+        {
+            continue;
+        }
+        let hop_id = peers
+            .iter()
+            .find(|p| p.hostname.eq_ignore_ascii_case(hop))
+            .map(|p| p.peer_id);
+        let vip = parse_ip(&row.ipv4);
+        if let Some(peer) = peers.iter_mut().find(|p| {
+            vip.is_some() && p.vip == vip || !row.hostname.is_empty() && p.hostname == row.hostname
+        }) {
+            if peer.cost == PeerCost::Relay {
+                peer.next_hop_hostname = Some(hop.to_owned());
+                peer.next_hop_peer_id = hop_id.filter(|id| *id != 0 && *id != peer.peer_id);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn routes_from_rows(rows: Vec<RouteRow>, peers: &[PeerInfo]) -> Vec<SubnetRoute> {
     let mut routes = Vec::new();
     for row in rows {
@@ -104,7 +134,7 @@ fn routes_from_rows(rows: Vec<RouteRow>, peers: &[PeerInfo]) -> Vec<SubnetRoute>
         for cidr in parse_cidr_list(&row.proxy_cidrs) {
             routes.push(SubnetRoute::new(cidr, via_peer, vip));
         }
-        // `next_hop_hostname`/`version` 只用于日志诊断，不参与路由语义。
+        // 版本不参与子网路由语义。
         let _ = (&row.hostname, &row.next_hop_hostname, &row.version);
     }
     routes
@@ -347,6 +377,25 @@ mod tests {
         assert_eq!(peers[1].cost, PeerCost::Relay);
         assert_eq!(peers[1].loss_rate, Some(0.015));
         assert!(!peers[1].is_exit_node);
+    }
+
+    #[test]
+    fn next_hops_round_trip_and_ignore_direct_markers() {
+        let mut peers = parse_peers_json(PEER_JSON).unwrap();
+        attach_next_hops(ROUTE_JSON, &mut peers).unwrap();
+        assert_eq!(peers[0].next_hop_hostname, None);
+        assert_eq!(peers[1].next_hop_hostname.as_deref(), Some("router"));
+        assert_eq!(peers[1].next_hop_peer_id, Some(peers[0].peer_id));
+        let json = serde_json::to_string(&peers[1]).unwrap();
+        assert_eq!(serde_json::from_str::<PeerInfo>(&json).unwrap(), peers[1]);
+        let old = serde_json::to_string(&PeerInfo::new(1, "old")).unwrap();
+        assert!(!old.contains("next_hop"));
+        assert_eq!(
+            serde_json::from_str::<PeerInfo>(&old)
+                .unwrap()
+                .next_hop_peer_id,
+            None
+        );
     }
 
     #[test]

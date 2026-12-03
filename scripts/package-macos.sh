@@ -1,0 +1,96 @@
+#!/bin/bash
+# Build a portable z-net bundle for macOS (z-net.app + bundled znetd/znet-cli).
+#
+# Usage:
+#   ./scripts/package-macos.sh [--out-dir <dir>] [--dmg] [--skip-build]
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "$0")/.." && pwd)"
+arch="$(uname -m)"
+out_dir="dist/z-net-macos-${arch}"
+make_dmg=0
+skip_build=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --out-dir)
+      [[ $# -ge 2 ]] || { echo "Missing value for --out-dir" >&2; exit 1; }
+      out_dir="$2"
+      shift 2
+      ;;
+    --dmg)
+      make_dmg=1
+      shift
+      ;;
+    --skip-build)
+      skip_build=1
+      shift
+      ;;
+    -h|--help)
+      sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [[ "$out_dir" = /* ]]; then
+  out="$out_dir"
+else
+  out="$repo_root/$out_dir"
+fi
+
+app_src="$repo_root/apps/flutter/build/macos/Build/Products/Release/z-net.app"
+znetd_src="$repo_root/target/release/znetd"
+cli_src="$repo_root/target/release/znet-cli"
+
+if [[ $skip_build -eq 0 ]]; then
+  echo "==> cargo build --release (znetd, znet-cli)"
+  (cd "$repo_root" && cargo build --release -p znet-daemon -p znet-cli)
+
+  echo "==> flutter build macos --release"
+  (cd "$repo_root/apps/flutter" && flutter build macos --release)
+fi
+
+for f in "$znetd_src" "$cli_src"; do
+  [[ -f "$f" ]] || { echo "Missing binary: $f" >&2; exit 1; }
+done
+[[ -d "$app_src" ]] || { echo "Missing Flutter app bundle: $app_src" >&2; exit 1; }
+
+echo "==> staging bundle into $out"
+rm -rf "$out"
+mkdir -p "$out"
+
+cp -R "$app_src" "$out/z-net.app"
+install -m 755 "$znetd_src" "$out/z-net.app/Contents/MacOS/znetd"
+install -m 755 "$cli_src" "$out/z-net.app/Contents/MacOS/znet-cli"
+
+# Re-sign ad-hoc after embedding binaries into Contents/MacOS so Apple Silicon
+# AMFI does not reject the modified bundle.
+echo "==> codesign --force --deep --sign - z-net.app"
+codesign --force --deep --sign - "$out/z-net.app"
+
+# Also expose CLI/daemon and helper scripts alongside the .app for local testing.
+install -m 755 "$znetd_src" "$out/znetd"
+install -m 755 "$cli_src" "$out/znet-cli"
+install -m 755 "$repo_root/scripts/install-macos-helper.sh" "$out/install-macos-helper.sh"
+install -m 755 "$repo_root/scripts/uninstall-macos-helper.sh" "$out/uninstall-macos-helper.sh"
+
+echo ""
+echo "Output: $out"
+echo "  App:  $out/z-net.app"
+
+if [[ $make_dmg -eq 1 ]]; then
+  dmg_path="${out}.dmg"
+  echo "==> creating DMG: $dmg_path"
+  rm -f "$dmg_path"
+  dmg_stage="$(mktemp -d)"
+  trap 'rm -rf "$dmg_stage"' EXIT
+  cp -R "$out/z-net.app" "$dmg_stage/z-net.app"
+  ln -s /Applications "$dmg_stage/Applications"
+  hdiutil create -volname "z-net" -srcfolder "$dmg_stage" -ov -format UDZO "$dmg_path" >/dev/null
+  echo "  DMG:  $dmg_path"
+fi

@@ -12,6 +12,9 @@ class MockDaemonClient implements DaemonClient {
     'enabled': true,
     'url_masked': 'https://demo.example/…',
     'region_groups': true,
+    'import_rules': true,
+    'direct_rule_count': 1077,
+    'proxy_rule_count': 3567,
     'select_mode': 'auto-urltest',
     'selected_node': null,
     'region_selections': <String, dynamic>{},
@@ -103,6 +106,7 @@ class MockDaemonClient implements DaemonClient {
     } else {
       _subscriptions[index] = value;
     }
+    _pruneSceneGroups();
     return {'epoch': ++_epoch};
   }
 
@@ -121,6 +125,7 @@ class MockDaemonClient implements DaemonClient {
       _exit = 'direct';
     }
     _subscriptions.removeWhere((s) => s['id'] == id);
+    _pruneSceneGroups();
     return {'epoch': ++_epoch};
   }
 
@@ -169,13 +174,20 @@ class MockDaemonClient implements DaemonClient {
     required String id,
     String? name,
     required String content,
+    bool? importRules,
   }) async {
     if (content.trim().isEmpty) throw DaemonException('empty subscription');
     _subscriptions.removeWhere((s) => s['id'] == id);
     _subscriptions.add({
       ..._demoSubscription(id, name ?? id),
       'url_masked': '',
+      'import_rules': importRules ?? true,
+      if (!content.contains('rules:')) ...{
+        'direct_rule_count': 0,
+        'proxy_rule_count': 0,
+      },
     });
+    _pruneSceneGroups();
     return {'epoch': ++_epoch};
   }
 
@@ -287,17 +299,124 @@ class MockDaemonClient implements DaemonClient {
   int testRuns = 0;
   String? _networkName = 'rea-home';
   String? _overlayError;
+  String _instanceName = 'znet-desktop';
   String _virtualIpv4 = '10.144.0.8/24';
   bool _overlayWired = true;
   bool _overlayEnabled = true;
   bool _enableExitNode = false;
   List<String> _peersConfig = ['tcp://router.lan:11010'];
   List<String> _subnetsConfig = ['192.168.31.0/24'];
+  bool _debugLogging = false;
+  final List<String> _logs = [];
+
+  String? _activeSceneGroup;
+  final Set<(String, String)> _disabledSubScenes = {};
+
+  bool _hasSceneGroup(Map<String, dynamic> sub) =>
+      sub['enabled'] == true &&
+      sub['import_rules'] != false &&
+      (sub['direct_rule_count'] != 0 || sub['proxy_rule_count'] != 0);
+
+  void _pruneSceneGroups() {
+    final ids = _subscriptions
+        .where(_hasSceneGroup)
+        .map((sub) => 'sub:${sub['id']}')
+        .toSet();
+    if (!ids.contains(_activeSceneGroup)) _activeSceneGroup = null;
+    _disabledSubScenes.removeWhere((entry) => !ids.contains(entry.$1));
+  }
+
+  List<Map<String, dynamic>> _sceneGroupViews({bool includeRules = false}) => [
+    for (final sub in _subscriptions.where(_hasSceneGroup))
+      {
+        'id': 'sub:${sub['id']}',
+        'name': '${sub['name']} 分流规则',
+        'enabled': _activeSceneGroup == 'sub:${sub['id']}',
+        'source': {'kind': 'subscription', 'subscription_id': sub['id']},
+        'skipped_rule_count': 1,
+        'skipped_samples': ['MATCH,节点选择'],
+        'scenes': [
+          for (final rule in [
+            ('direct', '直连规则', 'direct'),
+            ('proxy', '代理规则', 'sub:${sub['id']}'),
+          ])
+            if (sub['${rule.$1}_rule_count'] != 0)
+              {
+                'id': rule.$1,
+                'name': rule.$2,
+                'enabled': !_disabledSubScenes.contains((
+                  'sub:${sub['id']}',
+                  rule.$1,
+                )),
+                'outbound': rule.$3,
+                'rule_count': sub['${rule.$1}_rule_count'],
+                if (includeRules) 'rules': ['DOMAIN,example.test'],
+              },
+        ],
+      },
+  ];
+
+  @override
+  Future<List<SceneGroupSummary>> listSceneGroups({
+    bool includeRules = false,
+  }) async => _sceneGroupViews(
+    includeRules: includeRules,
+  ).map(SceneGroupSummary.fromJson).toList();
+
+  @override
+  Future<Map<String, dynamic>> toggleSceneGroup(
+    String id, {
+    bool? enabled,
+  }) async {
+    final group = (await listSceneGroups()).firstWhere(
+      (group) => group.id == id || group.name == id,
+      orElse: () => throw DaemonException('unknown scene group'),
+    );
+    if (enabled ?? !group.enabled) {
+      _activeSceneGroup = group.id;
+    } else if (_activeSceneGroup == group.id) {
+      _activeSceneGroup = null;
+    }
+    _connections.clear();
+    return {'epoch': ++_epoch};
+  }
+
+  @override
+  Future<Map<String, dynamic>> toggleSceneGroupSub(
+    String groupId,
+    String sceneId, {
+    bool? enabled,
+  }) async {
+    final group = (await listSceneGroups()).firstWhere(
+      (group) => group.id == groupId,
+    );
+    final scene = group.scenes.firstWhere((scene) => scene.id == sceneId);
+    if (enabled ?? !scene.enabled) {
+      _disabledSubScenes.remove((groupId, sceneId));
+    } else {
+      _disabledSubScenes.add((groupId, sceneId));
+    }
+    _connections.clear();
+    return {'epoch': ++_epoch};
+  }
+
+  @override
+  Future<Map<String, dynamic>> subscriptionSetImportRules(
+    String id,
+    bool enabled,
+  ) async {
+    final sub = _subscriptions.firstWhere((sub) => sub['id'] == id);
+    sub['import_rules'] = enabled;
+    _pruneSceneGroups();
+    return {'epoch': ++_epoch};
+  }
 
   @override
   Future<Map<String, dynamic>> status() async => {
     'phase': _takeover ? 'running' : 'paused',
     'takeover': _takeover,
+    'debug_logging': _debugLogging,
+    'log_path': '/Library/Logs/z-net/znetd.log',
     'tun': 'utun7',
     'virtual_ipv4': _virtualIpv4,
     'overlay_wired': _overlayEnabled && _overlayWired,
@@ -308,6 +427,7 @@ class MockDaemonClient implements DaemonClient {
         .map((e) => Map<String, dynamic>.from(e))
         .toList(),
     'overlay_error': _overlayError,
+    'instance_name': _instanceName,
     'network_name': _networkName,
     'peers_config': List<String>.from(_peersConfig),
     'subnets_config': List<String>.from(_subnetsConfig),
@@ -319,6 +439,7 @@ class MockDaemonClient implements DaemonClient {
         : <Map<String, dynamic>>[],
     'routes': await netRoutes(),
     'scenes': await sceneList(),
+    'scene_groups': _sceneGroupViews(),
     'connections': _connections.length,
     'epoch': _epoch,
   };
@@ -600,6 +721,7 @@ class MockDaemonClient implements DaemonClient {
 
   @override
   Future<Map<String, dynamic>> netJoin({
+    String? instanceName,
     required String networkName,
     String? networkSecret,
     required String virtualIpv4,
@@ -610,6 +732,9 @@ class MockDaemonClient implements DaemonClient {
     if (networkName.trim().isEmpty || virtualIpv4.trim().isEmpty) {
       throw DaemonException('network name and virtual ipv4 are required');
     }
+    if (instanceName != null && instanceName.trim().isNotEmpty) {
+      _instanceName = instanceName.trim();
+    }
     _networkName = networkName;
     _virtualIpv4 = virtualIpv4;
     _peersConfig = List<String>.from(peers);
@@ -619,6 +744,7 @@ class MockDaemonClient implements DaemonClient {
     _overlayWired = peers.isNotEmpty;
     _epoch++;
     return {
+      'instance_name': _instanceName,
       'network_name': networkName,
       'virtual_ipv4': virtualIpv4,
       'peers': peers,
@@ -679,6 +805,33 @@ class MockDaemonClient implements DaemonClient {
       'connections_cancelled': 0,
       'dns_cleared': true,
       'runtime_rebuilt': true,
+    };
+  }
+
+  @override
+  Future<Map<String, dynamic>> setLogging(bool enabled) async {
+    _debugLogging = enabled;
+    _logs.add(
+      '${DateTime.now().toUtc().toIso8601String()} [INFO] [logging] '
+      'diagnostic logging turned ${enabled ? "ON" : "OFF"}',
+    );
+    return {
+      'enabled': _debugLogging,
+      'log_path': '/Library/Logs/z-net/znetd.log',
+    };
+  }
+
+  @override
+  Future<Map<String, dynamic>> logs({
+    int limit = 200,
+    bool clear = false,
+  }) async {
+    if (clear) _logs.clear();
+    final start = _logs.length > limit ? _logs.length - limit : 0;
+    return {
+      'enabled': _debugLogging,
+      'log_path': '/Library/Logs/z-net/znetd.log',
+      'lines': _logs.sublist(start),
     };
   }
 }

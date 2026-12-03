@@ -46,6 +46,7 @@ pub struct SubscriptionConfig {
     pub name: String,
     pub url: String,
     pub enabled: bool,
+    pub import_rules: bool,
     pub user_agent: String,
     pub update_interval_secs: u64,
     pub fetch_policy: FetchPolicy,
@@ -63,6 +64,7 @@ impl Default for SubscriptionConfig {
             name: String::new(),
             url: String::new(),
             enabled: true,
+            import_rules: true,
             user_agent: "clash-verge/v2.0".into(),
             update_interval_secs: 86400,
             fetch_policy: FetchPolicy::Auto,
@@ -168,6 +170,16 @@ pub struct RegionSummary {
     pub group_name: String,
     pub nodes: Vec<String>,
 }
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ParsedSubscriptionRules {
+    pub direct: Vec<String>,
+    pub proxy: Vec<String>,
+    pub rejected_count: usize,
+    pub skipped_count: usize,
+    pub skipped_samples: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubscriptionCache {
     pub id: String,
@@ -178,6 +190,8 @@ pub struct SubscriptionCache {
     pub nodes: Vec<ParsedNode>,
     pub skipped: Vec<SkippedNode>,
     pub regions: Vec<RegionSummary>,
+    #[serde(default)]
+    pub rules: ParsedSubscriptionRules,
 }
 impl SubscriptionCache {
     pub fn save_atomic(&self, path: impl AsRef<Path>) -> NetResult<()> {

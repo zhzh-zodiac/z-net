@@ -46,7 +46,7 @@ impl Fixture {
         }
     }
     fn import(&self, id: &str) {
-        let result=handle(&self.state,&Request::SubscriptionImportText{id:id.into(),name:Some("Demo".into()),content:"anytls://p@hk.example:443#HK\nsocks5://192.0.2.2:1080#SG\nss://unsupported#other".into()});
+        let result=handle(&self.state,&Request::SubscriptionImportText{import_rules:None,id:id.into(),name:Some("Demo".into()),content:"anytls://p@hk.example:443#HK\nsocks5://192.0.2.2:1080#SG\nss://unsupported#other".into()});
         assert!(result.ok, "{result:?}");
     }
 }
@@ -314,6 +314,7 @@ fn failed_config_persistence_restores_cache_and_runtime() {
     let response = handle(
         &f.state,
         &Request::SubscriptionImportText {
+            import_rules: None,
             id: "demo".into(),
             name: None,
             content: "anytls://p@new.example:443#JP".into(),
@@ -782,4 +783,125 @@ impl znet_transport::Transport for OverlayMock {
     ) -> znet_transport::BoxFuture<'_, znet_core::NetResult<znet_transport::BoxDatagram>> {
         self.0.bind_udp(endpoint)
     }
+}
+
+#[test]
+fn enabling_rule_import_creates_managed_group_from_offline_cache() {
+    let f = Fixture::new();
+    let call = |request| {
+        let response = handle(&f.state, &request);
+        assert!(response.ok, "{response:?}");
+        response.data
+    };
+    let groups = || call(Request::SceneGroupList { include_rules: true }).unwrap();
+
+    call(Request::SubscriptionImportText {
+        id: "offline".into(),
+        name: None,
+        import_rules: Some(false),
+        content: r#"
+proxies:
+  - {name: HK, type: socks5, server: 192.0.2.1, port: 1080}
+rules:
+  - DOMAIN,exception.example,DIRECT
+  - DOMAIN-SUFFIX,example,PROXY
+"#
+        .into(),
+    });
+    assert!(groups().as_array().unwrap().is_empty());
+
+    call(Request::SubscriptionSetImportRules {
+        id: "offline".into(),
+        enabled: true,
+    });
+
+    let groups = groups();
+    assert_eq!(groups.as_array().unwrap().len(), 1);
+    assert_eq!(groups[0]["id"], "sub:offline");
+    assert_eq!(groups[0]["scenes"][0]["rules"][0], "DOMAIN,exception.example");
+    assert_eq!(groups[0]["scenes"][1]["rules"][0], "DOMAIN-SUFFIX,example");
+    let persisted = ZnetConfig::load_validated(f.dir.join("znet.toml")).unwrap();
+    assert_eq!(persisted.scene_groups[0].subscription_id(), Some("offline"));
+}
+
+#[test]
+fn managed_scene_groups_preserve_switches_and_enforce_routing_order() {
+    use znet_core::{SceneGroup, SceneGroupSource, SceneRuleGroup};
+    use znet_proxy::rules::MatchContext;
+
+    let f = Fixture::new();
+    let call = |request| {
+        let response = handle(&f.state, &request);
+        assert!(response.ok, "{response:?}");
+        response.data.unwrap()
+    };
+    let import = |id: &str, content: String| Request::SubscriptionImportText {
+        id: id.into(),
+        name: None,
+        content,
+        import_rules: None,
+    };
+    let yaml = r#"
+proxies:
+  - {name: HK, type: socks5, server: 192.0.2.1, port: 1080}
+rules:
+  - DOMAIN,exception.example,DIRECT
+  - DOMAIN-SUFFIX,example,PROXY
+  - MATCH,PROXY
+"#;
+    call(import("alpha", yaml.into()));
+    call(import("beta", yaml.into()));
+    let toggle = |id: &str| Request::SceneGroupToggle { id: id.into(), enabled: Some(true) };
+    let groups = || call(Request::SceneGroupList { include_rules: false });
+    assert_eq!(groups()[0]["enabled"], false);
+    call(Request::UpsertSceneGroup {
+        group: SceneGroup {
+            id: "manual".into(),
+            name: "manual".into(),
+            enabled: true,
+            source: SceneGroupSource::Manual,
+            scenes: vec![SceneRuleGroup::enabled("child", "child", "direct")
+                .with_rules(["DOMAIN,manual.example"])],
+            skipped_rule_count: 0,
+        },
+    });
+    call(Request::UpsertScene { scene: SceneRuleGroup::enabled("top", "top", "sub:alpha")
+        .with_rules(["DOMAIN,exception.example", "DOMAIN,manual.example", "IP-CIDR,172.16.0.0/12"]) });
+    call(Request::ExitSet { outbound: "sub:alpha".into() });
+    call(toggle("sub:alpha"));
+    call(toggle("sub:beta"));
+    let summary = groups();
+    assert_eq!(summary[0]["enabled"], false);
+    assert_eq!(summary[1]["enabled"], true);
+    assert_eq!(summary[2]["enabled"], true);
+
+    let decide = |ctx: MatchContext| f.state.runtime().unwrap().rules().evaluate(&ctx).unwrap();
+    assert_eq!(decide(MatchContext::domain("exception.example")).group_id.as_deref(), Some("top"));
+    assert_eq!(decide(MatchContext::domain("manual.example")).group_id.as_deref(), Some("top"));
+    call(Request::DeleteScene { id: "top".into() });
+    assert_eq!(decide(MatchContext::domain("manual.example")).group_id.as_deref(), Some("manual/child"));
+    assert_eq!(decide(MatchContext::domain("exception.example")).group_id.as_deref(), Some("sub:beta/direct"));
+    assert_eq!(decide(MatchContext::domain("other.example")).outbound, "sub:beta");
+    assert_eq!(decide(MatchContext::domain("unmatched.test")).outbound, "sub:alpha");
+    for address in ["172.20.0.120", "192.168.31.202", "::1"] {
+        let route = decide(MatchContext::ip(address.parse().unwrap()));
+        assert_eq!(route.outbound, "direct");
+        assert_eq!(route.group_id.as_deref(), Some("__bypass__"));
+    }
+    call(Request::SceneGroupSubToggle { group_id: "sub:beta".into(), scene_id: "direct".into(), enabled: Some(false) });
+    call(import("beta", yaml.replace("exception.example", "new.example")));
+    assert_eq!(groups()[1]["enabled"], true);
+    assert_eq!(groups()[1]["scenes"][0]["enabled"], false);
+    assert_eq!(decide(MatchContext::domain("new.example")).outbound, "sub:beta");
+    let detailed = call(Request::SceneGroupList { include_rules: true });
+    assert_eq!(detailed[1]["scenes"][0]["rules"][0], "DOMAIN,new.example");
+    let status = call(Request::Status);
+    assert!(status["scene_groups"][1]["scenes"][0]["rules"].is_null());
+    let reloaded = ZnetConfig::load_validated(f.dir.join("znet.toml")).unwrap();
+    assert!(reloaded.scene_groups[1].enabled);
+    assert!(!reloaded.scene_groups[1].scenes[0].enabled);
+    call(Request::SubscriptionDelete { id: "beta".into() });
+    assert_eq!(groups().as_array().unwrap().len(), 2);
+    call(import("alpha", "socks5://192.0.2.1:1080#HK".into()));
+    assert_eq!(groups().as_array().unwrap().len(), 1);
 }

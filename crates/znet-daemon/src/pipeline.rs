@@ -229,14 +229,17 @@ impl SceneRouter {
             (None, None) => return None,
         };
 
-        let matched_process = self.lookup_process(proto, client, remote);
+        let table = self.engine.snapshot();
+        let matched_process = if table.has_active_process_rules() {
+            self.lookup_process(proto, client, remote)
+        } else { None };
         if let Some(process) = &matched_process {
             ctx = ctx
                 .with_process_name(process.display_name())
                 .with_process_path(process.executable.to_string_lossy());
         }
 
-        let decision = self.engine.evaluate(&ctx)?;
+        let decision = table.evaluate(&ctx)?;
         Some(SceneRoute {
             outbound: decision.outbound,
             scene: decision.group_id,
@@ -478,6 +481,23 @@ mod tests {
     }
 
     #[test]
+    fn inactive_process_rules_skip_resolver() {
+        struct Unused;
+        impl ProcessResolver for Unused {
+            fn resolve(&self, _: &SocketKey) -> Result<Option<ProcessMatch>, znet_platform::PlatformError> {
+                panic!("inactive process rule queried the OS")
+            }
+        }
+        let groups = [SceneRuleGroup::new("off","off","proxy").with_rules(["PROCESS-PATH-REGEX,browser"]),
+                      SceneRuleGroup::enabled("on","on","direct").with_rules(["DOMAIN,example.test"])];
+        let engine = RuleEngine::new(RuleTable::compile(&groups, Some("direct".into())).unwrap());
+        assert!(!engine.has_active_process_rules());
+        let router = SceneRouter::new(Arc::new(engine), Arc::new(Unused), Arc::new(dns()));
+        let addr = "1.1.1.1:443".parse().unwrap();
+        assert_eq!(router.decide(&Target::Ip(addr),addr,addr,SocketProto::Udp).unwrap().outbound,"direct");
+    }
+
+    #[test]
     fn process_rule_matches_through_the_resolver() {
         let dns = Arc::new(dns());
         let process = MockProcessResolver::new().with(
@@ -543,11 +563,11 @@ mod tests {
         dns.handle_query(&build_a_query(1, "a.example.com"), 1_000)
             .unwrap();
         assert!(dns
-            .lookup_domain(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)))
+            .lookup_domain(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2)))
             .is_some());
         DnsCachePurge::purge(&dns, "scene-toggle");
         assert!(dns
-            .lookup_domain(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)))
+            .lookup_domain(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2)))
             .is_none());
     }
 }

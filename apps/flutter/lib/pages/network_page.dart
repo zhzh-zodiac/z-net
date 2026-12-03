@@ -1,0 +1,919 @@
+part of '../app.dart';
+
+extension _NetworkPageExt on _DashboardState {
+  // ------------------------------------------------------------ 组网与设备
+
+  List<String> _stringList(Object? value) => value is List
+      ? value
+            .map((item) => '$item'.trim())
+            .where((item) => item.isNotEmpty)
+            .toList()
+      : const <String>[];
+
+  List<String> _splitLines(String raw) => raw
+      .split('\n')
+      .map((line) => line.trim())
+      .where((line) => line.isNotEmpty)
+      .toList();
+
+  Future<void> _showMeshConfig() async {
+    final palette = ZnetColors.of(context);
+    var enableExitNode = _status['enable_exit_node'] == true;
+    final instanceNameController = TextEditingController(
+      text: '${_status['instance_name'] ?? ''}'.trim(),
+    );
+    final nameController = TextEditingController(
+      text: '${_status['network_name'] ?? ''}'.trim(),
+    );
+    final secretController = TextEditingController();
+    final ipController = TextEditingController(
+      text: '${_status['virtual_ipv4'] ?? ''}'.trim(),
+    );
+    final peersController = TextEditingController(
+      text: _stringList(_status['peers_config']).join('\n'),
+    );
+    final subnetsController = TextEditingController(
+      text: _stringList(_status['subnets_config']).join('\n'),
+    );
+    String? error;
+    await showGeneralDialog<void>(
+      context: context,
+      barrierDismissible: true,
+      barrierLabel: '配置组网',
+      barrierColor: Colors.black.withValues(alpha: 0.45),
+      transitionDuration: const Duration(milliseconds: 200),
+      pageBuilder: (dialogContext, _, _) => _DisposeOnUnmount(
+        controllers: [
+          instanceNameController,
+          nameController,
+          secretController,
+          ipController,
+          peersController,
+          subnetsController,
+        ],
+        child: StatefulBuilder(
+          builder: (dialogContext, setDialogState) {
+            final width = MediaQuery.sizeOf(dialogContext).width;
+            final panelWidth = width >= 560 ? 420.0 : width;
+
+            Widget field({
+              required Key key,
+              required TextEditingController controller,
+              required String label,
+              required String tooltip,
+              String? hint,
+              int minLines = 1,
+              int maxLines = 1,
+              bool obscure = false,
+            }) => Padding(
+              padding: const EdgeInsets.only(bottom: 14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Flexible(
+                        child: Text(
+                          label,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: palette.textSecondary,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      Tooltip(
+                        message: tooltip,
+                        waitDuration: const Duration(milliseconds: 150),
+                        child: Icon(
+                          Icons.help_outline_rounded,
+                          size: 14,
+                          color: palette.textMuted,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  TextField(
+                    key: key,
+                    controller: controller,
+                    obscureText: obscure,
+                    minLines: minLines,
+                    maxLines: maxLines,
+                    style: monoStyle(fontSize: 12, color: palette.textPrimary),
+                    decoration: InputDecoration(hintText: hint, isDense: true),
+                  ),
+                ],
+              ),
+            );
+
+            void save() {
+              final instanceName = instanceNameController.text.trim();
+              final name = nameController.text.trim();
+              final ip = ipController.text.trim();
+              if (name.isEmpty || ip.isEmpty) {
+                setDialogState(() => error = '网络名称与本机虚拟 IP 不能为空');
+                return;
+              }
+              final secret = secretController.text.trim();
+              final peers = _splitLines(peersController.text);
+              final subnets = _splitLines(subnetsController.text);
+              Navigator.pop(dialogContext);
+              _saveMeshConfig(
+                instanceName: instanceName.isEmpty ? null : instanceName,
+                networkName: name,
+                networkSecret: secret.isEmpty ? null : secret,
+                virtualIpv4: ip,
+                peers: peers,
+                subnets: subnets,
+                enableExitNode: enableExitNode,
+              );
+            }
+
+            return Align(
+              alignment: Alignment.centerRight,
+              child: Material(
+                color: palette.bg,
+                child: Container(
+                  width: panelWidth,
+                  height: double.infinity,
+                  decoration: BoxDecoration(
+                    border: Border(left: BorderSide(color: palette.border)),
+                  ),
+                  child: SafeArea(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(18, 16, 10, 14),
+                          child: Row(
+                            children: [
+                              Container(
+                                width: 32,
+                                height: 32,
+                                decoration: BoxDecoration(
+                                  color: palette.accentSoft,
+                                  borderRadius: BorderRadius.circular(9),
+                                  border: Border.all(
+                                    color: palette.accentBorder,
+                                  ),
+                                ),
+                                child: Icon(
+                                  Icons.hub_outlined,
+                                  size: 16,
+                                  color: palette.accent,
+                                ),
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text(
+                                      '配置组网',
+                                      style: TextStyle(
+                                        fontSize: 14.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: palette.textPrimary,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      'EasyTier Mesh 网络与节点',
+                                      style: TextStyle(
+                                        fontSize: 10,
+                                        color: palette.textMuted,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              IconButton(
+                                onPressed: () => Navigator.pop(dialogContext),
+                                icon: const Icon(Icons.close_rounded, size: 18),
+                                color: palette.textSecondary,
+                                visualDensity: VisualDensity.compact,
+                              ),
+                            ],
+                          ),
+                        ),
+                        Divider(height: 1, color: palette.border),
+                        Expanded(
+                          child: SingleChildScrollView(
+                            padding: const EdgeInsets.fromLTRB(18, 16, 18, 8),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                field(
+                                  key: const Key('mesh-instance-name'),
+                                  controller: instanceNameController,
+                                  label: '本机设备名称',
+                                  hint: DaemonLauncher.defaultInstanceName(),
+                                  tooltip:
+                                      '本机在 EasyTier 组网中的节点名称，对端设备列表会显示此名称。'
+                                      '留空表示沿用当前名称；首次安装默认取本机主机名。',
+                                ),
+                                field(
+                                  key: const Key('mesh-network-name'),
+                                  controller: nameController,
+                                  label: '网络名称',
+                                  hint: 'rea-home',
+                                  tooltip:
+                                      '同一虚拟内网的标识，网络名称与密钥一致的节点才会互相发现。'
+                                      '示例：rea-home（公司内所有电脑 / 服务器填写相同名称）。',
+                                ),
+                                field(
+                                  key: const Key('mesh-network-secret'),
+                                  controller: secretController,
+                                  label: '网络密钥（留空保持不变）',
+                                  hint: '••••••',
+                                  obscure: true,
+                                  tooltip:
+                                      '节点入网校验口令，必须与网络内其它节点完全一致。'
+                                      '留空表示沿用当前密钥；示例：n3t-2024-secret。',
+                                ),
+                                field(
+                                  key: const Key('mesh-virtual-ip'),
+                                  controller: ipController,
+                                  label: '本机虚拟 IP/CIDR',
+                                  hint: '10.144.0.3/24',
+                                  tooltip:
+                                      '本机在虚拟内网中的地址与前缀长度，需在同一网段内唯一。'
+                                      '示例：10.144.0.3/24（/24 表示 10.144.0.x 同网段）。',
+                                ),
+                                field(
+                                  key: const Key('mesh-peers'),
+                                  controller: peersController,
+                                  label: '连接节点（中继 / 入口服务器）',
+                                  hint: 'tcp://public.easytier.top:11010',
+                                  minLines: 3,
+                                  maxLines: 6,
+                                  tooltip:
+                                      '用于发现其它节点的中继 / 入口服务器地址，每行一个。'
+                                      '公网节点直接填公共中继，纯内网组网填公司服务器地址。'
+                                      '示例：tcp://public.easytier.top:11010 或 tcp://172.20.63.125:11010。',
+                                ),
+                                field(
+                                  key: const Key('mesh-subnets'),
+                                  controller: subnetsController,
+                                  label: '发布的本地子网（可选，每行一个）',
+                                  hint: '192.168.1.0/24',
+                                  minLines: 2,
+                                  maxLines: 4,
+                                  tooltip:
+                                      '把本机所在的真实局域网共享给其它节点访问，填写本地网段即可。'
+                                      '示例：192.168.1.0/24（对端可直接访问 192.168.1.x 设备）。',
+                                ),
+                                Row(
+                                  children: [
+                                    const Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Text('允许作为共享出口节点'),
+                                          SizedBox(height: 3),
+                                          Text(
+                                            '开启后，同组网的其他 z-net 设备可直接选择本机作为出口，无需填写端口',
+                                            style: TextStyle(fontSize: 11),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    ZnetSwitch(
+                                      key: const Key('mesh-enable-exit-node'),
+                                      value: enableExitNode,
+                                      onChanged: (value) => setDialogState(
+                                        () => enableExitNode = value,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                if (error != null)
+                                  Padding(
+                                    padding: const EdgeInsets.only(bottom: 6),
+                                    child: Text(
+                                      error!,
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        color: palette.amber,
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ),
+                        Divider(height: 1, color: palette.border),
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(18, 12, 18, 16),
+                          child: FilledButton.icon(
+                            key: const Key('mesh-save'),
+                            onPressed: save,
+                            icon: const Icon(Icons.link_rounded, size: 16),
+                            label: const Text('保存并连接'),
+                            style: FilledButton.styleFrom(
+                              minimumSize: const Size.fromHeight(40),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            );
+          },
+        ),
+      ),
+      transitionBuilder: (dialogContext, animation, _, child) {
+        final curved = CurvedAnimation(
+          parent: animation,
+          curve: Curves.easeOutCubic,
+        );
+        return SlideTransition(
+          position: Tween<Offset>(
+            begin: const Offset(1, 0),
+            end: Offset.zero,
+          ).animate(curved),
+          child: FadeTransition(opacity: curved, child: child),
+        );
+      },
+    );
+  }
+
+  Future<void> _saveMeshConfig({
+    String? instanceName,
+    required String networkName,
+    String? networkSecret,
+    required String virtualIpv4,
+    required List<String> peers,
+    required List<String> subnets,
+    required bool enableExitNode,
+  }) async {
+    try {
+      await _client.netJoin(
+        instanceName: instanceName,
+        networkName: networkName,
+        networkSecret: networkSecret,
+        virtualIpv4: virtualIpv4,
+        peers: peers,
+        subnets: subnets,
+        enableExitNode: enableExitNode,
+      );
+      await _refresh(silent: true);
+      _toast('组网配置已保存，正在连接 EasyTier...');
+    } catch (error) {
+      _toast('组网失败：$error');
+    }
+  }
+
+  Future<void> _openSharedExitDialog() async {
+    final choices = _lines
+        .where((line) => line['type'] != 'peer-exit')
+        .toList();
+    if (choices.isEmpty) return;
+    var outbound = '${choices.first['name']}';
+    var name = outbound;
+    final used = DaemonProtocol.objects(_status['shared_exits'] ?? []);
+    var nextPort = 10802;
+    while (used.any((item) => item['port'] == nextPort)) {
+      nextPort++;
+    }
+    var port = '$nextPort';
+    var allowed = '';
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, update) => AlertDialog(
+          key: const Key('shared-exit-dialog'),
+          title: const Text(
+            '新增共享出口',
+            style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+          ),
+          content: SizedBox(
+            width: 400,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  DropdownButtonFormField<String>(
+                    key: const Key('shared-exit-outbound'),
+                    isExpanded: true,
+                    initialValue: outbound,
+                    decoration: const InputDecoration(labelText: '本机线路'),
+                    items: choices
+                        .map(
+                          (line) => DropdownMenuItem<String>(
+                            value: '${line['name']}',
+                            child: Text('${line['name']}'),
+                          ),
+                        )
+                        .toList(),
+                    onChanged: (value) => update(() {
+                      if (value != null) {
+                        outbound = value;
+                        name = value;
+                      }
+                    }),
+                  ),
+                  const SizedBox(height: 12),
+                  TextFormField(
+                    key: ValueKey('shared-exit-name-$outbound'),
+                    initialValue: name,
+                    decoration: const InputDecoration(labelText: '共享名称'),
+                    onChanged: (value) => name = value,
+                  ),
+                  const SizedBox(height: 12),
+                  TextFormField(
+                    key: const Key('shared-exit-port'),
+                    initialValue: port,
+                    keyboardType: TextInputType.number,
+                    decoration: const InputDecoration(labelText: '组网端口'),
+                    onChanged: (value) => port = value,
+                  ),
+                  const SizedBox(height: 12),
+                  TextFormField(
+                    key: const Key('shared-exit-peers'),
+                    decoration: const InputDecoration(
+                      labelText: '允许访问的对端 VIP（可选）',
+                      hintText: '留空允许同组网所有设备，多个用逗号分隔',
+                    ),
+                    onChanged: (value) => allowed = value,
+                  ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              key: const Key('save-shared-exit'),
+              onPressed: () async {
+                final selectedPort = int.tryParse(port.trim());
+                final peers = allowed
+                    .split(RegExp(r'[,\s]+'))
+                    .where((value) => value.isNotEmpty)
+                    .toList();
+                if (name.trim().isEmpty ||
+                    selectedPort == null ||
+                    selectedPort < 1 ||
+                    selectedPort > 65535 ||
+                    selectedPort == 10800 ||
+                    selectedPort == 10801 ||
+                    peers.any(
+                      (value) => InternetAddress.tryParse(value) == null,
+                    )) {
+                  _toast('请填写有效的名称、端口和对端 VIP');
+                  return;
+                }
+                Navigator.pop(dialogContext);
+                await _action(
+                  () => _client.sharedExitUpsert({
+                    'id': '$outbound-$selectedPort',
+                    'name': name.trim(),
+                    'outbound': outbound,
+                    'port': selectedPort,
+                    'enabled': true,
+                    'allowed_peers': peers,
+                  }),
+                  (_) => '已新增共享出口',
+                );
+              },
+              child: const Text('保存并热生效'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _sharedExitsSection() {
+    final palette = ZnetColors.of(context);
+    final exits = DaemonProtocol.objects(_status['shared_exits'] ?? []);
+    return _section(
+      '本机共享出口',
+      exits.isEmpty
+          ? _card(
+              Text(
+                '尚未共享本机线路，点击右上角「新增共享出口」可将本机直连或 atrust 等线路共享给同组网设备。',
+                style: TextStyle(fontSize: 12.5, color: palette.textMuted),
+              ),
+            )
+          : _card(
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  ...exits.map((exit) {
+                    final peers = exit['allowed_peers'] is List
+                        ? exit['allowed_peers'] as List
+                        : const [];
+                    return Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 4),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  '${exit['name']}',
+                                  style: TextStyle(
+                                    color: palette.textPrimary,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  '${exit['outbound']}  ·  :${exit['port']}  ·  ${peers.isEmpty ? '同组网全部设备' : '仅 ${peers.length} 台白名单设备'}',
+                                  style: TextStyle(
+                                    color: palette.textSecondary,
+                                    fontSize: 11,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          ZnetSwitch(
+                            key: Key('shared-exit-toggle-${exit['id']}'),
+                            value: exit['enabled'] != false,
+                            onChanged: (value) => _action(
+                              () => _client.sharedExitUpsert({
+                                ...exit,
+                                'enabled': value,
+                              }),
+                              (_) => '共享出口已更新',
+                            ),
+                          ),
+                          IconButton(
+                            key: Key('shared-exit-delete-${exit['id']}'),
+                            icon: const Icon(Icons.delete_outline, size: 18),
+                            onPressed: () => _action(
+                              () => _client.sharedExitDelete('${exit['id']}'),
+                              (_) => '已删除共享出口',
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  }),
+                ],
+              ),
+            ),
+      action: TextButton.icon(
+        key: const Key('add-shared-exit'),
+        onPressed: _busy ? null : _openSharedExitDialog,
+        icon: const Icon(Icons.add, size: 16),
+        label: const Text('新增共享出口'),
+      ),
+    );
+  }
+
+  Widget _network() {
+    final palette = ZnetColors.of(context);
+    final peers = DaemonProtocol.objects(_status['peers'] ?? []);
+    bool hasVip(Map<String, dynamic> p) {
+      final vip = '${p['vip'] ?? p['virtualIp'] ?? ''}'.trim();
+      return vip.isNotEmpty && vip != '-';
+    }
+
+    final devices = peers.where(hasVip).toList();
+    final relays = peers.where((p) => !hasVip(p)).toList();
+    final homes = _routes
+        .where((route) => route['kind'] == 'home-subnet')
+        .toList();
+    final networkName = '${_status['network_name'] ?? ''}'.trim();
+    final overlayError = '${_status['overlay_error'] ?? ''}'.trim();
+    final overlayEnabled = _status['overlay_enabled'] != false;
+    final overlayRunning =
+        overlayEnabled &&
+        (_status['overlay_running'] == true ||
+            _status['overlay_wired'] == true);
+    final peersConfig = _stringList(_status['peers_config']);
+    final overlayLabel = !overlayEnabled
+        ? '组网已关闭'
+        : overlayRunning
+        ? 'overlay 已联通'
+        : overlayError.isNotEmpty
+        ? 'overlay 未联通'
+        : 'overlay 未配置';
+    final overlayColor = !overlayEnabled
+        ? palette.textMuted
+        : overlayRunning
+        ? palette.accent
+        : overlayError.isNotEmpty
+        ? palette.amber
+        : palette.textMuted;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _section(
+          '本机虚拟 IP',
+          _card(
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Container(
+                      width: 36,
+                      height: 36,
+                      decoration: BoxDecoration(
+                        color: palette.accentSoft,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: palette.accentBorder),
+                      ),
+                      child: Icon(
+                        Icons.lan_outlined,
+                        size: 17,
+                        color: palette.accent,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            '${_status['virtual_ipv4'] ?? '未分配'}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: monoStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.w600,
+                              color: palette.textPrimary,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            () {
+                              final instanceName =
+                                  '${_status['instance_name'] ?? ''}'.trim();
+                              return instanceName.isNotEmpty
+                                  ? 'znet0 · $instanceName · EasyTier Mesh'
+                                  : 'znet0 · EasyTier Mesh';
+                            }(),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              color: palette.textMuted,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          'EasyTier 组网',
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            color: palette.textSecondary,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        ZnetSwitch(
+                          key: const Key('overlay-toggle'),
+                          value: overlayEnabled,
+                          width: 42,
+                          height: 24,
+                          onChanged: _busy
+                              ? null
+                              : (value) => _action(
+                                  () => _client.setOverlay(value),
+                                  (_) => value
+                                      ? '已开启 EasyTier 组网'
+                                      : '已关闭 EasyTier 组网',
+                                ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    if (networkName.isNotEmpty)
+                      _pill('网络 $networkName', palette.accent),
+                    _pill(overlayLabel, overlayColor),
+                    if (peersConfig.isNotEmpty)
+                      _microTag(
+                        '已配置 ${peersConfig.length} 个节点',
+                        palette.textSecondary,
+                      ),
+                  ],
+                ),
+                if (overlayEnabled && !overlayRunning) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    overlayError.isNotEmpty
+                        ? overlayError
+                        : '点击右上角「配置组网」填写网络与节点',
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      color: overlayError.isNotEmpty
+                          ? palette.amber
+                          : palette.textMuted,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+        Align(
+          alignment: Alignment.centerRight,
+          child: TextButton.icon(
+            key: const Key('mesh-topology-toggle'),
+            onPressed: () =>
+                _updateState(() => _topologyExpanded = !_topologyExpanded),
+            icon: Icon(
+              _topologyExpanded ? Icons.expand_less : Icons.expand_more,
+              size: 16,
+            ),
+            label: Text(_topologyExpanded ? '收起拓扑' : '展开拓扑'),
+          ),
+        ),
+        if (_topologyExpanded)
+          MeshTopologyCard(
+            peers: peers,
+            overlayEnabled: overlayEnabled,
+            instanceName: '${_status['instance_name'] ?? ''}'.trim(),
+            virtualIpv4: '${_status['virtual_ipv4'] ?? ''}'.trim(),
+            tunAvailable:
+                _status['tun_available'] == true && _status['takeover'] == true,
+            onCopyVip: (vip) async {
+              await Clipboard.setData(ClipboardData(text: vip));
+              _toast('已复制 $vip');
+            },
+            onSetExit: (peer) => _openOutboundDialog(peer: peer),
+          ),
+        const SizedBox(height: 16),
+        _sharedExitsSection(),
+        if (relays.isNotEmpty)
+          _section(
+            '中继节点',
+            _card(
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final relay in relays)
+                    _pill('${relay['hostname'] ?? '中继'}', palette.amber),
+                ],
+              ),
+            ),
+          ),
+        _section(
+          '对端设备',
+          devices.isEmpty
+              ? _card(
+                  Text(
+                    overlayEnabled ? '暂无对端设备' : '组网已关闭，开启上方开关即可重新连接',
+                    style: TextStyle(fontSize: 11.5, color: palette.textMuted),
+                  ),
+                )
+              : _card(
+                  Column(
+                    children: devices.asMap().entries.map((entry) {
+                      final peer = entry.value;
+                      final relay = peer['cost'] == 'relay';
+                      final ms = peer['latency_ms'];
+                      return Container(
+                        padding: const EdgeInsets.fromLTRB(14, 11, 14, 11),
+                        decoration: BoxDecoration(
+                          border: entry.key == 0
+                              ? null
+                              : Border(top: BorderSide(color: palette.border)),
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.devices_rounded,
+                              size: 16,
+                              color: palette.textSecondary,
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    '${peer['hostname']}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: palette.textPrimary,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    '${peer['vip'] ?? '无虚拟 IP'}${relay && '${peer['next_hop_hostname'] ?? ''}'.trim().isNotEmpty ? ' · 经 ${peer['next_hop_hostname']}' : ''}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: monoStyle(
+                                      fontSize: 10,
+                                      color: palette.textMuted,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            _pill(
+                              relay ? '经中继' : 'P2P 直连',
+                              relay ? palette.amber : palette.accent,
+                            ),
+                            const SizedBox(width: 10),
+                            SizedBox(
+                              width: 54,
+                              child: Text(
+                                ms == null ? '—' : '$ms ms',
+                                textAlign: TextAlign.right,
+                                style: monoStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: latencyColor(context, ms),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      );
+                    }).toList(),
+                  ),
+                  padding: EdgeInsets.zero,
+                ),
+        ),
+        _section(
+          '家庭子网',
+          homes.isEmpty
+              ? _card(
+                  Text(
+                    '暂无家庭子网',
+                    style: TextStyle(fontSize: 11.5, color: palette.textMuted),
+                  ),
+                )
+              : _card(
+                  Column(
+                    children: homes.asMap().entries.map((entry) {
+                      final route = entry.value;
+                      return Container(
+                        padding: const EdgeInsets.fromLTRB(14, 11, 14, 11),
+                        decoration: BoxDecoration(
+                          border: entry.key == 0
+                              ? null
+                              : Border(top: BorderSide(color: palette.border)),
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.home_outlined,
+                              size: 16,
+                              color: palette.textSecondary,
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Text(
+                                '${route['cidr']}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: monoStyle(
+                                  fontSize: 12,
+                                  color: palette.textPrimary,
+                                ),
+                              ),
+                            ),
+                            Text(
+                              '经 ${route['via_vip'] ?? route['via_peer']}',
+                              style: monoStyle(
+                                fontSize: 10,
+                                color: palette.textMuted,
+                              ),
+                            ),
+                          ],
+                        ),
+                      );
+                    }).toList(),
+                  ),
+                ),
+        ),
+      ],
+    );
+  }
+
+}

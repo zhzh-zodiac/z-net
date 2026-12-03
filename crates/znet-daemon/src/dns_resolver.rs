@@ -16,7 +16,7 @@ struct CachedEntry {
 
 pub struct DirectDnsResolver {
     transport: Arc<dyn Transport>,
-    direct_dns: Vec<SocketAddr>,
+    direct_dns: RwLock<Vec<SocketAddr>>,
     cache: RwLock<HashMap<String, CachedEntry>>,
 }
 
@@ -24,9 +24,17 @@ impl DirectDnsResolver {
     pub fn new(transport: Arc<dyn Transport>, direct_dns: Vec<SocketAddr>) -> Self {
         Self {
             transport,
-            direct_dns,
+            direct_dns: RwLock::new(direct_dns),
             cache: RwLock::new(HashMap::new()),
         }
+    }
+
+    pub fn upstreams(&self) -> Vec<SocketAddr> { self.direct_dns.read().unwrap().clone() }
+
+    pub fn update_upstreams(&self, servers: Vec<SocketAddr>) {
+        let mut current = self.direct_dns.write().unwrap();
+        *current = servers;
+        self.cache.write().unwrap().clear();
     }
 
     async fn query(&self, host: &str, upstream: SocketAddr) -> NetResult<(Ipv4Addr, u32)> {
@@ -79,20 +87,24 @@ impl HostResolver for DirectDnsResolver {
                 }
             }
             let mut last = NetError::Dns(format!("no DNS upstream resolved {host}"));
-            for upstream in &self.direct_dns {
+            let upstreams = self.upstreams();
+            for upstream in &upstreams {
                 match self.query(&name, *upstream).await {
                     Ok((ip, ttl)) => {
                         let ip = IpAddr::V4(ip);
-                        let mut cache = self.cache.write().expect("DNS cache lock poisoned");
-                        cache.retain(|_, entry| entry.expires_at > Instant::now());
-                        cache.insert(
-                            name,
-                            CachedEntry {
-                                ip,
-                                expires_at: Instant::now()
-                                    + Duration::from_secs(u64::from(ttl.clamp(30, 600))),
-                            },
-                        );
+                        let current = self.direct_dns.read().unwrap();
+                        if *current == upstreams {
+                            let mut cache = self.cache.write().expect("DNS cache lock poisoned");
+                            cache.retain(|_, entry| entry.expires_at > Instant::now());
+                            cache.insert(
+                                name,
+                                CachedEntry {
+                                    ip,
+                                    expires_at: Instant::now()
+                                        + Duration::from_secs(u64::from(ttl.clamp(30, 600))),
+                                },
+                            );
+                        }
                         return Ok(ip);
                     }
                     Err(err) => last = err,

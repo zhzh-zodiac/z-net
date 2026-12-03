@@ -511,7 +511,12 @@ void main() {
 
     await tester.tap(find.byKey(const Key('mesh-config-button')));
     await tester.pumpAndSettle();
+    expect(find.byKey(const Key('mesh-instance-name')), findsOneWidget);
     expect(find.byKey(const Key('mesh-network-name')), findsOneWidget);
+    await tester.enterText(
+      find.byKey(const Key('mesh-instance-name')),
+      'macbook-studio',
+    );
     await tester.enterText(
       find.byKey(const Key('mesh-network-name')),
       'rea-lab',
@@ -528,10 +533,12 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byKey(const Key('mesh-network-name')), findsNothing);
+    expect(find.text('znet0 · macbook-studio · EasyTier Mesh'), findsOneWidget);
     expect(find.text('网络 rea-lab'), findsOneWidget);
     expect(find.text('10.144.0.9/24'), findsWidgets);
     expect(find.text('已配置 1 个节点'), findsOneWidget);
     final status = await client.status();
+    expect(status['instance_name'], 'macbook-studio');
     expect(status['network_name'], 'rea-lab');
     expect(status['virtual_ipv4'], '10.144.0.9/24');
     expect(tester.takeException(), isNull);

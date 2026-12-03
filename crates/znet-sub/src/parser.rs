@@ -586,6 +586,76 @@ pub fn classify_region(name: &str) -> (&'static str, &'static str) {
     }
     REGIONS[8]
 }
+pub const MAX_RULES_PER_SUBSCRIPTION: usize = 50_000;
+
+fn clash_rules(entries: &[serde_yaml::Value]) -> crate::ParsedSubscriptionRules {
+    let mut result = crate::ParsedSubscriptionRules::default();
+    let mut direct = HashSet::new();
+    let mut proxy = HashSet::new();
+    let mut seen = 0;
+    for entry in entries {
+        let raw = entry.as_str().map(|line| line.split('#').next().unwrap_or_default().trim());
+        if raw == Some("") {
+            continue;
+        }
+        seen += 1;
+        if seen <= MAX_RULES_PER_SUBSCRIPTION {
+            if let Some((rule, policy)) = raw.and_then(clash_rule) {
+                match policy.to_ascii_uppercase().as_str() {
+                    "DIRECT" => {
+                        if direct.insert(rule.clone()) {
+                            result.direct.push(rule);
+                        }
+                    }
+                    "REJECT" | "REJECT-DROP" => result.rejected_count += 1,
+                    _ => {
+                        if proxy.insert(rule.clone()) {
+                            result.proxy.push(rule);
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+        result.skipped_count += 1;
+        if result.skipped_samples.len() < 50 {
+            result.skipped_samples.push(raw.unwrap_or("<non-string rule>").chars().take(512).collect());
+        }
+    }
+    result
+}
+
+fn clash_rule(raw: &str) -> Option<(String, &str)> {
+    let mut cols = raw.split(',').map(str::trim);
+    let kind = cols.next()?.to_ascii_uppercase();
+    let value = cols.next()?;
+    let policy = cols.next().filter(|text| !text.is_empty())?;
+    let option = cols.next().filter(|value| !value.is_empty());
+    if cols.next().is_some() {
+        return None;
+    }
+    let ip = match kind.as_str() {
+        "IP-CIDR" | "IP-CIDR6" => true,
+        "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "PROCESS-NAME" | "PROCESS-PATH-REGEX" => false,
+        _ => return None,
+    };
+    if ip {
+        let cidr = znet_proxy::rules::IpCidr::parse(value).ok()?;
+        if cidr.network().is_ipv6() != (kind == "IP-CIDR6") {
+            return None;
+        }
+    }
+    let mut rule = format!("{kind},{value}");
+    if let Some(option) = option {
+        if !ip || !option.eq_ignore_ascii_case("no-resolve") {
+            return None;
+        }
+        rule.push_str(",no-resolve");
+    }
+    znet_proxy::rules::Rule::parse(&rule).ok()?;
+    Some((rule, policy))
+}
+
 pub fn parse_subscription(config: &SubscriptionConfig, body: &str) -> NetResult<SubscriptionCache> {
     config.validate()?;
     if body.len() > MAX_BODY {
@@ -609,6 +679,7 @@ pub fn parse_subscription(config: &SubscriptionConfig, body: &str) -> NetResult<
         regex::Regex::new(&config.include_regex).map_err(|e| config_error(e.to_string()))?;
     let exclude =
         regex::Regex::new(&config.exclude_regex).map_err(|e| config_error(e.to_string()))?;
+    let mut rules = crate::ParsedSubscriptionRules::default();
     let mut entries = Vec::new();
     if text.contains("proxies:") {
         let root: serde_yaml::Value =
@@ -618,6 +689,9 @@ pub fn parse_subscription(config: &SubscriptionConfig, body: &str) -> NetResult<
             .ok_or_else(|| config_error("missing proxies list"))?;
         if proxies.len() > MAX_NODES {
             return Err(config_error("subscription exceeds 500 nodes"));
+        }
+        if let Some(entries) = root["rules"].as_sequence() {
+            rules = clash_rules(entries);
         }
         for v in proxies {
             entries.push((
@@ -659,6 +733,7 @@ pub fn parse_subscription(config: &SubscriptionConfig, body: &str) -> NetResult<
         nodes: Vec::new(),
         skipped: Vec::new(),
         regions: Vec::new(),
+        rules,
     };
     let mut used = HashSet::new();
     let mut counts = HashMap::<String, usize>::new();
@@ -736,4 +811,77 @@ pub fn parse_subscription(config: &SubscriptionConfig, body: &str) -> NetResult<
 }
 fn config_error(s: impl Into<String>) -> NetError {
     NetError::Config(s.into())
+}
+
+#[cfg(test)]
+mod clash_rule_tests {
+    use super::*;
+
+    #[test]
+    fn imports_supported_rules_in_order_and_reports_skips() {
+        let config = SubscriptionConfig { id: "rules".into(), ..Default::default() };
+        let body = r#"
+proxies:
+  - {name: HK, type: socks5, server: 192.0.2.1, port: 1080}
+rules:
+  - "domain-suffix,apple.com,DiReCt # example"
+  - DOMAIN-SUFFIX,apple.com,DIRECT
+  - IP-CIDR,192.0.2.0/24,DIRECT,no-resolve
+  - IP-CIDR6,2001:db8::/32,节点选择,no-resolve
+  - DOMAIN,example.net,国外流量
+  - DOMAIN,blocked.test,reject-drop
+  - DOMAIN,blocked2.test,REJECT
+  - GEOIP,CN,DIRECT
+  - DST-PORT,443,PROXY
+  - MATCH,节点选择
+  - IP-CIDR,192.0.2.0/33,DIRECT
+  - PROCESS-PATH-REGEX,[,PROXY
+  - " "
+"#;
+        let cache = parse_subscription(&config, body).unwrap();
+        assert_eq!(cache.rules.direct, ["DOMAIN-SUFFIX,apple.com", "IP-CIDR,192.0.2.0/24,no-resolve"]);
+        assert_eq!(cache.rules.proxy, ["IP-CIDR6,2001:db8::/32,no-resolve", "DOMAIN,example.net"]);
+        assert_eq!(cache.rules.rejected_count, 2);
+        assert_eq!(cache.rules.skipped_count, 5);
+        assert_eq!(cache.rules.skipped_samples[2], "MATCH,节点选择");
+
+        let disabled = SubscriptionConfig { import_rules: false, ..config.clone() };
+        assert_eq!(parse_subscription(&disabled, body).unwrap().rules, cache.rules);
+
+        let mut legacy = serde_json::to_value(cache).unwrap();
+        legacy.as_object_mut().unwrap().remove("rules");
+        let restored: SubscriptionCache = serde_json::from_value(legacy).unwrap();
+        assert_eq!(restored.rules, crate::ParsedSubscriptionRules::default());
+        let uri = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, "socks5://192.0.2.1:1080#HK");
+        assert_eq!(parse_subscription(&config, &uri).unwrap().rules, restored.rules);
+    }
+
+    #[test]
+    fn reports_unsupported_fourth_column_options_as_skipped() {
+        let unsupported = [
+            "IP-CIDR,192.168.1.0/24,DIRECT,src",
+            "DOMAIN,example.test,PROXY,extra",
+            "DOMAIN,example.test,DIRECT,no-resolve",
+        ];
+        let entries = unsupported.map(|rule| serde_yaml::Value::String(rule.into()));
+        let parsed = clash_rules(&entries);
+
+        assert!(parsed.direct.is_empty());
+        assert!(parsed.proxy.is_empty());
+        assert_eq!(parsed.skipped_count, unsupported.len());
+        assert_eq!(parsed.skipped_samples, unsupported);
+        assert_eq!(
+            clash_rule("DOMAIN,example.test,DIRECT, "),
+            Some(("DOMAIN,example.test".into(), "DIRECT"))
+        );
+    }
+
+    #[test]
+    fn caps_rules_and_skip_samples() {
+        let entries = vec![serde_yaml::Value::String("DOMAIN,example.test,PROXY".into()); MAX_RULES_PER_SUBSCRIPTION + 60];
+        let parsed = clash_rules(&entries);
+        assert_eq!(parsed.proxy, ["DOMAIN,example.test"]);
+        assert_eq!(parsed.skipped_count, 60);
+        assert_eq!(parsed.skipped_samples.len(), 50);
+    }
 }

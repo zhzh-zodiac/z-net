@@ -59,6 +59,12 @@ pub enum Request {
         #[serde(default)]
         name: Option<String>,
         content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        import_rules: Option<bool>,
+    },
+    SubscriptionSetImportRules {
+        id: String,
+        enabled: bool,
     },
     /// 状态总览。
     Status,
@@ -92,6 +98,9 @@ pub enum Request {
     Conns,
     /// 加入组网：更新内存配置、原子落盘，并推进 overlay 世代触发 EasyTier 热重启。
     NetJoin {
+        /// 本机节点名（EasyTier `instance_name` / `hostname`）；缺省或空串表示「不改动已保存的名称」。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instance_name: Option<String>,
         network_name: String,
         #[serde(default)]
         virtual_ipv4: String,
@@ -119,6 +128,28 @@ pub enum Request {
         /// `None` 表示翻转——线上格式里直接省略该字段。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         enabled: Option<bool>,
+    },
+    SceneGroupList {
+        #[serde(default)]
+        include_rules: bool,
+    },
+    SceneGroupToggle {
+        #[serde(alias = "name")]
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
+    },
+    SceneGroupSubToggle {
+        group_id: String,
+        scene_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
+    },
+    UpsertSceneGroup {
+        group: znet_core::SceneGroup,
+    },
+    DeleteSceneGroup {
+        id: String,
     },
     /// 控制面往返压测（CLI 侧测 RTT）。
     Bench {
@@ -154,6 +185,17 @@ pub enum Request {
     /// Connect or disconnect EasyTier without discarding mesh configuration.
     SetOverlay {
         enabled: bool,
+    },
+    /// 实时开关详细诊断日志（同时持久化到配置）。
+    SetLogging {
+        enabled: bool,
+    },
+    /// 获取最近的诊断日志（可选清空）。
+    Logs {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+        #[serde(default)]
+        clear: bool,
     },
 }
 
@@ -203,10 +245,54 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
         | Request::SubscriptionDelete { .. }
         | Request::SubscriptionRefresh { .. }
         | Request::SubscriptionSelect { .. }
+        | Request::SubscriptionSetImportRules { .. }
         | Request::SubscriptionImportText { .. } => crate::subscriptions::handle(state, request),
         Request::Status => to_response(serde_json::to_value(state.status())),
         Request::NetRoutes => to_response(serde_json::to_value(state.route_entries())),
         Request::SceneList => to_response(serde_json::to_value(state.scenes())),
+        Request::SceneGroupList { include_rules } => to_response(serde_json::to_value(state.scene_groups(*include_rules, true))),
+        Request::SceneGroupToggle { id, enabled } => mutation_response(state.update_config(None, |config| {
+            let groups = &mut config.scene_groups;
+            let index = groups.iter().position(|group| group.id == *id)
+                .or_else(|| groups.iter().position(|group| group.name == *id))
+                .ok_or_else(|| NetError::Config(format!("unknown scene group {id:?}")))?;
+            let enabled = enabled.unwrap_or(!groups[index].enabled);
+            if enabled && groups[index].is_subscription() {
+                for group in groups.iter_mut().filter(|group| group.is_subscription()) {
+                    group.enabled = false;
+                }
+            }
+            groups[index].enabled = enabled;
+            Ok(())
+        })),
+        Request::SceneGroupSubToggle { group_id, scene_id, enabled } => mutation_response(state.update_config(None, |config| {
+            let scene = config.scene_groups.iter_mut().find(|group| group.id == *group_id)
+                .and_then(|group| group.scenes.iter_mut().find(|scene| scene.id == *scene_id))
+                .ok_or_else(|| NetError::Config(format!("unknown scene {group_id}/{scene_id}")))?;
+            scene.enabled = enabled.unwrap_or(!scene.enabled);
+            Ok(())
+        })),
+        Request::UpsertSceneGroup { group } => mutation_response(state.update_config(None, |config| {
+            let existing = config.scene_groups.iter_mut().find(|existing| existing.id == group.id);
+            if group.is_subscription() || existing.as_ref().is_some_and(|existing| existing.is_subscription()) {
+                return Err(NetError::Config("cannot edit a subscription-managed scene group".into()));
+            }
+            if let Some(existing) = existing {
+                *existing = group.clone();
+            } else {
+                config.scene_groups.push(group.clone());
+            }
+            Ok(())
+        })),
+        Request::DeleteSceneGroup { id } => mutation_response(state.update_config(None, |config| {
+            let index = config.scene_groups.iter().position(|group| group.id == *id)
+                .ok_or_else(|| NetError::Config(format!("unknown scene group {id:?}")))?;
+            if config.scene_groups[index].is_subscription() {
+                return Err(NetError::Config("remove the subscription or disable its rule import".into()));
+            }
+            config.scene_groups.remove(index);
+            Ok(())
+        })),
         Request::OutboundList => match state.runtime() {
             Some(runtime) => Response::ok(Value::Array(
                 runtime
@@ -290,6 +376,18 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
                         scene.id
                     )));
                 }
+                if let Some((group, scene)) = config.scene_groups.iter().find_map(|group| {
+                    group
+                        .scenes
+                        .iter()
+                        .find(|scene| scene.outbound == *name)
+                        .map(|scene| (group, scene))
+                }) {
+                    return Err(NetError::Config(format!(
+                        "outbound {name:?} is referenced by scene group {}/{}",
+                        group.id, scene.id
+                    )));
+                }
                 if let Some(group) = config
                     .urltest
                     .iter()
@@ -350,6 +448,7 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
             Err(err) => Response::err(err.to_string()),
         },
         Request::NetJoin {
+            instance_name,
             network_name,
             virtual_ipv4,
             peers,
@@ -358,6 +457,7 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
             enable_exit_node,
         } => match apply_net_join(
             state,
+            instance_name.as_deref(),
             network_name,
             virtual_ipv4,
             peers,
@@ -469,6 +569,32 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
                 }
                 Err(err) => Response::err(err.to_string()),
             }
+        }
+        Request::SetLogging { enabled } => {
+            crate::logging::set_enabled(*enabled);
+            if state.runtime().is_some() {
+                if let Err(err) = state.update_config(None, |config| {
+                    config.daemon.debug_logging = *enabled;
+                    Ok(())
+                }) {
+                    return Response::err(err.to_string());
+                }
+            }
+            Response::ok(json!({
+                "enabled": crate::logging::is_enabled(),
+                "log_path": crate::logging::log_path().map(|p| p.display().to_string()),
+            }))
+        }
+        Request::Logs { limit, clear } => {
+            if *clear {
+                crate::logging::clear();
+            }
+            let lines = crate::logging::recent(*limit);
+            Response::ok(json!({
+                "enabled": crate::logging::is_enabled(),
+                "log_path": crate::logging::log_path().map(|p| p.display().to_string()),
+                "lines": lines,
+            }))
         }
         Request::Shutdown => {
             state.set_phase(crate::state::Phase::Stopping);
@@ -692,6 +818,7 @@ impl JoinRequest {
 /// `znet.toml` 里已经是新组网配置。
 fn apply_net_join(
     state: &DaemonState,
+    instance_name: Option<&str>,
     network_name: &str,
     virtual_ipv4: &str,
     peers: &[String],
@@ -700,6 +827,13 @@ fn apply_net_join(
     enable_exit_node: Option<bool>,
 ) -> NetResult<Value> {
     let joined = JoinRequest::parse(network_name, virtual_ipv4, peers, subnets)?;
+    let instance = instance_name
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned);
+    if let Some(name) = &instance {
+        EasyTierConfig::new(name.as_str(), &joined.network_name, joined.virtual_ipv4).validate()?;
+    }
     let secret = network_secret
         .map(str::trim)
         .filter(|secret| !secret.is_empty())
@@ -707,6 +841,9 @@ fn apply_net_join(
 
     if state.runtime().is_some() {
         state.update_config(None, |config| {
+            if let Some(name) = &instance {
+                config.network.instance_name = name.clone();
+            }
             config.network.network_name = joined.network_name.clone();
             config.network.virtual_ipv4 = joined.virtual_ipv4;
             config.network.peers = joined.peers.clone();
@@ -723,8 +860,11 @@ fn apply_net_join(
             }
             Ok(())
         })?;
+    } else if let Some(name) = &instance {
+        state.set_instance_name(name.clone());
     }
 
+    let instance_view = state.instance_name();
     let subnets_view: Vec<String> = joined
         .subnets
         .clone()
@@ -747,6 +887,7 @@ fn apply_net_join(
     );
 
     Ok(json!({
+        "instance_name": instance_view,
         "network_name": joined.network_name,
         "virtual_ipv4": joined.virtual_ipv4.to_string(),
         "peers": joined.peers,
@@ -1065,6 +1206,47 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
     }
 
     #[test]
+    fn delete_outbound_reports_scene_group_reference() {
+        use znet_core::{SceneGroup, SceneGroupSource};
+
+        let path = std::env::temp_dir().join(format!(
+            "znet-api-group-refs-{}.toml",
+            std::process::id()
+        ));
+        let state = configured_state(path.clone());
+        assert!(handle(&state, &Request::DeleteScene { id: "work".into() }).is_ok());
+        let response = handle(
+            &state,
+            &Request::UpsertSceneGroup {
+                group: SceneGroup {
+                    id: "manual".into(),
+                    name: "Manual".into(),
+                    enabled: false,
+                    source: SceneGroupSource::Manual,
+                    scenes: vec![SceneConfig::enabled("child", "Child", "proxy")
+                        .with_rules(["DOMAIN,example.test"])],
+                    skipped_rule_count: 0,
+                },
+            },
+        );
+        assert!(response.is_ok(), "{response:?}");
+        let before = ZnetConfig::load_validated(&path).unwrap();
+
+        let response = handle(
+            &state,
+            &Request::DeleteOutbound { name: "proxy".into() },
+        );
+        let error = response.error.unwrap();
+        assert!(
+            error.contains(r#"outbound "proxy" is referenced by scene group manual/child"#),
+            "{error}"
+        );
+        assert_eq!(ZnetConfig::load_validated(&path).unwrap(), before);
+        assert_eq!(*state.runtime().unwrap().config(), before);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn reference_errors_and_failed_changes_keep_disk_and_runtime_consistent() {
         let path = std::env::temp_dir().join(format!("znet-api-refs-{}.toml", std::process::id()));
         let state = configured_state(path.clone());
@@ -1205,6 +1387,7 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
                 enabled: None,
             },
             Request::NetJoin {
+                instance_name: Some("macbook-pro".into()),
                 network_name: "rea-home".into(),
                 virtual_ipv4: "10.144.0.3/24".into(),
                 peers: vec!["tcp://router.lan:11010".into()],
@@ -1356,6 +1539,7 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
         let response = handle(
             &state,
             &Request::NetJoin {
+                instance_name: Some("mac-pro".into()),
                 network_name: "rea-home".into(),
                 virtual_ipv4: "10.144.0.3/24".into(),
                 peers: vec!["router.lan:11010".into()],
@@ -1365,6 +1549,7 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
             },
         );
         let data = response.data.unwrap();
+        assert_eq!(data["instance_name"], "mac-pro");
         assert_eq!(data["network_name"], "rea-home");
         assert_eq!(data["virtual_ipv4"], "10.144.0.3/24");
         assert_eq!(data["no_tun"], true);
@@ -1385,6 +1570,7 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
         let response = handle(
             &state,
             &Request::NetJoin {
+                instance_name: Some("office-mac".into()),
                 network_name: "rea-home".into(),
                 virtual_ipv4: "10.144.0.9/24".into(),
                 peers: vec!["tcp://router.lan:11020".into()],
@@ -1396,6 +1582,7 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
         assert!(response.is_ok(), "{:?}", response.error);
         let data = response.data.unwrap();
         assert_eq!(data["applied"], true);
+        assert_eq!(data["instance_name"], "office-mac");
         assert_eq!(data["network_name"], "rea-home");
         assert_eq!(data["virtual_ipv4"], "10.144.0.9/24");
         assert_eq!(data["peers"][0], "tcp://router.lan:11020");
@@ -1412,6 +1599,7 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
 
         // 内存状态：status 立刻反映新组网，并推进了 overlay 世代。
         let status = state.status();
+        assert_eq!(status.instance_name.as_deref(), Some("office-mac"));
         assert_eq!(status.network_name.as_deref(), Some("rea-home"));
         assert_eq!(
             status.peers_config,
@@ -1425,6 +1613,7 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
 
         // 落盘：`znet.toml` 里已经是新组网配置（原子写）。
         let saved = ZnetConfig::load_validated(&path).unwrap();
+        assert_eq!(saved.network.instance_name, "office-mac");
         assert_eq!(saved.network.network_name, "rea-home");
         assert_eq!(saved.network.network_secret, "shared-secret");
         assert_eq!(saved.network.virtual_ipv4.to_string(), "10.144.0.9/24");
@@ -1445,6 +1634,7 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
         assert!(handle(
             &state,
             &Request::NetJoin {
+                instance_name: Some("keep-node".into()),
                 network_name: "rea-home".into(),
                 virtual_ipv4: "10.144.0.9/24".into(),
                 peers: vec!["tcp://router.lan:11020".into()],
@@ -1455,10 +1645,11 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
         )
         .is_ok());
 
-        // 空密钥 = 不改变；不给 subnets = 不改变。
+        // 空名称/空密钥 = 不改变；不给 subnets = 不改变。
         let response = handle(
             &state,
             &Request::NetJoin {
+                instance_name: Some("  ".into()),
                 network_name: "rea-home-2".into(),
                 virtual_ipv4: "10.144.0.10/24".into(),
                 peers: vec!["tcp://router.lan:11020".into()],
@@ -1469,6 +1660,7 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
         );
         assert!(response.is_ok(), "{:?}", response.error);
         let saved = ZnetConfig::load_validated(&path).unwrap();
+        assert_eq!(saved.network.instance_name, "keep-node");
         assert_eq!(saved.network.network_name, "rea-home-2");
         assert_eq!(saved.network.network_secret, "keep-me");
         assert!(saved.network.enable_exit_node);
@@ -1562,6 +1754,7 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
             let response = handle(
                 &state,
                 &Request::NetJoin {
+                    instance_name: None,
                     network_name: name.into(),
                     virtual_ipv4: ipv4.into(),
                     peers: vec![peer.into()],

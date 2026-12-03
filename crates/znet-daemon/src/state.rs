@@ -102,6 +102,8 @@ pub struct StatusReport {
     pub routes: Vec<RouteEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scenes: Vec<SceneRuleGroup>,
+    #[serde(default)]
+    pub scene_groups: Vec<serde_json::Value>,
     /// 当前活跃连接数（切换场景 / 出口时清零）。
     pub connections: usize,
     /// 配置世代：每次「需要收敛存量连接」的变更 +1。
@@ -109,6 +111,9 @@ pub struct StatusReport {
     /// 当前是否真正处于单 TUN 接管状态（暂停后为 `false`）。
     #[serde(default)]
     pub takeover: bool,
+    /// 当前本机节点名（EasyTier `instance_name` / `hostname`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_name: Option<String>,
     /// 当前组网名；未加入任何组网时为 `None`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_name: Option<String>,
@@ -133,6 +138,15 @@ pub struct StatusReport {
     /// 最近一次开启/还原单 TUN 接管失败的原因（例如未以管理员或 SYSTEM 服务运行）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub takeover_error: Option<String>,
+    /// 诊断日志开关状态。
+    #[serde(default)]
+    pub debug_logging: bool,
+    /// 诊断日志文件路径（若已配置）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_path: Option<String>,
+    /// 当前运行中的 `znetd` 二进制指纹（`<size>:<mtime_secs>`），供 UI 跨平台检测旧版后台服务。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_fingerprint: Option<String>,
 }
 
 /// 场景开关结果。
@@ -175,7 +189,8 @@ struct Inner {
     takeover_desired: bool,
     /// 数据面是否已真正接管系统路由 / DNS。
     takeover_active: bool,
-    /// 组网名 / 静态对端 / 发布子网（`status` 与后台 supervisor 都读这份）。
+    /// 组网名 / 本机节点名 / 静态对端 / 发布子网（`status` 与后台 supervisor 都读这份）。
+    instance_name: Option<String>,
     network_name: Option<String>,
     peers_config: Vec<String>,
     subnets_config: Vec<String>,
@@ -193,7 +208,7 @@ pub struct DaemonState {
     registry: Arc<ConnectionRegistry>,
     /// 运行期装配（规则引擎 / 线路 / URLTest / 共享）；`--dry-run` 也会挂一个。
     runtime: Mutex<Option<Arc<crate::runtime::Runtime>>>,
-    overlay_transport: Mutex<Option<Arc<dyn znet_transport::Transport>>>,
+    overlay_transport: crate::runtime::OverlaySlot,
     config_path: Option<PathBuf>,
     mutation: Mutex<()>,
 }
@@ -221,6 +236,7 @@ impl DaemonState {
                 tun_available: znet_platform::tun_available(),
                 takeover_desired: true,
                 takeover_active: false,
+                instance_name: None,
                 network_name: None,
                 peers_config: Vec::new(),
                 subnets_config: Vec::new(),
@@ -231,7 +247,7 @@ impl DaemonState {
             }),
             registry: Arc::new(ConnectionRegistry::new()),
             runtime: Mutex::new(None),
-            overlay_transport: Mutex::new(None),
+            overlay_transport: Default::default(),
             config_path: None,
             mutation: Mutex::new(()),
         }
@@ -253,12 +269,17 @@ impl DaemonState {
         self.runtime.lock().unwrap().clone()
     }
 
+    pub fn with_overlay_slot(mut self, slot: crate::runtime::OverlaySlot) -> Self {
+        self.overlay_transport = slot;
+        self
+    }
+
     pub fn set_overlay_transport(&self, transport: Option<Arc<dyn znet_transport::Transport>>) {
-        *self.overlay_transport.lock().unwrap() = transport;
+        *self.overlay_transport.write().unwrap() = transport;
     }
 
     pub fn overlay_transport(&self) -> Option<Arc<dyn znet_transport::Transport>> {
-        self.overlay_transport.lock().unwrap().clone()
+        self.overlay_transport.read().unwrap().clone()
     }
 
     /// 热重载配置：校验 -> 重建运行期 -> 收敛存量连接 -> 清 DNS 缓存。
@@ -391,7 +412,12 @@ impl DaemonState {
             config.source_path = Some(path.clone());
         }
         let caches = edit(&mut config)?;
-        config.validate()?;
+        for id in ids {
+            let cache = caches.iter().find(|cache| cache.id == *id)
+                .or_else(|| runtime.subscriptions().get(id));
+            crate::subscriptions::sync_scene_group(&mut config, id, cache)?;
+        }
+        let scene_groups_changed = config.scene_groups != runtime.config().scene_groups;
         let dir = config.subscription_cache_dir();
         let mut backups = Vec::new();
         let removed: Vec<_> = ids
@@ -434,11 +460,8 @@ impl DaemonState {
                     Err(e) => return Err(e.into()),
                 }
             }
-            self.apply_config(
-                &config,
-                true,
-                Some(&format!("@subscriptions:{}", ids.join(","))),
-            )
+            let scope = format!("@subscriptions:{}", ids.join(","));
+            self.apply_config(&config, true, (!scene_groups_changed).then_some(scope.as_str()))
         })();
         if result.is_ok() {
             for id in ids {
@@ -612,6 +635,18 @@ impl DaemonState {
     /// 当前组网配置世代。
     pub fn overlay_generation(&self) -> u64 {
         self.inner.lock().unwrap().overlay_generation
+    }
+
+    /// 设置本机节点名（`net join` 变更或无 runtime 单测场景）。
+    pub fn set_instance_name(&self, instance_name: impl Into<String>) {
+        self.inner.lock().unwrap().instance_name = Some(instance_name.into());
+    }
+
+    /// 当前本机节点名。
+    pub fn instance_name(&self) -> Option<String> {
+        self.runtime()
+            .map(|runtime| runtime.config().network.instance_name.clone())
+            .or_else(|| self.inner.lock().unwrap().instance_name.clone())
     }
 
     /// 当前组网名。
@@ -841,6 +876,33 @@ impl DaemonState {
         self.inner.lock().unwrap().peers.clone()
     }
 
+    pub fn scene_groups(&self, include_rules: bool, include_samples: bool) -> Vec<serde_json::Value> {
+        let Some(runtime) = self.runtime() else {
+            return Vec::new();
+        };
+        runtime.config().scene_groups.iter().map(|group| {
+            let scenes: Vec<_> = group.scenes.iter().map(|scene| {
+                let mut summary = serde_json::json!({
+                    "id": scene.id, "name": scene.name, "enabled": scene.enabled,
+                    "outbound": scene.outbound, "rule_count": scene.rules.len(),
+                });
+                if include_rules {
+                    summary["rules"] = serde_json::json!(scene.rules);
+                }
+                summary
+            }).collect();
+            let mut summary = serde_json::json!({
+                "id": group.id, "name": group.name, "enabled": group.enabled,
+                "source": group.source, "skipped_rule_count": group.skipped_rule_count,
+                "scenes": scenes,
+            });
+            if let Some(cache) = group.subscription_id().filter(|_| include_samples).and_then(|id| runtime.subscriptions().get(id)) {
+                summary["skipped_samples"] = serde_json::json!(cache.rules.skipped_samples);
+            }
+            summary
+        }).collect()
+    }
+
     /// 生成 `status` 报告。
     pub fn status(&self) -> StatusReport {
         let connections = self.registry.len();
@@ -863,9 +925,14 @@ impl DaemonState {
             peers: inner.peers.clone(),
             routes: inner.routes.iter().map(RouteEntry::from_route).collect(),
             scenes: inner.scenes.clone(),
+            scene_groups: self.scene_groups(false, false),
             connections,
             epoch: inner.epoch,
             takeover: inner.takeover_active,
+            instance_name: self
+                .runtime()
+                .map(|runtime| runtime.config().network.instance_name.clone())
+                .or_else(|| inner.instance_name.clone()),
             network_name: inner.network_name.clone(),
             peers_config: inner.peers_config.clone(),
             subnets_config: inner.subnets_config.clone(),
@@ -881,8 +948,32 @@ impl DaemonState {
             }),
             overlay_error: inner.overlay_error.clone(),
             takeover_error: inner.takeover_error.clone(),
+            debug_logging: crate::logging::is_enabled(),
+            log_path: crate::logging::log_path().map(|p| p.display().to_string()),
+            daemon_fingerprint: current_daemon_fingerprint(),
         }
     }
+}
+
+/// 计算当前运行中的 `znetd` 二进制指纹（`<size>:<mtime_secs>`），进程内缓存一次。
+fn current_daemon_fingerprint() -> Option<String> {
+    use std::sync::OnceLock;
+    use std::time::UNIX_EPOCH;
+    static FINGERPRINT: OnceLock<Option<String>> = OnceLock::new();
+    FINGERPRINT
+        .get_or_init(|| {
+            let exe = std::env::current_exe().ok()?;
+            let meta = std::fs::metadata(exe).ok()?;
+            let size = meta.len();
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            Some(format!("{size}:{mtime}"))
+        })
+        .clone()
 }
 
 /// 稳定的短 ID 哈希（只用于日志 / 展示压缩，不承担安全语义）。

@@ -5356,6 +5356,7 @@ name = "znet-daemon"
 version = "0.1.0"
 dependencies = [
  "ipnet",
+ "nix",
  "rcgen",
  "rustls",
  "serde",
@@ -5460,6 +5461,7 @@ dependencies = [
  "tokio-rustls",
  "url",
  "znet-core",
+ "znet-proxy",
  "znet-transport",
 ]
 

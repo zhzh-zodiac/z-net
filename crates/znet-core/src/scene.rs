@@ -99,3 +99,48 @@ impl SceneRuleGroup {
         }
     }
 }
+
+/// Ownership of a scene group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum SceneGroupSource {
+    #[default]
+    Manual,
+    Subscription { subscription_id: String },
+}
+
+/// A single switch for an ordered set of scenes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SceneGroup {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub source: SceneGroupSource,
+    #[serde(default)]
+    pub scenes: Vec<SceneRuleGroup>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub skipped_rule_count: usize,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+impl SceneGroup {
+    pub fn is_subscription(&self) -> bool {
+        self.subscription_id().is_some()
+    }
+
+    pub fn subscription_id(&self) -> Option<&str> {
+        match &self.source {
+            SceneGroupSource::Manual => None,
+            SceneGroupSource::Subscription { subscription_id } => Some(subscription_id),
+        }
+    }
+
+    pub fn effective_scenes(&self) -> impl Iterator<Item = &SceneRuleGroup> {
+        self.scenes.iter().filter(|scene| self.enabled && scene.enabled)
+    }
+}

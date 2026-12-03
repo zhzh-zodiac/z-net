@@ -49,7 +49,7 @@ impl OverlayTransport {
     fn overlay_addr(endpoint: Endpoint, role: &str) -> NetResult<SocketAddr> {
         match endpoint {
             Endpoint::Overlay { ip, port } => {
-                if port == 0 {
+                if port == 0 && role != "bind_udp" {
                     return Err(NetError::InvalidEndpoint(format!(
                         "overlay {role} requires a non-zero port"
                     )));

@@ -18,6 +18,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
+use std::sync::{Arc,RwLock};
 
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -98,7 +99,7 @@ fn apply_binding<S>(_sock: &S, index: Option<NonZeroU32>, _ipv4: bool) -> io::Re
     }
 }
 
-/// Winsock requires the interface index as a network-order DWORD for both families.
+/// Winsock requires the interface index as a network-order IPv4 index and a host-order IPv6 index.
 #[cfg(windows)]
 fn apply_binding<S>(sock: &S, index: Option<NonZeroU32>, ipv4: bool) -> io::Result<()>
 where
@@ -113,7 +114,7 @@ where
     let Some(index) = index else {
         return Ok(());
     };
-    let value = index.get().to_be_bytes();
+    let value = if ipv4 { index.get().to_be_bytes() } else { index.get().to_ne_bytes() };
     let level = if ipv4 { 0 } else { 41 }; // IPPROTO_IP / IPPROTO_IPV6
                                            // SAFETY: `sock` is live and `value` points to four bytes for the duration of setsockopt.
     let rc = unsafe {
@@ -136,37 +137,41 @@ where
 /// 基于系统 socket 的 [`Transport`](crate::Transport) 实现。
 #[derive(Debug, Default, Clone)]
 pub struct OsTransport {
-    interface: Option<InterfaceBinding>,
+    interface: Arc<RwLock<Option<InterfaceBinding>>>,
 }
 
 impl OsTransport {
     /// 不绑定任何接口（回环与本机默认路由）。
     pub fn new() -> Self {
-        Self { interface: None }
+        Self::default()
     }
 
     /// 绑定到指定接口名（macOS 的 `en0`、`utun3` 等）。
     pub fn with_interface_name(name: impl Into<String>) -> Self {
         Self {
-            interface: Some(InterfaceBinding::Name(name.into())),
+            interface: Arc::new(RwLock::new(Some(InterfaceBinding::Name(name.into())))),
         }
     }
 
     /// 绑定到已解析的接口索引。
     pub fn with_interface_index(index: NonZeroU32) -> Self {
         Self {
-            interface: Some(InterfaceBinding::Index(index)),
+            interface: Arc::new(RwLock::new(Some(InterfaceBinding::Index(index)))),
         }
     }
 
     /// 设置接口绑定，用于切网后热更新。
     pub fn set_interface(&mut self, interface: Option<InterfaceBinding>) {
-        self.interface = interface;
+        self.update_interface(interface);
+    }
+
+    pub fn update_interface(&self, interface: Option<InterfaceBinding>) {
+        *self.interface.write().expect("interface lock poisoned") = interface;
     }
 
     /// 当前接口绑定。
-    pub fn interface(&self) -> Option<&InterfaceBinding> {
-        self.interface.as_ref()
+    pub fn interface(&self) -> Option<InterfaceBinding> {
+        self.interface.read().expect("interface lock poisoned").clone()
     }
 
     /// 计算某个目的地应使用的接口索引。
@@ -174,7 +179,7 @@ impl OsTransport {
     /// 回环地址直接返回 `None`：回环不进 TUN，绑定物理接口反而会让
     /// `docker-atrust` 这类本机服务连不上。
     fn index_for(&self, addr: SocketAddr) -> NetResult<Option<NonZeroU32>> {
-        match (&self.interface, addr.ip().is_loopback()) {
+        match (self.interface(), addr.ip().is_loopback()) {
             (_, true) | (None, false) => Ok(None),
             (Some(binding), false) => binding.resolve().map(Some),
         }

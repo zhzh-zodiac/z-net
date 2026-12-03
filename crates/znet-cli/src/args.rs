@@ -39,6 +39,7 @@ pub enum Command {
     Status,
     /// 加入组网。
     NetJoin {
+        instance_name: Option<String>,
         network_name: String,
         virtual_ipv4: String,
         peers: Vec<String>,
@@ -47,6 +48,9 @@ pub enum Command {
     NetRoutes,
     /// 场景规则组清单（开关状态 + 目标线路）。
     SceneList,
+    SceneGroupList { include_rules: bool },
+    SceneGroupToggle { id: String, enabled: Option<bool> },
+    SceneGroupSubToggle { group_id: String, scene_id: String, enabled: Option<bool> },
     OutboundList,
     UpsertOutbound {
         file: PathBuf,
@@ -94,6 +98,15 @@ pub enum Command {
     SnapshotImport {
         file: PathBuf,
         replace: bool,
+    },
+    /// 开关诊断日志。
+    LogSet {
+        enabled: bool,
+    },
+    /// 查看/清空诊断日志。
+    LogTail {
+        limit: Option<usize>,
+        clear: bool,
     },
     /// 帮助。
     Help,
@@ -153,6 +166,9 @@ znet-cli - z-net 控制与压测工具
   znet-cli net join --network <名称> --ip <虚拟IP/CIDR> [--peer <uri>]...
                                         加入组网（生效需重启实例）
   znet-cli net routes                   列出覆盖网路由
+  znet-cli scene-group list [--with-rules]
+  znet-cli scene-group toggle <组ID或名称> [--on|--off]
+  znet-cli scene-group sub-toggle <组ID> <子场景ID> [--on|--off]
   znet-cli scene list                   列出场景规则组与开关状态
   znet-cli scene upsert --file <JSON>   新增或更新场景
   znet-cli scene delete <ID>            删除场景
@@ -246,12 +262,51 @@ fn parse_command(positional: &[String]) -> Result<Command, UsageError> {
             Ok(Command::Status)
         }
         "net" => parse_net(&positional[1..]),
+        "scene-group" => parse_scene_group(&positional[1..]),
         "scene" => parse_scene(&positional[1..]),
         "outbound" => parse_outbound(&positional[1..]),
         "conns" => {
             ensure_only(positional, 1, "conns takes no arguments")?;
             Ok(Command::Conns)
         }
+        "log" => match positional.get(1).map(String::as_str) {
+            Some("on") => {
+                ensure_only(positional, 2, "log on takes no extra arguments")?;
+                Ok(Command::LogSet { enabled: true })
+            }
+            Some("off") => {
+                ensure_only(positional, 2, "log off takes no extra arguments")?;
+                Ok(Command::LogSet { enabled: false })
+            }
+            Some("clear") => {
+                ensure_only(positional, 2, "log clear takes no extra arguments")?;
+                Ok(Command::LogTail {
+                    limit: Some(1),
+                    clear: true,
+                })
+            }
+            Some("tail") | None => {
+                let rest = if positional.len() > 2 {
+                    &positional[2..]
+                } else {
+                    &[]
+                };
+                let flags = Flags::parse(rest, &["--lines"])?;
+                let limit = match flags.single("--lines")? {
+                    Some(raw) => Some(raw.parse::<usize>().map_err(|_| {
+                        UsageError::new(format!("invalid --lines value: {raw}"))
+                    })?),
+                    None => None,
+                };
+                Ok(Command::LogTail {
+                    limit,
+                    clear: false,
+                })
+            }
+            Some(other) => Err(UsageError::new(format!(
+                "unknown log subcommand: {other} (use on|off|tail|clear)"
+            ))),
+        },
         "exit" => parse_exit(&positional[1..]),
         "bench" => parse_bench(&positional[1..]),
         "validate" => {
@@ -316,7 +371,8 @@ fn parse_command(positional: &[String]) -> Result<Command, UsageError> {
 fn parse_net(rest: &[String]) -> Result<Command, UsageError> {
     match rest.first().map(String::as_str) {
         Some("join") => {
-            let flags = Flags::parse(&rest[1..], &["--network", "--ip", "--peer"])?;
+            let flags = Flags::parse(&rest[1..], &["--name", "--network", "--ip", "--peer"])?;
+            let instance_name = flags.single("--name")?;
             let network_name = flags
                 .single("--network")?
                 .ok_or_else(|| UsageError::new("net join requires --network <名称>"))?;
@@ -324,6 +380,7 @@ fn parse_net(rest: &[String]) -> Result<Command, UsageError> {
                 .single("--ip")?
                 .ok_or_else(|| UsageError::new("net join requires --ip <虚拟IP/CIDR>"))?;
             Ok(Command::NetJoin {
+                instance_name,
                 network_name,
                 virtual_ipv4,
                 peers: flags.multi("--peer"),
@@ -337,6 +394,37 @@ fn parse_net(rest: &[String]) -> Result<Command, UsageError> {
             "unknown net subcommand {other:?} (expected join / routes)"
         ))),
         None => Err(UsageError::new("net requires a subcommand (join / routes)")),
+    }
+}
+
+fn parse_scene_group(args: &[String]) -> Result<Command, UsageError> {
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    match args.as_slice() {
+        ["list"] => Ok(Command::SceneGroupList { include_rules: false }),
+        ["list", "--with-rules"] => Ok(Command::SceneGroupList { include_rules: true }),
+        ["toggle", id, tail @ ..] if !id.starts_with("--") => Ok(Command::SceneGroupToggle {
+            id: (*id).into(),
+            enabled: scene_group_switch(tail)?,
+        }),
+        ["sub-toggle", group_id, scene_id, tail @ ..]
+            if !group_id.starts_with("--") && !scene_id.starts_with("--") =>
+        {
+            Ok(Command::SceneGroupSubToggle {
+                group_id: (*group_id).into(),
+                scene_id: (*scene_id).into(),
+                enabled: scene_group_switch(tail)?,
+            })
+        }
+        _ => Err(UsageError::new("expected scene-group list, toggle <group>, or sub-toggle <group> <scene>")),
+    }
+}
+
+fn scene_group_switch(args: &[&str]) -> Result<Option<bool>, UsageError> {
+    match args {
+        [] => Ok(None),
+        ["--on"] => Ok(Some(true)),
+        ["--off"] => Ok(Some(false)),
+        _ => Err(UsageError::new("expected at most one of --on and --off")),
     }
 }
 
@@ -672,6 +760,7 @@ mod tests {
         assert_eq!(
             parsed.command,
             Command::NetJoin {
+                instance_name: None,
                 network_name: "rea-home".into(),
                 virtual_ipv4: "10.144.0.3/24".into(),
                 peers: vec![

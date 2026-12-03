@@ -12,10 +12,71 @@
 //! 本模块产出「命令对」（`apply` + 对应 `restore`），由
 //! [`crate::restore::Takeover`] 负责执行与回滚，因此规划本身是纯函数、可逐字断言。
 
+use std::net::Ipv4Addr;
+
 use ipnet::IpNet;
 
 use crate::error::PlatformError;
 use crate::restore::{CommandPair, SystemCommand};
+
+/// macOS `utun` 接口 IPv4 地址与 MTU 配置命令对。
+///
+/// `utun` 是点对点接口，必须先通过 `ifconfig <if> inet <addr> <addr> netmask <mask> mtu <mtu> up`
+/// 配置 IPv4 地址，内核才会将匹配路由的 IPv4 流量送入该接口。
+pub fn utun_address_pair(
+    interface: &str,
+    address: Ipv4Addr,
+    netmask: Ipv4Addr,
+    mtu: u32,
+) -> CommandPair {
+    let addr = address.to_string();
+    let mask = netmask.to_string();
+    let mtu = mtu.to_string();
+    CommandPair::new(
+        SystemCommand::new(
+            "ifconfig",
+            [
+                interface,
+                "inet",
+                addr.as_str(),
+                addr.as_str(),
+                "netmask",
+                mask.as_str(),
+                "mtu",
+                mtu.as_str(),
+                "up",
+            ],
+        ),
+        SystemCommand::new("ifconfig", [interface, "delete", addr.as_str()]),
+    )
+}
+
+/// macOS 物理网卡作用域默认路由（`route -n add -net default <gw> -ifscope <if>`）。
+///
+/// 下发 `0.0.0.0/1` + `128.0.0.0/1` 指向 `utun` 后，绑定 `IP_BOUND_IF(<if>)` 的出站
+/// socket 在 XNU 内核查表时需要命中 `-ifscope <if>` 的默认路由，否则会因全局 `/1`
+/// 路由接口不匹配而直接返回 `ENETUNREACH (os error 51)`。
+pub fn macos_ifscope_default_pair(gateway: Ipv4Addr, interface: &str) -> CommandPair {
+    let gw = gateway.to_string();
+    CommandPair::new(
+        SystemCommand::new(
+            "route",
+            ["-n", "add", "-net", "default", gw.as_str(), "-ifscope", interface],
+        ),
+        SystemCommand::new(
+            "route",
+            [
+                "-n",
+                "delete",
+                "-net",
+                "default",
+                gw.as_str(),
+                "-ifscope",
+                interface,
+            ],
+        ),
+    )
+}
 
 /// 互联网接管路由 A（覆盖 `0.0.0.0/1`）。
 pub const CAPTURE_ROUTE_A: &str = "0.0.0.0/1";
@@ -209,9 +270,206 @@ impl RoutePlan {
     }
 }
 
+/// 解析 `route -n get <ip>` 的出口接口名（如 `interface: utun7`）。
+pub fn parse_route_get_interface(output: &str) -> Option<String> {
+    for raw in output.lines() {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix("interface:") {
+            let dev = rest.trim();
+            if !dev.is_empty() {
+                return Some(dev.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// 解析 `route -n get default` 中的 IPv4 网关地址（如 `gateway: 172.20.54.1`）。
+pub fn parse_route_get_gateway(output: &str) -> Option<Ipv4Addr> {
+    for raw in output.lines() {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix("gateway:") {
+            if let Ok(ip) = rest.trim().parse::<Ipv4Addr>() {
+                return Some(ip);
+            }
+        }
+    }
+    None
+}
+
+/// 判断 `route -n get -ifscope <dev> 1.1.1.1` 是否已命中带 `IFSCOPE` 标志的路由。
+pub fn parse_route_has_ifscope(output: &str, dev: &str) -> bool {
+    parse_route_get_interface(output).as_deref() == Some(dev)
+        && output
+            .lines()
+            .any(|line| line.trim().starts_with("flags:") && line.contains("IFSCOPE"))
+}
+
+/// 探测当前默认 IPv4 路由对应的网关（优先匹配指定物理网卡）。
+pub fn probe_default_gateway(expected_dev: &str) -> Option<Ipv4Addr> {
+    let output = std::process::Command::new("route")
+        .args(["-n", "get", "default"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    if let Some(iface) = parse_route_get_interface(&text) {
+        if iface != expected_dev {
+            let scoped = std::process::Command::new("route")
+                .args(["-n", "get", "-ifscope", expected_dev, "default"])
+                .output()
+                .ok()?;
+            if scoped.status.success() {
+                return parse_route_get_gateway(&String::from_utf8_lossy(&scoped.stdout));
+            }
+        }
+    }
+    parse_route_get_gateway(&text)
+}
+
+/// 检查指定物理网卡是否已存在 `-ifscope <dev>` 默认路由。
+pub fn has_ifscope_default_route(dev: &str) -> bool {
+    let Ok(output) = std::process::Command::new("route")
+        .args(["-n", "get", "-ifscope", dev, "1.1.1.1"])
+        .output()
+    else {
+        return false;
+    };
+    output.status.success() && parse_route_has_ifscope(&String::from_utf8_lossy(&output.stdout), dev)
+}
+
+/// 确保 `-ifscope <dev>` 默认路由存在（若缺失则补回）。
+pub fn ensure_ifscope_default_route(gateway: Ipv4Addr, dev: &str) -> Result<bool, String> {
+    if has_ifscope_default_route(dev) {
+        return Ok(false);
+    }
+    let pair = macos_ifscope_default_pair(gateway, dev);
+    let output = std::process::Command::new(&pair.apply.program)
+        .args(&pair.apply.args)
+        .output()
+        .map_err(|err| err.to_string())?;
+    if output.status.success() {
+        Ok(true)
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        if stderr.contains("File exists") {
+            Ok(false)
+        } else {
+            Err(stderr)
+        }
+    }
+}
+
+/// 查询内核对指定 IPv4 地址实际选择的出口接口名。
+pub fn route_get_interface(ip: &str) -> Option<String> {
+    let output = std::process::Command::new("route")
+        .args(["-n", "get", ip])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_route_get_interface(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// 检查关键接管路由是否仍指向当前 `utun`，返回已丢失/漂移的探测目标。
+pub fn check_missing_takeover_routes(
+    tun_name: &str,
+    dns_enabled: bool,
+    capture_internet: bool,
+) -> Vec<(&'static str, Option<String>)> {
+    let mut missing = Vec::new();
+    let mut probes: Vec<(&'static str, &'static str)> = Vec::new();
+    if dns_enabled {
+        probes.push(("198.18.0.1 (fake-dns)", "198.18.0.1"));
+    }
+    if capture_internet {
+        probes.push(("0.0.0.0/1 (via 1.1.1.1)", "1.1.1.1"));
+        probes.push(("128.0.0.0/1 (via 128.1.1.1)", "128.1.1.1"));
+    }
+    for (label, ip) in probes {
+        let got = route_get_interface(ip);
+        if got.as_deref() != Some(tun_name) {
+            missing.push((label, got));
+        }
+    }
+    missing
+}
+
+/// 原地补回缺失或被系统/其他进程覆盖的 `utun` 路由（先 `add`，已存在时 `change`）。
+pub fn reapply_route_specs(specs: &[RouteSpec]) -> (usize, Vec<String>) {
+    let mut restored = 0usize;
+    let mut errors = Vec::new();
+    for spec in specs {
+        let add_cmd = spec.add_command();
+        let add_ok = std::process::Command::new(&add_cmd.program)
+            .args(&add_cmd.args)
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false);
+        if add_ok {
+            restored += 1;
+            continue;
+        }
+        let mut change_args = add_cmd.args.clone();
+        if let Some(pos) = change_args.iter().position(|a| a == "add") {
+            change_args[pos] = "change".to_owned();
+        }
+        match std::process::Command::new(&add_cmd.program)
+            .args(&change_args)
+            .output()
+        {
+            Ok(out) if out.status.success() => restored += 1,
+            Ok(out) => {
+                let msg = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                errors.push(format!("{} -> {}", spec.cidr, msg));
+            }
+            Err(err) => errors.push(format!("{} -> {err}", spec.cidr)),
+        }
+    }
+    (restored, errors)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_route_get_interface_extracts_device_name() {
+        let sample = "\
+   route to: 198.18.0.1
+destination: 198.18.0.0
+       mask: 255.254.0.0
+  interface: utun7
+      flags: <UP,DONE,STATIC,PRCLONING>
+";
+        assert_eq!(parse_route_get_interface(sample).as_deref(), Some("utun7"));
+        assert_eq!(parse_route_get_interface("no interface line"), None);
+    }
+
+    #[test]
+    fn parse_route_get_gateway_and_ifscope_flag() {
+        let sample = "\
+   route to: 1.1.1.1
+destination: default
+       mask: default
+    gateway: 172.20.54.1
+  interface: en8
+      flags: <UP,GATEWAY,DONE,STATIC,PRCLONING,IFSCOPE,IFREF>
+";
+        assert_eq!(
+            parse_route_get_gateway(sample),
+            Some(Ipv4Addr::new(172, 20, 54, 1))
+        );
+        assert!(parse_route_has_ifscope(sample, "en8"));
+        assert!(!parse_route_has_ifscope(sample, "en0"));
+        assert!(!parse_route_has_ifscope(
+            sample.replace("IFSCOPE,", "").as_str(),
+            "en8"
+        ));
+    }
 
     fn net(s: &str) -> IpNet {
         s.parse().unwrap()
@@ -344,5 +602,23 @@ mod tests {
         let plan = RoutePlan::new("utun0");
         assert!(plan.is_empty());
         assert!(plan.pairs().is_empty());
+    }
+
+    #[test]
+    fn utun_address_pair_builds_ifconfig_apply_and_restore() {
+        let pair = utun_address_pair(
+            "utun7",
+            Ipv4Addr::new(10, 144, 0, 3),
+            Ipv4Addr::new(255, 255, 255, 0),
+            1500,
+        );
+        assert_eq!(
+            pair.apply.display_line(),
+            "ifconfig utun7 inet 10.144.0.3 10.144.0.3 netmask 255.255.255.0 mtu 1500 up"
+        );
+        assert_eq!(
+            pair.restore.unwrap().display_line(),
+            "ifconfig utun7 delete 10.144.0.3"
+        );
     }
 }

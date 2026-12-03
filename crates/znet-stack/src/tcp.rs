@@ -30,6 +30,8 @@ use crate::device::QueueDevice;
 pub const SOCKET_BUF: usize = 64 * 1024;
 /// 只创建了监听 socket 却迟迟没有完成握手的回收时限。
 pub const LISTEN_TIMEOUT_MILLIS: i64 = 10_000;
+const MAX_PENDING_LISTENERS: usize = 512;
+const MAX_ESTABLISHED_CONNS: usize = 2048;
 /// AnyIP 的占位地址（与 fake-ip 段一致）；实际接受任意目的地址。
 const PLACEHOLDER_LOCAL: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
 
@@ -135,7 +137,7 @@ impl TcpTerminator {
 
         // 已有同四元组（握手中或已建立）→ 这是重传 SYN，不重复建 socket。
         // 注意这里用的是**完整四元组**，不是 (dst_ip, dst_port)。
-        if self.tuples.contains_key(&tuple) {
+        if self.listeners.len() >= MAX_PENDING_LISTENERS || self.conns.len() + self.listeners.len() >= MAX_ESTABLISHED_CONNS || self.tuples.contains_key(&tuple) {
             return;
         }
 
@@ -239,11 +241,11 @@ impl TcpTerminator {
     fn drain_data(&mut self, events: &mut Vec<TcpEvent>) {
         let handles: Vec<SocketHandle> = self.conns.keys().copied().collect();
         let mut closed = Vec::new();
+        let mut buf = [0u8; 16 * 1024];
 
         for handle in handles {
             let socket = self.sockets.get_mut::<tcp::Socket>(handle);
-            let mut buf = vec![0u8; 16 * 1024];
-            loop {
+            while socket.can_recv() {
                 match socket.recv_slice(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => events.push(TcpEvent::Data {
@@ -258,9 +260,7 @@ impl TcpTerminator {
         }
 
         for handle in closed {
-            self.conns.remove(&handle);
-            self.tuples.retain(|_, mapped| *mapped != handle);
-            self.sockets.remove(handle);
+            self.abort(handle);
             events.push(TcpEvent::Closed { handle });
         }
     }
@@ -276,6 +276,17 @@ impl TcpTerminator {
         match socket.send_slice(data) {
             Ok(n) => n,
             Err(_) => 0,
+        }
+    }
+
+    /// Immediately release a pending or established socket and its tuple.
+    pub fn abort(&mut self, handle: SocketHandle) {
+        let existed = self.conns.remove(&handle).is_some()
+            || self.listeners.remove(&handle).is_some();
+        if existed {
+            self.sockets.get_mut::<tcp::Socket>(handle).abort();
+            self.sockets.remove(handle);
+            self.tuples.retain(|_, mapped| *mapped != handle);
         }
     }
 

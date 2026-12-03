@@ -7,8 +7,19 @@ source_bin="${1:-$repo_root/target/release/znetd}"
 if [[ ! -f "$source_bin" ]]; then echo "Missing $source_bin" >&2; exit 1; fi
 helper=/usr/local/libexec/znet/znetd
 config='/Library/Application Support/z-net/znet.toml'
+log_dir='/Library/Logs/z-net'
+log_file="$log_dir/znetd.log"
 plist=/Library/LaunchDaemons/com.znet.daemon.plist
-install -d -m 755 "$(dirname "$helper")" "$(dirname "$config")"
+install -d -m 755 "$(dirname "$helper")" "$(dirname "$config")" "$log_dir"
+launchctl bootout system/com.znet.daemon 2>/dev/null || true
+for ((i=0; i<20; i++)); do
+  if ! launchctl print system/com.znet.daemon >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.5
+done
+rm -f /var/run/znetd.sock
+rm -f "$helper"
 install -m 755 "$source_bin" "$helper"
 if [[ ! -f "$config" ]]; then
   user="${SUDO_USER:-}"
@@ -30,13 +41,25 @@ cat > "$plist" <<'PLIST'
   </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>/Library/Logs/z-net/znetd.log</string>
+  <key>StandardErrorPath</key><string>/Library/Logs/z-net/znetd.log</string>
 </dict></plist>
 PLIST
 chown root:wheel "$plist"
 chmod 644 "$plist"
-launchctl bootout system/com.znet.daemon 2>/dev/null || true
-rm -f /var/run/znetd.sock
-launchctl bootstrap system "$plist"
+launchctl enable system/com.znet.daemon 2>/dev/null || true
+bootstrapped=0
+for ((i=0; i<6; i++)); do
+  if launchctl bootstrap system "$plist" 2>/dev/null; then
+    bootstrapped=1
+    break
+  fi
+  sleep 1
+done
+if [[ $bootstrapped -eq 0 ]]; then
+  launchctl bootstrap system "$plist"
+fi
+launchctl kickstart -k system/com.znet.daemon 2>/dev/null || true
 for ((i=0; i<30; i++)); do
   if [[ -S /var/run/znetd.sock ]]; then echo 'z-net helper installed and ready.'; exit 0; fi
   sleep 1

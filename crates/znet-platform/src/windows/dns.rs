@@ -5,11 +5,16 @@ fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 fn ps(script: String) -> SystemCommand {
+    let script = format!("$ErrorActionPreference = 'Stop'; {script}");
     SystemCommand::new(
         "powershell.exe",
         ["-NoProfile", "-NonInteractive", "-Command", &script],
     )
 }
+pub fn cleanup_managed_nrpt() -> SystemCommand {
+    ps("Get-DnsClientNrptRule | Where-Object { $_.Comment -eq 'z-net-managed' } | ForEach-Object { Remove-DnsClientNrptRule -Name $_.Name -Force }".into())
+}
+
 fn servers(values: &[IpAddr]) -> String {
     format!(
         "@({})",
@@ -66,12 +71,12 @@ impl WindowsDnsPlan {
         let ns = quote(&self.namespace);
         let add = |values: &[IpAddr]| {
             ps(format!(
-                "Add-DnsClientNrptRule -Namespace {ns} -NameServers {}",
+                "Add-DnsClientNrptRule -Comment 'z-net-managed' -Namespace {ns} -NameServers {}",
                 servers(values)
             ))
         };
         let remove = || {
-            ps(format!("Get-DnsClientNrptRule | Where-Object {{ $_.Namespace -contains {ns} }} | ForEach-Object {{ Remove-DnsClientNrptRule -Name $_.Name -Force }}"))
+            ps(format!("Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq 'z-net-managed' -and $_.Namespace -contains {ns} }} | ForEach-Object {{ Remove-DnsClientNrptRule -Name $_.Name -Force }}"))
         };
         let mut pairs = Vec::new();
         if let Some(previous) = &self.previous_rule {
@@ -116,6 +121,9 @@ mod tests {
         let mut takeover = Takeover::apply(&p.pairs(), &mut runner).unwrap();
         takeover.restore(&mut runner).unwrap();
         let lines = runner.executed_lines();
+        assert!(lines.iter().all(|s| s.contains("$ErrorActionPreference = 'Stop';")));
+        assert!(lines.iter().filter(|s| s.contains("Remove-DnsClientNrptRule")).all(|s| s.contains("$_.Comment -eq 'z-net-managed'")));
+        assert!(lines[1].contains("-Comment 'z-net-managed'"));
         assert!(lines[3].contains("ResetServerAddresses"));
         assert!(
             lines[4].contains("ForEach-Object { Remove-DnsClientNrptRule -Name $_.Name -Force }")

@@ -7,7 +7,7 @@
 //! **先快照原来的 DNS**。快照文本解析是纯函数
 //! （[`parse_networksetup_dnsservers`]），可用真实 `networksetup` 输出单测。
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use crate::error::PlatformError;
 use crate::restore::{CommandPair, SystemCommand};
@@ -141,9 +141,155 @@ pub fn parse_networksetup_dnsservers(output: &str) -> Vec<IpAddr> {
     servers
 }
 
+/// 解析 `scutil --dns` 输出，提取可用的上游 IPv4 DNS 地址（端口 53）。
+///
+/// 过滤掉回环、未指定地址及 `198.18.0.0/15`（Fake-IP 网段），避免接管期间
+/// 读取到虚拟 DNS 形成死循环。
+pub fn parse_scutil_dns_ipv4(output: &str) -> Vec<SocketAddr> {
+    let mut servers = Vec::new();
+    for raw in output.lines() {
+        let line = raw.trim();
+        let Some(rest) = line.strip_prefix("nameserver[") else {
+            continue;
+        };
+        let Some((_, value)) = rest.split_once(':') else {
+            continue;
+        };
+        let Ok(IpAddr::V4(v4)) = value.trim().parse::<IpAddr>() else {
+            continue;
+        };
+        if v4.is_loopback()
+            || v4.is_unspecified()
+            || (v4.octets()[0] == 198 && (v4.octets()[1] & 0xfe) == 18)
+        {
+            continue;
+        }
+        let addr = SocketAddr::new(IpAddr::V4(v4), 53);
+        if !servers.contains(&addr) {
+            servers.push(addr);
+        }
+    }
+    servers
+}
+
+/// 读取当前 macOS 物理网卡的真实 IPv4 上游 DNS（自动过滤回环与 `198.18.0.0/15`）。
+pub fn physical_dns_upstreams() -> Vec<SocketAddr> {
+    let fallback = SocketAddr::from(([223, 5, 5, 5], 53));
+    let mut servers = std::process::Command::new("scutil")
+        .arg("--dns")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| parse_scutil_dns_ipv4(&String::from_utf8_lossy(&out.stdout)))
+        .unwrap_or_default();
+    if !servers.contains(&fallback) {
+        servers.push(fallback);
+    }
+    servers
+}
+
+/// 根据活跃物理设备名（如 `en8`）解析 macOS 网络服务名（如 `USB 10/100/1000 LAN`）。
+pub fn resolve_dns_service(configured: &str, physical_dev: Option<&str>) -> String {
+    let trimmed = configured.trim();
+    if !trimmed.is_empty() && trimmed != DEFAULT_SERVICE {
+        return trimmed.to_owned();
+    }
+    if let Some(dev) = physical_dev {
+        if let Ok(output) = std::process::Command::new("networksetup")
+            .arg("-listnetworkserviceorder")
+            .output()
+        {
+            if output.status.success() {
+                let text = String::from_utf8_lossy(&output.stdout);
+                if let Some(service) = crate::netmon::parse_network_service_for_device(&text, dev) {
+                    return service;
+                }
+            }
+        }
+    }
+    if trimmed.is_empty() {
+        DEFAULT_SERVICE.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// 快照指定网络服务当前的 DNS 服务器列表，用于暂停/退出时原样还原。
+pub fn snapshot_service_dns(service: &str) -> Vec<IpAddr> {
+    std::process::Command::new("networksetup")
+        .args(["-getdnsservers", service])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| parse_networksetup_dnsservers(&String::from_utf8_lossy(&out.stdout)))
+        .unwrap_or_default()
+}
+
+/// 解析 `networksetup -listallnetworkservices` 输出中的启用服务名。
+pub fn parse_networksetup_services(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty() && !line.starts_with("An asterisk") && !line.starts_with('*')
+        })
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+/// 清理异常退出遗留在 macOS 网络服务上的指定 Fake-IP DNS，返回被清理的服务名列表。
+pub fn cleanup_stale_fake_dns(fake_dns_ip: IpAddr) -> Vec<String> {
+    let Ok(output) = std::process::Command::new("networksetup")
+        .arg("-listallnetworkservices")
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let services = parse_networksetup_services(&String::from_utf8_lossy(&output.stdout));
+    let mut cleaned = Vec::new();
+    for service in services {
+        let dns = snapshot_service_dns(&service);
+        if dns.len() == 1 && dns[0] == fake_dns_ip {
+            if let Ok(out) = std::process::Command::new("networksetup")
+                .args(["-setdnsservers", &service, "Empty"])
+                .output()
+            {
+                if out.status.success() {
+                    cleaned.push(service);
+                }
+            }
+        }
+    }
+    if !cleaned.is_empty() {
+        use crate::restore::{CommandRunner, SystemRunner};
+        let mut runner = SystemRunner;
+        for pair in flush_cache_pairs() {
+            let _ = runner.run(&pair.apply);
+        }
+    }
+    cleaned
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_networksetup_services_filters_disabled_and_header() {
+        let sample = "\
+An asterisk (*) denotes that a network service is disabled.
+USB 10/100/1000 LAN
+*Thunderbolt Bridge
+Wi-Fi
+";
+        assert_eq!(
+            parse_networksetup_services(sample),
+            vec!["USB 10/100/1000 LAN".to_owned(), "Wi-Fi".to_owned()]
+        );
+    }
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
@@ -238,5 +384,27 @@ mod tests {
         assert!(pairs.iter().all(|p| p.restore.is_none()));
         assert_eq!(pairs[0].apply.display_line(), "dscacheutil -flushcache");
         assert_eq!(pairs[1].apply.display_line(), "killall -HUP mDNSResponder");
+    }
+
+    #[test]
+    fn parse_scutil_dns_filters_loopback_and_fake_ip() {
+        let sample = "\
+DNS configuration
+
+resolver #1
+  nameserver[0] : 127.0.0.1
+  nameserver[1] : 198.18.0.1
+  nameserver[2] : 123.249.30.95
+  nameserver[3] : 172.20.63.125
+  nameserver[4] : 2001:4860:4860::8888
+  nameserver[5] : 123.249.30.95
+";
+        assert_eq!(
+            parse_scutil_dns_ipv4(sample),
+            vec![
+                "123.249.30.95:53".parse::<SocketAddr>().unwrap(),
+                "172.20.63.125:53".parse::<SocketAddr>().unwrap(),
+            ]
+        );
     }
 }

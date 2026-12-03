@@ -24,6 +24,66 @@ fn upsert(config: &mut crate::config::ZnetConfig, sub: SubscriptionConfig) {
     }
 }
 
+pub(crate) fn sync_scene_group(
+    config: &mut crate::config::ZnetConfig,
+    id: &str,
+    cache: Option<&SubscriptionCache>,
+) -> NetResult<()> {
+    use znet_core::{SceneGroup, SceneGroupSource, SceneRuleGroup};
+    let previous_index = config.scene_groups.iter().position(|group| group.subscription_id() == Some(id));
+    let sub = config.subscriptions.iter().find(|sub| sub.id == id);
+    let Some(sub) = sub.filter(|sub| sub.enabled && sub.import_rules) else {
+        if let Some(index) = previous_index {
+            config.scene_groups.remove(index);
+        }
+        return Ok(());
+    };
+    let Some(cache) = cache else {
+        return Ok(());
+    };
+    let rules = &cache.rules;
+    if rules.direct.is_empty() && rules.proxy.is_empty() {
+        if let Some(index) = previous_index {
+            config.scene_groups.remove(index);
+        }
+        return Ok(());
+    }
+    let group_id = format!("sub:{id}");
+    if config.scene_groups.iter().any(|group| group.id == group_id && !group.is_subscription()) {
+        return Err(NetError::Config(format!("manual scene group conflicts with {group_id:?}")));
+    }
+    let previous = previous_index.map(|index| &config.scene_groups[index]);
+    let scenes = [
+        ("direct", "直连规则", "direct", &rules.direct),
+        ("proxy", "代理规则", group_id.as_str(), &rules.proxy),
+    ]
+    .into_iter()
+    .filter(|(_, _, _, rules)| !rules.is_empty())
+    .map(|(id, name, outbound, rules)| {
+        let mut scene = SceneRuleGroup::enabled(id, name, outbound).with_rules(rules.clone());
+        if let Some(old) = previous.and_then(|group| group.scenes.iter().find(|scene| scene.id == id)) {
+            scene.enabled = old.enabled;
+        }
+        scene
+    })
+    .collect();
+    let name = if sub.name.trim().is_empty() { id } else { &sub.name };
+    let group = SceneGroup {
+        id: group_id,
+        name: format!("{name} 分流规则"),
+        enabled: previous.is_some_and(|group| group.enabled),
+        source: SceneGroupSource::Subscription { subscription_id: id.into() },
+        scenes,
+        skipped_rule_count: rules.skipped_count + rules.rejected_count,
+    };
+    if let Some(index) = previous_index {
+        config.scene_groups[index] = group;
+    } else {
+        config.scene_groups.push(group);
+    }
+    Ok(())
+}
+
 /// 订阅不再贡献节点时，把指向它的默认出口回落到 `direct`。
 ///
 /// 停用 / 删除订阅后它的节点全部消失，`default_exit` 若仍指向该订阅的组或
@@ -59,6 +119,8 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
                 view["fetched_at_millis"]=json!(cache.map(|c|c.fetched_at_millis));
                 view["node_count"]=json!(cache.map_or(0,|c|c.nodes.len()));
                 view["skipped_count"]=json!(cache.map_or(0,|c|c.skipped.len()));
+                view["direct_rule_count"]=json!(cache.filter(|_| sub.import_rules).map_or(0,|c|c.rules.direct.len()));
+                view["proxy_rule_count"]=json!(cache.filter(|_| sub.import_rules).map_or(0,|c|c.rules.proxy.len()));
                 view["userinfo"]=json!(cache.and_then(|c|c.userinfo.as_ref()));
                 view["profile_title"]=json!(cache.and_then(|c|c.profile_title.as_ref()));
                 view["update_interval_hours"]=json!(cache.and_then(|c|c.update_interval_hours));
@@ -91,9 +153,11 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
                 if !config.subscriptions.iter().any(|s| s.id == *id) {
                     return Err(NetError::Config("unknown subscription".into()));
                 }
+                config.scene_groups.retain(|group| group.subscription_id() != Some(id));
                 if let Some(scene) = config
                     .scenes
                     .iter()
+                    .chain(config.scene_groups.iter().flat_map(|group| &group.scenes))
                     .find(|s| subscription_matches(&s.outbound, id))
                 {
                     return Err(NetError::Config(format!(
@@ -205,7 +269,15 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
                 Ok(vec![])
             }),
         ),
-        Request::SubscriptionImportText { id, name, content } => result(
+        Request::SubscriptionSetImportRules { id, enabled } => result(
+            state.update_subscriptions(std::slice::from_ref(id), |config| {
+                let sub = config.subscriptions.iter_mut().find(|sub| sub.id == *id)
+                    .ok_or_else(|| NetError::Config("unknown subscription".into()))?;
+                sub.import_rules = *enabled;
+                Ok(vec![])
+            }),
+        ),
+        Request::SubscriptionImportText { id, name, content, import_rules } => result(
             state.update_subscriptions(std::slice::from_ref(id), |config| {
                 let mut sub = config
                     .subscriptions
@@ -219,6 +291,9 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
                     });
                 if let Some(name) = name {
                     sub.name = name.clone();
+                }
+                if let Some(import_rules) = import_rules {
+                    sub.import_rules = *import_rules;
                 }
                 let cache = parse_subscription(&sub, content)?;
                 upsert(config, sub);
@@ -320,6 +395,9 @@ pub async fn refresh(state: &DaemonState, request: &Request) -> Response {
             }
         }
         if let Some(sub) = upsert_sub {
+            if !sub.enabled {
+                fallback_default_exit(config, &sub.id);
+            }
             upsert(config, sub);
         }
         Ok(caches)

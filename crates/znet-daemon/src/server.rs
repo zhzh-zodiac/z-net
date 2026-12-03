@@ -74,12 +74,30 @@ impl ControlServer {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        match std::fs::remove_file(&self.path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        // Serialize stale-socket recovery, including concurrent process starts.
+        use nix::fcntl::{Flock, FlockArg};
+        use std::os::unix::fs::FileTypeExt;
+        let mut lock_path = self.path.as_os_str().to_owned();
+        lock_path.push(".lock");
+        let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(lock_path)?;
+        let _lock = Flock::lock(file, FlockArg::LockExclusiveNonblock)
+            .map_err(|(_,e)| std::io::Error::from(e))?;
+        let listener = match UnixListener::bind(&self.path) {
+            Ok(listener) => listener,
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+                if !std::fs::symlink_metadata(&self.path)?.file_type().is_socket() {
+                    return Err(err);
+                }
+                match std::os::unix::net::UnixStream::connect(&self.path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                        std::fs::remove_file(&self.path)?;
+                        UnixListener::bind(&self.path)?
+                    }
+                    _ => return Err(err),
+                }
+            }
             Err(err) => return Err(err),
-        }
-        let listener = UnixListener::bind(&self.path)?;
+        };
         if self.allow_non_root {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o666))?;
@@ -87,56 +105,41 @@ impl ControlServer {
         Ok(listener)
     }
 
-    pub async fn run_once(&self, state: Arc<DaemonState>) -> std::io::Result<()> {
+    pub async fn bind(&self) -> std::io::Result<BoundControlServer> {
         if let Some(addr) = tcp_endpoint(&self.path)? {
-            let listener = TcpListener::bind(addr).await?;
-            let (stream, _) = listener.accept().await?;
-            return serve_connection(stream, state).await;
+            return Ok(BoundControlServer::Tcp(TcpListener::bind(addr).await?));
         }
         #[cfg(unix)]
-        {
-            let listener = self.bind_unix()?;
-            let (stream, _) = listener.accept().await?;
-            serve_connection(stream, state).await
-        }
+        { self.bind_unix().map(BoundControlServer::Unix) }
         #[cfg(not(unix))]
-        {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "use tcp://127.0.0.1:port for the control address",
-            ))
-        }
+        { Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,"use tcp://127.0.0.1:port for the control address")) }
+    }
+
+    pub async fn run_once(&self, state: Arc<DaemonState>) -> std::io::Result<()> {
+        self.bind().await?.accept(state).await?.await?
     }
 
     pub async fn serve(self, state: Arc<DaemonState>) -> std::io::Result<()> {
-        if let Some(addr) = tcp_endpoint(&self.path)? {
-            let listener = TcpListener::bind(addr).await?;
-            loop {
-                let (stream, _) = listener.accept().await?;
-                let state = Arc::clone(&state);
-                tokio::spawn(async move {
-                    let _ = serve_connection(stream, state).await;
-                });
-            }
-        }
-        #[cfg(unix)]
-        {
-            let listener = self.bind_unix()?;
-            loop {
-                let (stream, _) = listener.accept().await?;
-                let state = Arc::clone(&state);
-                tokio::spawn(async move {
-                    let _ = serve_connection(stream, state).await;
-                });
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "use tcp://127.0.0.1:port for the control address",
-            ))
-        }
+        self.bind().await?.serve(state).await
+    }
+}
+
+pub enum BoundControlServer {
+    Tcp(TcpListener),
+    #[cfg(unix)]
+    Unix(UnixListener),
+}
+
+impl BoundControlServer {
+    async fn accept(&self, state: Arc<DaemonState>) -> std::io::Result<tokio::task::JoinHandle<std::io::Result<()>>> {
+        Ok(match self {
+            Self::Tcp(listener) => tokio::spawn(serve_connection(listener.accept().await?.0,state)),
+            #[cfg(unix)]
+            Self::Unix(listener) => tokio::spawn(serve_connection(listener.accept().await?.0,state)),
+        })
+    }
+    pub async fn serve(self,state: Arc<DaemonState>) -> std::io::Result<()> {
+        loop { self.accept(state.clone()).await?; }
     }
 }
 
@@ -196,6 +199,18 @@ mod tests {
         assert_eq!(mode & 0o777, 0o666);
         drop(listener);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn second_bind_preserves_live_listener_and_recovers_stale_socket() {
+        let path = socket_path("singleton");
+        let server = ControlServer::new(&path);
+        let first = server.bind().await.unwrap();
+        assert!(server.bind().await.is_err());
+        assert!(UnixStream::connect(&path).await.is_ok());
+        drop(first);
+        assert!(server.bind().await.is_ok());
+        std::fs::remove_file(&path).unwrap();
     }
 
     fn state() -> Arc<DaemonState> {
@@ -279,6 +294,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scene_group_commands_over_uds() {
+        let path = socket_path("scene-groups");
+        let server = ControlServer::new(path.clone());
+        let config = crate::config::ZnetConfig::parse(r#"
+[network]
+network_name = "test"
+instance_name = "test"
+virtual_ipv4 = "10.144.0.3/24"
+[[outbounds]]
+name = "direct"
+type = "direct"
+[[scene_groups]]
+id = "manual"
+name = "Manual"
+[[scene_groups.scenes]]
+id = "child"
+name = "Child"
+enabled = true
+outbound = "direct"
+rules = ["DOMAIN,example.test"]
+"#).unwrap();
+        let runtime = crate::runtime::Runtime::build(config, Arc::new(znet_transport::MockTransport::new())).unwrap();
+        let state = Arc::new(DaemonState::new().with_runtime(Arc::new(runtime)));
+
+        let client = async {
+            let stream = UnixStream::connect(&path).await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut lines = BufReader::new(reader).lines();
+            for (request, expected) in [
+                (Request::SceneGroupList { include_rules: true }, Some(serde_json::json!("DOMAIN,example.test"))),
+                (Request::SceneGroupToggle { id: "Manual".into(), enabled: None }, None),
+                (Request::SceneGroupSubToggle { group_id: "manual".into(), scene_id: "child".into(), enabled: None }, None),
+                (Request::Status, Some(serde_json::json!(false))),
+            ] {
+                writer.write_all(encode_request(&request).unwrap().as_bytes()).await.unwrap();
+                let response = api::decode_response(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert!(response.ok, "{response:?}");
+                let data = response.data.unwrap();
+                match request {
+                    Request::SceneGroupList { .. } => assert_eq!(Some(data[0]["scenes"][0]["rules"][0].clone()), expected),
+                    Request::Status => {
+                        let group = &data["scene_groups"][0];
+                        assert_eq!(group["enabled"], true);
+                        assert_eq!(Some(group["scenes"][0]["enabled"].clone()), expected);
+                        assert!(group["scenes"][0]["rules"].is_null());
+                    }
+                    _ => {}
+                }
+            }
+        };
+        let (result, ()) = tokio::join!(server.run_once(Arc::clone(&state)), client);
+        result.unwrap();
+        assert_eq!(state.epoch(), 2);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
     async fn bad_request_gets_error_but_connection_survives() {
         let path = socket_path("bad");
         let server = ControlServer::new(path.clone());
@@ -330,7 +402,8 @@ mod tests {
     #[tokio::test]
     async fn stale_socket_file_is_replaced() {
         let path = socket_path("stale");
-        std::fs::write(&path, b"stale").unwrap();
+        // Bind and drop a real listener to leave a stale socket inode on disk.
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
         let server = ControlServer::new(path.clone());
         let state = state();
 

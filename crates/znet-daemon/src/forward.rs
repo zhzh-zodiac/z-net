@@ -548,7 +548,10 @@ impl Line {
                     .bind_udp(Endpoint::overlay(remote.ip(), remote.port()))
                     .await
             }
-            Line::Direct { transport, .. } => transport.bind_udp(Endpoint::direct(remote)).await,
+            Line::Direct { transport, .. } => {
+                let local = if remote.is_ipv4() { SocketAddr::from(([0;4],0)) } else { SocketAddr::from(([0;8],0)) };
+                transport.bind_udp(Endpoint::direct(local)).await
+            }
             Line::Socks5 {
                 transport,
                 proxy,
@@ -1184,19 +1187,49 @@ impl TcpRelay {
                 Duration::from_secs(10),
                 router.dial(line.as_deref(), &target),
             );
+            let requested_line = line.clone();
+            let target_display = target.to_string();
             let result = tokio::select! {
                 _ = cancellation.cancelled() => return,
                 result = dial => result,
             };
-            if let Ok(Ok((_line_name, conn))) = result {
-                if let Some((read_half, write_half)) = split(conn) {
-                    if cancellation.is_cancelled() {
+            match result {
+                Ok(Ok((line_name, conn))) => {
+                    crate::logging::debug(
+                        "tcp",
+                        format!("connected {target_display} via {line_name}"),
+                    );
+                    if let Some((read_half, write_half)) = split(conn) {
+                        if cancellation.is_cancelled() {
+                            return;
+                        }
+                        spawn_writer(write_half, upstream_rx, Arc::clone(&cancellation));
+                        spawn_reader(read_half, inbound_tx, cancellation);
+                        established.fetch_add(1, Ordering::Relaxed);
                         return;
                     }
-                    spawn_writer(write_half, upstream_rx, Arc::clone(&cancellation));
-                    spawn_reader(read_half, inbound_tx, cancellation);
-                    established.fetch_add(1, Ordering::Relaxed);
-                    return;
+                    crate::logging::warn(
+                        "tcp",
+                        format!("split stream failed for {target_display} via {line_name}"),
+                    );
+                }
+                Ok(Err(err)) => {
+                    crate::logging::warn(
+                        "tcp",
+                        format!(
+                            "dial {target_display} via {} failed: {err}",
+                            requested_line.as_deref().unwrap_or("default")
+                        ),
+                    );
+                }
+                Err(_) => {
+                    crate::logging::warn(
+                        "tcp",
+                        format!(
+                            "dial {target_display} via {} timed out (10s)",
+                            requested_line.as_deref().unwrap_or("default")
+                        ),
+                    );
                 }
             }
             // Dropping both channel ends makes drain_inbound close and unregister the session.
@@ -1206,6 +1239,11 @@ impl TcpRelay {
 
     /// 回收一条连接。
     fn teardown(&mut self, handle: SocketHandle) {
+        self.terminator.abort(handle);
+        self.remove_session(handle);
+    }
+
+    fn remove_session(&mut self, handle: SocketHandle) {
         if let Some(session) = self.sessions.remove(&handle) {
             session.cancellation.cancel();
             self.registry.remove(session.id);
@@ -1257,7 +1295,8 @@ impl TcpRelay {
             }
         }
         for handle in dead {
-            self.teardown(handle);
+            // Keep the socket alive to flush buffered bytes and finish the FIN handshake.
+            self.remove_session(handle);
         }
     }
 }
@@ -1731,6 +1770,40 @@ mod tests {
             let server = Arc::new(Socks5Server::new(transport, Auth::None));
             let _ = server.serve(acceptor).await;
         });
+    }
+
+    #[tokio::test]
+    async fn direct_udp_binds_ephemeral_wildcard() {
+        let line = Line::direct(transport());
+        for remote in ["192.0.2.99:443","[2001:db8::1]:443"] {
+            let remote: SocketAddr = remote.parse().unwrap();
+            let socket = line.connect_udp(remote).await.unwrap();
+            let local = socket.local_endpoint().unwrap().as_socket_addr().unwrap();
+            assert!(local.ip().is_unspecified());
+            assert_eq!(local.is_ipv4(), remote.is_ipv4());
+            assert_ne!(local.port(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn full_upstream_queue_reclaims_socket_and_tuple() {
+        let mut router = LineRouter::new();
+        router.insert("direct",Line::direct(transport()));
+        router.set_default("direct");
+        let mut relay = TcpRelay::new(Arc::new(router), registry().0);
+        let packet = |ack: Option<u32>, control, data: &[u8]| build_tcp(CLIENT,SERVER,41000,443, if ack.is_some() {1001} else {1000},ack,control,data);
+        let syn = packet(None,TcpControl::Syn,&[]);
+        let replies = relay.on_packet(syn.clone(),1).await.unwrap();
+        let ack = Some(syn_ack_of(&replies[0]).1.wrapping_add(1));
+        relay.on_packet(packet(ack,TcpControl::None,&[]),2).await.unwrap();
+        let (tx,_rx) = mpsc::channel(1);
+        tx.try_send(vec![1]).unwrap();
+        relay.sessions.values_mut().next().unwrap().upstream_tx = tx;
+        relay.on_packet(packet(ack,TcpControl::None,b"overflow"),3).await.unwrap();
+        assert!(relay.sessions.is_empty());
+        assert_eq!(relay.terminator.established_count(),0);
+        assert_eq!(relay.on_packet(syn,4).await.unwrap().len(),1);
+        assert_eq!(relay.terminator.pending_count(),1);
     }
 
     #[tokio::test]

@@ -4,10 +4,10 @@
 //! 中间会出现「域名解析到 fake-ip 但流量出不去」的黑洞窗口；还原时整体逆序，
 //! 先撤 DNS 再删路由，原因相同。
 
-use crate::dns::DnsPlan;
+use super::dns::DnsPlan;
+use super::route::RoutePlan;
 use crate::error::PlatformError;
 use crate::restore::{CommandPair, CommandRunner, Takeover};
-use crate::route::RoutePlan;
 
 /// 一次完整的系统接管计划。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,7 +76,7 @@ mod tests {
 
     use ipnet::IpNet;
 
-    use crate::dns::DEFAULT_SERVICE;
+    use super::super::dns::DEFAULT_SERVICE;
     use crate::restore::DryRun;
 
     fn ip(s: &str) -> IpAddr {

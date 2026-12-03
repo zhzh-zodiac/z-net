@@ -93,6 +93,11 @@ pub fn request_for(command: &Command) -> Option<Request> {
         Command::Status => Some(Request::Status),
         Command::NetRoutes => Some(Request::NetRoutes),
         Command::SceneList => Some(Request::SceneList),
+        Command::SceneGroupList { include_rules } => Some(Request::SceneGroupList { include_rules: *include_rules }),
+        Command::SceneGroupToggle { id, enabled } => Some(Request::SceneGroupToggle { id: id.clone(), enabled: *enabled }),
+        Command::SceneGroupSubToggle { group_id, scene_id, enabled } => Some(Request::SceneGroupSubToggle {
+            group_id: group_id.clone(), scene_id: scene_id.clone(), enabled: *enabled,
+        }),
         Command::OutboundList => Some(Request::OutboundList),
         Command::DeleteOutbound { name } => Some(Request::DeleteOutbound { name: name.clone() }),
         Command::DeleteScene { id } => Some(Request::DeleteScene { id: id.clone() }),
@@ -106,10 +111,12 @@ pub fn request_for(command: &Command) -> Option<Request> {
             outbound: outbound.clone(),
         }),
         Command::NetJoin {
+            instance_name,
             network_name,
             virtual_ipv4,
             peers,
         } => Some(Request::NetJoin {
+            instance_name: instance_name.clone(),
             network_name: network_name.clone(),
             virtual_ipv4: virtual_ipv4.clone(),
             peers: peers.clone(),
@@ -124,6 +131,11 @@ pub fn request_for(command: &Command) -> Option<Request> {
         Command::Reload { .. } => Some(Request::Reload { config: None }),
         Command::SnapshotExport { .. } => Some(Request::ExportSnapshot),
         Command::SnapshotImport { .. } => None,
+        Command::LogSet { enabled } => Some(Request::SetLogging { enabled: *enabled }),
+        Command::LogTail { limit, clear } => Some(Request::Logs {
+            limit: *limit,
+            clear: *clear,
+        }),
         Command::Validate { .. } => None,
         Command::Help => None,
     }
@@ -381,11 +393,13 @@ mod tests {
         );
         assert_eq!(
             request_for(&Command::NetJoin {
+                instance_name: Some("mac-a".into()),
                 network_name: "rea-home".into(),
                 virtual_ipv4: "10.144.0.3/24".into(),
                 peers: vec!["tcp://a:1".into()],
             }),
             Some(Request::NetJoin {
+                instance_name: Some("mac-a".into()),
                 network_name: "rea-home".into(),
                 virtual_ipv4: "10.144.0.3/24".into(),
                 peers: vec!["tcp://a:1".into()],
@@ -534,6 +548,7 @@ mod tests {
 
         let outcome = run(&Parsed {
             command: Command::NetJoin {
+                instance_name: None,
                 network_name: "rea-home".into(),
                 virtual_ipv4: "10.144.0.3/24".into(),
                 peers: vec!["router.lan:11010".into()],
@@ -585,6 +600,7 @@ mod tests {
 fn run_subscription(parsed: &Parsed, command: &Command, json: bool) -> NetResult<Outcome> {
     let request = match command {
         Command::SubImportFile { id, name, file } => Request::SubscriptionImportText {
+            import_rules: None,
             id: id.clone(),
             name: name.clone(),
             content: std::fs::read_to_string(file)?,
@@ -592,8 +608,8 @@ fn run_subscription(parsed: &Parsed, command: &Command, json: bool) -> NetResult
         _ => request_for(command).expect("subscription request"),
     };
     // 订阅操作要等远端拉取，统一用 30 秒预算；socket 发现规则与其它命令一致。
-    let client = Client::new(resolve_socket_path(parsed.socket.as_ref()))
-        .with_timeout(SUBSCRIPTION_TIMEOUT);
+    let client =
+        Client::new(resolve_socket_path(parsed.socket.as_ref())).with_timeout(SUBSCRIPTION_TIMEOUT);
     let mut response = client.call(&request)?;
     // Mutation outcomes describe runtime rebuilds. Read the resulting inventory for useful counts.
     if response.is_ok()
