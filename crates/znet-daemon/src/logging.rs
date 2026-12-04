@@ -209,7 +209,8 @@ mod tests {
         init(false, Some(file.clone()));
         clear();
         debug("test", "should-not-appear");
-        assert!(recent(Some(10)).is_empty());
+        // 其他测试会并行写入全局缓冲（warn/error 无条件入队），这里只断言自己的日志行。
+        assert!(!recent(Some(600)).iter().any(|l| l.contains("should-not-appear")));
 
         set_enabled(true);
         assert!(is_enabled());
@@ -221,7 +222,7 @@ mod tests {
             .contains("visible-line"));
 
         clear();
-        assert!(recent(Some(10)).is_empty());
+        assert!(!recent(Some(600)).iter().any(|l| l.contains("visible-line")));
         set_enabled(false);
         let _ = fs::remove_dir_all(&dir);
     }
