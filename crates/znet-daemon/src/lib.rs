@@ -51,7 +51,8 @@ pub use api::{handle, Request, Response};
 pub use bypass::{default_vpn_bypass, BypassList, BypassOrigin, BypassRule};
 pub use conns::{
     Cancellation, ConnectionId, ConnectionRecord, ConnectionRegistry, ConnectionSnapshot, Converge,
-    DnsCachePurge, NoopDnsPurge, RecordingDnsPurge,
+    DnsCachePurge, NoopDnsPurge, RecordingDnsPurge, SystemDnsCachePurge,
+    DEFAULT_DNS_FLUSH_DEBOUNCE,
 };
 pub use dataplane::{DataPlane, DataPlaneStats, FrameSource, PacketSink, TransportSet};
 pub use dispatch::{Dispatcher, Egress, DEFAULT_BYPASS};

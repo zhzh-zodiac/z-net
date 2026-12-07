@@ -346,9 +346,6 @@ impl DaemonState {
             self.persist(config)?;
         }
 
-        if let Some(runtime) = &current {
-            runtime.dns().clear();
-        }
         let cancelled = match scene {
             Some(scope) if scope.starts_with("@subscriptions:") => {
                 let ids: Vec<_> = scope
@@ -370,6 +367,16 @@ impl DaemonState {
             Some(id) => self.registry.converge_scene(id),
             None => self.registry.converge_all(),
         };
+        // 即使没有存量连接被断开（例如刚开启公司内网场景），也要刷新一次系统 DNS 缓存，
+        // 清除 OS 侧的公网 NXDOMAIN 负缓存；同时保留内存中的 FakeIpPool 反查表，避免
+        // 已有假 IP 映射在 1~3s TTL 过期前失联。
+        if cancelled == 0 {
+            let reason = match scene {
+                Some(scope) => format!("scene:{scope}"),
+                None => "config-change".to_owned(),
+            };
+            self.registry.flush_dns(&reason);
+        }
         let names: Vec<String> = outbounds.iter().map(|o| o.name().to_owned()).collect();
         let scene_count = scenes.len();
         // 先把新运行期装进去，再发布新 epoch。
@@ -378,8 +385,6 @@ impl DaemonState {
         // `state.runtime()` 还是旧运行期，于是拿旧 router / 旧 DNS 去服务新配置
         // 的连接（甚至在这一瞬间重建 relay）。顺序在这里是关键。
         if let Some(runtime) = rebuilt {
-            self.registry
-                .set_purge(Arc::clone(runtime.dns()) as Arc<dyn DnsCachePurge>);
             *self.runtime.lock().unwrap() = Some(runtime);
         }
         {
@@ -738,8 +743,10 @@ impl DaemonState {
             inner.exit = Some(name.to_owned());
             inner.epoch += 1;
             drop(inner);
-            // 切出口会影响所有出站：断开全部存量长连接并清 DNS 缓存。
-            self.registry.converge_all();
+            // 切出口会影响所有出站：断开全部存量长连接并刷新系统 DNS 缓存。
+            if self.registry.converge_all() == 0 {
+                self.registry.flush_dns("exit-change");
+            }
         }
         Ok(())
     }
@@ -794,8 +801,12 @@ impl DaemonState {
 
         let connections_cancelled = if changed {
             // 开关变化 -> 断开会命中该规则组的存量长连接（HTTP/2、WebSocket、QUIC）
-            // 并联动刷新 DNS 缓存，避免旧连接 / 负缓存残留。
-            self.registry.converge_scene(&scene_id)
+            // 并联动刷新系统 DNS 缓存（即使无存量连接也刷新，避免公网 NXDOMAIN 负缓存残留）。
+            let cancelled = self.registry.converge_scene(&scene_id);
+            if cancelled == 0 {
+                self.registry.flush_dns(&format!("scene:{scene_id}"));
+            }
+            cancelled
         } else {
             0
         };
@@ -1308,6 +1319,92 @@ type = "direct"
         assert!(
             state.runtime().is_some(),
             "a bumped epoch must never be observed without a mounted runtime"
+        );
+    }
+
+    #[test]
+    fn scene_toggle_and_exit_switch_flush_dns_even_without_active_connections() {
+        let purge = Arc::new(crate::conns::RecordingDnsPurge::default());
+        let state = state().with_dns_purge(Arc::clone(&purge) as Arc<dyn DnsCachePurge>);
+        assert!(state.registry().is_empty());
+
+        let outcome = state.toggle_scene("company-vpn", Some(false)).unwrap();
+        assert!(outcome.changed);
+        assert_eq!(outcome.connections_cancelled, 0);
+        assert_eq!(purge.reasons(), vec!["scene:company-vpn"]);
+
+        state.set_exit("atrust").unwrap();
+        assert_eq!(purge.reasons(), vec!["scene:company-vpn", "exit-change"]);
+    }
+
+    #[test]
+    fn reload_preserves_fake_ip_pool_and_dns_purge_hook() {
+        use crate::config::ZnetConfig;
+        use crate::runtime::Runtime;
+
+        let config = ZnetConfig::parse(
+            r#"
+[network]
+instance_name = "test"
+network_name = "net"
+virtual_ipv4 = "10.144.0.3/24"
+[daemon]
+default_exit = "direct"
+[[outbounds]]
+name = "direct"
+type = "direct"
+[[scenes]]
+id = "company"
+name = "公司内网"
+outbound = "direct"
+enabled = false
+rules = ["DOMAIN-SUFFIX,corp.example"]
+"#,
+        )
+        .unwrap();
+
+        let transport: Arc<dyn znet_transport::Transport> =
+            Arc::new(znet_transport::MockTransport::new());
+        let runtime = Arc::new(Runtime::build(config.clone(), transport).unwrap());
+        let purge = Arc::new(crate::conns::RecordingDnsPurge::default());
+        let state = DaemonState::new()
+            .with_runtime(Arc::clone(&runtime))
+            .with_scenes(config.scenes())
+            .with_dns_purge(Arc::clone(&purge) as Arc<dyn DnsCachePurge>);
+
+        // 先往 FakeIpPool 写入一条假 IP 映射。
+        let mut query = vec![0u8; 12];
+        query[0..2].copy_from_slice(&1u16.to_be_bytes());
+        query[2..4].copy_from_slice(&0x0100u16.to_be_bytes());
+        query[4..6].copy_from_slice(&1u16.to_be_bytes());
+        for label in "app.example.com".split('.') {
+            query.push(label.len() as u8);
+            query.extend_from_slice(label.as_bytes());
+        }
+        query.push(0);
+        query.extend_from_slice(&1u16.to_be_bytes()); // A
+        query.extend_from_slice(&1u16.to_be_bytes()); // IN
+        let decision = runtime.dns().handle_query(&query, 1_000).unwrap();
+        let fake_ip = IpAddr::V4(decision.fake_ip().expect("allocated fake ip"));
+
+        // 切换场景（触发 apply_config + rebuild）后：
+        // 1. FakeIpPool 反查映射必须保留，避免 1~3 秒闪断；
+        // 2. 系统 DNS 刷新钩子必须被触发且不被覆写。
+        let toggle = state.toggle_scene_persisted("company", Some(true)).unwrap();
+        assert!(toggle.changed);
+        assert_eq!(
+            state.runtime().unwrap().dns().lookup_domain(fake_ip).as_deref(),
+            Some("app.example.com"),
+            "FakeIpPool reverse mapping must survive scene toggle / reload"
+        );
+        assert_eq!(purge.reasons(), vec!["scene:company"]);
+
+        // 再次 reload 时，原有 DnsCachePurge 钩子依然生效（未被覆写回 SharedDns）。
+        state.reload_config(&config).unwrap();
+        assert_eq!(purge.reasons(), vec!["scene:company", "config-change"]);
+        assert_eq!(
+            state.runtime().unwrap().dns().lookup_domain(fake_ip).as_deref(),
+            Some("app.example.com")
         );
     }
 }

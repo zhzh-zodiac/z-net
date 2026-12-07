@@ -79,6 +79,33 @@ pub fn emergency_reset_network(runner: &mut dyn CommandRunner) -> NetworkResetRe
     run_best_effort(&emergency_reset_commands(), runner)
 }
 
+/// 按当前编译目标平台返回刷新操作系统 DNS 缓存的命令清单。
+///
+/// 用于场景/出口切换时清除操作系统侧的公网 `NXDOMAIN` 负缓存，
+/// 不影响 `znet-stack` 内存中的 `FakeIpPool` 反查映射。
+pub fn dns_flush_commands() -> Vec<SystemCommand> {
+    #[cfg(windows)]
+    {
+        vec![SystemCommand::new("ipconfig", ["/flushdns"])]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::flush_cache_pairs()
+            .into_iter()
+            .map(|pair| pair.apply)
+            .collect()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        Vec::new()
+    }
+}
+
+/// 按当前编译目标平台 best-effort 刷新操作系统 DNS 缓存。
+pub fn flush_system_dns_cache(runner: &mut dyn CommandRunner) -> NetworkResetReport {
+    run_best_effort(&dns_flush_commands(), runner)
+}
+
 /// 本 crate 当前实现的平台形态。
 pub const PLATFORM_IMPL: &str = "macos-utun";
 
@@ -90,3 +117,25 @@ pub const fn tun_available() -> bool {
 }
 #[cfg(windows)]
 pub use windows::{WintunAdapter, WintunDevice, WintunSession};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flush_system_dns_cache_matches_platform_commands() {
+        let mut runner = DryRun::new();
+        let report = flush_system_dns_cache(&mut runner);
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(report.executed.len(), 2);
+            assert_eq!(report.executed[0], "dscacheutil -flushcache");
+            assert_eq!(report.executed[1], "killall -HUP mDNSResponder");
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(report.executed, vec!["ipconfig /flushdns"]);
+        }
+        assert!(report.warnings.is_empty());
+    }
+}

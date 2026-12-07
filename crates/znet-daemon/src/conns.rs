@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
@@ -190,6 +190,112 @@ impl DnsCachePurge for RecordingDnsPurge {
     }
 }
 
+/// 默认系统 DNS 刷新防抖窗口，避免频繁开关场景时刷爆 `mDNSResponder` / `ipconfig`。
+pub const DEFAULT_DNS_FLUSH_DEBOUNCE: Duration = Duration::from_secs(1);
+
+struct InFlightGuard(Arc<AtomicBool>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// 异步刷新操作系统 DNS 缓存（带防抖与并发合并）。
+///
+/// 专门用于清除操作系统侧的公网 `NXDOMAIN` 负缓存，**不清空** `znet-stack`
+/// 内存中的 `FakeIpPool` 反查表，避免切换场景瞬间已有假 IP 无法反查域名导致
+/// 1~3 秒闪断。
+pub struct SystemDnsCachePurge {
+    debounce: Duration,
+    last_triggered: Mutex<Option<Instant>>,
+    in_flight: Arc<AtomicBool>,
+    runner: Arc<dyn Fn(&str) + Send + Sync>,
+}
+
+impl Default for SystemDnsCachePurge {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SystemDnsCachePurge {
+    /// 生产环境构造：使用平台系统命令（macOS `dscacheutil` + `mDNSResponder`，
+    /// Windows `ipconfig /flushdns`）与默认 1 秒防抖。
+    pub fn new() -> Self {
+        Self::with_runner(DEFAULT_DNS_FLUSH_DEBOUNCE, |reason| {
+            let mut runner = znet_platform::SystemRunner;
+            let report = znet_platform::flush_system_dns_cache(&mut runner);
+            if !report.warnings.is_empty() {
+                crate::logging::warn(
+                    "dns",
+                    format!(
+                        "system dns flush ({reason}) warnings: {}",
+                        report.warnings.join("; ")
+                    ),
+                );
+            } else if !report.executed.is_empty() {
+                crate::logging::debug(
+                    "dns",
+                    format!(
+                        "system dns cache flushed ({reason}): {}",
+                        report.executed.join(", ")
+                    ),
+                );
+            }
+        })
+    }
+
+    /// 注入自定义执行器与防抖窗口（单测用）。
+    pub fn with_runner<F>(debounce: Duration, runner: F) -> Self
+    where
+        F: Fn(&str) + Send + Sync + 'static,
+    {
+        Self {
+            debounce,
+            last_triggered: Mutex::new(None),
+            in_flight: Arc::new(AtomicBool::new(false)),
+            runner: Arc::new(runner),
+        }
+    }
+}
+
+impl DnsCachePurge for SystemDnsCachePurge {
+    fn purge(&self, reason: &str) {
+        let now = Instant::now();
+        {
+            let mut last = self.last_triggered.lock().unwrap();
+            if let Some(prev) = *last {
+                if now.saturating_duration_since(prev) < self.debounce {
+                    return;
+                }
+            }
+            if self
+                .in_flight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return;
+            }
+            *last = Some(now);
+        }
+
+        let in_flight = Arc::clone(&self.in_flight);
+        let runner = Arc::clone(&self.runner);
+        let reason = reason.to_owned();
+        if std::thread::Builder::new()
+            .name("znet-dns-flush".to_owned())
+            .spawn(move || {
+                let _guard = InFlightGuard(in_flight);
+                runner(&reason);
+            })
+            .is_err()
+        {
+            self.in_flight.store(false, Ordering::Release);
+        }
+    }
+}
+
 struct Entry {
     record: ConnectionRecord,
     routing_pending: bool,
@@ -358,6 +464,13 @@ impl ConnectionRegistry {
             purge.purge(&filter.reason());
         }
         cancelled
+    }
+
+    /// 主动触发一次 DNS 缓存刷新（即便没有存量连接被断开，例如刚开启公司内网场景
+    /// 以清除 OS 侧的 `NXDOMAIN` 负缓存）。
+    pub fn flush_dns(&self, reason: &str) {
+        let purge = Arc::clone(&*self.purge.lock().unwrap());
+        purge.purge(reason);
     }
 
     /// 断开全部连接（切默认出口）。
@@ -563,5 +676,44 @@ mod tests {
         }
         let ids: Vec<u64> = registry.snapshot().iter().map(|s| s.id).collect();
         assert_eq!(ids, vec![1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn flush_dns_invokes_purge_even_with_empty_registry() {
+        let (registry, purge) = registry();
+        registry.flush_dns("scene:company-vpn");
+        assert_eq!(purge.reasons(), vec!["scene:company-vpn"]);
+    }
+
+    #[test]
+    fn system_dns_cache_purge_debounces_and_runs_asynchronously() {
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded = Arc::clone(&calls);
+        let purge = SystemDnsCachePurge::with_runner(Duration::from_millis(80), move |reason| {
+            recorded.lock().unwrap().push(reason.to_owned());
+        });
+
+        purge.purge("scene:company-vpn");
+        // 防抖窗口内的重复调用会被合并跳过。
+        purge.purge("scene:ai-direct");
+        purge.purge("exit-change");
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while calls.lock().unwrap().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(calls.lock().unwrap().as_slice(), &["scene:company-vpn"]);
+
+        // 超过防抖窗口后可再次触发。
+        std::thread::sleep(Duration::from_millis(100));
+        purge.purge("exit-change");
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while calls.lock().unwrap().len() < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            &["scene:company-vpn", "exit-change"]
+        );
     }
 }

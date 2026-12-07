@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use znet_core::{DEFAULT_EXIT_DISCOVERY_PORT, DEFAULT_PEER_EXIT_PORT};
 use znet_daemon::config::ZnetConfig;
-use znet_daemon::conns::{ConnectionRegistry, DnsCachePurge};
+use znet_daemon::conns::{ConnectionRegistry, DnsCachePurge, NoopDnsPurge, SystemDnsCachePurge};
 use znet_daemon::exit_server::shared_exit_acl;
 use znet_daemon::forward::TcpRelay;
 use znet_daemon::pipeline::DnsAction;
@@ -357,9 +357,12 @@ async fn run(args: Args) -> Result<(), String> {
         .map_err(|err| format!("runtime assembly failed: {err}"))?,
     );
 
-    let registry = Arc::new(ConnectionRegistry::with_purge(
-        Arc::clone(runtime.dns()) as Arc<dyn DnsCachePurge>
-    ));
+    let dns_purge: Arc<dyn DnsCachePurge> = if args.dry_run {
+        Arc::new(NoopDnsPurge)
+    } else {
+        Arc::new(SystemDnsCachePurge::new())
+    };
+    let registry = Arc::new(ConnectionRegistry::with_purge(dns_purge));
     let outbounds = config
         .outbounds()
         .map_err(|err| format!("outbounds: {err}"))?;
