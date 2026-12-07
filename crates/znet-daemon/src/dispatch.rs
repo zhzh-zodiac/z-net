@@ -7,8 +7,8 @@
 //! 其余规则流量                    ->  Egress::Stack    （smoltcp 四元组终结 -> 线路）
 //! ```
 //!
-//! 判定顺序**必须**是「旁路 -> 虚拟网 -> 子网 -> 接管 -> 栈」：
-//! 先判旁路是因为回环、链路本地、组播无论如何都不能进隧道，否则会把
+//! 判定顺序是「Fake-IP -> 旁路 -> 具体覆盖网路由 -> 内置私网旁路 -> 接管 -> 栈」：
+//! Fake-IP 交给协议栈恢复域名。旁路优先于覆盖网，因为回环、链路本地、组播无论如何都不能进隧道，否则会把
 //! EasyTier 自己的发现流量、`docker-atrust` 的 `vpnkit` 连接卷进隧道
 //! （架构里的「防环路」要求）。
 
@@ -17,8 +17,17 @@ use std::net::IpAddr;
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use znet_overlay::OverlayRoutes;
+use znet_platform::IpFamily;
+use znet_stack::dns::{FAKE_IP_BASE, FAKE_IP_PREFIX_LEN};
 
 use crate::bypass::BypassList;
+use crate::packet;
+
+/// 判定 IP 是否位于 DNS 分配的 Fake-IP 网段。
+pub fn is_fake_ip(ip: IpAddr) -> bool {
+    let shift = 32 - FAKE_IP_PREFIX_LEN;
+    matches!(ip, IpAddr::V4(v4) if u32::from(v4) >> shift == u32::from(FAKE_IP_BASE) >> shift)
+}
 
 /// 出站方向。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -61,6 +70,7 @@ pub struct Dispatcher {
     capture_internet: bool,
     bypass: Vec<IpNet>,
     vpn_bypass: BypassList,
+    fallback_bypass: Vec<IpNet>,
 }
 
 impl Dispatcher {
@@ -71,6 +81,7 @@ impl Dispatcher {
             capture_internet,
             bypass: Vec::new(),
             vpn_bypass: BypassList::new(),
+            fallback_bypass: Vec::new(),
         }
     }
 
@@ -109,9 +120,20 @@ impl Dispatcher {
         self
     }
 
+    /// 内置私网旁路保留已发布的虚拟网和对端子网。
+    pub fn with_fallback_bypass(mut self, cidrs: Vec<IpNet>) -> Self {
+        self.fallback_bypass = cidrs;
+        self
+    }
+
     /// 覆盖网路由表。
     pub fn routes(&self) -> &OverlayRoutes {
         &self.routes
+    }
+
+    /// 更新覆盖网路由，保留旁路配置。
+    pub fn replace_routes(&mut self, routes: OverlayRoutes) {
+        self.routes = routes;
     }
 
     /// 是否接管公网流量。
@@ -134,21 +156,24 @@ impl Dispatcher {
         self.vpn_bypass.rules()
     }
 
+    /// 解析目的地址并决定原始 IP 报文的出站方向。
+    pub fn decide_packet(&self, family: IpFamily, packet: &[u8]) -> Option<Egress> {
+        packet::dst_ip(family, packet).map(|dst| self.decide(dst))
+    }
+
     /// 决定出站方向。
     pub fn decide(&self, dst: IpAddr) -> Egress {
+        if is_fake_ip(dst) || dst.is_loopback() || self.is_bypass(dst) {
+            return Egress::Stack;
+        }
         let route = self.routes.lookup(dst);
         if self.routes.is_virtual(dst)
             || route.is_some_and(|route| route.kind != znet_overlay::RouteKind::ExitNode)
         {
-            return Egress::Overlay;
-        }
-        if dst.is_loopback() || self.is_bypass(dst) {
-            return Egress::Stack;
-        }
-        if route.is_some() {
-            return Egress::Overlay;
-        }
-        if self.capture_internet {
+            Egress::Overlay
+        } else if self.fallback_bypass.iter().any(|cidr| cidr.contains(&dst)) {
+            Egress::Stack
+        } else if route.is_some() || self.capture_internet {
             Egress::Overlay
         } else {
             Egress::Stack
@@ -214,6 +239,43 @@ mod tests {
                 "{address} must bypass the tunnel"
             );
         }
+    }
+
+    #[test]
+    fn fake_ip_wins_over_overlay_and_bypass() {
+        let mut routes = OverlayRoutes::new(Some(net("198.18.0.0/16")));
+        routes.insert(SubnetRoute::new(net("198.19.0.0/16"), 1, None));
+        let dispatcher = Dispatcher::new(routes, true);
+        let with_bypass = dispatcher.clone().with_bypass([net("198.18.0.0/15")]);
+        for address in ["198.18.0.1", "198.19.255.254"] {
+            let mut packet = [0; 20];
+            packet[0] = 0x45;
+            packet[2..4].copy_from_slice(&20u16.to_be_bytes());
+            let IpAddr::V4(dst) = ip(address) else {
+                unreachable!()
+            };
+            packet[16..20].copy_from_slice(&dst.octets());
+            for d in [&dispatcher, &with_bypass] {
+                assert_eq!(d.decide_packet(IpFamily::V4, &packet), Some(Egress::Stack));
+            }
+        }
+        assert_eq!(dispatcher.decide(ip("198.20.0.1")), Egress::Overlay);
+    }
+
+    #[test]
+    fn bypass_wins_over_overlay() {
+        let d = dispatcher(true).with_bypass([net("10.144.0.0/24"), net("192.168.1.0/24")]);
+        assert_eq!(d.decide(ip("10.144.0.9")), Egress::Stack);
+        assert_eq!(d.decide(ip("192.168.1.9")), Egress::Stack);
+    }
+
+    #[test]
+    fn fallback_bypass_preserves_overlay_subnets() {
+        let d = dispatcher(true)
+            .with_fallback_bypass(vec![net("10.0.0.0/8"), net("192.168.0.0/16")]);
+        assert_eq!(d.decide(ip("10.144.0.9")), Egress::Overlay);
+        assert_eq!(d.decide(ip("192.168.1.9")), Egress::Overlay);
+        assert_eq!(d.decide(ip("192.168.2.9")), Egress::Stack);
     }
 
     #[test]

@@ -8,16 +8,14 @@
 //!                                    └─ Stack   -> znet-stack 四元组终结 -> znet-proxy 线路
 //! ```
 //!
-//! Wave 1 只落**骨架 + 可测的编排**：`FrameSource` / `PacketSink` 两个 trait 把
-//! 「真实 utun 与两个数据面」隔在外面，因此 `pump_once` 可以用合成报文完整单测。
-//! 真实收发循环（`tokio::select!` 双向 + 背压）在联调阶段接上这两个 trait。
+//! `FrameSource` / `PacketSink` 为同步帧源和投递端提供独立可测的编排。
+//! 生产异步收发循环与 `pump_once` 共用 [`Dispatcher::decide_packet`]。
 
 use znet_core::{NetError, NetResult};
 use znet_platform::{IpFamily, PlatformError, FRAME_HEADER_LEN};
 use znet_transport::BoxTransport;
 
 use crate::dispatch::{Dispatcher, Egress};
-use crate::packet;
 
 /// TUN 读端。
 pub trait FrameSource {
@@ -113,12 +111,11 @@ impl DataPlane {
         }
         let packet = &buf[FRAME_HEADER_LEN..FRAME_HEADER_LEN + len];
 
-        let Some(dst) = packet::dst_ip(family, packet) else {
+        let Some(egress) = self.dispatcher.decide_packet(family, packet) else {
             self.stats.dropped += 1;
             return Ok(None);
         };
 
-        let egress = self.dispatcher.decide(dst);
         sink.deliver(egress, family, packet)?;
         match egress {
             Egress::Overlay => self.stats.overlay_packets += 1,

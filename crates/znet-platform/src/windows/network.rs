@@ -301,7 +301,7 @@ mod system {
         let thread = std::thread::spawn(move || {
             let _state = state;
             while !thread_stop.load(Ordering::SeqCst) {
-                std::thread::sleep(interval.min(Duration::from_millis(100)));
+                std::thread::park_timeout(interval.min(Duration::from_millis(100)));
             }
             unsafe {
                 CancelMibChangeNotify2(handle as *mut c_void);

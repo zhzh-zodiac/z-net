@@ -360,6 +360,7 @@ void main() {
     await tester.tap(add);
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('shared-exit-dialog')), findsOneWidget);
+    expect(find.text('留空遵循全局共享 ACL（默认仅允许本机回环）'), findsOneWidget);
     await tester.tap(find.byKey(const Key('shared-exit-outbound')));
     await tester.pumpAndSettle();
     await tester.tap(find.text('docker-atrust').last);
@@ -368,6 +369,7 @@ void main() {
     await tester.pumpAndSettle();
     expect((await client.status())['shared_exits'], isNotEmpty);
     expect(find.textContaining(':10802'), findsWidgets);
+    expect(find.textContaining('遵循全局 ACL（默认仅本机回环）'), findsOneWidget);
     await tester.tap(
       find.byKey(const Key('shared-exit-toggle-docker-atrust-10802')),
     );

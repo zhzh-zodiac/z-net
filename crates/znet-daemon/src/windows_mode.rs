@@ -56,6 +56,10 @@ impl PlatformBackend for WindowsBackend {
         "Windows"
     }
 
+    fn network_monitor(&self) -> Option<Arc<dyn NetworkMonitor>> {
+        Some(Arc::new(WindowsNetworkMonitor::new(Arc::new(SystemInterfaceSource))))
+    }
+
     fn prepare_startup(
         &self,
         _state: &DaemonState,

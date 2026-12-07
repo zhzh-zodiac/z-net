@@ -14,12 +14,18 @@
 //! `Arc` 注入，因此端到端测试可以用 `MockTransport` / `MockProcessResolver`
 //! 完整跑通「内网域名 -> fake-ip -> 反查 -> 公司内网场景 -> SOCKS5 ATYP=3」。
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use tokio::sync::watch;
 use znet_core::Target;
-use znet_platform::{PhysicalInterface, ProcessResolver, RecoverySink, SocketKey, SocketProto};
-use znet_proxy::rules::{MatchContext, RuleEngine};
+use znet_platform::{
+    PhysicalInterface, ProcessMatch, ProcessResolver, RecoverySink, SocketKey, SocketProto,
+};
+use znet_proxy::rules::{FastEval, MatchContext, RouteDecision, RuleEngine, RuleTable};
 use znet_stack::dns::{DnsDecision, FakeIpDns, FakeIpFilter};
 use znet_stack::{build_udp, parse_udp, StackError};
 
@@ -179,10 +185,49 @@ pub struct SceneRoute {
 }
 
 /// 场景路由：把「目标 + 源 + 反查域名 + 进程」组合成规则上下文。
+#[derive(Clone)]
 pub struct SceneRouter {
     engine: Arc<RuleEngine>,
-    process: Arc<dyn ProcessResolver>,
+    process: Option<Arc<dyn ProcessResolver>>,
     dns: Arc<SharedDns>,
+    process_diagnostics: Arc<ProcessLookupDiagnostics>,
+    process_slots: Arc<tokio::sync::Semaphore>,
+    process_queries: Arc<Mutex<ProcessQueries>>,
+}
+
+type ProcessQueries = HashMap<SocketKey, watch::Receiver<Option<ProcessMatch>>>;
+
+struct PendingProcessQuery {
+    queries: Arc<Mutex<ProcessQueries>>,
+    key: Option<SocketKey>,
+}
+
+impl PendingProcessQuery {
+    fn discard_if_unobserved(&mut self, sender: &watch::Sender<Option<ProcessMatch>>) -> bool {
+        let mut queries = self.queries.lock().unwrap();
+        // The registry itself holds one receiver. Check under the same lock used to join.
+        if sender.receiver_count() > 1 {
+            return false;
+        }
+        if let Some(key) = self.key.take() {
+            queries.remove(&key);
+        }
+        true
+    }
+}
+
+impl Drop for PendingProcessQuery {
+    fn drop(&mut self) {
+        if let Some(key) = self.key {
+            self.queries.lock().unwrap().remove(&key);
+        }
+    }
+}
+
+#[derive(Default)]
+struct ProcessLookupDiagnostics {
+    errors: AtomicU64,
+    last_warning: Mutex<Option<Instant>>,
 }
 
 impl SceneRouter {
@@ -192,10 +237,21 @@ impl SceneRouter {
         process: Arc<dyn ProcessResolver>,
         dns: Arc<SharedDns>,
     ) -> Self {
+        Self::with_optional_process(engine, Some(process), dns)
+    }
+
+    pub(crate) fn with_optional_process(
+        engine: Arc<RuleEngine>,
+        process: Option<Arc<dyn ProcessResolver>>,
+        dns: Arc<SharedDns>,
+    ) -> Self {
         Self {
             engine,
             process,
             dns,
+            process_diagnostics: Arc::new(ProcessLookupDiagnostics::default()),
+            process_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            process_queries: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -218,34 +274,170 @@ impl SceneRouter {
         remote: SocketAddr,
         proto: SocketProto,
     ) -> Option<SceneRoute> {
-        let domain = self.resolve_domain(target);
-        let ip = match target {
-            Target::Ip(addr) => Some(addr.ip()),
-            Target::Domain { .. } => remote.ip().into(),
-        };
-        let mut ctx = match (&domain, ip) {
-            (Some(host), _) => MatchContext::domain_with_ips(host.clone(), Vec::new()),
-            (None, Some(ip)) => MatchContext::ip(ip),
-            (None, None) => return None,
-        };
-
         let table = self.engine.snapshot();
-        let matched_process = if table.has_active_process_rules() {
-            self.lookup_process(proto, client, remote)
-        } else { None };
-        if let Some(process) = &matched_process {
+        let (domain, ctx) = self.match_context(target, remote);
+        if let FastEval::Resolved(decision) = self.fast_eval(&table, &ctx) {
+            return Self::route(decision, domain, None);
+        }
+        let process = self.lookup_process(proto, client, remote);
+        Self::evaluate(&table, ctx, domain, process)
+    }
+
+    /// 在阻塞线程上查询进程，限制同时进行的系统查询数量。
+    pub async fn decide_async(
+        &self,
+        target: &Target,
+        client: SocketAddr,
+        remote: SocketAddr,
+        proto: SocketProto,
+    ) -> Option<SceneRoute> {
+        self.decide_with_process_timeout(target, client, remote, proto, None)
+            .await
+    }
+
+    pub(crate) async fn decide_with_process_timeout(
+        &self,
+        target: &Target,
+        client: SocketAddr,
+        remote: SocketAddr,
+        proto: SocketProto,
+        timeout: Option<Duration>,
+    ) -> Option<SceneRoute> {
+        let table = self.engine.snapshot();
+        let (domain, ctx) = self.match_context(target, remote);
+        if let FastEval::Resolved(decision) = self.fast_eval(&table, &ctx) {
+            return Self::route(decision, domain, None);
+        }
+        let lookup = self.lookup_process_async(proto, client, remote);
+        let process = match timeout {
+            Some(timeout) => match tokio::time::timeout(timeout, lookup).await {
+                Ok(process) => process,
+                Err(err) => {
+                    self.record_process_error(proto, client, remote, &err);
+                    None
+                }
+            },
+            None => lookup.await,
+        };
+        Self::evaluate(&table, ctx, domain, process)
+    }
+
+    async fn lookup_process_async(
+        &self,
+        proto: SocketProto,
+        client: SocketAddr,
+        remote: SocketAddr,
+    ) -> Option<ProcessMatch> {
+        let key = SocketKey::connection(proto, client, remote);
+        let mut result = {
+            let mut queries = self.process_queries.lock().unwrap();
+            if let Some(result) = queries.get(&key) {
+                result.clone()
+            } else {
+                let (sender, result) = watch::channel(None);
+                queries.insert(key, result.clone());
+                let mut pending = PendingProcessQuery {
+                    queries: Arc::clone(&self.process_queries),
+                    key: Some(key),
+                };
+                let router = self.clone();
+                // The worker owns the lookup independently of any individual waiter.
+                tokio::spawn(async move {
+                    let Ok(slot) = Arc::clone(&router.process_slots).acquire_owned().await else {
+                        return;
+                    };
+                    if pending.discard_if_unobserved(&sender) {
+                        return;
+                    }
+                    let worker = router.clone();
+                    let process = match tokio::task::spawn_blocking(move || {
+                        let _slot = slot;
+                        worker.lookup_process(proto, client, remote)
+                    })
+                    .await
+                    {
+                        Ok(process) => process,
+                        Err(err) => {
+                            router.record_process_error(proto, client, remote, &err);
+                            None
+                        }
+                    };
+                    drop(pending);
+                    sender.send_replace(process);
+                });
+                result
+            }
+        };
+        result.changed().await.ok()?;
+        let process = result.borrow_and_update().clone();
+        process
+    }
+
+    /// 返回无需查询进程即可完成的决策。外层 `None` 表示需要异步查询。
+    pub fn decide_without_process(
+        &self,
+        target: &Target,
+        remote: SocketAddr,
+    ) -> Option<Option<SceneRoute>> {
+        let table = self.engine.snapshot();
+        let (domain, ctx) = self.match_context(target, remote);
+        match self.fast_eval(&table, &ctx) {
+            FastEval::Resolved(decision) => Some(Self::route(decision, domain, None)),
+            FastEval::NeedsProcess => None,
+        }
+    }
+
+    fn fast_eval(&self, table: &RuleTable, ctx: &MatchContext) -> FastEval {
+        if self.process.is_some() {
+            table.evaluate_without_process(ctx)
+        } else {
+            FastEval::Resolved(table.evaluate(ctx))
+        }
+    }
+
+    fn match_context(
+        &self,
+        target: &Target,
+        remote: SocketAddr,
+    ) -> (Option<String>, MatchContext) {
+        let ip = match target {
+            Target::Ip(addr) => addr.ip(),
+            Target::Domain { .. } => remote.ip(),
+        };
+        let domain = self.resolve_domain(target);
+        let ctx = match &domain {
+            Some(host) => MatchContext::domain_with_ips(host.clone(), Vec::new()),
+            None => MatchContext::ip(ip),
+        };
+        (domain, ctx)
+    }
+
+    fn evaluate(
+        table: &RuleTable,
+        mut ctx: MatchContext,
+        domain: Option<String>,
+        process: Option<ProcessMatch>,
+    ) -> Option<SceneRoute> {
+        if let Some(process) = &process {
             ctx = ctx
                 .with_process_name(process.display_name())
                 .with_process_path(process.executable.to_string_lossy());
         }
+        Self::route(table.evaluate(&ctx), domain, process)
+    }
 
-        let decision = table.evaluate(&ctx)?;
+    fn route(
+        decision: Option<RouteDecision>,
+        domain: Option<String>,
+        process: Option<ProcessMatch>,
+    ) -> Option<SceneRoute> {
+        let decision = decision?;
         Some(SceneRoute {
             outbound: decision.outbound,
             scene: decision.group_id,
             rule: decision.rule,
             domain,
-            process: matched_process.map(|process| process.display_name()),
+            process: process.map(|process| process.display_name()),
         })
     }
 
@@ -254,12 +446,48 @@ impl SceneRouter {
         proto: SocketProto,
         client: SocketAddr,
         remote: SocketAddr,
-    ) -> Option<znet_platform::ProcessMatch> {
-        // 进程查询失败是常态（权限 / lsof 不可用），不能把整条分流打挂。
-        self.process
+    ) -> Option<ProcessMatch> {
+        match self
+            .process
+            .as_ref()?
             .resolve(&SocketKey::connection(proto, client, remote))
-            .ok()
-            .flatten()
+        {
+            Ok(process) => process,
+            Err(err) => {
+                self.record_process_error(proto, client, remote, &err);
+                None
+            }
+        }
+    }
+
+    /// 进程归属查询失败次数（普通未命中不计入）。
+    pub fn process_lookup_errors(&self) -> u64 {
+        self.process_diagnostics.errors.load(Ordering::Relaxed)
+    }
+
+    fn record_process_error(
+        &self,
+        proto: SocketProto,
+        client: SocketAddr,
+        remote: SocketAddr,
+        err: &impl std::fmt::Display,
+    ) {
+        let errors = self
+            .process_diagnostics
+            .errors
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        {
+            let mut last = self.process_diagnostics.last_warning.lock().unwrap();
+            if last.is_some_and(|last| last.elapsed() < Duration::from_secs(10)) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        crate::logging::warn(
+            "process",
+            format!("{proto:?} {client} -> {remote}: lookup failed ({errors} total): {err}"),
+        );
     }
 }
 
@@ -366,7 +594,7 @@ mod tests {
     use std::net::Ipv4Addr;
 
     use znet_core::SceneRuleGroup;
-    use znet_platform::{MockProcessResolver, ProcessMatch};
+    use znet_platform::MockProcessResolver;
     use znet_proxy::rules::RuleTable;
     use znet_stack::dns::build_a_query;
 
@@ -495,6 +723,154 @@ mod tests {
         let router = SceneRouter::new(Arc::new(engine), Arc::new(Unused), Arc::new(dns()));
         let addr = "1.1.1.1:443".parse().unwrap();
         assert_eq!(router.decide(&Target::Ip(addr),addr,addr,SocketProto::Udp).unwrap().outbound,"direct");
+    }
+
+    #[tokio::test]
+    async fn earlier_domain_and_ip_rules_skip_process_lookup() {
+        #[derive(Default)]
+        struct CountingResolver(AtomicU64);
+        impl ProcessResolver for CountingResolver {
+            fn resolve(
+                &self,
+                _: &SocketKey,
+            ) -> Result<Option<ProcessMatch>, znet_platform::PlatformError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(None)
+            }
+        }
+
+        let groups = [
+            SceneRuleGroup::enabled("early", "Early", "direct")
+                .with_rules(["DOMAIN,early.test", "IP-CIDR,192.0.2.0/24"]),
+            SceneRuleGroup::enabled("app", "App", "proxy").with_rules(["PROCESS-NAME,Browser"]),
+        ];
+        let table = RuleTable::compile(&groups, None).unwrap();
+        let resolver = Arc::new(CountingResolver::default());
+        let router = SceneRouter::new(
+            Arc::new(RuleEngine::new(table)),
+            resolver.clone(),
+            Arc::new(dns()),
+        );
+        let client = "10.0.0.2:40000".parse().unwrap();
+        let remote = "192.0.2.1:443".parse().unwrap();
+        // Even with every slot held, these decisions must complete immediately.
+        let _slots = router.process_slots.acquire_many(4).await.unwrap();
+        for target in [Target::domain("early.test", 443).unwrap(), Target::Ip(remote)] {
+            let fast = router.decide_without_process(&target, remote).unwrap();
+            assert_eq!(fast.as_ref().unwrap().outbound, "direct");
+            assert_eq!(router.decide(&target, client, remote, SocketProto::Udp), fast);
+            let route = tokio::time::timeout(
+                Duration::from_secs(1),
+                router.decide_async(&target, client, remote, SocketProto::Udp),
+            )
+            .await
+            .expect("fast route must not queue for a process slot");
+            assert_eq!(route, fast);
+        }
+        assert_eq!(resolver.0.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn concurrent_process_lookups_share_one_query_after_first_caller_cancels() {
+        use std::future::{poll_fn, Future};
+        use std::task::Poll;
+
+        #[derive(Default)]
+        struct CountingResolver(AtomicU64);
+        impl ProcessResolver for CountingResolver {
+            fn resolve(
+                &self,
+                _: &SocketKey,
+            ) -> Result<Option<ProcessMatch>, znet_platform::PlatformError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(Some(ProcessMatch::new(42, "Browser", "/bin/browser")))
+            }
+        }
+
+        let groups = [
+            SceneRuleGroup::enabled("app", "App", "proxy").with_rules(["PROCESS-NAME,Browser"]),
+        ];
+        let table = RuleTable::compile(&groups, Some("direct".into())).unwrap();
+        let resolver = Arc::new(CountingResolver::default());
+        let router = SceneRouter::new(
+            Arc::new(RuleEngine::new(table)),
+            resolver.clone(),
+            Arc::new(dns()),
+        );
+        let client = "10.0.0.2:40000".parse().unwrap();
+        let remote = "192.0.2.1:443".parse().unwrap();
+        let target = Target::Ip(remote);
+        let slots = router.process_slots.acquire_many(4).await.unwrap();
+        let mut requests: Vec<_> = (0..11)
+            .map(|_| Box::pin(router.decide_async(&target, client, remote, SocketProto::Udp)))
+            .collect();
+        poll_fn(|cx| {
+            for request in &mut requests {
+                assert!(request.as_mut().poll(cx).is_pending());
+            }
+            Poll::Ready(())
+        })
+        .await;
+        drop(requests.remove(0));
+        drop(slots);
+
+        let mut expected = None;
+        for request in requests {
+            let route = tokio::time::timeout(Duration::from_secs(1), request)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(route.outbound, "proxy");
+            assert_eq!(route.process.as_deref(), Some("Browser"));
+            assert_eq!(expected.get_or_insert_with(|| route.clone()), &route);
+        }
+        assert_eq!(resolver.0.load(Ordering::Relaxed), 1);
+        assert!(router.process_queries.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn process_lookup_errors_are_counted_and_routing_falls_back() {
+        struct Failing;
+        impl ProcessResolver for Failing {
+            fn resolve(
+                &self,
+                _: &SocketKey,
+            ) -> Result<Option<ProcessMatch>, znet_platform::PlatformError> {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into())
+            }
+        }
+
+        let groups =
+            [SceneRuleGroup::enabled("app", "App", "proxy").with_rules(["PROCESS-NAME,App"])];
+        let table = RuleTable::compile(&groups, Some("direct".into())).unwrap();
+        let router = SceneRouter::new(
+            Arc::new(RuleEngine::new(table)),
+            Arc::new(Failing),
+            Arc::new(dns()),
+        );
+        let cloned = router.clone();
+        let local = "10.0.0.2:40000".parse().unwrap();
+        let remote = "1.1.1.1:443".parse().unwrap();
+        assert_eq!(router.process_lookup_errors(), 0);
+        let decide = || {
+            cloned
+                .decide(&Target::Ip(remote), local, remote, SocketProto::Tcp)
+                .unwrap()
+        };
+        assert_eq!(decide().outbound, "direct");
+        assert_eq!(router.process_lookup_errors(), 1);
+        let first_warning = router
+            .process_diagnostics
+            .last_warning
+            .lock()
+            .unwrap()
+            .unwrap();
+        assert_eq!(decide().outbound, "direct");
+        assert_eq!(router.process_lookup_errors(), 2);
+        assert_eq!(
+            *router.process_diagnostics.last_warning.lock().unwrap(),
+            Some(first_warning)
+        );
     }
 
     #[test]

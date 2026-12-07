@@ -13,6 +13,8 @@
 //!
 //! 真实模式通过 EasyTier 子进程的 SOCKS5 门户拨号；其门户不支持入站监听。
 
+#[cfg(test)]
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 #[cfg(not(windows))]
@@ -28,6 +30,7 @@ use std::time::Duration;
 use znet_core::{DEFAULT_EXIT_DISCOVERY_PORT, DEFAULT_PEER_EXIT_PORT};
 use znet_daemon::config::ZnetConfig;
 use znet_daemon::conns::{ConnectionRegistry, DnsCachePurge};
+use znet_daemon::exit_server::shared_exit_acl;
 use znet_daemon::forward::TcpRelay;
 use znet_daemon::pipeline::DnsAction;
 use znet_daemon::runtime::Runtime;
@@ -44,6 +47,8 @@ use znet_overlay::{EasyTierConfig, EasyTierProvider, OverlayTransport, PeerInfo,
 #[cfg(windows)]
 use znet_platform::SystemRunner;
 use znet_platform::{DnsPlan, RoutePlan, TakeoverPlan};
+#[cfg(test)]
+use znet_proxy::exit::ExitAcl;
 use znet_transport::{OsTransport, Transport};
 
 const USAGE: &str = "\
@@ -397,10 +402,6 @@ async fn run(args: Args) -> Result<(), String> {
             );
         }
     }
-    if let Some(plan) = runtime.sharing() {
-        println!("sharing      vip={} ports={:?}", plan.vip(), plan.ports());
-    }
-
     if args.dry_run {
         return dry_run(config, runtime, state, socket, server).await;
     }
@@ -603,6 +604,13 @@ async fn start_exit_servers(
     let network = &runtime.config().network;
     let plane = provider.data_plane()?;
     let vip = network.virtual_ipv4.addr();
+    let global_acl = match runtime.config().sharing.acl.to_exit_acl() {
+        Ok(acl) => Some(acl),
+        Err(err) => {
+            eprintln!("znetd: invalid sharing.acl, denying all shared exit peers: {err}");
+            None
+        }
+    };
     let mut tasks = Vec::new();
     let mut exits = Vec::new();
     let mut listeners = Vec::new();
@@ -630,7 +638,11 @@ async fn start_exit_servers(
             outbound: "direct".into(),
             port: DEFAULT_PEER_EXIT_PORT,
         });
-        listeners.push((DEFAULT_PEER_EXIT_PORT, direct_name, Vec::new()));
+        listeners.push((
+            DEFAULT_PEER_EXIT_PORT,
+            direct_name,
+            shared_exit_acl(global_acl.as_ref(), &[]),
+        ));
     }
     let router = Arc::new(router);
     for exit in runtime
@@ -646,20 +658,28 @@ async fn start_exit_servers(
             outbound: exit.outbound.clone(),
             port: exit.port,
         });
-        listeners.push((exit.port, exit.outbound.clone(), exit.allowed_peers.clone()));
+        listeners.push((
+            exit.port,
+            exit.outbound.clone(),
+            shared_exit_acl(global_acl.as_ref(), &exit.allowed_peers),
+        ));
     }
     if exits.is_empty() {
         return Some(tasks);
     }
-    for (port, outbound, allowed) in listeners {
+    for (port, outbound, acl) in listeners {
         let local = std::net::SocketAddr::new(vip, port);
         match plane.listen_tcp(local).await {
             Ok(listener) => {
                 let router = Arc::clone(&router);
                 tasks.push(ExitServerTask(tokio::spawn(async move {
-                    if let Err(err) =
-                        znet_daemon::exit_server::serve_routed(listener, router, outbound, allowed)
-                            .await
+                    if let Err(err) = znet_daemon::exit_server::serve_routed(
+                        listener,
+                        router,
+                        outbound,
+                        Arc::new(acl),
+                    )
+                    .await
                     {
                         eprintln!("znetd: warning: shared exit listener stopped: {err}");
                     }
@@ -850,6 +870,41 @@ fn default_log_path(config_path: &std::path::Path, service: bool) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_exit_inherits_or_overrides_global_peer_policy() {
+        let local = IpAddr::from([127, 0, 0, 1]);
+        let global_peer = IpAddr::from([10, 144, 0, 7]);
+        let exit_peer = IpAddr::from([10, 144, 0, 8]);
+
+        let default = znet_daemon::config::ExitAclConfig::default();
+        let default_acl = default.to_exit_acl().unwrap();
+        assert!(!shared_exit_acl(Some(&default_acl), &[]).allows_ip(global_peer));
+
+        for allow_any in [false, true] {
+            let global = znet_daemon::config::ExitAclConfig {
+                allow_any,
+                peers: vec![global_peer.to_string()],
+                username: Some("peer".into()),
+                password: Some("secret".into()),
+                ..default.clone()
+            }
+            .to_exit_acl()
+            .unwrap();
+            let inherited = shared_exit_acl(Some(&global), &[]);
+            assert_eq!(inherited, global);
+            assert!(inherited.allows_ip(global_peer));
+            assert_eq!(inherited.allows_ip(exit_peer), allow_any);
+
+            let overridden = shared_exit_acl(Some(&global), &[exit_peer]);
+            assert!(overridden.allows_ip(exit_peer));
+            assert!(!overridden.allows_ip(global_peer));
+            assert!(!overridden.allows_ip(local));
+            assert_eq!(overridden.credential(), global.credential());
+        }
+        assert_eq!(shared_exit_acl(None, &[]), ExitAcl::deny_all());
+        assert_eq!(shared_exit_acl(None, &[exit_peer]), ExitAcl::deny_all());
+    }
 
     #[test]
     fn parses_config_and_dry_run() {

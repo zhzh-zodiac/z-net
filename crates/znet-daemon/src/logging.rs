@@ -215,7 +215,7 @@ mod tests {
         set_enabled(true);
         assert!(is_enabled());
         debug("test", "visible-line");
-        let lines = recent(Some(10));
+        let lines = recent(None);
         assert!(lines.iter().any(|l| l.contains("visible-line")));
         assert!(fs::read_to_string(&file)
             .unwrap_or_default()

@@ -22,7 +22,7 @@
 
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use crate::error::PlatformError;
@@ -30,6 +30,7 @@ use crate::process::CommandExecutor;
 
 /// 默认轮询间隔。
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const PROBE_COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// 物理接口类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -139,10 +140,11 @@ pub trait NetworkMonitor: Send + Sync {
     ) -> Result<MonitorHandle, PlatformError>;
 }
 
-/// 订阅句柄；drop 时通知监听线程退出。
+/// 订阅句柄；drop 时停止订阅并等待监听线程退出。
 pub struct MonitorHandle {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
+    mock_subscription: Option<Arc<MockSubscription>>,
 }
 
 impl MonitorHandle {
@@ -151,6 +153,7 @@ impl MonitorHandle {
         Self {
             stop: Arc::new(AtomicBool::new(false)),
             thread: None,
+            mock_subscription: None,
         }
     }
 
@@ -159,6 +162,7 @@ impl MonitorHandle {
         Self {
             stop,
             thread: Some(thread),
+            mock_subscription: None,
         }
     }
 
@@ -170,21 +174,25 @@ impl MonitorHandle {
     /// 主动停止。
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = &self.thread {
+            thread.thread().unpark();
+        }
     }
 }
 
 impl Drop for MonitorHandle {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        // 不 join：监听线程的轮询间隔是有界的，阻塞 Drop 会把退出流程拖慢。
-        // 线程醒来看到 stop 标志后自行退出。
-        self.thread.take();
+        self.stop();
+        self.mock_subscription.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
 /// 轮询式监听：定期 `probe` 并与上一次结果比较，变化才发事件。
 fn spawn_polling(
-    monitor: Arc<dyn NetworkMonitor>,
+    monitor: MacNetworkMonitor,
     sink: Arc<dyn NetworkEventSink>,
     interval: Duration,
 ) -> Result<MonitorHandle, PlatformError> {
@@ -193,14 +201,17 @@ fn spawn_polling(
     let thread = std::thread::Builder::new()
         .name("znet-netmon".to_owned())
         .spawn(move || {
-            let mut previous = monitor.probe().ok().flatten();
+            let mut previous = monitor.probe_cancellable(&stop_for_thread).ok().flatten();
             while !stop_for_thread.load(Ordering::SeqCst) {
-                std::thread::sleep(interval);
+                std::thread::park_timeout(interval);
                 if stop_for_thread.load(Ordering::SeqCst) {
                     break;
                 }
-                match monitor.probe() {
+                match monitor.probe_cancellable(&stop_for_thread) {
                     Ok(current) => {
+                        if stop_for_thread.load(Ordering::Acquire) {
+                            break;
+                        }
                         if current != previous {
                             sink.on_event(NetworkEvent::InterfaceChanged {
                                 previous: previous.clone(),
@@ -234,9 +245,43 @@ impl MacNetworkMonitor {
         Self { exec }
     }
 
-    fn run(&self, program: &str, args: &[&str]) -> Result<String, PlatformError> {
+    fn run(
+        &self,
+        program: &str,
+        args: &[&str],
+        stop: &AtomicBool,
+    ) -> Result<String, PlatformError> {
         let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
-        self.exec.run(program, &args)
+        self.exec
+            .run_cancellable(program, &args, PROBE_COMMAND_TIMEOUT, stop)
+    }
+
+    fn probe_cancellable(
+        &self,
+        stop: &AtomicBool,
+    ) -> Result<Option<PhysicalInterface>, PlatformError> {
+        let route = self.run("route", &["-n", "get", "default"], stop)?;
+        let Some(name) = parse_default_route_interface(&route) else {
+            return Ok(None);
+        };
+
+        let ifconfig = self
+            .run("ifconfig", &[name.as_str()], stop)
+            .unwrap_or_default();
+        let address = parse_ifconfig_inet(&ifconfig);
+
+        // 探测不到硬件端口表时按接口名退化判断（`en0` 在笔记本上基本都是 Wi-Fi）。
+        let kind = self
+            .run("networksetup", &["-listallhardwareports"], stop)
+            .map(|output| hardware_port_kind(&output, &name))
+            .unwrap_or_else(|_| kind_from_interface_name(&name));
+
+        Ok(Some(PhysicalInterface::new(
+            name.clone(),
+            interface_index(&name),
+            kind,
+            address,
+        )))
     }
 }
 
@@ -248,26 +293,7 @@ impl Default for MacNetworkMonitor {
 
 impl NetworkMonitor for MacNetworkMonitor {
     fn probe(&self) -> Result<Option<PhysicalInterface>, PlatformError> {
-        let route = self.run("route", &["-n", "get", "default"])?;
-        let Some(name) = parse_default_route_interface(&route) else {
-            return Ok(None);
-        };
-
-        let ifconfig = self.run("ifconfig", &[name.as_str()]).unwrap_or_default();
-        let address = parse_ifconfig_inet(&ifconfig);
-
-        // 探测不到硬件端口表时按接口名退化判断（`en0` 在笔记本上基本都是 Wi-Fi）。
-        let kind = self
-            .run("networksetup", &["-listallhardwareports"])
-            .map(|output| hardware_port_kind(&output, &name))
-            .unwrap_or_else(|_| kind_from_interface_name(&name));
-
-        Ok(Some(PhysicalInterface::new(
-            name.clone(),
-            interface_index(&name),
-            kind,
-            address,
-        )))
+        self.probe_cancellable(&AtomicBool::new(false))
     }
 
     fn watch(
@@ -275,13 +301,7 @@ impl NetworkMonitor for MacNetworkMonitor {
         sink: Arc<dyn NetworkEventSink>,
         interval: Duration,
     ) -> Result<MonitorHandle, PlatformError> {
-        // 先做一次探测，避免第一次比较时把「正常接口」误报成变化。
-        let _ = self.probe();
-        spawn_polling(
-            Arc::new(Self::with_executor(Arc::clone(&self.exec))),
-            sink,
-            interval,
-        )
+        spawn_polling(Self::with_executor(Arc::clone(&self.exec)), sink, interval)
     }
 }
 
@@ -618,8 +638,13 @@ impl RecoverySink for RecoveryLog {
 #[derive(Default)]
 pub struct MockNetworkMonitor {
     current: Mutex<Option<PhysicalInterface>>,
-    sinks: Mutex<Vec<Arc<dyn NetworkEventSink>>>,
+    subscriptions: Mutex<Vec<Weak<MockSubscription>>>,
     probes: AtomicU64,
+}
+
+struct MockSubscription {
+    sink: Arc<dyn NetworkEventSink>,
+    stop: Arc<AtomicBool>,
 }
 
 impl MockNetworkMonitor {
@@ -627,7 +652,7 @@ impl MockNetworkMonitor {
     pub fn new(interface: Option<PhysicalInterface>) -> Self {
         Self {
             current: Mutex::new(interface),
-            sinks: Mutex::new(Vec::new()),
+            subscriptions: Mutex::new(Vec::new()),
             probes: AtomicU64::new(0),
         }
     }
@@ -639,11 +664,11 @@ impl MockNetworkMonitor {
 
     /// 主动广播一条事件给所有订阅者。
     pub fn emit(&self, event: NetworkEvent) -> usize {
-        let sinks = self.sinks.lock().unwrap().clone();
-        for sink in &sinks {
-            sink.on_event(event.clone());
+        let subscriptions = self.active_subscriptions();
+        for subscription in &subscriptions {
+            subscription.sink.on_event(event.clone());
         }
-        sinks.len()
+        subscriptions.len()
     }
 
     /// 探测次数（断言「唤醒即使接口不变也会重探」）。
@@ -653,7 +678,21 @@ impl MockNetworkMonitor {
 
     /// 订阅者数量。
     pub fn subscribers(&self) -> usize {
-        self.sinks.lock().unwrap().len()
+        self.active_subscriptions().len()
+    }
+
+    fn active_subscriptions(&self) -> Vec<Arc<MockSubscription>> {
+        let mut active = Vec::new();
+        self.subscriptions.lock().unwrap().retain(|subscription| {
+            if let Some(subscription) = subscription.upgrade() {
+                if !subscription.stop.load(Ordering::SeqCst) {
+                    active.push(subscription);
+                    return true;
+                }
+            }
+            false
+        });
+        active
     }
 }
 
@@ -668,8 +707,17 @@ impl NetworkMonitor for MockNetworkMonitor {
         sink: Arc<dyn NetworkEventSink>,
         _interval: Duration,
     ) -> Result<MonitorHandle, PlatformError> {
-        self.sinks.lock().unwrap().push(sink);
-        Ok(MonitorHandle::inert())
+        let mut handle = MonitorHandle::inert();
+        let subscription = Arc::new(MockSubscription {
+            sink,
+            stop: Arc::clone(&handle.stop),
+        });
+        self.subscriptions
+            .lock()
+            .unwrap()
+            .push(Arc::downgrade(&subscription));
+        handle.mock_subscription = Some(subscription);
+        Ok(handle)
     }
 }
 
@@ -843,6 +891,129 @@ mod tests {
         assert_eq!(supervisor.snapshot().epoch, probes_before + 1);
         assert_eq!(log.refreshes(), vec![Some(wifi())]);
         assert_eq!(log.reprobes(), vec!["wake".to_owned()]);
+    }
+
+    #[test]
+    fn dropping_handle_wakes_and_joins_monitor_thread() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let (ready, started) = std::sync::mpsc::channel();
+        let (finished, exited) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            ready.send(()).unwrap();
+            while !thread_stop.load(Ordering::SeqCst) {
+                std::thread::park();
+            }
+            finished.send(()).unwrap();
+        });
+        let handle = MonitorHandle::with_thread(stop, thread);
+
+        started.recv().unwrap();
+        drop(handle);
+        assert_eq!(exited.try_recv(), Ok(()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn system_probe_times_out_a_sleeping_command() {
+        let started = std::time::Instant::now();
+        let err = crate::process::SystemExecutor
+            .run_cancellable(
+                "sleep",
+                &["10".into()],
+                Duration::from_millis(50),
+                &AtomicBool::new(false),
+            )
+            .unwrap_err();
+        assert!(matches!(err, PlatformError::Command { message, .. } if message == "timed out"));
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_mac_monitor_cancels_and_joins_an_in_flight_probe() {
+        struct SleepingProbe {
+            ready: std::path::PathBuf,
+            cancelled: std::sync::mpsc::Sender<bool>,
+        }
+        impl CommandExecutor for SleepingProbe {
+            fn run(&self, _: &str, _: &[String]) -> Result<String, PlatformError> {
+                panic!("monitor must use cancellable execution");
+            }
+
+            fn run_cancellable(
+                &self,
+                program: &str,
+                _: &[String],
+                timeout: Duration,
+                stop: &AtomicBool,
+            ) -> Result<String, PlatformError> {
+                assert_eq!(program, "route");
+                let result = crate::process::SystemExecutor.run_cancellable(
+                    "/bin/sh",
+                    &[
+                        "-c".into(),
+                        r#"echo $$ > "$1"; exec sleep 10"#.into(),
+                        "netmon-test".into(),
+                        self.ready.to_str().unwrap().into(),
+                    ],
+                    timeout,
+                    stop,
+                );
+                let cancelled = matches!(
+                    &result,
+                    Err(PlatformError::Command { message, .. }) if message == "cancelled"
+                );
+                self.cancelled.send(cancelled).unwrap();
+                result
+            }
+        }
+
+        struct NoEvents;
+        impl NetworkEventSink for NoEvents {
+            fn on_event(&self, event: NetworkEvent) {
+                panic!("unexpected network event: {event:?}");
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let ready = directory.path().join("probe-pid");
+        let (cancelled, result) = std::sync::mpsc::channel();
+        let monitor = MacNetworkMonitor::with_executor(Arc::new(SleepingProbe {
+            ready: ready.clone(),
+            cancelled,
+        }));
+        let handle = monitor
+            .watch(Arc::new(NoEvents), DEFAULT_POLL_INTERVAL)
+            .unwrap();
+        let started = std::time::Instant::now();
+        let pid = loop {
+            if let Ok(pid) = std::fs::read_to_string(&ready) {
+                if let Ok(pid) = pid.trim().parse::<u32>() {
+                    break pid;
+                }
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "probe did not start"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+
+        let started = std::time::Instant::now();
+        drop(handle);
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert_eq!(result.try_recv(), Ok(true));
+        let status = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"kill -0 "$1" 2>/dev/null"#,
+                "netmon-test",
+                &pid.to_string(),
+            ])
+            .status()
+            .unwrap();
+        assert!(!status.success(), "probe process is still present");
     }
 
     #[test]

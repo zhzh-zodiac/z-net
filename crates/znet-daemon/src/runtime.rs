@@ -11,7 +11,7 @@ use std::sync::{Arc,RwLock};
 use znet_core::{Endpoint, NetError, NetResult, Outbound};
 #[cfg(not(target_os = "windows"))]
 use znet_platform::MacProcessResolver;
-use znet_platform::{MockProcessResolver, ProcessResolver};
+use znet_platform::ProcessResolver;
 use znet_proxy::exit::ExitProtocol;
 use znet_proxy::rules::{RuleEngine, RuleTable};
 use znet_proxy::urltest::{NodeLatencyCache, Prober, UrlTest, UrlTestConfig};
@@ -54,7 +54,7 @@ pub struct Runtime {
     host_resolver: Arc<DirectDnsResolver>,
     latency_cache: Arc<NodeLatencyCache>,
     rules: Arc<RuleEngine>,
-    process: Arc<dyn ProcessResolver>,
+    scene_router: SceneRouter,
     router: Arc<LineRouter>,
     urltests: HashMap<String, Arc<UrlTest>>,
     sharing: Option<SharingPlan>,
@@ -339,7 +339,7 @@ impl Runtime {
                 .filter_map(|outbound| outbound.domain_host().map(str::to_owned))
                 .collect::<Vec<_>>(),
         );
-        let process: Arc<dyn ProcessResolver> = if config.daemon.process_matching {
+        let process = if config.daemon.process_matching {
             #[cfg(target_os = "windows")]
             let resolver: Arc<dyn ProcessResolver> =
                 Arc::new(znet_platform::windows::WindowsProcessResolver::new(
@@ -347,12 +347,14 @@ impl Runtime {
                 ));
             #[cfg(not(target_os = "windows"))]
             let resolver: Arc<dyn ProcessResolver> = Arc::new(MacProcessResolver::new());
-            resolver
+            Some(resolver)
         } else {
-            Arc::new(MockProcessResolver::new())
+            None
         };
         let sharing = build_sharing(&config, &outbounds)?;
 
+        let scene_router =
+            SceneRouter::with_optional_process(Arc::clone(&rules), process, Arc::clone(&dns));
         Ok(Self {
             config,
             transport,
@@ -360,7 +362,7 @@ impl Runtime {
             host_resolver,
             latency_cache,
             rules,
-            process,
+            scene_router,
             router: Arc::new(router),
             urltests,
             sharing,
@@ -446,13 +448,9 @@ impl Runtime {
         self.sharing.as_ref()
     }
 
-    /// 场景路由（每次按需构造，内部只持有 `Arc`）。
+    /// 场景路由，共享进程查询的并发配额与诊断计数。
     pub fn scene_router(&self) -> SceneRouter {
-        SceneRouter::new(
-            Arc::clone(&self.rules),
-            Arc::clone(&self.process),
-            Arc::clone(&self.dns),
-        )
+        self.scene_router.clone()
     }
 
     /// DNS 拦截器。

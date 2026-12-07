@@ -1,29 +1,19 @@
-//! macOS 进程路径识别（进程级分流的数据来源）。
+//! Socket ownership lookup for process-based routing.
 //!
-//! 分流规则要支持 `PROCESS-NAME` / `PROCESS-PATH`（`ARCHITECTURE.md` §2.3），
-//! 前提是先把「这条连接属于哪个进程」查出来。macOS 上的链路是：
-//!
-//! ```text
-//! 本地 socket 四元组 / 监听端口
-//!   -> lsof -nP -i<TCP|UDP>:<port>   （PID + 本端/对端地址）
-//!   -> lsof -a -p <pid> -d txt       （可执行文件路径）
-//!   -> /Applications/ChatGPT.app/Contents/MacOS/ChatGPT
-//! ```
-//!
-//! 三点取舍说明：
-//!
-//! 1. **不写死 `proc_pidinfo`**：进程 fd 表只能通过 `PROC_PIDLISTFDS` 全量枚举，
-//!    在 daemon 里高频轮询代价高且需要大量 unsafe；`lsof` 只在**建立连接时查一次**，
-//!    命中后由规则引擎缓存，实际开销可忽略。
-//! 2. **命令执行可注入**：[`CommandExecutor`] 把 `lsof` 隔在后面，
-//!    解析（[`parse_lsof_sockets`] / [`parse_lsof_path`]）是纯函数，
-//!    因此全部逻辑都能用真实 `lsof -F` 输出样本单测，不需要 root 也不碰真进程。
-//! 3. **失败不致命**：查不到进程只意味着「这条连接没有进程条件」，
-//!    调用方按域名 / IP 继续分流即可，不能因为进程查询失败就中断连接。
+//! macOS uses libproc by default. The lsof executor remains available for callers
+//! that inject a command runner or explicitly configure an lsof path.
 
+use std::collections::HashMap;
+use std::io::{Read, Seek};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[cfg(target_os = "macos")]
+mod macos;
 
 use crate::error::PlatformError;
 
@@ -181,6 +171,73 @@ pub trait ProcessResolver: Send + Sync {
     }
 }
 
+/// Bounded short-lived cache for successful lookups, including misses.
+pub struct CachedProcessResolver {
+    resolver: Arc<dyn ProcessResolver>,
+    ttl: Duration,
+    capacity: usize,
+    entries: Mutex<HashMap<SocketKey, CachedMatch>>,
+}
+
+struct CachedMatch {
+    expires: Instant,
+    process: Option<ProcessMatch>,
+}
+
+impl CachedProcessResolver {
+    /// Wrap a resolver with a TTL and a maximum number of entries.
+    pub fn new(resolver: Arc<dyn ProcessResolver>, ttl: Duration, capacity: usize) -> Self {
+        Self {
+            resolver,
+            ttl,
+            capacity,
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl ProcessResolver for CachedProcessResolver {
+    fn resolve(&self, key: &SocketKey) -> Result<Option<ProcessMatch>, PlatformError> {
+        let now = Instant::now();
+        {
+            let mut entries = self.entries.lock().unwrap();
+            if let Some(entry) = entries.get(key) {
+                if entry.expires > now {
+                    return Ok(entry.process.clone());
+                }
+                entries.remove(key);
+            }
+        }
+
+        // Do not hold the cache lock during system calls.
+        let process = self.resolver.resolve(key)?;
+        let now = Instant::now();
+        if let Some(expires) = now.checked_add(self.ttl).filter(|_| self.capacity > 0) {
+            let mut entries = self.entries.lock().unwrap();
+            if entries.len() >= self.capacity && !entries.contains_key(key) {
+                entries.retain(|_, entry| entry.expires > now);
+                if entries.len() >= self.capacity {
+                    if let Some(oldest) = entries
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.expires)
+                        .map(|(key, _)| *key)
+                    {
+                        entries.remove(&oldest);
+                    }
+                }
+            }
+            entries.insert(
+                *key,
+                CachedMatch {
+                    expires,
+                    process: process.clone(),
+                },
+            );
+        }
+        Ok(process)
+    }
+}
+
 /// 外部命令执行器。
 ///
 /// 与 [`crate::restore::CommandRunner`] 的区别：那个执行的是**会改动系统状态**的
@@ -188,6 +245,21 @@ pub trait ProcessResolver: Send + Sync {
 pub trait CommandExecutor: Send + Sync {
     /// 执行命令并返回 stdout。
     fn run(&self, program: &str, args: &[String]) -> Result<String, PlatformError>;
+
+    /// Run a probe with a deadline and stop signal. Inline test executors can
+    /// use the default; executors that block must provide their own cancellation.
+    fn run_cancellable(
+        &self,
+        program: &str,
+        args: &[String],
+        _timeout: Duration,
+        stop: &AtomicBool,
+    ) -> Result<String, PlatformError> {
+        if stop.load(Ordering::Acquire) {
+            return Err(PlatformError::command(program, args.to_vec(), "cancelled"));
+        }
+        self.run(program, args)
+    }
 }
 
 /// 真实系统执行器。
@@ -196,37 +268,103 @@ pub struct SystemExecutor;
 
 impl CommandExecutor for SystemExecutor {
     fn run(&self, program: &str, args: &[String]) -> Result<String, PlatformError> {
-        let output = std::process::Command::new(program)
-            .args(args)
-            .output()
-            .map_err(PlatformError::from)?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            return Err(PlatformError::command(
-                program,
-                args.to_vec(),
-                format!("exit status {}: {stderr}", output.status),
-            ));
+        command_stdout(program, args, Command::new(program).args(args).output()?)
+    }
+
+    fn run_cancellable(
+        &self,
+        program: &str,
+        args: &[String],
+        timeout: Duration,
+        stop: &AtomicBool,
+    ) -> Result<String, PlatformError> {
+        let command_error = |message| PlatformError::command(program, args.to_vec(), message);
+        if stop.load(Ordering::Acquire) {
+            return Err(command_error("cancelled"));
         }
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+
+        // Anonymous files avoid pipe backpressure and EOF waits on inherited handles.
+        let mut stdout = tempfile::tempfile()?;
+        let mut stderr = tempfile::tempfile()?;
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(stdout.try_clone()?)
+            .stderr(stderr.try_clone()?)
+            .spawn()?;
+        let started = Instant::now();
+        let status = loop {
+            let remaining = timeout.saturating_sub(started.elapsed());
+            let result = if stop.load(Ordering::Acquire) {
+                Err(command_error("cancelled"))
+            } else if remaining.is_zero() {
+                Err(command_error("timed out"))
+            } else {
+                child.try_wait().map_err(PlatformError::from)
+            };
+            match result {
+                Ok(Some(status)) => break status,
+                Ok(None) => std::thread::park_timeout(remaining.min(Duration::from_millis(10))),
+                Err(err) => {
+                    // kill can race with natural exit; wait still reaps the child.
+                    let _ = child.kill();
+                    child.wait()?;
+                    return Err(err);
+                }
+            }
+        };
+        stdout.rewind()?;
+        stderr.rewind()?;
+        let mut output = Output {
+            status,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        };
+        stdout.read_to_end(&mut output.stdout)?;
+        stderr.read_to_end(&mut output.stderr)?;
+        command_stdout(program, args, output)
     }
 }
 
-/// macOS 默认实现：`lsof` 两次查询（socket 归属 + 可执行文件路径）。
+fn command_stdout(program: &str, args: &[String], output: Output) -> Result<String, PlatformError> {
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(PlatformError::command(
+            program,
+            args.to_vec(),
+            format!("exit status {}: {}", output.status, stderr.trim()),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// macOS socket ownership resolver.
 pub struct MacProcessResolver {
+    #[cfg(target_os = "macos")]
+    native: Option<CachedProcessResolver>,
     exec: Arc<dyn CommandExecutor>,
     lsof: String,
 }
 
 impl MacProcessResolver {
-    /// 用真实 `lsof`。
+    /// Use cached native libproc queries on macOS.
     pub fn new() -> Self {
-        Self::with_executor(Arc::new(SystemExecutor))
+        Self {
+            #[cfg(target_os = "macos")]
+            native: Some(CachedProcessResolver::new(
+                Arc::new(macos::LibprocResolver),
+                Duration::from_secs(3),
+                1024,
+            )),
+            ..Self::with_executor(Arc::new(SystemExecutor))
+        }
     }
 
     /// 注入执行器（测试用）。
     pub fn with_executor(exec: Arc<dyn CommandExecutor>) -> Self {
         Self {
+            #[cfg(target_os = "macos")]
+            native: None,
             exec,
             lsof: "lsof".to_owned(),
         }
@@ -234,6 +372,10 @@ impl MacProcessResolver {
 
     /// 覆盖 `lsof` 路径（自建环境里 lsof 可能在 `/usr/sbin`）。
     pub fn with_lsof(mut self, path: impl Into<String>) -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            self.native = None;
+        }
         self.lsof = path.into();
         self
     }
@@ -275,6 +417,10 @@ impl Default for MacProcessResolver {
 
 impl ProcessResolver for MacProcessResolver {
     fn resolve(&self, key: &SocketKey) -> Result<Option<ProcessMatch>, PlatformError> {
+        #[cfg(target_os = "macos")]
+        if let Some(native) = &self.native {
+            return native.resolve(key);
+        }
         let records = self.socket_records(key)?;
         let Some(record) = pick_record(&records, key) else {
             return Ok(None);
@@ -580,6 +726,46 @@ mod tests {
         )]));
         let resolver = MacProcessResolver::with_executor(exec);
         assert!(resolver.resolve(&key("port")).is_err());
+    }
+
+    #[test]
+    fn cache_hits_and_expires() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        #[derive(Default)]
+        struct CountingResolver(AtomicU32);
+
+        impl ProcessResolver for CountingResolver {
+            fn resolve(&self, _: &SocketKey) -> Result<Option<ProcessMatch>, PlatformError> {
+                let pid = self.0.fetch_add(1, Ordering::Relaxed) + 1;
+                Ok(Some(ProcessMatch::new(pid, "test", "/bin/test")))
+            }
+        }
+
+        let cache = CachedProcessResolver::new(
+            Arc::new(CountingResolver::default()),
+            Duration::from_secs(3),
+            1,
+        );
+        let socket = key("port");
+        let lookup = || cache.resolve(&socket).unwrap().unwrap().pid;
+        let started = Instant::now();
+        assert_eq!(lookup(), 1);
+        assert_eq!(lookup(), 1);
+        let deadline = cache.entries.lock().unwrap()[&socket].expires;
+        assert!(deadline >= started + Duration::from_secs(3));
+        assert!(deadline <= Instant::now() + Duration::from_secs(3));
+        // Set the expiry to the current instant to exercise the TTL without a wall-clock sleep.
+        cache
+            .entries
+            .lock()
+            .unwrap()
+            .get_mut(&socket)
+            .unwrap()
+            .expires = Instant::now();
+        assert_eq!(lookup(), 2);
+        assert_eq!(cache.resolve(&key("chatgpt")).unwrap().unwrap().pid, 3);
+        assert_eq!(lookup(), 4, "capacity eviction discarded the old key");
     }
 
     #[test]

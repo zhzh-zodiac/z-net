@@ -1,0 +1,129 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 1440" width="1440" height="1440" role="img" aria-label="z-net 分层架构图">
+  <title>z-net 分层架构图</title>
+  <desc>七层：交互、控制面、接管与分流、协议栈与中继、出站协议与线路、传输承载、平台系统。灰色实线为命令与数据路径，绿色虚线为事件与系统事实。</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M2 1L8 5L2 9" fill="none" stroke="context-stroke" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="event-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M2 1L8 5L2 9" fill="none" stroke="context-stroke" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <style>
+      .title { font: 500 13px -apple-system, 'PingFang SC', 'Segoe UI', sans-serif; fill: #202b38; }
+      .section { font: 500 14px -apple-system, 'PingFang SC', 'Segoe UI', sans-serif; fill: #202b38; }
+      .body { font: 400 12px -apple-system, 'PingFang SC', 'Segoe UI', sans-serif; fill: #48566a; }
+      .small { font: 400 11px -apple-system, 'PingFang SC', 'Segoe UI', sans-serif; fill: #5c697a; }
+      .chip { font: 400 11px -apple-system, 'PingFang SC', 'Segoe UI', sans-serif; fill: #334155; text-anchor: middle; }
+      .box { stroke: #d5dde8; stroke-width: 0.5; fill: #f8fafc; }
+      .inner { stroke: #d5dde8; stroke-width: 0.5; fill: #ffffff; }
+      .command { stroke: #7b8798; stroke-width: 0.5; fill: none; }
+      .event { stroke: #38806c; stroke-width: 0.5; fill: none; stroke-dasharray: 3 2; }
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="1440" height="1440" fill="#ffffff"/>
+  <g transform="translate(20,10) scale(2.03)">
+
+  <text class="title" x="40" y="26">z-net · 单 TUN + 统一命名 Outbound（8 crate Rust 内核 + Flutter 控制面板）</text>
+
+  <rect class="box" x="40" y="40" width="560" height="44" rx="6"/>
+  <text class="section" x="52" y="58">L1 交互层 · 只表达意图</text>
+  <rect class="inner" x="52" y="64" width="240" height="16" rx="3"/>
+  <rect class="inner" x="304" y="64" width="284" height="16" rx="3"/>
+  <text class="chip" x="172" y="75">Flutter 控制面板 · macOS / Windows</text>
+  <text class="chip" x="446" y="75">znet-cli 命令行 / 控制面压测</text>
+
+  <rect x="40" y="108" width="560" height="66" rx="6" fill="#eef4fb" stroke="#c3d4e8" stroke-width="0.5"/>
+  <text class="section" x="52" y="126">L2 控制面 · 独占配置真相与状态机</text>
+  <rect class="inner" x="52" y="134" width="176" height="32" rx="4"/>
+  <rect class="inner" x="236" y="134" width="176" height="32" rx="4"/>
+  <rect class="inner" x="420" y="134" width="168" height="32" rx="4"/>
+  <text class="chip" x="140" y="148">ControlServer · UDS</text>
+  <text class="chip" x="140" y="161">JSON Lines 一问一答</text>
+  <text class="chip" x="324" y="148">DaemonState</text>
+  <text class="chip" x="324" y="161">阶段机 · 世代 · epoch</text>
+  <text class="chip" x="504" y="148">Runtime 装配</text>
+  <text class="chip" x="504" y="161">规则 / 线路 / DNS</text>
+
+  <rect x="40" y="198" width="560" height="92" rx="7" fill="#fdfaf3" stroke="#c99a4e" stroke-width="0.5" stroke-dasharray="4 3"/>
+  <text class="section" x="52" y="216">L3 接管与分流 · 全机唯一 TUN</text>
+  <rect class="inner" x="52" y="226" width="176" height="52" rx="4"/>
+  <rect class="inner" x="236" y="226" width="176" height="52" rx="4"/>
+  <rect class="inner" x="420" y="226" width="168" height="52" rx="4"/>
+  <text class="chip" x="140" y="243">FakeIpDns</text>
+  <text class="chip" x="140" y="257">198.18.0.0/15 · 1~5s TTL</text>
+  <text class="chip" x="140" y="271">假 IP 反查还原域名</text>
+  <text class="chip" x="324" y="243">Dispatcher</text>
+  <text class="chip" x="324" y="257">旁路 → 虚拟网 → 子网</text>
+  <text class="chip" x="324" y="271">→ 接管 → 栈</text>
+  <text class="chip" x="504" y="243">SceneRouter</text>
+  <text class="chip" x="504" y="257">RuleTable · 场景 enabled</text>
+  <text class="chip" x="504" y="271">域名 / IP / 进程</text>
+
+  <rect x="40" y="314" width="560" height="64" rx="6" fill="#fbfcfe" stroke="#aebbd0" stroke-width="0.5"/>
+  <text class="section" x="52" y="332">L4 协议栈与中继 · IP 报文变连接</text>
+  <rect class="inner" x="52" y="342" width="268" height="28" rx="4"/>
+  <rect class="inner" x="332" y="342" width="256" height="28" rx="4"/>
+  <text class="chip" x="186" y="360">TcpTerminator · 四元组 AnyIP 终结</text>
+  <text class="chip" x="460" y="360">UdpNat + 连接注册 / 收敛取消</text>
+
+  <rect x="40" y="402" width="560" height="76" rx="6" fill="#eef4fb" stroke="#c3d4e8" stroke-width="0.5"/>
+  <text class="section" x="52" y="420">L5 出站协议与线路 · Target 变上游连接</text>
+  <rect class="inner" x="52" y="430" width="176" height="38" rx="4"/>
+  <rect class="inner" x="236" y="430" width="176" height="38" rx="4"/>
+  <rect class="inner" x="420" y="430" width="168" height="38" rx="4"/>
+  <text class="chip" x="140" y="446">SOCKS5 / HTTP CONNECT</text>
+  <text class="chip" x="140" y="459">ATYP=3 透传域名</text>
+  <text class="chip" x="324" y="446">AnyTLS · SS · Trojan</text>
+  <text class="chip" x="324" y="459">VMess · Hysteria2（QUIC）</text>
+  <text class="chip" x="504" y="446">URLTest 选优</text>
+  <text class="chip" x="504" y="459">出口多端口共享</text>
+
+  <rect x="40" y="502" width="560" height="56" rx="6" fill="#f8fafc" stroke="#9fb6d1" stroke-width="0.5"/>
+  <text class="section" x="52" y="520">L6 传输承载 · Endpoint 变连接</text>
+  <rect class="inner" x="52" y="528" width="176" height="22" rx="4"/>
+  <rect class="inner" x="236" y="528" width="176" height="22" rx="4"/>
+  <rect class="inner" x="420" y="528" width="168" height="22" rx="4"/>
+  <text class="chip" x="140" y="543">OsTransport · 绑物理网卡</text>
+  <text class="chip" x="324" y="543">OverlayTransport · 虚拟 Socket</text>
+  <text class="chip" x="504" y="543">MockTransport</text>
+
+  <rect x="40" y="576" width="560" height="72" rx="7" fill="#fafbfc" stroke="#b8c1cf" stroke-width="0.5" stroke-dasharray="4 3"/>
+  <text class="section" x="52" y="594">L7 平台系统 · 特权操作与系统状态（跨层支撑）</text>
+  <rect class="inner" x="52" y="602" width="124" height="38" rx="4"/>
+  <rect class="inner" x="186" y="602" width="124" height="38" rx="4"/>
+  <rect class="inner" x="320" y="602" width="124" height="38" rx="4"/>
+  <rect class="inner" x="454" y="602" width="134" height="38" rx="4"/>
+  <text class="chip" x="114" y="618">utun / Wintun</text>
+  <text class="chip" x="114" y="632">帧编解码 + 读写</text>
+  <text class="chip" x="248" y="618">路由 / DNS</text>
+  <text class="chip" x="248" y="632">下发与逆序还原</text>
+  <text class="chip" x="382" y="618">进程归属查询</text>
+  <text class="chip" x="382" y="632">libproc · IP Helper</text>
+  <text class="chip" x="521" y="618">切网监听</text>
+  <text class="chip" x="521" y="632">RecoverySupervisor</text>
+
+  <path class="command" d="M320,84 L320,108" marker-end="url(#arrow)"/>
+  <text class="small" x="330" y="100">操作 → 控制请求</text>
+  <path class="command" d="M320,174 L320,198" marker-end="url(#arrow)"/>
+  <text class="small" x="330" y="190">配置 → 运行期装配</text>
+  <path class="command" d="M320,290 L320,314" marker-end="url(#arrow)"/>
+  <text class="small" x="330" y="306">IP 报文 → Egress</text>
+  <path class="command" d="M320,378 L320,402" marker-end="url(#arrow)"/>
+  <text class="small" x="330" y="394">四元组 → Target</text>
+  <path class="command" d="M320,478 L320,502" marker-end="url(#arrow)"/>
+  <text class="small" x="330" y="494">Target → Endpoint</text>
+
+  <path class="command" d="M600,238 L616,238 L616,618 L600,618" marker-end="url(#arrow)"/>
+  <path class="event" d="M600,644 L628,644 L628,272 L600,272" marker-end="url(#event-arrow)"/>
+  <text class="small" x="652" y="440" transform="rotate(-90 652 440)" text-anchor="middle">计划下发 / 事件回流</text>
+
+  <path class="command" d="M42,676 L72,676" marker-end="url(#arrow)"/>
+  <text class="small" x="80" y="680">命令 / 调用 / 数据路径</text>
+  <path class="event" d="M240,676 L270,676" marker-end="url(#event-arrow)"/>
+  <text class="small" x="278" y="680" fill="#38806c">事件 / 系统事实</text>
+  <text class="small" x="440" y="680">L3→L6 直连即覆盖网分叉</text>
+
+  <text class="body" x="40" y="706">不变量：全机只有一个 TUN；EasyTier 恒 no-tun；虚拟 IP 绝不交给内核路由；退出必须逆序还原。</text>
+</g>
+</svg>

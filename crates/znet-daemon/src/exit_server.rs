@@ -11,9 +11,9 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use znet_core::DEFAULT_EXIT_DISCOVERY_PORT;
 use znet_core::{Endpoint, Target};
+use znet_proxy::exit::ExitAcl;
+use znet_proxy::socks5::negotiate_auth;
 use znet_transport::{BoxStreamAcceptor, BoxStreamConn, Transport};
-
-use crate::forward::Line;
 
 struct Duplex {
     read: Box<dyn AsyncRead + Send + Unpin>,
@@ -113,116 +113,16 @@ async fn target(conn: &mut BoxStreamConn) -> io::Result<Target> {
     })
 }
 
-async fn dial(
-    target: &Target,
-    transport: &Arc<dyn Transport>,
-    dns: &[SocketAddr],
-) -> znet_core::NetResult<BoxStreamConn> {
-    let line = Line::direct_with_dns_list(Arc::clone(transport), dns.to_vec());
-    if !dns.is_empty() || matches!(target, Target::Ip(_)) {
-        return line.connect(target).await;
-    }
-    // Platforms without a captured physical DNS list use their OS resolver.
-    if let Target::Domain { host, port } = target {
-        let addrs = tokio::net::lookup_host((host.as_str(), *port))
-            .await
-            .map_err(znet_core::NetError::Io)?;
-        let mut last = None;
-        for addr in addrs {
-            match transport.dial(Endpoint::direct(addr)).await {
-                Ok(conn) => return Ok(conn),
-                Err(err) => last = Some(err),
-            }
-        }
-        Err(last.unwrap_or_else(|| znet_core::NetError::Dns(format!("no address for {host}"))))
-    } else {
-        line.connect(target).await
-    }
-}
-
-pub async fn serve_connection(
-    mut client: BoxStreamConn,
-    transport: Arc<dyn Transport>,
-    dns: Vec<SocketAddr>,
-) -> io::Result<()> {
-    let mut hello = [0; 2];
-    read_exact(&mut client, &mut hello).await?;
-    if hello[0] != 5 {
-        return Err(io::Error::from(io::ErrorKind::InvalidData));
-    }
-    let mut methods = vec![0; hello[1] as usize];
-    read_exact(&mut client, &mut methods).await?;
-    if !methods.contains(&0) {
-        client.write_all(&[5, 0xff]).await?;
-        return Ok(());
-    }
-    client.write_all(&[5, 0]).await?;
-    let target = target(&mut client).await?;
-    let upstream = match dial(&target, &transport, &dns).await {
-        Ok(conn) => conn,
-        Err(err) => {
-            reply(&mut client, 5).await?;
-            return Err(io::Error::other(err.to_string()));
-        }
-    };
-    reply(&mut client, 0).await?;
-    let (client_read, client_write) = client.into_split().ok_or(io::ErrorKind::Unsupported)?;
-    let (upstream_read, upstream_write) =
-        upstream.into_split().ok_or(io::ErrorKind::Unsupported)?;
-    let mut client = Duplex {
-        read: client_read,
-        write: client_write,
-    };
-    let mut upstream = Duplex {
-        read: upstream_read,
-        write: upstream_write,
-    };
-    tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
-    Ok(())
-}
-
-/// Dropping or aborting this future closes the listener and aborts all active tunnels.
-pub async fn serve(
-    mut listener: BoxStreamAcceptor,
-    transport: Arc<dyn Transport>,
-    dns: Vec<SocketAddr>,
-) -> io::Result<()> {
-    let mut connections = tokio::task::JoinSet::new();
-    loop {
-        let (client, _) = listener.accept().await?;
-        while let Some(result) = connections.try_join_next() {
-            if let Err(err) = result {
-                eprintln!("znetd: peer exit task: {err}");
-            }
-        }
-        let transport = Arc::clone(&transport);
-        let dns = dns.clone();
-        connections.spawn(async move {
-            if let Err(err) = serve_connection(client, transport, dns).await {
-                eprintln!("znetd: peer exit connection: {err}");
-            }
-        });
-    }
-}
-
 /// Serve one SOCKS5 connection through the selected named outbound.
-pub async fn serve_routed_connection(
+async fn serve_routed_connection(
     mut client: BoxStreamConn,
     router: Arc<LineRouter>,
     outbound: String,
+    acl: Arc<ExitAcl>,
 ) -> io::Result<()> {
-    let mut hello = [0; 2];
-    read_exact(&mut client, &mut hello).await?;
-    if hello[0] != 5 {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    let mut methods = vec![0; hello[1] as usize];
-    read_exact(&mut client, &mut methods).await?;
-    if !methods.contains(&0) {
-        client.write_all(&[5, 0xff]).await?;
-        return Ok(());
-    }
-    client.write_all(&[5, 0]).await?;
+    negotiate_auth(&mut client, &acl.socks5_auth())
+        .await
+        .map_err(io::Error::other)?;
     let target = target(&mut client).await?;
     let upstream = match router.dial(Some(&outbound), &target).await {
         Ok((_, conn)) => conn,
@@ -247,25 +147,47 @@ pub async fn serve_routed_connection(
     Ok(())
 }
 
+/// Resolve a shared exit’s peer policy against the global sharing ACL.
+pub fn shared_exit_acl(global: Option<&ExitAcl>, allowed_peers: &[IpAddr]) -> ExitAcl {
+    let Some(global) = global else {
+        // Invalid global policy must also close exits with a peer override.
+        return ExitAcl::deny_all();
+    };
+    if allowed_peers.is_empty() {
+        return global.clone();
+    }
+    let mut acl =
+        match ExitAcl::deny_all().with_peers(allowed_peers.iter().map(ToString::to_string)) {
+            Ok(acl) => acl,
+            Err(err) => {
+                eprintln!("znetd: invalid shared exit peer list, denying all peers: {err}");
+                return ExitAcl::deny_all();
+            }
+        };
+    if let Some(credential) = global.credential() {
+        acl = acl.with_credential(&credential.username, &credential.password);
+    }
+    acl
+}
+
 pub async fn serve_routed(
     mut listener: BoxStreamAcceptor,
     router: Arc<LineRouter>,
     outbound: String,
-    allowed_peers: Vec<IpAddr>,
+    acl: Arc<ExitAcl>,
 ) -> io::Result<()> {
     let mut connections = tokio::task::JoinSet::new();
     loop {
         let (client, peer_addr) = listener.accept().await?;
-        if !allowed_peers.is_empty()
-            && !matches!(peer_addr, Target::Ip(addr) if allowed_peers.contains(&addr.ip()))
-        {
+        while connections.try_join_next().is_some() {}
+        if acl.check_peer(&peer_addr).is_err() {
             continue;
         }
-        while connections.try_join_next().is_some() {}
         let router = Arc::clone(&router);
         let outbound = outbound.clone();
+        let acl = Arc::clone(&acl);
         connections.spawn(async move {
-            if let Err(err) = serve_routed_connection(client, router, outbound).await {
+            if let Err(err) = serve_routed_connection(client, router, outbound, acl).await {
                 eprintln!("znetd: shared exit connection: {err}");
             }
         });
@@ -338,6 +260,8 @@ pub async fn discover_peer_exits(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::forward::Line;
+    use znet_proxy::socks5::Socks5Server;
     use znet_transport::{BoxFuture, Datagram, MockTransport};
 
     #[derive(Clone)]
@@ -393,12 +317,130 @@ mod tests {
         task.abort();
     }
 
+    struct MeshPeerAcceptor {
+        inner: BoxStreamAcceptor,
+        peer: IpAddr,
+    }
+
+    impl MeshPeerAcceptor {
+        async fn listen(mesh: &MeshMock, addr: SocketAddr, peer: IpAddr) -> BoxStreamAcceptor {
+            Box::new(Self {
+                inner: mesh.0.listen_addr(addr).await.unwrap(),
+                peer,
+            })
+        }
+    }
+
+    impl znet_transport::StreamAcceptor for MeshPeerAcceptor {
+        fn accept(&mut self) -> BoxFuture<'_, io::Result<(BoxStreamConn, Target)>> {
+            Box::pin(async move {
+                let (conn, target) = self.inner.accept().await?;
+                let Target::Ip(addr) = target else {
+                    unreachable!("mock transport should supply a socket address");
+                };
+                Ok((conn, Target::Ip(SocketAddr::new(self.peer, addr.port()))))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_shared_exit_is_discoverable_but_needs_peer_permission_to_dial() {
+        use crate::config::{ExitAclConfig, SharedExitConfig};
+        use znet_proxy::socks5::Socks5Client;
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut exit: SharedExitConfig = serde_json::from_value(serde_json::json!({
+                "id": "legacy",
+                "name": "Legacy exit",
+                "outbound": "direct",
+                "port": 10802
+            }))
+            .unwrap();
+            assert!(exit.allowed_peers.is_empty());
+            let global_acl = ExitAclConfig::default().to_exit_acl().unwrap();
+            let vip = IpAddr::from([10, 144, 0, 2]);
+            let peer = IpAddr::from([10, 144, 0, 9]);
+            let mesh = Arc::new(MeshMock(MockTransport::new()));
+            let advertised = DiscoveredPeerExit {
+                id: exit.id.clone(),
+                name: exit.name.clone(),
+                outbound: exit.outbound.clone(),
+                port: exit.port,
+            };
+            let discovery = tokio::spawn(serve_discovery(
+                MeshPeerAcceptor::listen(
+                    &mesh,
+                    SocketAddr::new(vip, DEFAULT_EXIT_DISCOVERY_PORT),
+                    peer,
+                )
+                .await,
+                "node".into(),
+                vec![advertised.clone()],
+            ));
+
+            let outbound = MockTransport::new();
+            let mut router = LineRouter::new();
+            router.insert(
+                &exit.outbound,
+                Line::direct_with_dns_list(Arc::new(outbound.clone()), vec![]),
+            );
+            let router = Arc::new(router);
+            let denied = tokio::spawn(serve_routed(
+                MeshPeerAcceptor::listen(&mesh, SocketAddr::new(vip, exit.port), peer).await,
+                Arc::clone(&router),
+                exit.outbound.clone(),
+                Arc::new(shared_exit_acl(Some(&global_acl), &exit.allowed_peers)),
+            ));
+            let catalog = discover_peer_exits(mesh.as_ref(), vip, Duration::from_secs(1))
+                .await
+                .unwrap();
+            assert_eq!(catalog, vec![advertised]);
+            let proxy_addr = SocketAddr::new(vip, catalog[0].port);
+            let mut client = mesh.0.dial_addr(proxy_addr).await.unwrap();
+            // The ACL closes the TCP stream before SOCKS5 negotiation.
+            let _ = client.write_all(&[5, 1, 0]).await;
+            assert_eq!(client.read(&mut [0; 2]).await.unwrap(), 0);
+            denied.abort();
+            assert!(denied.await.unwrap_err().is_cancelled());
+
+            // MockTransport keeps port registrations after listener drop.
+            let mesh = Arc::new(MeshMock(MockTransport::new()));
+            let target_addr: SocketAddr = "127.0.0.1:34567".parse().unwrap();
+            let mut echo = outbound.listen_addr(target_addr).await.unwrap();
+            let echo_task = tokio::spawn(async move {
+                let (mut conn, _) = echo.accept().await.unwrap();
+                let mut data = [0; 5];
+                read_exact(&mut conn, &mut data).await.unwrap();
+                conn.write_all(&data).await.unwrap();
+            });
+            exit.allowed_peers.push(peer);
+            let allowed = tokio::spawn(serve_routed(
+                MeshPeerAcceptor::listen(&mesh, proxy_addr, peer).await,
+                router,
+                exit.outbound,
+                Arc::new(shared_exit_acl(Some(&global_acl), &exit.allowed_peers)),
+            ));
+            let mut conn = Socks5Client::no_auth(mesh.clone(), Endpoint::direct(proxy_addr))
+                .connect(&Target::Ip(target_addr))
+                .await
+                .unwrap();
+            conn.write_all(b"hello").await.unwrap();
+            let mut echoed = [0; 5];
+            read_exact(&mut conn, &mut echoed).await.unwrap();
+            assert_eq!(&echoed, b"hello");
+            echo_task.await.unwrap();
+            allowed.abort();
+            discovery.abort();
+        })
+        .await
+        .expect("shared exit regression test timed out");
+    }
+
     #[tokio::test]
     async fn routed_socks5_and_peer_acl() {
         let mock = MockTransport::new();
         let echo_addr: SocketAddr = "127.0.0.1:34569".parse().unwrap();
         let proxy_addr: SocketAddr = "127.0.0.1:34568".parse().unwrap();
-        let exit_addr: SocketAddr = "127.0.0.1:10802".parse().unwrap();
         let mut echo = mock.listen_addr(echo_addr).await.unwrap();
         let echo_task = tokio::spawn(async move {
             loop {
@@ -416,54 +458,86 @@ mod tests {
         });
         let proxy_listener = mock.listen_addr(proxy_addr).await.unwrap();
         let transport: Arc<dyn Transport> = Arc::new(mock.clone());
-        let proxy_task = tokio::spawn(serve(proxy_listener, Arc::clone(&transport), Vec::new()));
+        let proxy = Arc::new(Socks5Server::no_auth(Arc::clone(&transport)));
+        let proxy_task = tokio::spawn(async move { proxy.serve(proxy_listener).await });
         let mut router = LineRouter::new();
         router.insert(
             "atrust",
             Line::socks5(Arc::clone(&transport), Endpoint::direct(proxy_addr)),
         );
-        let exit_listener = mock.listen_addr(exit_addr).await.unwrap();
-        let denied = tokio::spawn(serve_routed(
-            exit_listener,
-            Arc::new(router.clone()),
-            "atrust".into(),
-            vec!["10.144.0.99".parse().unwrap()],
-        ));
-        let mut client = mock.dial_addr(exit_addr).await.unwrap();
-        client.write_all(&[5, 1, 0]).await.unwrap();
-        let mut response = [0; 2];
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(1), client.read(&mut response))
-                .await
-                .unwrap()
-                .unwrap(),
-            0
-        );
-        denied.abort();
-        let _ = denied.await;
+        for (port, acl) in [
+            (10802, ExitAcl::deny_all()),
+            (
+                10804,
+                ExitAcl::deny_all().with_peers(["10.144.0.99"]).unwrap(),
+            ),
+        ] {
+            let exit_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+            let exit_listener = mock.listen_addr(exit_addr).await.unwrap();
+            let denied = tokio::spawn(serve_routed(
+                exit_listener,
+                Arc::new(router.clone()),
+                "atrust".into(),
+                Arc::new(acl),
+            ));
+            let mut client = mock.dial_addr(exit_addr).await.unwrap();
+            let mut response = [0; 2];
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(1), client.read(&mut response))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
+            denied.abort();
+            let _ = denied.await;
+        }
         let exit_addr: SocketAddr = "127.0.0.1:10803".parse().unwrap();
         let exit_listener = mock.listen_addr(exit_addr).await.unwrap();
         let allowed = tokio::spawn(serve_routed(
             exit_listener,
             Arc::new(router),
             "atrust".into(),
-            vec!["127.0.0.1".parse().unwrap()],
+            Arc::new(
+                ExitAcl::deny_all()
+                    .with_peers(["127.0.0.1"])
+                    .unwrap()
+                    .with_credential("peer", "good"),
+            ),
         ));
-        let mut client = mock.dial_addr(exit_addr).await.unwrap();
-        client.write_all(&[5, 1, 0]).await.unwrap();
-        read_exact(&mut client, &mut response).await.unwrap();
-        assert_eq!(response, [5, 0]);
-        client
-            .write_all(&[5, 1, 0, 1, 127, 0, 0, 1, 135, 9])
-            .await
-            .unwrap();
-        let mut reply_bytes = [0; 10];
-        read_exact(&mut client, &mut reply_bytes).await.unwrap();
-        assert_eq!(reply_bytes[1], 0);
-        client.write_all(b"hello").await.unwrap();
-        let mut echoed = [0; 5];
-        read_exact(&mut client, &mut echoed).await.unwrap();
-        assert_eq!(&echoed, b"hello");
+        let mut response = [0; 2];
+        let mut no_auth = mock.dial_addr(exit_addr).await.unwrap();
+        no_auth.write_all(&[5, 1, 0]).await.unwrap();
+        read_exact(&mut no_auth, &mut response).await.unwrap();
+        assert_eq!(response, [5, 0xff]);
+        assert_eq!(no_auth.read(&mut response).await.unwrap(), 0);
+
+        for (password, status) in [(b"fail", 1), (b"good", 0)] {
+            let mut client = mock.dial_addr(exit_addr).await.unwrap();
+            client.write_all(&[5, 2, 0, 2]).await.unwrap();
+            read_exact(&mut client, &mut response).await.unwrap();
+            assert_eq!(response, [5, 2]);
+            let mut auth = b"\x01\x04peer\x04".to_vec();
+            auth.extend_from_slice(password);
+            client.write_all(&auth).await.unwrap();
+            read_exact(&mut client, &mut response).await.unwrap();
+            assert_eq!(response, [1, status]);
+            if status != 0 {
+                assert_eq!(client.read(&mut response).await.unwrap(), 0);
+                continue;
+            }
+            client
+                .write_all(&[5, 1, 0, 1, 127, 0, 0, 1, 135, 9])
+                .await
+                .unwrap();
+            let mut reply_bytes = [0; 10];
+            read_exact(&mut client, &mut reply_bytes).await.unwrap();
+            assert_eq!(reply_bytes[1], 0);
+            client.write_all(b"hello").await.unwrap();
+            let mut echoed = [0; 5];
+            read_exact(&mut client, &mut echoed).await.unwrap();
+            assert_eq!(&echoed, b"hello");
+        }
         allowed.abort();
         proxy_task.abort();
         echo_task.abort();
@@ -492,7 +566,23 @@ mod tests {
         let local: SocketAddr = "127.0.0.1:10801".parse().unwrap();
         let listener = mock.listen_addr(local).await.unwrap();
         let transport: Arc<dyn Transport> = Arc::new(mock.clone());
-        let server = tokio::spawn(serve(listener, transport, Vec::new()));
+        let mut router = LineRouter::new();
+        router.insert(
+            "direct",
+            Line::Direct {
+                transport,
+                resolver: Some(Arc::new(znet_transport::StaticHostResolver::new([(
+                    "localhost".into(),
+                    Ipv4Addr::LOCALHOST.into(),
+                )]))),
+            },
+        );
+        let server = tokio::spawn(serve_routed(
+            listener,
+            Arc::new(router),
+            "direct".into(),
+            Arc::new(ExitAcl::loopback_only()),
+        ));
         for domain in [false, true] {
             let mut client = mock.dial_addr(local).await.unwrap();
             client.write_all(&[5, 2, 2, 0]).await.unwrap();

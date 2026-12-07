@@ -320,8 +320,18 @@ impl ZnetConfig {
                 )));
             }
         }
+        if self
+            .scene_groups
+            .iter()
+            .filter(|group| group.is_subscription() && group.enabled)
+            .count()
+            > 1
+        {
+            return Err(NetError::Config(
+                "only one subscription scene group may be enabled".into(),
+            ));
+        }
         let mut scene_group_ids = std::collections::HashSet::new();
-        let mut active_subscription = false;
         for group in &self.scene_groups {
             if group.id.trim().is_empty() || !scene_group_ids.insert(&group.id) {
                 return Err(NetError::Config(format!("empty or duplicate scene group ID {:?}", group.id)));
@@ -331,9 +341,6 @@ impl ZnetConfig {
                     || !self.subscriptions.iter().any(|sub| sub.id == id && sub.enabled && sub.import_rules)
                 {
                     return Err(NetError::Config(format!("invalid subscription scene group {:?}", group.id)));
-                }
-                if group.enabled && std::mem::replace(&mut active_subscription, true) {
-                    return Err(NetError::Config("only one subscription scene group may be enabled".into()));
                 }
             }
             let mut child_ids = std::collections::HashSet::new();
@@ -1271,16 +1278,22 @@ impl BypassConfig {
 
     /// CIDR 列表（含默认项，去重且保持稳定顺序）。
     pub fn effective_cidrs(&self) -> Vec<IpNet> {
-        let mut out: Vec<IpNet> = Vec::new();
-        if self.include_defaults {
-            out.extend(znet_core_bypass_defaults());
-        }
+        let mut out = self.default_cidrs();
         for cidr in &self.cidrs {
             if !out.contains(cidr) {
                 out.push(*cidr);
             }
         }
         out
+    }
+
+    /// 启用的内置旁路网段。
+    pub fn default_cidrs(&self) -> Vec<IpNet> {
+        if self.include_defaults {
+            znet_core_bypass_defaults()
+        } else {
+            Vec::new()
+        }
     }
 }
 
@@ -1810,6 +1823,52 @@ impl IpNetParseExt for IpNet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subscription_scene_groups_are_mutually_exclusive() {
+        let mut config = ZnetConfig::parse(&format!(
+            r#"{MINIMAL}
+[[outbounds]]
+name = "direct"
+type = "direct"
+
+[[subscriptions]]
+id = "one"
+[[subscriptions]]
+id = "two"
+
+[[scene_groups]]
+id = "sub:one"
+name = "One"
+source = {{ kind = "subscription", subscription_id = "one" }}
+
+[[scene_groups]]
+id = "sub:two"
+name = "Two"
+source = {{ kind = "subscription", subscription_id = "two" }}
+
+[[scene_groups]]
+id = "manual-one"
+name = "Manual one"
+enabled = true
+
+[[scene_groups]]
+id = "manual-two"
+name = "Manual two"
+enabled = true
+"#
+        ))
+        .unwrap();
+
+        config.validate().unwrap();
+        config.scene_groups[0].enabled = true;
+        config.validate().unwrap();
+        config.scene_groups[1].enabled = true;
+        assert!(matches!(
+            config.validate(),
+            Err(NetError::Config(message)) if message == "only one subscription scene group may be enabled"
+        ));
+    }
 
     #[test]
     fn shared_exit_rejects_reserved_duplicate_and_unknown_targets() {

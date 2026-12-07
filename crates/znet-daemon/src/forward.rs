@@ -25,7 +25,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use smoltcp::iface::SocketHandle;
 use tokio::sync::mpsc;
@@ -961,6 +961,8 @@ pub struct TcpRelayStats {
     pub bytes_down: u64,
     /// 拨号失败被直接断开的连接数。
     pub dial_failures: u64,
+    pub dropped_syn_pending_limit: u64,
+    pub dropped_syn_conn_limit: u64,
 }
 
 struct Session {
@@ -988,10 +990,21 @@ pub struct TcpRelay {
     ///
     /// 接上它之后，每条连接独立命中场景，不再受 `with_scene` 的粗粒度设置影响。
     scene_router: Option<Arc<crate::pipeline::SceneRouter>>,
+    process_lookup_timeout: Duration,
     sessions: HashMap<SocketHandle, Session>,
     stats: TcpRelayStats,
+    last_syn_limit_warn: Option<(Instant, znet_stack::tcp::TerminatorStats)>,
     established: Arc<AtomicU64>,
     dial_failures: Arc<AtomicU64>,
+}
+
+impl Drop for TcpRelay {
+    fn drop(&mut self) {
+        for session in self.sessions.values() {
+            session.cancellation.cancel();
+            self.registry.remove(session.id);
+        }
+    }
 }
 
 impl TcpRelay {
@@ -1004,8 +1017,10 @@ impl TcpRelay {
             scene: None,
             line: None,
             scene_router: None,
+            process_lookup_timeout: Duration::from_secs(10),
             sessions: HashMap::new(),
             stats: TcpRelayStats::default(),
+            last_syn_limit_warn: None,
             established: Arc::new(AtomicU64::new(0)),
             dial_failures: Arc::new(AtomicU64::new(0)),
         }
@@ -1037,6 +1052,7 @@ impl TcpRelay {
     /// 该地址会被 smoltcp 当作本机地址，需显式换成一个普通私网地址。
     pub fn with_local(mut self, local: Ipv4Addr) -> Self {
         self.terminator = TcpTerminator::with_local(local);
+        self.last_syn_limit_warn = None;
         self
     }
 
@@ -1054,7 +1070,10 @@ impl TcpRelay {
 
     /// 计数快照。
     pub fn stats(&self) -> TcpRelayStats {
+        let drops = self.terminator.stats();
         TcpRelayStats {
+            dropped_syn_pending_limit: drops.dropped_syn_pending_limit,
+            dropped_syn_conn_limit: drops.dropped_syn_conn_limit,
             established: self.established.load(Ordering::Relaxed),
             dial_failures: self.dial_failures.load(Ordering::Relaxed),
             ..self.stats
@@ -1087,24 +1106,29 @@ impl TcpRelay {
 
     /// 只推进时间（没有新报文时也需要，用来让握手 / 重传前进）。
     pub async fn pump(&mut self, now_millis: i64) -> NetResult<Vec<Vec<u8>>> {
-        let events = self.terminator.poll(now_millis);
+        self.warn_syn_limits();
+        let sessions = &self.sessions;
+        let events = self.terminator.poll_with(now_millis, |handle| {
+            sessions.get(&handle).is_none_or(|session| {
+                session.upstream_tx.is_closed() || session.upstream_tx.capacity() > 0
+            })
+        });
         for event in events {
             match event {
                 TcpEvent::Established { handle, tuple } => {
                     self.establish(handle, tuple);
                 }
                 TcpEvent::Data { handle, data } => {
-                    let mut should_teardown = false;
                     if let Some(session) = self.sessions.get(&handle) {
-                        self.stats.bytes_up += data.len() as u64;
-                        // 绝不在 TUN 主循环里 `.await` 阻塞：单条慢连接/卡死连接写满通道时
-                        // 直接断开该连接，避免把整个 data_loop 与 fake-ip DNS 拖死。
-                        if session.upstream_tx.try_send(data).is_err() {
-                            should_teardown = true;
+                        let len = data.len() as u64;
+                        match session.upstream_tx.try_send(data) {
+                            Ok(()) => self.stats.bytes_up += len,
+                            Err(mpsc::error::TrySendError::Closed(_)) => self.teardown(handle),
+                            // poll_with emits one chunk per handle, and this is the only sender.
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                unreachable!("TCP upstream capacity changed without a send");
+                            }
                         }
-                    }
-                    if should_teardown {
-                        self.teardown(handle);
                     }
                 }
                 TcpEvent::Closed { handle } => {
@@ -1117,57 +1141,42 @@ impl TcpRelay {
         Ok(self.terminator.take_outgoing())
     }
 
-    /// 登记连接并异步拨号，避免阻塞 TUN 报文循环。
-    fn establish(&mut self, handle: SocketHandle, tuple: znet_stack::FourTuple) {
-        let remote = Target::Ip(tuple.server);
-        let mut target = remote.clone();
-        let mut scene = self.scene.clone();
-        let mut line = self.line.clone();
-
-        // 反查域名 -> 规则引擎 -> 场景 / 线路；域名目标继续以 `ATYP=3` 透传。
-        if let Some(scene_router) = &self.scene_router {
-            if let Some(route) = scene_router.decide(
-                &remote,
-                tuple.client,
-                tuple.server,
-                znet_platform::SocketProto::Tcp,
-            ) {
-                if route.scene.is_some() {
-                    scene = route.scene.clone();
-                }
-                line = Some(route.outbound.clone());
-                if let Some(domain) = route.domain {
-                    if self
-                        .router
-                        .kind_of(&route.outbound)
-                        .is_some_and(|kind| kind != "direct")
-                        || matches!(tuple.server.ip(), IpAddr::V4(ip) if ip.octets()[0] == 198 && ip.octets()[1] & 0xfe == 18)
-                    {
-                        match Target::domain(domain, tuple.server.port()) {
-                            Ok(domain_target) => target = domain_target,
-                            Err(_) => target = remote.clone(),
-                        }
-                    }
-                }
-            }
+    fn warn_syn_limits(&mut self) {
+        let drops = self.terminator.stats();
+        let previous = match self.last_syn_limit_warn {
+            Some((last, _)) if last.elapsed() < Duration::from_secs(5) => return,
+            Some((_, previous)) => previous,
+            None => Default::default(),
+        };
+        let pending = drops.dropped_syn_pending_limit - previous.dropped_syn_pending_limit;
+        let connections = drops.dropped_syn_conn_limit - previous.dropped_syn_conn_limit;
+        if pending == 0 && connections == 0 {
+            return;
         }
 
-        let outbound = line
-            .clone()
-            .or_else(|| self.router.requested_name(None).ok());
-        let record = {
-            let mut record = ConnectionRecord::new(target.to_string());
-            if let Some(scene) = &scene {
-                record = record.with_scene(scene.clone());
-            }
-            if let Some(outbound) = outbound {
-                record = record.with_outbound(outbound);
-            }
-            record
-        };
+        crate::logging::warn(
+            "tcp",
+            format!("TCP SYNs dropped at capacity (pending limit +{pending}, connection limit +{connections})"),
+        );
+        self.last_syn_limit_warn = Some((Instant::now(), drops));
+    }
+
+    /// 登记连接并异步拨号，避免阻塞 TUN 报文循环。
+    fn establish(&mut self, handle: SocketHandle, tuple: znet_stack::FourTuple) {
         let (upstream_tx, upstream_rx) = mpsc::channel::<Vec<u8>>(256);
         let (inbound_tx, inbound_rx) = mpsc::channel::<Vec<u8>>(256);
-        let (id, cancellation) = self.registry.register(record);
+        let (id, cancellation) = if self.scene_router.is_some() {
+            self.registry.register_pending(tuple.server.to_string())
+        } else {
+            self.registry.register(ConnectionRecord {
+                target: tuple.server.to_string(),
+                scene: self.scene.clone(),
+                outbound: self
+                    .line
+                    .clone()
+                    .or_else(|| self.router.requested_name(None).ok()),
+            })
+        };
         self.sessions.insert(
             handle,
             Session {
@@ -1180,9 +1189,55 @@ impl TcpRelay {
         );
 
         let router = Arc::clone(&self.router);
+        let registry = Arc::clone(&self.registry);
+        let scene_router = self.scene_router.clone();
+        let process_lookup_timeout = self.process_lookup_timeout;
+        let mut scene = self.scene.clone();
+        let mut line = self.line.clone();
         let established = Arc::clone(&self.established);
         let dial_failures = Arc::clone(&self.dial_failures);
         tokio::spawn(async move {
+            let remote = Target::Ip(tuple.server);
+            let mut target = remote.clone();
+            if let Some(scene_router) = scene_router {
+                let route = match scene_router.decide_without_process(&remote, tuple.server) {
+                    Some(route) => route,
+                    None => tokio::select! {
+                        biased;
+                        _ = cancellation.cancelled() => return,
+                        route = scene_router.decide_with_process_timeout(
+                            &remote,
+                            tuple.client,
+                            tuple.server,
+                            znet_platform::SocketProto::Tcp,
+                            Some(process_lookup_timeout),
+                        ) => route,
+                    },
+                };
+                if let Some(route) = route {
+                    scene = route.scene.or(scene);
+                    if let Some(domain) = route.domain {
+                        if router
+                            .kind_of(&route.outbound)
+                            .is_some_and(|kind| kind != "direct")
+                            || matches!(tuple.server.ip(), IpAddr::V4(ip) if ip.octets()[0] == 198 && ip.octets()[1] & 0xfe == 18)
+                        {
+                            target = Target::domain(domain, tuple.server.port()).unwrap_or(remote);
+                        }
+                    }
+                    line = Some(route.outbound);
+                }
+
+                let record = ConnectionRecord {
+                    target: target.to_string(),
+                    scene,
+                    outbound: line.clone().or_else(|| router.requested_name(None).ok()),
+                };
+                if !registry.finish_routing(id, record) {
+                    return;
+                }
+            }
+
             let dial = tokio::time::timeout(
                 Duration::from_secs(10),
                 router.dial(line.as_deref(), &target),
@@ -1190,6 +1245,7 @@ impl TcpRelay {
             let requested_line = line.clone();
             let target_display = target.to_string();
             let result = tokio::select! {
+                biased;
                 _ = cancellation.cancelled() => return,
                 result = dial => result,
             };
@@ -1254,8 +1310,7 @@ impl TcpRelay {
     /// 把上游下行数据写回 terminator。
     fn drain_inbound(&mut self) {
         let handles: Vec<SocketHandle> = self.sessions.keys().copied().collect();
-        let mut dead = Vec::new();
-        for handle in handles {
+        'sessions: for handle in handles {
             let Some(session) = self.sessions.get_mut(&handle) else {
                 continue;
             };
@@ -1284,19 +1339,17 @@ impl TcpRelay {
                     Err(mpsc::error::TryRecvError::Empty) => break,
                     Err(mpsc::error::TryRecvError::Disconnected) => {
                         // 上游已经关闭；仍有残余数据时先冲干净再 FIN。
-                        if session.pending_inbound.is_some() {
-                            break;
-                        }
                         self.terminator.close(handle);
-                        dead.push(handle);
-                        break;
+                        // Keep the socket alive to flush buffered bytes and finish the FIN handshake.
+                        self.remove_session(handle);
+                        continue 'sessions;
                     }
                 }
             }
-        }
-        for handle in dead {
-            // Keep the socket alive to flush buffered bytes and finish the FIN handshake.
-            self.remove_session(handle);
+            // The writer can exit independently of the reader, even with no new TUN data.
+            if session.upstream_tx.is_closed() {
+                self.teardown(handle);
+            }
         }
     }
 }
@@ -1786,27 +1839,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn full_upstream_queue_reclaims_socket_and_tuple() {
-        let mut router = LineRouter::new();
-        router.insert("direct",Line::direct(transport()));
-        router.set_default("direct");
-        let mut relay = TcpRelay::new(Arc::new(router), registry().0);
-        let packet = |ack: Option<u32>, control, data: &[u8]| build_tcp(CLIENT,SERVER,41000,443, if ack.is_some() {1001} else {1000},ack,control,data);
-        let syn = packet(None,TcpControl::Syn,&[]);
-        let replies = relay.on_packet(syn.clone(),1).await.unwrap();
-        let ack = Some(syn_ack_of(&replies[0]).1.wrapping_add(1));
-        relay.on_packet(packet(ack,TcpControl::None,&[]),2).await.unwrap();
-        let (tx,_rx) = mpsc::channel(1);
-        tx.try_send(vec![1]).unwrap();
-        relay.sessions.values_mut().next().unwrap().upstream_tx = tx;
-        relay.on_packet(packet(ack,TcpControl::None,b"overflow"),3).await.unwrap();
-        assert!(relay.sessions.is_empty());
-        assert_eq!(relay.terminator.established_count(),0);
-        assert_eq!(relay.on_packet(syn,4).await.unwrap().len(),1);
-        assert_eq!(relay.terminator.pending_count(),1);
-    }
-
-    #[tokio::test]
     async fn router_dials_direct_and_socks5_lines() {
         let transport = transport();
         let echo_addr: SocketAddr = "1.1.1.1:9000".parse().unwrap();
@@ -2151,6 +2183,128 @@ mod tests {
         assert_eq!(received, payload, "下行字节顺序必须与上游一致");
     }
 
+    fn backpressure_packet(
+        seq: u32,
+        ack: Option<u32>,
+        control: TcpControl,
+        data: &[u8],
+    ) -> Vec<u8> {
+        build_tcp(CLIENT, SERVER, 42_000, SERVER_PORT, seq, ack, control, data)
+    }
+
+    // Complete a real TUN handshake, then control the upstream channels directly.
+    fn relay_with_test_session() -> (
+        TcpRelay,
+        SocketHandle,
+        u32,
+        mpsc::Receiver<Vec<u8>>,
+        mpsc::Sender<Vec<u8>>,
+    ) {
+        let mut relay = TcpRelay::new(Arc::new(LineRouter::new()), registry().0);
+        relay
+            .terminator
+            .feed(backpressure_packet(1000, None, TcpControl::Syn, &[]));
+        relay.terminator.poll(1);
+        let (_, server_seq) = syn_ack_of(&relay.terminator.take_outgoing()[0]);
+        let ack = server_seq.wrapping_add(1);
+        relay
+            .terminator
+            .feed(backpressure_packet(1001, Some(ack), TcpControl::None, &[]));
+        let events = relay.terminator.poll(2);
+        let [TcpEvent::Established { handle, .. }] = events.as_slice() else {
+            panic!("expected an established TCP connection");
+        };
+        let (upstream_tx, upstream_rx) = mpsc::channel(256);
+        let (inbound_tx, inbound_rx) = mpsc::channel(256);
+        let (id, cancellation) = relay.registry.register(ConnectionRecord::new("test"));
+        relay.sessions.insert(
+            *handle,
+            Session {
+                id,
+                cancellation,
+                upstream_tx,
+                inbound_rx,
+                pending_inbound: None,
+            },
+        );
+        (relay, *handle, ack, upstream_rx, inbound_tx)
+    }
+
+    #[tokio::test]
+    async fn tcp_relay_applies_backpressure_until_upstream_consumes() {
+        let (mut relay, handle, ack, mut upstream_rx, _inbound_tx) = relay_with_test_session();
+        let mut expected = Vec::new();
+        let mut seq = 1001;
+        for i in 0..256u16 {
+            let data = i.to_be_bytes();
+            relay
+                .on_packet(
+                    backpressure_packet(seq, Some(ack), TcpControl::None, &data),
+                    3 + i64::from(i),
+                )
+                .await
+                .unwrap();
+            seq += data.len() as u32;
+            expected.extend_from_slice(&data);
+        }
+        assert_eq!(upstream_rx.len(), 256);
+
+        // Buffer more than one 16 KiB read while the channel has no slots.
+        let tail: Vec<u8> = (0..24 * 1024).map(|i| (i % 251) as u8).collect();
+        for segment in tail.chunks(1024) {
+            relay.terminator.feed(backpressure_packet(
+                seq,
+                Some(ack),
+                TcpControl::None,
+                segment,
+            ));
+            seq += segment.len() as u32;
+        }
+        relay.pump(259).await.unwrap();
+        assert!(relay.sessions.contains_key(&handle));
+        assert_eq!(relay.stats().bytes_up, expected.len() as u64);
+
+        let mut received = upstream_rx.try_recv().unwrap();
+        relay.pump(260).await.unwrap();
+        assert_eq!(upstream_rx.len(), 256);
+        assert_eq!(relay.stats().bytes_up, (expected.len() + 16 * 1024) as u64);
+        assert!(relay.sessions.contains_key(&handle));
+
+        while let Ok(chunk) = upstream_rx.try_recv() {
+            received.extend(chunk);
+        }
+        relay.pump(261).await.unwrap();
+        received.extend(upstream_rx.try_recv().unwrap());
+        assert!(upstream_rx.try_recv().is_err());
+        expected.extend(tail);
+        assert_eq!(received, expected);
+        assert_eq!(relay.active(), 1);
+    }
+
+    #[tokio::test]
+    async fn tcp_relay_reclaims_session_when_upstream_writer_exits() {
+        let (mut relay, handle, _, upstream_rx, _inbound_tx) = relay_with_test_session();
+        let session = &relay.sessions[&handle];
+        let cancellation = Arc::clone(&session.cancellation);
+        for _ in 0..256 {
+            session.upstream_tx.try_send(vec![0]).unwrap();
+        }
+        relay.pump(3).await.unwrap();
+        assert_eq!(relay.active(), 1);
+
+        drop(upstream_rx);
+        relay.pump(4).await.unwrap();
+        assert_eq!(relay.active(), 0);
+        assert_eq!(relay.terminator.established_count(), 0);
+        assert_eq!(relay.stats().closed, 1);
+        assert!(relay.registry.is_empty());
+        assert!(cancellation.is_cancelled());
+
+        let syn = backpressure_packet(2000, None, TcpControl::Syn, &[]);
+        assert_eq!(relay.on_packet(syn, 5).await.unwrap().len(), 1);
+        assert_eq!(relay.pending(), 1);
+    }
+
     #[tokio::test]
     async fn tcp_relay_closes_when_line_cannot_dial() {
         // 线路表为空：拨号必然失败，连接必须被正常关闭而不是挂死。
@@ -2196,6 +2350,122 @@ mod tests {
         // 不能静默丢包让客户端一直等。
         outgoing.extend(relay.pump(4).await.unwrap());
         assert!(!outgoing.is_empty());
+    }
+
+    #[tokio::test]
+    async fn process_lookup_timeout_falls_back_and_forwards_tcp() {
+        use crate::pipeline::{SceneRouter, SharedDns};
+        use znet_platform::{PlatformError, ProcessMatch, ProcessResolver, SocketKey};
+        use znet_core::SceneRuleGroup;
+        use znet_proxy::rules::{RuleEngine, RuleTable};
+
+        struct BlockedResolver {
+            entered: Arc<tokio::sync::Notify>,
+            release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        }
+
+        impl ProcessResolver for BlockedResolver {
+            fn resolve(&self, _: &SocketKey) -> Result<Option<ProcessMatch>, PlatformError> {
+                self.entered.notify_one();
+                let _ = self.release.lock().unwrap().recv();
+                Ok(Some(ProcessMatch::new(42, "Browser", "/bin/browser")))
+            }
+        }
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        // Dropping the sender also releases the worker if an assertion fails.
+        let (release, blocked) = std::sync::mpsc::channel();
+        let groups = [
+            SceneRuleGroup::enabled("browser", "Browser", "proxy")
+                .with_rules(["PROCESS-NAME,Browser"]),
+            SceneRuleGroup::enabled("ip", "IP fallback", "direct")
+                .with_rules(["IP-CIDR,1.2.3.4/32"]),
+        ];
+        let scene_router = Arc::new(SceneRouter::new(
+            Arc::new(RuleEngine::new(RuleTable::compile(&groups, None).unwrap())),
+            Arc::new(BlockedResolver {
+                entered: Arc::clone(&entered),
+                release: std::sync::Mutex::new(blocked),
+            }),
+            Arc::new(SharedDns::with_settings(60, 128, &[])),
+        ));
+        let transport = transport();
+        spawn_echo(&transport, "1.2.3.4:443".parse().unwrap()).await;
+        let mut router = LineRouter::new();
+        router.insert("direct", Line::direct(transport));
+        let (registry, _) = registry();
+        let mut relay = TcpRelay::new(Arc::new(router), Arc::clone(&registry))
+            .with_scene_router(Arc::clone(&scene_router));
+        relay.process_lookup_timeout = Duration::from_millis(100);
+
+        let client_port = 43_002;
+        let syn = build_tcp(
+            CLIENT,
+            SERVER,
+            client_port,
+            SERVER_PORT,
+            1000,
+            None,
+            TcpControl::Syn,
+            &[],
+        );
+        let outgoing = relay.on_packet(syn, 1).await.unwrap();
+        let (_, server_seq) = syn_ack_of(&outgoing[0]);
+        let ack = Some(server_seq.wrapping_add(1));
+        let packet = build_tcp(
+            CLIENT,
+            SERVER,
+            client_port,
+            SERVER_PORT,
+            1001,
+            ack,
+            TcpControl::None,
+            &[],
+        );
+        relay.on_packet(packet, 2).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("TCP routing must attempt the process lookup");
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while relay.stats().established == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("TCP must establish while the process resolver is still blocked");
+        assert_eq!(scene_router.process_lookup_errors(), 1);
+        assert_eq!(relay.stats().dial_failures, 0);
+        let records = registry.snapshot();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].scene.as_deref(), Some("ip"));
+        assert_eq!(records[0].outbound.as_deref(), Some("direct"));
+
+        let message = b"forwarded after process lookup timeout";
+        let data = build_tcp(
+            CLIENT,
+            SERVER,
+            client_port,
+            SERVER_PORT,
+            1001,
+            ack,
+            TcpControl::None,
+            message,
+        );
+        relay.on_packet(data, 3).await.unwrap();
+        let mut received = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut tick = 4;
+            while received.len() < message.len() {
+                received.extend(payloads(&relay.pump(tick).await.unwrap()).concat());
+                tick += 1;
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("fallback route must relay data in both directions");
+        assert_eq!(received, message);
+        release.send(()).unwrap();
     }
 
     #[tokio::test]

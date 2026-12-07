@@ -77,6 +77,13 @@ struct PendingListener {
     created_millis: i64,
 }
 
+/// 因终结器容量上限丢弃的 SYN 报文数。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TerminatorStats {
+    pub dropped_syn_pending_limit: u64,
+    pub dropped_syn_conn_limit: u64,
+}
+
 /// 四元组 TCP 终结器。
 pub struct TcpTerminator {
     device: QueueDevice,
@@ -90,6 +97,7 @@ pub struct TcpTerminator {
     tuples: HashMap<FourTuple, SocketHandle>,
     /// 最近一次 `poll` 的时间，用于给 `feed` 创建的监听打时间戳。
     now_millis: i64,
+    stats: TerminatorStats,
 }
 
 impl TcpTerminator {
@@ -117,6 +125,7 @@ impl TcpTerminator {
             listeners: HashMap::new(),
             tuples: HashMap::new(),
             now_millis: 0,
+            stats: TerminatorStats::default(),
         }
     }
 
@@ -125,20 +134,29 @@ impl TcpTerminator {
     /// 必须先识别新 SYN 并建好监听 socket，再入队：smoltcp 在 `poll` 时
     /// 若发现无人监听会直接丢弃该 SYN，晚一步就得等客户端重传。
     pub fn feed(&mut self, packet: Vec<u8>) {
-        self.maybe_listen(&packet);
-        self.device.push_rx(packet);
+        if self.maybe_listen(&packet) {
+            self.device.push_rx(packet);
+        }
     }
 
-    /// 为新四元组创建一个监听 socket。
-    fn maybe_listen(&mut self, packet: &[u8]) {
+    /// 为新四元组创建监听 socket，容量不足时拒绝将 SYN 入队。
+    fn maybe_listen(&mut self, packet: &[u8]) -> bool {
         let Some(tuple) = parse_tcp_syn(packet) else {
-            return;
+            return true;
         };
 
         // 已有同四元组（握手中或已建立）→ 这是重传 SYN，不重复建 socket。
         // 注意这里用的是**完整四元组**，不是 (dst_ip, dst_port)。
-        if self.listeners.len() >= MAX_PENDING_LISTENERS || self.conns.len() + self.listeners.len() >= MAX_ESTABLISHED_CONNS || self.tuples.contains_key(&tuple) {
-            return;
+        if self.tuples.contains_key(&tuple) {
+            return true;
+        }
+        if self.listeners.len() >= MAX_PENDING_LISTENERS {
+            self.stats.dropped_syn_pending_limit += 1;
+            return false;
+        }
+        if self.conns.len() + self.listeners.len() >= MAX_ESTABLISHED_CONNS {
+            self.stats.dropped_syn_conn_limit += 1;
+            return false;
         }
 
         let mut socket = tcp::Socket::new(
@@ -150,7 +168,7 @@ impl TcpTerminator {
             port: tuple.server.port(),
         };
         if socket.listen(endpoint).is_err() {
-            return;
+            return true;
         }
 
         let handle = self.sockets.add(socket);
@@ -162,19 +180,38 @@ impl TcpTerminator {
             },
         );
         self.tuples.insert(tuple, handle);
+        true
     }
 
     /// 推进状态机并返回本轮事件。
     ///
     /// 调用方应先 [`Self::feed`] 完本轮所有新包，再调用本方法一次。
     pub fn poll(&mut self, now_millis: i64) -> Vec<TcpEvent> {
+        self.poll_inner(now_millis, |_| true, false)
+    }
+
+    /// 推进状态机，每个允许读取的连接至多产出一个数据块。
+    pub fn poll_with(
+        &mut self,
+        now_millis: i64,
+        can_read: impl FnMut(SocketHandle) -> bool,
+    ) -> Vec<TcpEvent> {
+        self.poll_inner(now_millis, can_read, true)
+    }
+
+    fn poll_inner(
+        &mut self,
+        now_millis: i64,
+        can_read: impl FnMut(SocketHandle) -> bool,
+        single_chunk: bool,
+    ) -> Vec<TcpEvent> {
         self.now_millis = now_millis;
         let now = Instant::from_millis(now_millis);
         self.iface.poll(now, &mut self.device, &mut self.sockets);
 
         let mut events = Vec::new();
         self.finish_handshakes(now_millis, &mut events);
-        self.drain_data(&mut events);
+        self.drain_data(&mut events, can_read, single_chunk);
         events
     }
 
@@ -238,14 +275,20 @@ impl TcpTerminator {
     }
 
     /// 读出所有已建立连接的上行数据，并回收已结束的连接。
-    fn drain_data(&mut self, events: &mut Vec<TcpEvent>) {
+    fn drain_data(
+        &mut self,
+        events: &mut Vec<TcpEvent>,
+        mut can_read: impl FnMut(SocketHandle) -> bool,
+        single_chunk: bool,
+    ) {
         let handles: Vec<SocketHandle> = self.conns.keys().copied().collect();
         let mut closed = Vec::new();
         let mut buf = [0u8; 16 * 1024];
 
         for handle in handles {
             let socket = self.sockets.get_mut::<tcp::Socket>(handle);
-            while socket.can_recv() {
+            let readable = can_read(handle);
+            while readable && socket.can_recv() {
                 match socket.recv_slice(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => events.push(TcpEvent::Data {
@@ -253,8 +296,14 @@ impl TcpTerminator {
                         data: buf[..n].to_vec(),
                     }),
                 }
+                if single_chunk {
+                    break;
+                }
             }
-            if !socket.is_open() && !socket.may_recv() {
+            // 终态回收不依赖上游通道容量。CloseWait 保留下行半连接。
+            if socket.state() == tcp::State::Closed
+                || (!socket.is_active() && socket.recv_queue() == 0)
+            {
                 closed.push(handle);
             }
         }
@@ -304,6 +353,10 @@ impl TcpTerminator {
             out.push(packet);
         }
         out
+    }
+
+    pub fn stats(&self) -> TerminatorStats {
+        self.stats
     }
 
     /// 当前已建立连接数。
@@ -427,4 +480,143 @@ fn parse_tcp_syn_v6(packet: &[u8]) -> Option<FourTuple> {
             u16::from_be_bytes([tcp[2], tcp[3]]),
         ),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smoltcp::wire::{Ipv4Packet, Ipv4Repr, TcpControl, TcpPacket, TcpRepr, TcpSeqNumber};
+
+    fn packet(port: u16, control: TcpControl, ack: Option<TcpSeqNumber>, data: &[u8]) -> Vec<u8> {
+        let tcp = TcpRepr {
+            src_port: port,
+            dst_port: 443,
+            control,
+            seq_number: TcpSeqNumber(if control == TcpControl::Syn { 100 } else { 101 }),
+            ack_number: ack,
+            window_len: u16::MAX,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None; 3],
+            timestamp: None,
+            payload: data,
+        };
+        let ip = Ipv4Repr {
+            src_addr: Ipv4Addr::new(10, 0, 0, 2),
+            dst_addr: Ipv4Addr::new(1, 2, 3, 4),
+            next_header: IpProtocol::Tcp,
+            payload_len: tcp.buffer_len(),
+            hop_limit: 64,
+        };
+        let checksum = Default::default();
+        let mut bytes = vec![0; ip.buffer_len() + tcp.buffer_len()];
+        ip.emit(&mut Ipv4Packet::new_unchecked(&mut bytes), &checksum);
+        tcp.emit(
+            &mut TcpPacket::new_unchecked(&mut bytes[ip.buffer_len()..]),
+            &IpAddress::Ipv4(ip.src_addr),
+            &IpAddress::Ipv4(ip.dst_addr),
+            &checksum,
+        );
+        bytes
+    }
+
+    fn handshake(terminator: &mut TcpTerminator, port: u16) -> (SocketHandle, TcpSeqNumber) {
+        terminator.feed(packet(port, TcpControl::Syn, None, &[]));
+        terminator.poll(1);
+        let outgoing = terminator.take_outgoing();
+        let ip = Ipv4Packet::new_checked(&outgoing[0]).unwrap();
+        let ack = TcpPacket::new_checked(ip.payload()).unwrap().seq_number() + 1;
+        terminator.feed(packet(port, TcpControl::None, Some(ack), &[]));
+        let events = terminator.poll(2);
+        let [TcpEvent::Established { handle, .. }] = events.as_slice() else {
+            panic!("expected an established TCP connection");
+        };
+        (*handle, ack)
+    }
+
+    #[test]
+    fn poll_with_leaves_blocked_data_in_the_receive_buffer() {
+        let mut terminator = TcpTerminator::new();
+        let (handle, ack) = handshake(&mut terminator, 40_000);
+        let data = b"buffered until the upstream has capacity";
+        terminator.feed(packet(40_000, TcpControl::Fin, Some(ack), data));
+
+        assert!(terminator.poll_with(3, |h| h != handle).is_empty());
+        assert_eq!(
+            terminator.sockets.get::<tcp::Socket>(handle).recv_queue(),
+            data.len()
+        );
+        let events = terminator.poll_with(4, |h| h == handle);
+        assert!(matches!(
+            events.as_slice(),
+            [TcpEvent::Data { handle: h, data: received }] if *h == handle && received == data
+        ));
+        assert_eq!(
+            terminator.sockets.get::<tcp::Socket>(handle).recv_queue(),
+            0
+        );
+    }
+
+    #[test]
+    fn poll_with_reclaims_reset_connection_while_reads_are_blocked() {
+        let mut terminator = TcpTerminator::new();
+        let (handle, ack) = handshake(&mut terminator, 40_000);
+        terminator.feed(packet(40_000, TcpControl::Rst, Some(ack), &[]));
+
+        assert!(matches!(
+            terminator.poll_with(3, |_| false).as_slice(),
+            [TcpEvent::Closed { handle: h }] if *h == handle
+        ));
+        assert_eq!(terminator.established_count(), 0);
+    }
+
+    #[test]
+    fn syn_limits_count_only_rejected_new_tuples() {
+        let mut terminator = TcpTerminator::new();
+        // Only the admission tables are relevant here. Empty sockets avoid allocating
+        // full TCP buffers for thousands of connections.
+        for port in 1..=MAX_PENDING_LISTENERS as u16 {
+            let syn = packet(port, TcpControl::Syn, None, &[]);
+            let tuple = parse_tcp_syn(&syn).unwrap();
+            let handle = terminator.sockets.add(tcp::Socket::new(
+                tcp::SocketBuffer::new(Vec::new()),
+                tcp::SocketBuffer::new(Vec::new()),
+            ));
+            terminator.listeners.insert(
+                handle,
+                PendingListener {
+                    tuple,
+                    created_millis: 0,
+                },
+            );
+            terminator.tuples.insert(tuple, handle);
+        }
+
+        terminator.feed(packet(1, TcpControl::Syn, None, &[]));
+        terminator.feed(packet(40_000, TcpControl::Syn, None, &[]));
+        assert_eq!(terminator.device.rx_len(), 1);
+        assert_eq!(terminator.stats().dropped_syn_pending_limit, 1);
+        assert_eq!(terminator.stats().dropped_syn_conn_limit, 0);
+
+        terminator
+            .conns
+            .extend(terminator.listeners.drain().map(|(h, p)| (h, p.tuple)));
+        for port in (MAX_PENDING_LISTENERS + 1) as u16..=MAX_ESTABLISHED_CONNS as u16 {
+            let syn = packet(port, TcpControl::Syn, None, &[]);
+            let tuple = parse_tcp_syn(&syn).unwrap();
+            let handle = terminator.sockets.add(tcp::Socket::new(
+                tcp::SocketBuffer::new(Vec::new()),
+                tcp::SocketBuffer::new(Vec::new()),
+            ));
+            terminator.conns.insert(handle, tuple);
+            terminator.tuples.insert(tuple, handle);
+        }
+
+        terminator.feed(packet(1, TcpControl::Syn, None, &[]));
+        terminator.feed(packet(40_000, TcpControl::Syn, None, &[]));
+        assert_eq!(terminator.device.rx_len(), 2);
+        assert_eq!(terminator.stats().dropped_syn_pending_limit, 1);
+        assert_eq!(terminator.stats().dropped_syn_conn_limit, 1);
+    }
 }

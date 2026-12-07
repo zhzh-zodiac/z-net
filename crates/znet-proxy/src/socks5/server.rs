@@ -13,7 +13,7 @@ use znet_transport::{BoxStreamAcceptor, BoxStreamConn, Transport};
 use super::udp::{decode_datagram, encode_datagram};
 use super::{
     reply, reply_for_error, send_reply, Auth, CMD_CONNECT, CMD_UDP_ASSOCIATE,
-    METHOD_NONE_ACCEPTABLE, METHOD_NO_AUTH, METHOD_USER_PASS, USER_PASS_VERSION, VER,
+    METHOD_NONE_ACCEPTABLE, USER_PASS_VERSION, VER,
 };
 use crate::relay::relay_bidirectional;
 use crate::util::{read_exact, write_all};
@@ -23,6 +23,71 @@ use crate::util::{read_exact, write_all};
 pub struct Socks5Request {
     pub command: u8,
     pub target: Target,
+}
+
+/// 完成 SOCKS5 方法协商及所需的认证。失败后调用方必须关闭连接。
+pub async fn negotiate_auth(conn: &mut BoxStreamConn, auth: &Auth) -> NetResult<()> {
+    let mut head = [0u8; 2];
+    read_exact(conn, &mut head).await?;
+    if head[0] != VER {
+        return Err(NetError::Protocol(format!(
+            "unexpected socks5 version {:#x}",
+            head[0]
+        )));
+    }
+    let method_count = head[1] as usize;
+    let mut methods = vec![0u8; method_count];
+    read_exact(conn, &mut methods).await?;
+
+    let want = auth.method();
+    if !methods.contains(&want) {
+        // 0xff 明确告知「没有可接受的方法」，客户端才知道不是网络问题。
+        let _ = write_all(conn, &[VER, METHOD_NONE_ACCEPTABLE]).await;
+        return Err(NetError::Auth(
+            "socks5 client offered no acceptable authentication method".into(),
+        ));
+    }
+    write_all(conn, &[VER, want]).await?;
+
+    authenticate(conn, auth).await
+}
+
+async fn authenticate(conn: &mut BoxStreamConn, auth: &Auth) -> NetResult<()> {
+    let (expect_user, expect_pass) = match auth {
+        Auth::None => return Ok(()),
+        Auth::UsernamePassword { username, password } => {
+            (username.as_bytes(), password.as_bytes())
+        }
+    };
+
+    let mut version = [0u8; 1];
+    read_exact(conn, &mut version).await?;
+    if version[0] != USER_PASS_VERSION {
+        let _ = write_all(conn, &[USER_PASS_VERSION, 0x01]).await;
+        return Err(NetError::Protocol(format!(
+            "unsupported username/password sub-negotiation version {:#x}",
+            version[0]
+        )));
+    }
+
+    let mut len = [0u8; 1];
+    read_exact(conn, &mut len).await?;
+    let mut user = vec![0u8; len[0] as usize];
+    read_exact(conn, &mut user).await?;
+
+    read_exact(conn, &mut len).await?;
+    let mut pass = vec![0u8; len[0] as usize];
+    read_exact(conn, &mut pass).await?;
+
+    let ok = user == expect_user && pass == expect_pass;
+    write_all(conn, &[USER_PASS_VERSION, if ok { 0x00 } else { 0x01 }]).await?;
+    if ok {
+        Ok(())
+    } else {
+        Err(NetError::Auth(
+            "socks5 username/password authentication failed".into(),
+        ))
+    }
 }
 
 /// SOCKS5 服务端。
@@ -43,34 +108,7 @@ impl Socks5Server {
 
     /// 完成方法协商、认证与请求解析，返回客户端要连接的目标。
     pub async fn negotiate(&self, conn: &mut BoxStreamConn) -> NetResult<Socks5Request> {
-        let mut head = [0u8; 2];
-        read_exact(conn, &mut head).await?;
-        if head[0] != VER {
-            return Err(NetError::Protocol(format!(
-                "unexpected socks5 version {:#x}",
-                head[0]
-            )));
-        }
-        let method_count = head[1] as usize;
-        let mut methods = vec![0u8; method_count];
-        read_exact(conn, &mut methods).await?;
-
-        let want = match self.auth {
-            Auth::None => METHOD_NO_AUTH,
-            Auth::UsernamePassword { .. } => METHOD_USER_PASS,
-        };
-        if !methods.contains(&want) {
-            // 0xff 明确告知「没有可接受的方法」，客户端才知道不是网络问题。
-            let _ = write_all(conn, &[VER, METHOD_NONE_ACCEPTABLE]).await;
-            return Err(NetError::Auth(
-                "socks5 client offered no acceptable authentication method".into(),
-            ));
-        }
-        write_all(conn, &[VER, want]).await?;
-
-        if matches!(self.auth, Auth::UsernamePassword { .. }) {
-            self.authenticate(conn).await?;
-        }
+        negotiate_auth(conn, &self.auth).await?;
 
         let mut request = [0u8; 4];
         read_exact(conn, &mut request).await?;
@@ -91,44 +129,6 @@ impl Socks5Server {
             command: request[1],
             target,
         })
-    }
-
-    async fn authenticate(&self, conn: &mut BoxStreamConn) -> NetResult<()> {
-        let (expect_user, expect_pass) = match &self.auth {
-            Auth::None => return Ok(()),
-            Auth::UsernamePassword { username, password } => {
-                (username.as_bytes(), password.as_bytes())
-            }
-        };
-
-        let mut version = [0u8; 1];
-        read_exact(conn, &mut version).await?;
-        if version[0] != USER_PASS_VERSION {
-            let _ = write_all(conn, &[USER_PASS_VERSION, 0x01]).await;
-            return Err(NetError::Protocol(format!(
-                "unsupported username/password sub-negotiation version {:#x}",
-                version[0]
-            )));
-        }
-
-        let mut len = [0u8; 1];
-        read_exact(conn, &mut len).await?;
-        let mut user = vec![0u8; len[0] as usize];
-        read_exact(conn, &mut user).await?;
-
-        read_exact(conn, &mut len).await?;
-        let mut pass = vec![0u8; len[0] as usize];
-        read_exact(conn, &mut pass).await?;
-
-        let ok = user == expect_user && pass == expect_pass;
-        write_all(conn, &[USER_PASS_VERSION, if ok { 0x00 } else { 0x01 }]).await?;
-        if ok {
-            Ok(())
-        } else {
-            Err(NetError::Auth(
-                "socks5 username/password authentication failed".into(),
-            ))
-        }
     }
 
     /// 处理一条已完成传输层接受的连接。

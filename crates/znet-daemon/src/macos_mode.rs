@@ -71,6 +71,11 @@ impl PlatformBackend for MacosBackend {
         "macOS"
     }
 
+    #[cfg(target_os = "macos")]
+    fn network_monitor(&self) -> Option<Arc<dyn NetworkMonitor>> {
+        Some(Arc::new(MacNetworkMonitor::new()))
+    }
+
     fn prepare_startup(
         &self,
         state: &DaemonState,

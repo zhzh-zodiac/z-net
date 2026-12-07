@@ -30,11 +30,6 @@ pub(super) const FAKE_DNS_IP: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
 /// 并发 Bypass DNS 请求上限，防止 DNS 风暴堆积无界任务。
 pub(super) const MAX_BYPASS_DNS_CONCURRENCY: usize = 64;
 
-/// 判定 IP 是否位于 Fake-IP 网段（`198.18.0.0/15`）。
-pub(super) fn is_fake_ip(ip: IpAddr) -> bool {
-    matches!(ip, IpAddr::V4(v4) if v4.octets()[0] == 198 && (v4.octets()[1] & 0xfe) == 18)
-}
-
 /// 判定原始 IP 报文是否为 TCP（IPv4 proto=6 或 IPv6 next-header=6）。
 pub(super) fn is_tcp(packet: &[u8]) -> bool {
     match packet.first().map(|byte| byte >> 4) {

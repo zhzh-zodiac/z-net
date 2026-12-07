@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! 内网域名 DNS 查询 -> fake-ip 应答 -> TCP 包进 TcpTerminator
-//!   -> 反查域名命中「公司内网」场景 -> SOCKS5 ATYP=3 透传域名到 docker-atrust
+//!   -> 反查域名、按进程命中「公司内网」场景 -> SOCKS5 ATYP=3 透传域名到 docker-atrust
 //!   -> 关闭场景 -> 存量连接收敛断开 -> 新连接回退默认线路
 //! ```
 //!
@@ -23,9 +23,10 @@ use znet_core::{Endpoint, Target};
 use znet_daemon::config::ZnetConfig;
 use znet_daemon::conns::ConnectionRegistry;
 use znet_daemon::forward::TcpRelay;
-use znet_daemon::pipeline::DnsAction;
+use znet_daemon::pipeline::{DnsAction, SceneRouter};
 use znet_daemon::runtime::Runtime;
 use znet_daemon::DaemonState;
+use znet_platform::{PlatformError, ProcessMatch, ProcessResolver, SocketKey, SocketProto};
 use znet_proxy::Socks5Server;
 use znet_stack::dns::build_a_query;
 use znet_stack::{build_udp, parse_udp};
@@ -228,13 +229,35 @@ async fn handshake(
 }
 
 #[tokio::test]
-async fn dns_fake_ip_to_scene_atyp3_then_scene_toggle_falls_back() {
+async fn async_process_scene_routes_fake_ip_as_atyp3_and_converges() {
+    struct GatedResolver {
+        started: mpsc::UnboundedSender<SocketKey>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl ProcessResolver for GatedResolver {
+        fn resolve(&self, key: &SocketKey) -> Result<Option<ProcessMatch>, PlatformError> {
+            self.started.send(*key).unwrap();
+            self.release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(2))
+                .map_err(std::io::Error::other)?;
+            Ok(Some(ProcessMatch::new(42, "Browser", "/bin/Browser")))
+        }
+    }
+
+    let (started, mut lookups) = mpsc::unbounded_channel();
+    let (release, gate) = std::sync::mpsc::channel();
     let net = MockNet::new();
     let transport: Arc<dyn Transport> = Arc::new(MockTransport::with_net(net.clone()));
     let mut atrust = spawn_socks5_echo(net.clone(), "127.0.0.1:1080".parse().unwrap()).await;
     let mut fallback = spawn_socks5_echo(net.clone(), "127.0.0.1:1081".parse().unwrap()).await;
 
-    let config = ZnetConfig::parse(config_toml()).expect("config parses");
+    let config = ZnetConfig::parse(
+        &config_toml().replace("DOMAIN-SUFFIX,corp.example.com", "PROCESS-NAME,Browser"),
+    )
+    .expect("config parses");
     let runtime =
         Arc::new(Runtime::build(config, Arc::clone(&transport)).expect("runtime assembles"));
 
@@ -270,19 +293,48 @@ async fn dns_fake_ip_to_scene_atyp3_then_scene_toggle_falls_back() {
         IpAddr::V6(_) => panic!("fake ip must be v4"),
     };
 
-    // 2) TCP 进入 TcpTerminator -> 反查域名 -> 公司内网场景 -> SOCKS5 ATYP=3。
+    // 2) 在 TCP 建连任务中查询归属，查完再登记场景并拨 SOCKS5。
     let registry = Arc::new(ConnectionRegistry::new());
     let state = Arc::new(
         DaemonState::new()
             .with_registry(Arc::clone(&registry))
             .with_scenes(runtime.config().scenes()),
     );
+    let scene_router = SceneRouter::new(
+        Arc::clone(runtime.rules()),
+        Arc::new(GatedResolver {
+            started,
+            release: std::sync::Mutex::new(gate),
+        }),
+        Arc::clone(runtime.dns()),
+    );
     let mut relay = TcpRelay::new(Arc::clone(runtime.router()), Arc::clone(&registry))
         .with_local(std::net::Ipv4Addr::new(192, 0, 2, 1))
-        .with_scene_router(Arc::new(runtime.scene_router()));
+        .with_scene_router(Arc::new(scene_router));
 
     let mut now = NOW + 10;
     let server_seq = handshake(&mut relay, server, CLIENT_PORT, now).await;
+    let key = tokio::time::timeout(Duration::from_secs(1), lookups.recv())
+        .await
+        .expect("process lookup starts after handshake")
+        .unwrap();
+    assert_eq!(
+        key,
+        SocketKey::connection(
+            SocketProto::Tcp,
+            "10.0.0.2:40000".parse().unwrap(),
+            SocketAddr::new(fake_ip, SERVER_PORT),
+        )
+    );
+    let pending = registry.snapshot();
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].outbound.is_none());
+    assert!(atrust.try_recv().is_err());
+    relay
+        .pump(now + 2)
+        .await
+        .expect("relay keeps pumping while the resolver waits");
+    release.send(()).unwrap();
     now += 10;
 
     let data = build_tcp(
@@ -321,6 +373,7 @@ async fn dns_fake_ip_to_scene_atyp3_then_scene_toggle_falls_back() {
     // 连接记录里能看到命中的场景与线路。
     let snapshot = registry.snapshot();
     assert_eq!(snapshot.len(), 1);
+    assert_eq!(snapshot[0].id, pending[0].id);
     assert_eq!(snapshot[0].scene.as_deref(), Some("company"));
     assert_eq!(snapshot[0].outbound.as_deref(), Some("atrust"));
 
@@ -361,10 +414,10 @@ async fn dns_fake_ip_to_scene_atyp3_then_scene_toggle_falls_back() {
     );
     relay.on_packet(data, now).await.expect("new data");
 
-    let target = fallback
-        .recv()
+    let target = tokio::time::timeout(Duration::from_secs(1), fallback.recv())
         .await
-        .expect("default proxy should be dialed after scene toggle");
+        .expect("default proxy should be dialed after scene toggle")
+        .unwrap();
     assert_eq!(target, Target::domain(DOMAIN, SERVER_PORT).unwrap());
     assert!(
         atrust.try_recv().is_err(),

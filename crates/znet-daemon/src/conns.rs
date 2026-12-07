@@ -192,6 +192,7 @@ impl DnsCachePurge for RecordingDnsPurge {
 
 struct Entry {
     record: ConnectionRecord,
+    routing_pending: bool,
     opened_millis: u64,
     cancellation: Arc<Cancellation>,
 }
@@ -256,6 +257,19 @@ impl ConnectionRegistry {
         record: ConnectionRecord,
         opened_millis: u64,
     ) -> (ConnectionId, Arc<Cancellation>) {
+        self.register_inner(record, opened_millis, false)
+    }
+
+    pub(crate) fn register_pending(&self, target: String) -> (ConnectionId, Arc<Cancellation>) {
+        self.register_inner(ConnectionRecord::new(target), now_millis(), true)
+    }
+
+    fn register_inner(
+        &self,
+        record: ConnectionRecord,
+        opened_millis: u64,
+        routing_pending: bool,
+    ) -> (ConnectionId, Arc<Cancellation>) {
         let cancellation = Cancellation::new();
         let mut inner = self.inner.lock().unwrap();
         let id = inner.next;
@@ -264,11 +278,23 @@ impl ConnectionRegistry {
             id,
             Entry {
                 record,
+                routing_pending,
                 opened_millis,
                 cancellation: Arc::clone(&cancellation),
             },
         );
         (ConnectionId(id), cancellation)
+    }
+
+    /// Publish the route only if teardown or convergence has not removed the entry.
+    pub(crate) fn finish_routing(&self, id: ConnectionId, record: ConnectionRecord) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(entry) = inner.entries.get_mut(&id.0) else {
+            return false;
+        };
+        entry.record = record;
+        entry.routing_pending = false;
+        true
     }
 
     /// 连接正常结束（任务自己退出时调用）。
@@ -309,31 +335,29 @@ impl ConnectionRegistry {
     /// 只要有连接被取消就触发一次 DNS 清理（即使 0 条也清也没意义，
     /// 反而会在频繁开关时刷爆 mDNSResponder）。
     pub fn converge(&self, filter: &Converge) -> usize {
-        let cancelled: Vec<(u64, Arc<Cancellation>)> = {
+        let cancelled = {
             let mut inner = self.inner.lock().unwrap();
             let ids: Vec<u64> = inner
                 .entries
                 .iter()
-                .filter(|(_, entry)| filter.matches(&entry.record))
+                // A pending route may select the changed scene or outbound.
+                .filter(|(_, entry)| entry.routing_pending || filter.matches(&entry.record))
                 .map(|(id, _)| *id)
                 .collect();
-            let mut cancelled = Vec::with_capacity(ids.len());
+            let cancelled = ids.len();
             for id in ids {
                 if let Some(entry) = inner.entries.remove(&id) {
-                    cancelled.push((id, entry.cancellation));
+                    entry.cancellation.cancel();
                 }
             }
             cancelled
         };
 
-        for (_, cancellation) in &cancelled {
-            cancellation.cancel();
-        }
-        if !cancelled.is_empty() {
+        if cancelled != 0 {
             let purge = Arc::clone(&*self.purge.lock().unwrap());
             purge.purge(&filter.reason());
         }
-        cancelled.len()
+        cancelled
     }
 
     /// 断开全部连接（切默认出口）。
@@ -383,6 +407,19 @@ mod tests {
             record = record.with_outbound(outbound);
         }
         registry.register_at(record, 1_700_000_000_000)
+    }
+
+    #[test]
+    fn convergence_prevents_pending_route_from_being_published() {
+        let (registry, _) = registry();
+        let (id, cancellation) = registry.register_pending("198.18.0.2:443".into());
+        assert_eq!(registry.converge_scene("company"), 1);
+        assert!(cancellation.is_cancelled());
+        assert!(!registry.finish_routing(
+            id,
+            ConnectionRecord::new("app.example:443").with_scene("company"),
+        ));
+        assert!(registry.is_empty());
     }
 
     #[test]

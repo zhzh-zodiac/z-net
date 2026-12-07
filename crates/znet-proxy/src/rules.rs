@@ -359,6 +359,14 @@ pub struct RouteDecision {
     pub rule: Option<String>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum FastEval {
+    /// The routing decision is final without a process lookup.
+    Resolved(Option<RouteDecision>),
+    /// An earlier process rule could take precedence over the remaining rules.
+    NeedsProcess,
+}
+
 /// 一张不可变规则表。
 #[derive(Debug, Clone, Default)]
 pub struct RuleTable {
@@ -414,27 +422,42 @@ impl RuleTable {
 
     /// 按组顺序匹配；关闭的组整体跳过，最后回落到默认出口。
     pub fn evaluate(&self, ctx: &MatchContext) -> Option<RouteDecision> {
+        match self.evaluate_ordered(ctx, false) {
+            FastEval::Resolved(decision) => decision,
+            FastEval::NeedsProcess => unreachable!("full evaluation never pauses"),
+        }
+    }
+
+    /// Evaluate in normal rule order, pausing at the first active process rule.
+    pub fn evaluate_without_process(&self, ctx: &MatchContext) -> FastEval {
+        self.evaluate_ordered(ctx, self.active_process_rules)
+    }
+
+    fn evaluate_ordered(&self, ctx: &MatchContext, stop_at_process: bool) -> FastEval {
         for group in &self.groups {
             if !group.enabled {
                 continue;
             }
             for rule in &group.rules {
+                if stop_at_process
+                    && matches!(rule.kind, RuleKind::ProcessName | RuleKind::ProcessPathRegex)
+                {
+                    return FastEval::NeedsProcess;
+                }
                 if rule.matches(ctx) {
-                    return Some(RouteDecision {
+                    return FastEval::Resolved(Some(RouteDecision {
                         outbound: group.outbound.clone(),
                         group_id: Some(group.id.clone()),
                         rule: Some(rule.raw().to_string()),
-                    });
+                    }));
                 }
             }
         }
-        self.default_outbound
-            .as_ref()
-            .map(|outbound| RouteDecision {
-                outbound: outbound.clone(),
-                group_id: None,
-                rule: None,
-            })
+        FastEval::Resolved(self.default_outbound.as_ref().map(|outbound| RouteDecision {
+            outbound: outbound.clone(),
+            group_id: None,
+            rule: None,
+        }))
     }
 
     /// 当前生效组（`enabled == true`）的 `fake-ip-filter` 附加白名单并集。
@@ -525,6 +548,45 @@ mod tests {
 
     fn table(groups: &[SceneRuleGroup]) -> RuleTable {
         RuleTable::compile(groups, None).unwrap()
+    }
+
+    #[test]
+    fn fast_evaluation_respects_group_and_rule_order() {
+        let disabled = SceneRuleGroup::new("disabled", "Disabled", "ignored")
+            .with_rules(["PROCESS-PATH-REGEX,browser"]);
+        let bypass = SceneRuleGroup::enabled("__bypass__", "Bypass", "direct")
+            .with_rules(["IP-CIDR,192.0.2.0/24"]);
+        let app = SceneRuleGroup::enabled("app", "App", "proxy").with_rules([
+            "DOMAIN,early.test",
+            "PROCESS-NAME,Browser",
+            "DOMAIN,late.test",
+        ]);
+        let table = RuleTable::compile(&[disabled.clone(), bypass.clone(), app], None).unwrap();
+        for ctx in [
+            MatchContext::ip("192.0.2.1".parse().unwrap()),
+            MatchContext::domain("early.test"),
+        ] {
+            let decision = table.evaluate(&ctx).unwrap();
+            assert_eq!(
+                table.evaluate_without_process(&ctx),
+                FastEval::Resolved(Some(decision))
+            );
+        }
+        let late = MatchContext::domain("late.test");
+        assert!(table.evaluate(&late).is_some());
+        assert_eq!(table.evaluate_without_process(&late), FastEval::NeedsProcess);
+
+        let table = RuleTable::compile(&[disabled, bypass], Some("default".into())).unwrap();
+        let fallback = table.evaluate(&late).unwrap();
+        assert_eq!(fallback.outbound, "default");
+        assert_eq!(
+            table.evaluate_without_process(&late),
+            FastEval::Resolved(Some(fallback))
+        );
+        assert_eq!(
+            RuleTable::default().evaluate_without_process(&late),
+            FastEval::Resolved(None)
+        );
     }
 
     #[test]

@@ -16,7 +16,7 @@ pub mod server;
 pub mod udp;
 
 pub use client::Socks5Client;
-pub use server::{Socks5Request, Socks5Server};
+pub use server::{negotiate_auth, Socks5Request, Socks5Server};
 pub use udp::Socks5UdpAssociation;
 
 use znet_core::{NetError, NetResult, Target};

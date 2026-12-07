@@ -439,7 +439,9 @@ extension _NetworkPageExt on _DashboardState {
                     key: const Key('shared-exit-peers'),
                     decoration: const InputDecoration(
                       labelText: '允许访问的对端 VIP（可选）',
-                      hintText: '留空允许同组网所有设备，多个用逗号分隔',
+                      hintText: '填写对端 VIP，多个用逗号分隔',
+                      helperText: '留空遵循全局共享 ACL（默认仅允许本机回环）',
+                      helperMaxLines: 2,
                     ),
                     onChanged: (value) => allowed = value,
                   ),
@@ -530,7 +532,7 @@ extension _NetworkPageExt on _DashboardState {
                                 ),
                                 const SizedBox(height: 2),
                                 Text(
-                                  '${exit['outbound']}  ·  :${exit['port']}  ·  ${peers.isEmpty ? '同组网全部设备' : '仅 ${peers.length} 台白名单设备'}',
+                                  '${exit['outbound']}  ·  :${exit['port']}  ·  ${peers.isEmpty ? '遵循全局 ACL（默认仅本机回环）' : '仅 ${peers.length} 台白名单设备'}',
                                   style: TextStyle(
                                     color: palette.textSecondary,
                                     fontSize: 11,
