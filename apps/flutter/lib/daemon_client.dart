@@ -132,6 +132,10 @@ abstract class DaemonClient {
   Future<List<Map<String, dynamic>>> outboundList();
   Future<Map<String, dynamic>> upsertOutbound(Map<String, dynamic> outbound);
   Future<Map<String, dynamic>> deleteOutbound(String name);
+  Future<Map<String, dynamic>> sharingAclSet(
+    Map<String, dynamic> acl, {
+    bool keepPassword = false,
+  });
   Future<Map<String, dynamic>> sharedExitUpsert(Map<String, dynamic> exit);
   Future<Map<String, dynamic>> sharedExitDelete(String id);
   Future<Map<String, dynamic>> discoverPeerExits(String peerVip);
@@ -318,6 +322,17 @@ abstract class _SocketDaemonClient implements DaemonClient {
   @override
   Future<List<Map<String, dynamic>>> outboundList() async =>
       DaemonProtocol.objects(await request('outbound-list'));
+  @override
+  Future<Map<String, dynamic>> sharingAclSet(
+    Map<String, dynamic> acl, {
+    bool keepPassword = false,
+  }) async => DaemonProtocol.object(
+    await request('sharing-acl-set', {
+      'acl': acl,
+      if (keepPassword) 'keep_password': true,
+    }),
+  );
+
   @override
   Future<Map<String, dynamic>> sharedExitUpsert(
     Map<String, dynamic> exit,

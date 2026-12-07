@@ -143,6 +143,134 @@ void main() {
     }
   });
 
+  for (final keepPassword in [false, true]) {
+    test(
+      'UDS client sends sharing ACL with keepPassword=$keepPassword',
+      () async {
+        final dir = await Directory.systemTemp.createTemp('znet-uds-acl-test-');
+        addTearDown(() => dir.delete(recursive: true));
+        final path = '${dir.path}/control.sock';
+        final server = await ServerSocket.bind(
+          InternetAddress(path, type: InternetAddressType.unix),
+          0,
+        );
+        addTearDown(server.close);
+        final serving = server.first.then((socket) async {
+          final line = await socket
+              .cast<List<int>>()
+              .transform(utf8.decoder)
+              .transform(const LineSplitter())
+              .first;
+          socket.writeln('{"ok":true,"data":{"epoch":2}}');
+          await socket.flush();
+          socket.destroy();
+          return jsonDecode(line);
+        });
+        final acl = {
+          'allow_any': false,
+          'allow_loopback': true,
+          'peers': ['10.144.0.0/24'],
+        };
+        expect(
+          await UdsDaemonClient(
+            path,
+          ).sharingAclSet(acl, keepPassword: keepPassword),
+          {'epoch': 2},
+        );
+        expect(await serving, {
+          'cmd': 'sharing-acl-set',
+          'acl': acl,
+          if (keepPassword) 'keep_password': true,
+        });
+      },
+    );
+  }
+
+  test('mock sharing ACL validates credentials and redacts status', () async {
+    final client = MockDaemonClient();
+    final initial = (await client.status())['sharing_acl'];
+    expect(initial, {
+      'allow_any': false,
+      'allow_loopback': true,
+      'peers': <String>[],
+      'auth_required': false,
+    });
+    await expectLater(
+      client.sharingAclSet({'username': 'mesh'}),
+      throwsA(isA<DaemonException>()),
+    );
+    expect((await client.status())['sharing_acl'], initial);
+    final acl = {
+      'allow_any': true,
+      'allow_loopback': false,
+      'peers': ['10.144.0.2'],
+      'username': 'mesh',
+      'password': 'secret',
+    };
+    await client.sharingAclSet(acl);
+    final redacted = {...acl}..remove('password');
+    expect((await client.status())['sharing_acl'], {
+      ...redacted,
+      'auth_required': true,
+    });
+    final peerEdit = {
+      ...redacted,
+      'peers': ['10.144.0.3'],
+    };
+    await client.sharingAclSet(peerEdit, keepPassword: true);
+    expect((await client.status())['sharing_acl'], {
+      ...peerEdit,
+      'auth_required': true,
+    });
+    await client.sharingAclSet({...peerEdit, 'password': 'replacement'});
+    expect((await client.status())['sharing_acl'], {
+      ...peerEdit,
+      'auth_required': true,
+    });
+    await client.sharingAclSet({...peerEdit}..remove('username'));
+    expect((await client.status())['sharing_acl'], {
+      ...peerEdit..remove('username'),
+      'auth_required': false,
+    });
+    await expectLater(
+      client.sharingAclSet({'username': 'mesh'}, keepPassword: true),
+      throwsA(isA<DaemonException>()),
+    );
+  });
+
+  test('mock status reports enabled shared listeners and discovery', () async {
+    final client = MockDaemonClient();
+    await client.sharedExitUpsert({
+      'id': 'office',
+      'name': 'Office',
+      'outbound': 'Direct',
+      'port': 10802,
+    });
+    expect((await client.status())['shared_exit_status'], hasLength(1));
+    await client.netJoin(
+      networkName: 'mesh',
+      virtualIpv4: '10.144.0.8/24',
+      peers: [],
+      enableExitNode: true,
+    );
+    final status = await client.status();
+    expect(status['discovery_running'], isTrue);
+    expect(status['shared_exit_status'], [
+      {
+        'id': 'default',
+        'port': 10801,
+        'listen_addr': '10.144.0.8:10801',
+        'running': true,
+      },
+      {
+        'id': 'office',
+        'port': 10802,
+        'listen_addr': '10.144.0.8:10802',
+        'running': true,
+      },
+    ]);
+  });
+
   test(
     'TCP loopback client sends one line and rejects non-loopback hosts',
     () async {

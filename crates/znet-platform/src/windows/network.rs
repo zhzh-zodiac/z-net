@@ -4,6 +4,33 @@ use crate::{
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(any(target_os = "windows", test))]
+fn is_windows_resume_event(event_type: u32) -> bool {
+    matches!(event_type, 0x12 | 0x07)
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Default)]
+struct ResumeDebounce(Option<std::time::Instant>);
+
+#[cfg(any(target_os = "windows", test))]
+impl ResumeDebounce {
+    fn check(&mut self, event_type: u32, now: std::time::Instant) -> bool {
+        const PBT_APMSUSPEND: u32 = 0x04;
+        const DEBOUNCE: Duration = Duration::from_secs(2);
+        if event_type == PBT_APMSUSPEND {
+            self.0 = None;
+        }
+        if !is_windows_resume_event(event_type)
+            || self.0.is_some_and(|last| now.saturating_duration_since(last) < DEBOUNCE)
+        {
+            return false;
+        }
+        self.0 = Some(now);
+        true
+    }
+}
+
 /// `IP_UNICAST_IF` expects the interface index in network byte order.
 pub fn unicast_if_value(index: u32) -> Result<[u8; 4], PlatformError> {
     if index == 0 {
@@ -133,6 +160,25 @@ mod tests {
         }
     }
     #[test]
+    fn recognizes_windows_resume_events() {
+        assert!(is_windows_resume_event(0x12));
+        assert!(is_windows_resume_event(0x07));
+        assert!(!is_windows_resume_event(0x04));
+        assert!(!is_windows_resume_event(0x0a));
+    }
+
+    #[test]
+    fn coalesces_resume_events_but_accepts_a_new_sleep_cycle() {
+        let now = std::time::Instant::now();
+        let mut debounce = ResumeDebounce::default();
+        assert!(debounce.check(0x12, now));
+        assert!(!debounce.check(0x07, now + Duration::from_millis(100)));
+        assert!(debounce.check(0x12, now + Duration::from_secs(3)));
+        assert!(!debounce.check(0x04, now + Duration::from_secs(3)));
+        assert!(debounce.check(0x07, now + Duration::from_secs(3)));
+    }
+
+    #[test]
     fn physical_default_beats_virtual_and_excludes_self_even_in_fallback() {
         let mut adapters:Vec<_> = ["znet0","Loopback","Clash","Ethernet","Wi-Fi"].iter().enumerate().map(|(i,name)|
             AdapterInfo { index:i as u32+1,alias:name.to_string(),description:String::new(),if_type:6,up:true }).collect();
@@ -202,11 +248,13 @@ mod tests {
 pub fn find_interface_index_by_ipv4(target: std::net::Ipv4Addr) -> Option<std::num::NonZeroU32> {
     use windows_sys::Win32::NetworkManagement::IpHelper::{GetIpAddrTable, MIB_IPADDRROW_XP};
     let mut size = 0u32;
+    // SAFETY: a null table requests the buffer size through writable storage.
     let rc = unsafe { GetIpAddrTable(std::ptr::null_mut(), &mut size, 0) };
     if rc != 122 || size < 4 {
         return None;
     }
     let mut buf = vec![0u8; size as usize];
+    // SAFETY: the output buffer has the requested size and stays live for the call.
     let rc = unsafe { GetIpAddrTable(buf.as_mut_ptr().cast(), &mut size, 0) };
     if rc != 0 {
         return None;
@@ -248,11 +296,28 @@ mod system {
         ) -> u32;
         fn CancelMibChangeNotify2(handle: *mut c_void) -> u32;
     }
+    #[link(name = "powrprof")]
+    unsafe extern "system" {
+        fn PowerRegisterSuspendResumeNotification(
+            flags: u32,
+            recipient: *const c_void,
+            registration_handle: *mut *mut c_void,
+        ) -> u32;
+        fn PowerUnregisterSuspendResumeNotification(registration_handle: *mut c_void) -> u32;
+    }
+
+    #[repr(C)]
+    struct PowerSubscription {
+        callback: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) -> u32,
+        context: *mut c_void,
+    }
+
     #[derive(Debug, Default)]
     pub struct SystemInterfaceSource;
     impl InterfaceSource for SystemInterfaceSource {
         fn current(&self) -> Result<Option<PhysicalInterface>, PlatformError> {
             let mut size = 0u32;
+            // SAFETY: a null table requests the buffer size through writable storage.
             let rc = unsafe { GetIpForwardTable(std::ptr::null_mut(), &mut size, 0) };
             if rc != 122 {
                 return Err(PlatformError::Io(std::io::Error::from_raw_os_error(
@@ -260,6 +325,7 @@ mod system {
                 )));
             }
             let mut bytes = vec![0u8; size as usize];
+            // SAFETY: the output buffer has the requested size and stays live for the call.
             let rc = unsafe { GetIpForwardTable(bytes.as_mut_ptr().cast(), &mut size, 0) };
             if rc != 0 {
                 return Err(PlatformError::Io(std::io::Error::from_raw_os_error(
@@ -288,10 +354,15 @@ mod system {
         source: Arc<dyn InterfaceSource>,
         sink: Arc<dyn NetworkEventSink>,
         previous: Mutex<Option<PhysicalInterface>>,
+        resume: Mutex<ResumeDebounce>,
+        stop: Arc<AtomicBool>,
     }
     unsafe extern "system" fn callback(context: *mut c_void, _row: *mut c_void, _kind: u32) {
         // SAFETY: registration owns this Box until CancelMibChangeNotify2 returns.
         let state = unsafe { &*(context as *const CallbackState) };
+        if state.stop.load(Ordering::Acquire) {
+            return;
+        }
         if let Ok(current) = state.source.current() {
             if let Ok(mut previous) = state.previous.lock() {
                 if *previous != current {
@@ -304,40 +375,104 @@ mod system {
             }
         }
     }
+    unsafe extern "system" fn power_callback(
+        context: *mut c_void,
+        event_type: u32,
+        _setting: *mut c_void,
+    ) -> u32 {
+        // SAFETY: the callback state is kept alive until unregistration completes.
+        let state = unsafe { &*context.cast::<CallbackState>() };
+        if !state.stop.load(Ordering::Acquire) {
+            let wake = state.resume.lock().is_ok_and(|mut debounce| {
+                debounce.check(event_type, std::time::Instant::now())
+            });
+            if wake {
+                state.sink.on_event(NetworkEvent::Wake);
+            }
+        }
+        0
+    }
+
     pub(super) fn watch(
         source: Arc<dyn InterfaceSource>,
         sink: Arc<dyn NetworkEventSink>,
         interval: Duration,
     ) -> Result<MonitorHandle, PlatformError> {
         let previous = source.current()?;
+        let stop = Arc::new(AtomicBool::new(false));
         let state = Box::new(CallbackState {
             source,
             sink,
             previous: Mutex::new(previous),
+            resume: Mutex::new(ResumeDebounce::default()),
+            stop: Arc::clone(&stop),
         });
+        let (ready, registered) = std::sync::mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("znet-windows-netmon".into())
+            .spawn(move || listen(state, interval, ready))?;
+        let handle = MonitorHandle::with_thread(stop, thread);
+        registered.recv().map_err(|err| PlatformError::Unsupported(
+            format!("Windows network monitor failed to start: {err}"),
+        ))??;
+        Ok(handle)
+    }
+
+    fn listen(
+        state: Box<CallbackState>,
+        interval: Duration,
+        ready: std::sync::mpsc::Sender<Result<(), PlatformError>>,
+    ) {
         let context = (&*state as *const CallbackState)
             .cast_mut()
             .cast::<c_void>();
         let mut handle = std::ptr::null_mut();
+        // SAFETY: the boxed callback state outlives the registration and handle is writable.
         let rc = unsafe { NotifyIpInterfaceChange(0, Some(callback), context, 0, &mut handle) };
         if rc != 0 {
-            return Err(PlatformError::Io(std::io::Error::from_raw_os_error(
-                rc as i32,
-            )));
+            let _ = ready.send(Err(std::io::Error::from_raw_os_error(rc as i32).into()));
+            return;
         }
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread_stop = Arc::clone(&stop);
-        let handle = handle as usize;
-        let thread = std::thread::spawn(move || {
-            let _state = state;
-            while !thread_stop.load(Ordering::SeqCst) {
+        const DEVICE_NOTIFY_CALLBACK: u32 = 2;
+        let subscription = PowerSubscription { callback: power_callback, context };
+        let mut power_handle = std::ptr::null_mut();
+        // SAFETY: the descriptor is a DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS with
+        // a live callback context and power_handle is writable.
+        let rc = unsafe {
+            PowerRegisterSuspendResumeNotification(
+                DEVICE_NOTIFY_CALLBACK,
+                std::ptr::from_ref(&subscription).cast(),
+                &mut power_handle,
+            )
+        };
+        if rc != 0 {
+            state.stop.store(true, Ordering::Release);
+            // SAFETY: the interface registration succeeded and state is still live.
+            if unsafe { CancelMibChangeNotify2(handle) } != 0 {
+                // An active registration may still reference the context.
+                Box::leak(state);
+            }
+            let _ = ready.send(Err(std::io::Error::from_raw_os_error(rc as i32).into()));
+            return;
+        }
+
+        if ready.send(Ok(())).is_ok() {
+            while !state.stop.load(Ordering::Acquire) {
                 std::thread::park_timeout(interval.min(Duration::from_millis(100)));
             }
-            unsafe {
-                CancelMibChangeNotify2(handle as *mut c_void);
-            }
-        });
-        Ok(MonitorHandle::with_thread(stop, thread))
+        }
+        // SAFETY: both handles came from successful registrations and
+        // state stays live during unregistration.
+        let (power_rc, interface_rc) = unsafe {
+            (
+                PowerUnregisterSuspendResumeNotification(power_handle),
+                CancelMibChangeNotify2(handle),
+            )
+        };
+        if power_rc != 0 || interface_rc != 0 {
+            // If unregistration failed, the OS may still use the context.
+            Box::leak(state);
+        }
     }
 }
 #[cfg(target_os = "windows")]
@@ -352,9 +487,11 @@ pub fn bind_unicast_if(socket: usize, index: u32) -> Result<(), PlatformError> {
         fn WSAGetLastError() -> i32;
     }
     let value = unicast_if_value(index)?;
-    // IPPROTO_IP = 0, IP_UNICAST_IF = 31.
+    // SAFETY: the four-byte value is valid for IPPROTO_IP/IP_UNICAST_IF
+    // and stays live for the call. Winsock validates the socket handle.
     let rc = unsafe { setsockopt(socket, 0, 31, value.as_ptr().cast(), 4) };
     if rc != 0 {
+        // SAFETY: this reads the last Winsock error on the calling thread.
         let code = unsafe { WSAGetLastError() };
         return Err(PlatformError::Io(std::io::Error::from_raw_os_error(code)));
     }

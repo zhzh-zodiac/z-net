@@ -56,6 +56,7 @@ pub struct Socks5UdpAssociation {
     control: BoxStreamConn,
     datagram: Box<dyn Datagram>,
     relay: Endpoint,
+    recv_packet: Vec<u8>,
 }
 
 impl Socks5UdpAssociation {
@@ -68,6 +69,7 @@ impl Socks5UdpAssociation {
             control,
             datagram,
             relay,
+            recv_packet: Vec::new(),
         }
     }
 
@@ -93,13 +95,18 @@ impl Socks5UdpAssociation {
 
     /// 接收一个数据报，返回 `(来源目标, 载荷长度)`。
     pub async fn recv_from(&mut self, buf: &mut [u8]) -> NetResult<(Target, usize)> {
-        let mut packet = vec![0u8; 65536];
-        let (len, _from) = self
-            .datagram
-            .recv_from(&mut packet)
-            .await
-            .map_err(NetError::Io)?;
-        let (target, payload) = decode_datagram(&packet[..len])?;
+        self.recv_packet.resize(65536, 0);
+        let len = loop {
+            let (len, from) = self
+                .datagram
+                .recv_from(&mut self.recv_packet)
+                .await
+                .map_err(NetError::Io)?;
+            if from == self.relay {
+                break len;
+            }
+        };
+        let (target, payload) = decode_datagram(&self.recv_packet[..len])?;
         if payload.len() > buf.len() {
             return Err(NetError::Protocol(format!(
                 "socks5 udp payload of {} bytes does not fit in {} byte buffer",
@@ -120,6 +127,43 @@ impl Socks5UdpAssociation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn association_ignores_packets_from_non_relay_endpoints() {
+        let transport = znet_transport::MockTransport::new();
+        let relay_addr = "127.0.0.1:1080".parse().unwrap();
+        let control_addr = "127.0.0.1:1079".parse().unwrap();
+        let mut listener = transport.listen_addr(control_addr).await.unwrap();
+        let control = transport.dial_addr(control_addr).await.unwrap();
+        let _peer = listener.accept().await.unwrap();
+        let mut relay = transport.bind_udp_addr(relay_addr).await.unwrap();
+        let mut other = transport
+            .bind_udp_addr("127.0.0.1:1081".parse().unwrap())
+            .await
+            .unwrap();
+        let datagram = transport
+            .bind_udp_addr("127.0.0.1:1082".parse().unwrap())
+            .await
+            .unwrap();
+        let local = datagram.local_endpoint().unwrap();
+        let mut association =
+            Socks5UdpAssociation::new(control, datagram, Endpoint::direct(relay_addr));
+        let target = Target::Ip("1.2.3.4:53".parse().unwrap());
+        other.send_to(b"invalid header", local).await.unwrap();
+        let packet = encode_datagram(&target, b"dns").unwrap();
+        relay.send_to(&packet, local).await.unwrap();
+
+        let mut buf = [0; 16];
+        let (source, len) = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            association.recv_from(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(source, target);
+        assert_eq!(&buf[..len], b"dns");
+    }
 
     #[test]
     fn datagram_round_trip_ipv4() {

@@ -67,6 +67,8 @@ impl Cancellation {
         }
         // 先登记 waiter 再复查标志，避免 `cancel()` 落在两次检查之间而永久挂起。
         let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if self.is_cancelled() {
             return;
         }
@@ -85,6 +87,8 @@ pub struct ConnectionRecord {
     /// 实际使用的线路名。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outbound: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
 }
 
 impl ConnectionRecord {
@@ -94,6 +98,7 @@ impl ConnectionRecord {
             target: target.into(),
             scene: None,
             outbound: None,
+            peer: None,
         }
     }
 
@@ -108,6 +113,12 @@ impl ConnectionRecord {
         self.outbound = Some(outbound.into());
         self
     }
+
+    /// 入站对端。
+    pub fn with_peer(mut self, peer: impl Into<String>) -> Self {
+        self.peer = Some(peer.into());
+        self
+    }
 }
 
 /// `conns` 命令返回的一条快照。
@@ -119,6 +130,8 @@ pub struct ConnectionSnapshot {
     pub scene: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outbound: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
     /// 建立时刻（Unix 毫秒）。
     pub opened_millis: u64,
 }
@@ -429,6 +442,7 @@ impl ConnectionRegistry {
                 target: entry.record.target.clone(),
                 scene: entry.record.scene.clone(),
                 outbound: entry.record.outbound.clone(),
+                peer: entry.record.peer.clone(),
                 opened_millis: entry.opened_millis,
             })
             .collect();
@@ -631,14 +645,19 @@ mod tests {
         let (registry, _) = registry();
         let (_, cancellation) = register(&registry, "a:1", None, None);
 
-        let waiter = Arc::clone(&cancellation);
-        let task = tokio::spawn(async move {
-            waiter.cancelled().await;
-        });
-        // 让 waiter 先进入 await。
-        tokio::task::yield_now().await;
+        let waiter = cancellation.cancelled();
+        tokio::pin!(waiter);
+        tokio::select! {
+            biased;
+            _ = &mut waiter => panic!("cancellation resolved before being triggered"),
+            _ = std::future::ready(()) => {}
+        }
         registry.converge_all();
-        task.await.unwrap();
+        tokio::select! {
+            biased;
+            _ = &mut waiter => {}
+            _ = std::future::ready(()) => panic!("cancellation did not resolve immediately"),
+        }
         assert!(cancellation.is_cancelled());
     }
 

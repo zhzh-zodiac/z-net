@@ -172,31 +172,6 @@ cidrs = [
 ]
 
 # ---------------------------------------------------------------------------
-# 单机多端口共享：把本机默认出站与 docker-atrust 同时共享给组网内设备。
-# `upstream_outbound` 引用上面已配置的线路名。
-# ---------------------------------------------------------------------------
-[sharing]
-enabled = true
-vip = "10.144.0.3"
-[[sharing.lines]]
-name = "default"
-port = 1080
-protocol = "socks5"
-[[sharing.lines]]
-name = "atrust"
-port = 1081
-protocol = "socks5"
-upstream_outbound = "atrust"
-
-[sharing.acl]
-# 只允许组网内网段与家庭网段使用，且必须带凭据。
-allow_any = false
-allow_loopback = true
-peers = ["10.144.0.0/24", "192.168.1.0/24"]
-username = "znet-share"
-password = "REPLACE-WITH-SHARE-PASSWORD"
-
-# ---------------------------------------------------------------------------
 # 运行时参数
 # ---------------------------------------------------------------------------
 [daemon]
@@ -208,3 +183,29 @@ mtu = 1380
 # macOS networksetup 的网络服务名（`Wi-Fi` / `Ethernet`）。
 dns_service = "Wi-Fi"
 # socket = "/var/run/znet/daemon.sock"
+
+# ---------------------------------------------------------------------------
+# 共享出口通过组网虚拟 IP 提供 SOCKS5，outbound 引用上面配置的线路。
+# allowed_peers 可按出口指定对端 IP，省略时继承 sharing.acl。
+# ---------------------------------------------------------------------------
+[[daemon.shared_exits]]
+id = "direct"
+name = "本机直连"
+outbound = "direct"
+port = 10802
+enabled = true
+
+[[daemon.shared_exits]]
+id = "atrust"
+name = "公司内网"
+outbound = "atrust"
+port = 10803
+enabled = true
+
+[sharing.acl]
+# 只允许指定的组网网段使用，且必须带凭据。
+allow_any = false
+allow_loopback = true
+peers = ["10.144.0.0/24"]
+username = "znet-share"
+password = "REPLACE-WITH-SHARE-PASSWORD"

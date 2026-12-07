@@ -7,7 +7,6 @@
 //! - macOS / Windows（及未来 Linux）只需实现轻量的 [`PlatformBackend`]，负责各自
 //!   OS 的 TUN 生命周期、路由/DNS 下发与还原、路由自检与物理出口探测。
 
-use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,25 +17,27 @@ use ipnet::IpNet;
 use tokio::sync::{mpsc, Notify, Semaphore};
 use tokio::task::JoinSet;
 
-use znet_daemon::dispatch::is_fake_ip;
 use znet_daemon::logging;
 use znet_daemon::pipeline::{RecoveryBridge, RecoveryHook};
 use znet_platform::{NetworkMonitor, PhysicalInterface, RecoverySupervisor};
-use znet_stack::{parse_udp, UdpDatagram};
+use znet_stack::parse_udp;
 use znet_transport::InterfaceBinding;
 
 use super::tun_common::{
-    build_icmp_port_unreachable, is_direct_outbound, is_ignored_udp_dst, is_tcp,
-    matches_magic_dns_zone, remote_overlay_subnets, spawn_bypass_dns, spawn_magic_dns,
-    UdpSessionTable, MAX_BYPASS_DNS_CONCURRENCY,
+    is_ignored_udp_dst, is_tcp, matches_magic_dns_zone, remote_overlay_subnets, spawn_bypass_dns,
+    spawn_magic_dns, RoutedUdpTable, UdpSessionTable, MAX_BYPASS_DNS_CONCURRENCY,
 };
 use super::*;
 
-const MAX_PENDING_QUIC_ROUTES: usize = 32;
-const MAX_PENDING_QUIC_PACKETS_PER_FLOW: usize = 32;
 const NETWORK_MONITOR_INTERVAL: Duration = Duration::from_secs(1);
 
-struct NotifyRecovery(Arc<Notify>);
+#[derive(Default)]
+struct NotifyRecovery {
+    wake_pending: AtomicBool,
+    interface_changed: AtomicBool,
+    recovery_notify: Notify,
+    overlay_reprobe_notify: Arc<Notify>,
+}
 
 impl RecoveryHook for NotifyRecovery {
     fn refresh_interface(&self, interface: Option<&PhysicalInterface>) {
@@ -47,15 +48,17 @@ impl RecoveryHook for NotifyRecovery {
                 interface.map(|interface| &interface.name)
             ),
         );
+        self.interface_changed.store(true, Ordering::Release);
+        self.recovery_notify.notify_one();
+        self.overlay_reprobe_notify.notify_one();
     }
 
     fn reprobe(&self, reason: &str) {
-        // The supervisor calls refresh_interface before reprobe for every accepted event.
-        logging::info(
-            "network-recovery",
-            format!("requested health check: {reason}"),
-        );
-        self.0.notify_one();
+        if reason == "wake" {
+            self.wake_pending.store(true, Ordering::Release);
+            self.recovery_notify.notify_one();
+            self.overlay_reprobe_notify.notify_one();
+        }
     }
 }
 
@@ -186,10 +189,28 @@ pub(super) async fn real_mode(
     state: Arc<DaemonState>,
     server: BoundControlServer,
     overlay: Option<OverlaySession>,
-    initial_direct_dns: Vec<SocketAddr>,
+    direct_dns: Arc<RwLock<Vec<SocketAddr>>>,
+    overlay_reprobe_notify: Arc<Notify>,
 ) -> Result<(), String> {
     let mut persistent_rx = backend.prepare_startup(&state)?;
-    let direct_dns = Arc::new(RwLock::new(initial_direct_dns));
+    let recovery = Arc::new(NotifyRecovery {
+        overlay_reprobe_notify,
+        ..NotifyRecovery::default()
+    });
+    let monitor_handle = backend.network_monitor().and_then(|monitor| {
+        let bridge = Arc::new(RecoveryBridge::new().with_hook(recovery.clone()));
+        let supervisor = Arc::new(RecoverySupervisor::new(monitor, bridge));
+        match supervisor.start(NETWORK_MONITOR_INTERVAL) {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                logging::warn(
+                    "network-recovery",
+                    format!("{} monitor unavailable: {err}", backend.label()),
+                );
+                None
+            }
+        }
+    });
 
     // 控制面已在启动入口完成 bind：暂停接管期间 daemon 与 UI 必须保持存活。
     let server_state = Arc::clone(&state);
@@ -209,6 +230,7 @@ pub(super) async fn real_mode(
                 Arc::clone(&state),
                 persistent_rx.as_mut(),
                 Arc::clone(&direct_dns),
+                &recovery,
             )
             .await
             {
@@ -232,11 +254,28 @@ pub(super) async fn real_mode(
             }
             tokio::select! {
                 _ = shutdown_signal() => state.set_phase(Phase::Stopping),
+                _ = recovery.recovery_notify.notified() => {
+                    let is_wake = recovery.wake_pending.swap(false, Ordering::AcqRel);
+                    let interface_changed = recovery.interface_changed.swap(false, Ordering::AcqRel);
+                    if is_wake || interface_changed {
+                        let backend = Arc::clone(&backend);
+                        match tokio::task::spawn_blocking(move || backend.probe_physical()).await {
+                            Ok(Some(ep)) => {
+                                let current_runtime = state.runtime().unwrap_or_else(|| Arc::clone(&runtime));
+                                apply_physical_endpoint(&ep, &os_transport, &direct_dns, &current_runtime);
+                                recovery.overlay_reprobe_notify.notify_one();
+                            }
+                            Ok(None) => {}
+                            Err(err) => logging::warn("network-recovery", format!("physical probe failed: {err}")),
+                        }
+                    }
+                }
                 _ = tokio::time::sleep(Duration::from_millis(120)) => {}
             }
         }
     }
 
+    drop(monitor_handle);
     server_task.abort();
     state.set_takeover_active(false);
     state.set_phase(Phase::Stopped);
@@ -283,6 +322,7 @@ async fn takeover_cycle(
     state: Arc<DaemonState>,
     persistent_rx: Option<&mut mpsc::Receiver<Result<Vec<u8>, String>>>,
     direct_dns: Arc<RwLock<Vec<SocketAddr>>>,
+    recovery: &NotifyRecovery,
 ) -> Result<(), String> {
     state.set_phase(Phase::Starting);
 
@@ -290,6 +330,7 @@ async fn takeover_cycle(
     let physical = backend.probe_physical();
     if let Some(ref ep) = physical {
         apply_physical_endpoint(ep, &os_transport, &direct_dns, &runtime);
+        recovery.overlay_reprobe_notify.notify_one();
     }
 
     let remote_subnets = remote_overlay_subnets(&state.overlay_routes(), &config.network.subnets);
@@ -338,6 +379,7 @@ async fn takeover_cycle(
         direct_dns,
         active_physical,
         &mut recovery_jobs,
+        recovery,
     )
     .await;
 
@@ -379,52 +421,45 @@ async fn data_loop(
     rx: &mut mpsc::Receiver<Result<Vec<u8>, String>>,
     direct_dns: Arc<RwLock<Vec<SocketAddr>>>,
     initial_physical: Option<PhysicalEndpoint>,
-    recovery_jobs: &mut JoinSet<bool>,
+    recovery_jobs: &mut JoinSet<(bool, bool, bool)>,
+    recovery: &NotifyRecovery,
 ) -> Result<(), String> {
-    let mut router = Arc::clone(runtime.router());
+    let router = Arc::clone(runtime.router());
+    let scene_router = Arc::new(runtime.scene_router());
     let mut tcp = TcpRelay::new(Arc::clone(&router), Arc::clone(state.registry()))
-        .with_scene_router(Arc::new(runtime.scene_router()));
+        .with_scene_router(Arc::clone(&scene_router));
     let mut dns = runtime.dns_interceptor();
-    let mut scene_router = runtime.scene_router();
     let mut active_epoch = state.epoch();
     let mut dns_enabled = config.dns.enabled;
     let active_config = Arc::new(RwLock::new(config.clone()));
     let tracked_physical = Arc::new(RwLock::new(initial_physical));
 
     let (reply_tx, mut reply_rx) = mpsc::channel::<Vec<u8>>(256);
-    let mut stack_udp = UdpSessionTable::new(Arc::clone(&transport), false, reply_tx.clone());
+    let mut direct_dns_udp = UdpSessionTable::new(Arc::clone(&transport), false, reply_tx.clone());
+    let mut routed_udp = RoutedUdpTable::new(
+        router,
+        scene_router,
+        Arc::clone(runtime.dns()),
+        Arc::clone(state.registry()),
+        reply_tx.clone(),
+    );
     let dns_limit = Arc::new(Semaphore::new(MAX_BYPASS_DNS_CONCURRENCY));
     let mut tick = tokio::time::interval(Duration::from_millis(10));
-    let mut quic_routes = JoinSet::<(u64, (SocketAddr, SocketAddr), bool)>::new();
-    let mut pending_quic = HashMap::<_, (tokio::task::Id, Vec<(UdpDatagram, Vec<u8>)>)>::new();
 
     let recovery_interval = config.daemon.recovery_poll().max(Duration::from_secs(2));
-    let mut recovery_tick =
-        tokio::time::interval_at(tokio::time::Instant::now() + recovery_interval, recovery_interval);
+    let mut recovery_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + recovery_interval,
+        recovery_interval,
+    );
     recovery_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let recovery_busy = AtomicBool::new(false);
-    let recovery_notify = Arc::new(Notify::new());
-    let _monitor = backend.network_monitor().and_then(|monitor| {
-        let hook = Arc::new(NotifyRecovery(Arc::clone(&recovery_notify)));
-        let bridge = Arc::new(RecoveryBridge::new().with_hook(hook));
-        let supervisor = Arc::new(RecoverySupervisor::new(monitor, bridge));
-        match supervisor.start(NETWORK_MONITOR_INTERVAL) {
-            Ok(handle) => Some(handle),
-            Err(err) => {
-                logging::warn(
-                    "network-recovery",
-                    format!("{} monitor unavailable: {err}", backend.label()),
-                );
-                None
-            }
-        }
-    });
 
     loop {
         tokio::select! {
             _ = shutdown_signal() => {
                 state.set_phase(Phase::Stopping);
-                stack_udp.clear();
+                routed_udp.clear();
+                direct_dns_udp.clear();
                 return Ok(());
             }
             reply = reply_rx.recv() => {
@@ -432,34 +467,21 @@ async fn data_loop(
                     writer.write_packet(&reply)?;
                 }
             }
-            result = quic_routes.join_next(), if !quic_routes.is_empty() => {
-                match result {
-                    Some(Ok((epoch, key, proxied))) => {
-                        if let Some((_, packets)) = pending_quic.remove(&key) {
-                            if epoch == state.epoch() {
-                                for (datagram, packet) in packets {
-                                    if proxied {
-                                        if let Some(icmp) = build_icmp_port_unreachable(&packet) {
-                                            let _ = writer.write_packet(&icmp);
-                                        }
-                                    } else {
-                                        stack_udp.forward(datagram);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Some(Err(err)) => pending_quic.retain(|_, (id, _)| *id != err.id()),
-                    None => {}
-                }
-            }
             _ = recovery_tick.tick() => {
                 if !recovery_busy.load(Ordering::Acquire) {
-                    recovery_notify.notify_one();
+                    recovery.recovery_notify.notify_one();
                 }
             }
             // Leave the notification pending while a check is in flight.
-            _ = recovery_notify.notified(), if !recovery_busy.load(Ordering::Acquire) => {
+            _ = recovery.recovery_notify.notified(), if !recovery_busy.load(Ordering::Acquire) => {
+                let is_wake = recovery.wake_pending.swap(false, Ordering::AcqRel);
+                let interface_changed = recovery.interface_changed.swap(false, Ordering::AcqRel);
+                if is_wake {
+                    logging::info(
+                        "network-recovery",
+                        "system wake detected; refreshing physical interface, sessions, DNS and overlay",
+                    );
+                }
                 recovery_busy.store(true, Ordering::Release);
                 let backend = Arc::clone(&backend);
                 let tun_name = tun_name.clone();
@@ -470,34 +492,51 @@ async fn data_loop(
                 let current_runtime = state.runtime().unwrap_or_else(|| Arc::clone(&runtime));
                 recovery_jobs.spawn_blocking(move || {
                     let current_phys = tracked.read().unwrap_or_else(|e| e.into_inner()).clone();
-                    match backend.check_and_heal(&tun_name, &cfg, current_phys.as_ref()) {
-                        HealthCheck::Healthy => false,
+                    let health = backend.check_and_heal(&tun_name, &cfg, current_phys.as_ref());
+                    let explicitly_refreshed = matches!(health, HealthCheck::PhysicalRefreshed(_));
+                    let (reapply, endpoint) = match health {
+                        HealthCheck::Healthy => (false, None),
                         HealthCheck::Healed(msg) => {
                             logging::warn("route-heal", msg);
-                            false
+                            (false, None)
                         }
-                        HealthCheck::PhysicalRefreshed(ep) => {
-                            apply_physical_endpoint(&ep, &os_transport, &direct_dns, &current_runtime);
-                            *tracked.write().unwrap_or_else(|e| e.into_inner()) = Some(ep);
-                            false
-                        }
+                        HealthCheck::PhysicalRefreshed(ep) => (false, Some(ep)),
                         HealthCheck::NeedReapply { reason, next_physical } => {
                             logging::warn("route-heal", format!("{reason}; recycling takeover"));
-                            if let Some(ep) = next_physical {
-                                apply_physical_endpoint(&ep, &os_transport, &direct_dns, &current_runtime);
-                                *tracked.write().unwrap_or_else(|e| e.into_inner()) = Some(ep);
-                            }
-                            true
+                            (true, next_physical)
                         }
+                    };
+                    // A healthy route table can still leave socket bindings and DNS
+                    // stale after sleep. Reuse a freshly discovered endpoint if present.
+                    let endpoint = endpoint.or_else(|| {
+                        if is_wake || interface_changed { backend.probe_physical() } else { None }
+                    });
+                    let physical_refreshed = explicitly_refreshed || endpoint.as_ref().is_some_and(|ep| Some(ep) != current_phys.as_ref());
+                    if let Some(ep) = endpoint {
+                        apply_physical_endpoint(&ep, &os_transport, &direct_dns, &current_runtime);
+                        *tracked.write().unwrap_or_else(|e| e.into_inner()) = Some(ep);
                     }
+                    (reapply, is_wake, physical_refreshed)
                 });
             }
             result = recovery_jobs.join_next(), if !recovery_jobs.is_empty() => {
                 recovery_busy.store(false, Ordering::Release);
                 match result {
-                    Some(Ok(true)) => {
-                        stack_udp.clear();
-                        return Ok(());
+                    Some(Ok((reapply, is_wake, physical_refreshed))) => {
+                        if is_wake || physical_refreshed || reapply {
+                            routed_udp.clear();
+                            direct_dns_udp.clear();
+                        }
+                        if is_wake || physical_refreshed {
+                            let cancelled = state.registry().converge_all();
+                            if cancelled == 0 {
+                                state.registry().flush_dns(if is_wake { "wake" } else { "interface-change" });
+                            }
+                            recovery.overlay_reprobe_notify.notify_one();
+                        }
+                        if reapply {
+                            return Ok(());
+                        }
                     }
                     Some(Err(err)) => {
                         logging::warn("network-recovery", format!("health check failed: {err}"));
@@ -507,25 +546,22 @@ async fn data_loop(
             }
             _ = tick.tick() => {
                 if state.phase() == Phase::Stopping || !state.takeover_desired() {
-                    stack_udp.clear();
+                    routed_udp.clear();
+                    direct_dns_udp.clear();
                     return Ok(());
                 }
                 let next_epoch = state.epoch();
                 if next_epoch != active_epoch {
                     if let Some(current) = state.runtime() {
-                        router = Arc::clone(current.router());
-                        tcp.update_routing(
-                            Arc::clone(&router),
-                            Arc::new(current.scene_router()),
-                        );
+                        let router = Arc::clone(current.router());
+                        let scene_router = Arc::new(current.scene_router());
+                        tcp.update_routing(Arc::clone(&router), Arc::clone(&scene_router));
+                        routed_udp.update_routing(router, scene_router, Arc::clone(current.dns()));
                         dns = current.dns_interceptor();
-                        scene_router = current.scene_router();
-                        quic_routes = JoinSet::new();
-                        pending_quic.clear();
                         dns_enabled = current.config().dns.enabled;
                         *active_config.write().unwrap_or_else(|e| e.into_inner()) =
                             current.config().clone();
-                        stack_udp.clear();
+                        direct_dns_udp.clear();
                     }
                     active_epoch = next_epoch;
                 }
@@ -533,7 +569,8 @@ async fn data_loop(
                 for packet in tcp.pump(now).await.map_err(|err| err.to_string())? {
                     writer.write_packet(&packet)?;
                 }
-                stack_udp.purge_finished();
+                routed_udp.purge_finished();
+                direct_dns_udp.purge_finished();
             }
             frame = rx.recv() => {
                 let Some(frame) = frame else {
@@ -604,54 +641,12 @@ async fn data_loop(
                     if is_ignored_udp_dst(datagram.dst.ip()) {
                         continue;
                     }
-                }
-
-                // 双 TUN 解耦架构下，组网 VIP 与对端子网由操作系统路由直接进出 EasyTier 原生 TUN，
-                // 进入 z-net 代理 TUN 的所有报文统一走 znet-stack + 规则引擎分流。
-                if let Ok(datagram) = parse_udp(&packet) {
-                    if is_fake_ip(datagram.dst.ip()) {
-                        if let Some(icmp) = build_icmp_port_unreachable(&packet) {
-                            let _ = writer.write_packet(&icmp);
-                        }
-                        continue;
+                    // 普通 UDP 交给场景分流，关闭内置 DNS 时保留原来的 53 端口直连。
+                    if datagram.dst.port() == 53 {
+                        direct_dns_udp.forward(datagram);
+                    } else {
+                        routed_udp.forward(datagram, packet);
                     }
-                    if datagram.dst.port() == 443 {
-                        let key = (datagram.src, datagram.dst);
-                        if let Some((_, packets)) = pending_quic.get_mut(&key) {
-                            if packets.len() < MAX_PENDING_QUIC_PACKETS_PER_FLOW {
-                                packets.push((datagram, packet));
-                            }
-                            continue;
-                        }
-                        let target = znet_core::Target::Ip(datagram.dst);
-                        let Some(route) = scene_router.decide_without_process(&target, datagram.dst) else {
-                            if quic_routes.len() < MAX_PENDING_QUIC_ROUTES {
-                                let scene_router = scene_router.clone();
-                                let router = Arc::clone(&router);
-                                let task = quic_routes.spawn(async move {
-                                    let route = scene_router.decide_async(
-                                        &target, key.0, key.1,
-                                        znet_platform::SocketProto::Udp,
-                                    ).await;
-                                    let proxied = route.as_ref()
-                                        .is_some_and(|r| !is_direct_outbound(&router, &r.outbound));
-                                    (active_epoch, key, proxied)
-                                });
-                                pending_quic.insert(key, (task.id(), vec![(datagram, packet)]));
-                            }
-                            continue;
-                        };
-                        let proxied_quic = route
-                            .as_ref()
-                            .is_some_and(|r| !is_direct_outbound(&router, &r.outbound));
-                        if proxied_quic {
-                            if let Some(icmp) = build_icmp_port_unreachable(&packet) {
-                                let _ = writer.write_packet(&icmp);
-                            }
-                            continue;
-                        }
-                    }
-                    stack_udp.forward(datagram);
                 } else if is_tcp(&packet) {
                     for packet in tcp
                         .on_packet(packet, now)
@@ -669,11 +664,13 @@ async fn data_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use znet_daemon::conns::{ConnectionRecord, RecordingDnsPurge};
     use znet_platform::{InterfaceKind, MockNetworkMonitor, NetworkEvent};
 
     struct MockBackend {
         monitor: Arc<MockNetworkMonitor>,
         checks: mpsc::UnboundedSender<()>,
+        physical: PhysicalEndpoint,
         first_check: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     }
 
@@ -690,7 +687,7 @@ mod tests {
         }
 
         fn probe_physical(&self) -> Option<PhysicalEndpoint> {
-            None
+            Some(self.physical.clone())
         }
 
         fn network_monitor(&self) -> Option<Arc<dyn NetworkMonitor>> {
@@ -703,17 +700,13 @@ mod tests {
             _remote_subnets: &[IpNet],
             _physical: Option<&PhysicalEndpoint>,
         ) -> Result<TakeoverSession, String> {
-            let monitor = self.monitor.clone();
             Ok(TakeoverSession::new(
                 "mock0".into(),
                 Arc::new(MockWriter),
                 None,
                 None,
                 false,
-                move || {
-                    assert_eq!(monitor.subscribers(), 0);
-                    Ok(())
-                },
+                || Ok(()),
             ))
         }
 
@@ -727,6 +720,7 @@ mod tests {
             self.checks.send(()).unwrap();
             if let Some(gate) = gate {
                 gate.recv_timeout(Duration::from_secs(5)).unwrap();
+                return HealthCheck::PhysicalRefreshed(self.physical.clone());
             }
             HealthCheck::Healthy
         }
@@ -741,7 +735,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn monitor_events_run_health_checks_before_fallback_and_stop_before_restore() {
+    async fn interface_change_refresh_converges_sessions_and_reprobes_overlay() {
         let config = ZnetConfig::parse(
             r#"
             [network]
@@ -761,16 +755,36 @@ mod tests {
         let monitor = Arc::new(MockNetworkMonitor::default());
         let (checks, mut started) = mpsc::unbounded_channel();
         let (release, gate) = std::sync::mpsc::channel();
+        let dns_server = SocketAddr::from(([192, 0, 2, 53], 53));
         let backend = Arc::new(MockBackend {
             monitor: monitor.clone(),
             checks,
+            physical: PhysicalEndpoint {
+                name: "test0".to_owned(),
+                index: NonZeroU32::new(1),
+                gateway: None,
+                dns_upstreams: vec![dns_server],
+            },
             first_check: std::sync::Mutex::new(Some(gate)),
         });
         let os_transport = Arc::new(OsTransport::new());
         let transport: Arc<dyn Transport> = os_transport.clone();
         let runtime = Arc::new(Runtime::build(config.clone(), transport.clone()).unwrap());
-        let state = Arc::new(DaemonState::new());
+        let purge = Arc::new(RecordingDnsPurge::default());
+        let registry = Arc::new(ConnectionRegistry::with_purge(purge.clone()));
+        let (_, cancellation) = registry.register(ConnectionRecord::new("example.com:443"));
+        let state = Arc::new(DaemonState::new().with_registry(registry.clone()));
         let cycle_state = state.clone();
+        let overlay_notify = Arc::new(Notify::new());
+        let recovery = Arc::new(NotifyRecovery {
+            overlay_reprobe_notify: Arc::clone(&overlay_notify),
+            ..NotifyRecovery::default()
+        });
+        let bridge = Arc::new(RecoveryBridge::new().with_hook(recovery.clone()));
+        let supervisor = Arc::new(RecoverySupervisor::new(monitor.clone(), bridge));
+        let handle = supervisor.start(NETWORK_MONITOR_INTERVAL).unwrap();
+        let direct_dns = Arc::new(RwLock::new(Vec::new()));
+        let cycle_direct_dns = Arc::clone(&direct_dns);
         let (_packet_tx, mut rx) = mpsc::channel(1);
         let cycle = tokio::spawn(async move {
             takeover_cycle(
@@ -781,7 +795,8 @@ mod tests {
                 runtime,
                 cycle_state,
                 Some(&mut rx),
-                Arc::new(RwLock::new(Vec::new())),
+                cycle_direct_dns,
+                &recovery,
             )
             .await
         });
@@ -790,18 +805,40 @@ mod tests {
             while monitor.subscribers() == 0 {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
+            while !state.status().takeover {
+                tokio::task::yield_now().await;
+            }
+            overlay_notify.notified().await;
             assert!(started.try_recv().is_err());
             assert_eq!(
                 monitor.emit(NetworkEvent::InterfaceChanged {
                     previous: None,
-                    current: Some(PhysicalInterface::new("test0", 1, InterfaceKind::Wifi, None)),
+                    current: Some(PhysicalInterface::new(
+                        "test0",
+                        1,
+                        InterfaceKind::Wifi,
+                        None
+                    )),
                 }),
                 1
             );
             assert_eq!(started.recv().await, Some(()));
-            assert_eq!(monitor.emit(NetworkEvent::Wake), 1);
+            overlay_notify.notified().await;
+            direct_dns.write().unwrap().clear();
+            assert!(!cancellation.is_cancelled());
             release.send(()).unwrap();
+            overlay_notify.notified().await;
+            assert_eq!(*direct_dns.read().unwrap(), [dns_server]);
+            assert!(cancellation.is_cancelled());
+            assert!(registry.snapshot().is_empty());
+            assert_eq!(purge.reasons(), ["exit-change"]);
+
+            assert_eq!(monitor.emit(NetworkEvent::Wake), 1);
             assert_eq!(started.recv().await, Some(()));
+            while purge.reasons().len() < 2 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(purge.reasons(), ["exit-change", "wake"]);
 
             state.set_takeover_desired(false);
             cycle.await.unwrap().unwrap();
@@ -809,6 +846,30 @@ mod tests {
         .await
         .expect("event checks and shutdown must finish before the 60-second fallback tick");
 
+        assert_eq!(monitor.subscribers(), 1);
+        drop(handle);
         assert_eq!(monitor.emit(NetworkEvent::Wake), 0);
+    }
+
+    #[tokio::test]
+    async fn wake_through_recovery_bridge_marks_pending_and_notifies() {
+        let recovery = Arc::new(NotifyRecovery::default());
+        let bridge = Arc::new(RecoveryBridge::new().with_hook(recovery.clone()));
+        let monitor = Arc::new(MockNetworkMonitor::new(None));
+        let supervisor = Arc::new(RecoverySupervisor::new(monitor.clone(), bridge.clone()));
+        let _handle = supervisor.start(NETWORK_MONITOR_INTERVAL).unwrap();
+
+        assert_eq!(monitor.emit(NetworkEvent::Wake), 1);
+        assert_eq!(bridge.trace().last_reason.as_deref(), Some("wake"));
+        tokio::time::timeout(Duration::from_secs(1), recovery.recovery_notify.notified())
+            .await
+            .expect("wake must notify the recovery loop");
+        assert!(recovery.wake_pending.swap(false, Ordering::AcqRel));
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            recovery.overlay_reprobe_notify.notified(),
+        )
+        .await
+        .expect("wake must notify overlay without an active takeover");
     }
 }

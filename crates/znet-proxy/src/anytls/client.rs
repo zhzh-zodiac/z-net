@@ -14,7 +14,7 @@
 //! 读 / 写各起一个拷贝任务，因此底层可以是 `OsTransport` 的 TCP，
 //! 也可以是 EasyTier 虚拟 Socket，协议代码一行都不用改。
 
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use rustls::pki_types::ServerName;
 use sha2::{Digest, Sha256};
@@ -308,21 +308,28 @@ fn insecure_config(provider: Arc<rustls::crypto::CryptoProvider>) -> rustls::Cli
 
 /// 使用系统根证书的配置。
 fn secure_config(provider: Arc<rustls::crypto::CryptoProvider>) -> NetResult<rustls::ClientConfig> {
-    let mut roots = rustls::RootCertStore::empty();
-    let native = rustls_native_certs::load_native_certs();
-    for cert in native.certs {
-        // 个别坏证书不应让整条线路不可用。
-        let _ = roots.add(cert);
-    }
-    if roots.is_empty() {
-        return Err(NetError::Config(
-            "no native root certificates found; self-signed nodes need skip-cert-verify".into(),
-        ));
-    }
+    static NATIVE_ROOTS: OnceLock<Result<Arc<rustls::RootCertStore>, String>> = OnceLock::new();
+    let roots = NATIVE_ROOTS
+        .get_or_init(|| {
+            let mut roots = rustls::RootCertStore::empty();
+            for cert in rustls_native_certs::load_native_certs().certs {
+                // 个别坏证书不应让整条线路不可用。
+                let _ = roots.add(cert);
+            }
+            if roots.is_empty() {
+                return Err(
+                    "no native root certificates found; self-signed nodes need skip-cert-verify"
+                        .into(),
+                );
+            }
+            Ok(Arc::new(roots))
+        })
+        .as_ref()
+        .map_err(|err| NetError::Config(err.clone()))?;
     Ok(rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|err| NetError::Config(format!("tls protocol versions: {err}")))?
-        .with_root_certificates(roots)
+        .with_root_certificates(Arc::clone(roots))
         .with_no_client_auth())
 }
 

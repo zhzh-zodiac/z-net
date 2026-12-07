@@ -80,6 +80,48 @@ impl RouteEntry {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedExitRuntimeStatus {
+    pub id: String,
+    pub port: u16,
+    pub listen_addr: String,
+    pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharingAclStatus {
+    #[serde(default)]
+    pub allow_any: bool,
+    #[serde(default = "default_true")]
+    pub allow_loopback: bool,
+    #[serde(default)]
+    pub peers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub auth_required: bool,
+}
+
+impl Default for SharingAclStatus {
+    fn default() -> Self {
+        Self::from(&crate::config::ExitAclConfig::default())
+    }
+}
+
+impl From<&crate::config::ExitAclConfig> for SharingAclStatus {
+    fn from(acl: &crate::config::ExitAclConfig) -> Self {
+        Self {
+            allow_any: acl.allow_any,
+            allow_loopback: acl.allow_loopback,
+            peers: acl.peers.clone(),
+            username: acl.username.clone(),
+            auth_required: acl.username.is_some() && acl.password.is_some(),
+        }
+    }
+}
+
 /// `status` 报告。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatusReport {
@@ -132,6 +174,14 @@ pub struct StatusReport {
     pub enable_exit_node: bool,
     #[serde(default)]
     pub shared_exits: Vec<crate::config::SharedExitConfig>,
+    #[serde(default)]
+    pub shared_exit_status: Vec<SharedExitRuntimeStatus>,
+    #[serde(default)]
+    pub discovery_running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery_error: Option<String>,
+    #[serde(default)]
+    pub sharing_acl: SharingAclStatus,
     /// 最近一次启动覆盖网失败的原因。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlay_error: Option<String>,
@@ -197,6 +247,9 @@ struct Inner {
     /// EasyTier 子进程状态（由后台 supervisor 维护）。
     overlay_running: bool,
     overlay_error: Option<String>,
+    shared_exit_status: Vec<SharedExitRuntimeStatus>,
+    discovery_running: bool,
+    discovery_error: Option<String>,
     takeover_error: Option<String>,
     /// 组网配置世代：`net join` 每次推进它，触发 supervisor 热重启 EasyTier。
     overlay_generation: u64,
@@ -247,6 +300,9 @@ impl DaemonState {
                 subnets_config: Vec::new(),
                 overlay_running: false,
                 overlay_error: None,
+                shared_exit_status: Vec::new(),
+                discovery_running: false,
+                discovery_error: None,
                 takeover_error: None,
                 overlay_generation: 0,
             }),
@@ -365,7 +421,60 @@ impl DaemonState {
                     .sum()
             }
             Some(id) => self.registry.converge_scene(id),
-            None => self.registry.converge_all(),
+            None => {
+                let scene_changes =
+                    current
+                        .as_ref()
+                        .zip(rebuilt.as_ref())
+                        .and_then(|(old, new)| {
+                            let mut previous = old.config().clone();
+                            let old_scenes =
+                                std::mem::replace(&mut previous.scenes, config.scenes.clone());
+                            let old_groups = std::mem::replace(
+                                &mut previous.scene_groups,
+                                config.scene_groups.clone(),
+                            );
+                            if &previous != config || old.subscriptions() != new.subscriptions() {
+                                return None;
+                            }
+                            // Scene edits only converge local routing scopes. Shared exits have their
+                            // own listener policy and track changes to their selected outbound.
+                            let mut changed = std::collections::HashSet::new();
+                            for (before, after) in
+                                [(&old_scenes, &config.scenes), (&config.scenes, &old_scenes)]
+                            {
+                                changed.extend(
+                                    before
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(index, scene)| after.get(*index) != Some(*scene))
+                                        .map(|(_, scene)| scene.id.clone()),
+                                );
+                            }
+                            for (before, after) in [
+                                (&old_groups, &config.scene_groups),
+                                (&config.scene_groups, &old_groups),
+                            ] {
+                                for (_, group) in before
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(index, group)| after.get(*index) != Some(*group))
+                                {
+                                    changed.extend(
+                                        group
+                                            .scenes
+                                            .iter()
+                                            .map(|scene| format!("{}/{}", group.id, scene.id)),
+                                    );
+                                }
+                            }
+                            Some(changed)
+                        });
+                match scene_changes {
+                    Some(ids) => ids.iter().map(|id| self.registry.converge_scene(id)).sum(),
+                    None => self.registry.converge_all(),
+                }
+            }
         };
         // 即使没有存量连接被断开（例如刚开启公司内网场景），也要刷新一次系统 DNS 缓存，
         // 清除 OS 侧的公网 NXDOMAIN 负缓存；同时保留内存中的 FakeIpPool 反查表，避免
@@ -942,6 +1051,18 @@ impl DaemonState {
         }).collect()
     }
 
+    pub fn set_shared_exit_status(
+        &self,
+        statuses: Vec<SharedExitRuntimeStatus>,
+        discovery_running: bool,
+        discovery_error: Option<String>,
+    ) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.shared_exit_status = statuses;
+        inner.discovery_running = discovery_running;
+        inner.discovery_error = discovery_error;
+    }
+
     /// 生成 `status` 报告。
     pub fn status(&self) -> StatusReport {
         let connections = self.registry.len();
@@ -985,7 +1106,13 @@ impl DaemonState {
             shared_exits: self.runtime().map_or_else(Vec::new, |runtime| {
                 runtime.config().daemon.shared_exits.clone()
             }),
+            sharing_acl: self.runtime().map_or_else(Default::default, |runtime| {
+                SharingAclStatus::from(&runtime.config().sharing.acl)
+            }),
             overlay_error: inner.overlay_error.clone(),
+            shared_exit_status: inner.shared_exit_status.clone(),
+            discovery_running: inner.discovery_running,
+            discovery_error: inner.discovery_error.clone(),
             takeover_error: inner.takeover_error.clone(),
             debug_logging: crate::logging::is_enabled(),
             log_path: crate::logging::log_path().map(|p| p.display().to_string()),
@@ -1273,6 +1400,42 @@ mod tests {
             &net("192.168.1.0/24"),
             IpAddr::V4(Ipv4Addr::new(192, 168, 2, 5))
         ));
+    }
+
+    #[test]
+    fn scene_group_reload_converges_local_routes_and_preserves_shared_exit_udp() {
+        use crate::conns::ConnectionRecord;
+
+        let mut config =
+            crate::config::ZnetConfig::parse(include_str!("../../../examples/znet.example.toml"))
+                .unwrap();
+        let config_scene = znet_core::SceneRuleGroup::enabled("child", "Child", "direct");
+        config.scene_groups.push(znet_core::SceneGroup {
+            id: "local".into(),
+            name: "Local".into(),
+            enabled: true,
+            source: Default::default(),
+            scenes: vec![config_scene],
+            skipped_rule_count: 0,
+        });
+        let transport = Arc::new(znet_transport::MockTransport::new());
+        let runtime = crate::runtime::Runtime::build(config.clone(), transport).unwrap();
+        let state = DaemonState::new().with_runtime(Arc::new(runtime));
+        let (_, local) = state
+            .registry()
+            .register(ConnectionRecord::new("example.com:443").with_scene("local/child"));
+        let (_, shared) = state.registry().register(
+            ConnectionRecord::new("udp:10.144.0.3")
+                .with_scene("shared-exit:direct")
+                .with_outbound("direct"),
+        );
+
+        config.scene_groups[0].enabled = false;
+        let outcome = state.reload_config(&config).unwrap();
+        assert!(outcome.runtime_rebuilt);
+        assert_eq!(outcome.connections_cancelled, 1);
+        assert!(local.is_cancelled());
+        assert!(!shared.is_cancelled());
     }
 
     /// `reload_config` 必须先换运行期再推进 epoch。

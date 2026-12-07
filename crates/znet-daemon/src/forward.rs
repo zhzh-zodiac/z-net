@@ -39,7 +39,8 @@ use znet_proxy::vmess::VmessClient;
 use znet_proxy::{Auth, HttpConnectClient, ProxyAuth, Socks5Client};
 use znet_stack::{TcpEvent, TcpTerminator, UdpDatagram, UdpKey, UdpNat};
 use znet_transport::{
-    BoxDatagram, BoxFuture, BoxStreamConn, Datagram, HostResolver, StreamConn, Transport,
+    BoxDatagram, BoxFuture, BoxStreamAcceptor, BoxStreamConn, Datagram, HostResolver, StreamConn,
+    Transport,
 };
 
 use crate::conns::{Cancellation, ConnectionId, ConnectionRecord, ConnectionRegistry};
@@ -517,11 +518,8 @@ impl Line {
                 up_mbps,
                 down_mbps,
             } => {
-                let mut outbound = znet_core::Hysteria2Outbound::new(
-                    "",
-                    server.clone(),
-                    password.clone(),
-                );
+                let mut outbound =
+                    znet_core::Hysteria2Outbound::new("", server.clone(), password.clone());
                 outbound.sni = sni.clone();
                 outbound.skip_cert_verify = *skip_cert_verify;
                 outbound.obfs = obfs.clone();
@@ -542,15 +540,65 @@ impl Line {
     /// `remote` 是 NAT 会话固定下来的真实目标；HTTP CONNECT 没有 UDP 语义，
     /// 明确报 [`NetError::Unsupported`]，不静默丢弃。
     pub async fn connect_udp(&self, remote: SocketAddr) -> NetResult<BoxDatagram> {
+        self.connect_udp_target(&Target::Ip(remote), remote).await
+    }
+
+    pub fn supports_udp(&self) -> bool {
+        matches!(
+            self,
+            Line::Direct { .. }
+                | Line::OverlayDirect { .. }
+                | Line::Socks5 { .. }
+                | Line::AnyTls { udp: true, .. }
+        )
+    }
+
+    pub async fn connect_udp_target(
+        &self,
+        target: &Target,
+        logical_dest: SocketAddr,
+    ) -> NetResult<BoxDatagram> {
         match self {
             Line::OverlayDirect { transport } => {
-                transport
-                    .bind_udp(Endpoint::overlay(remote.ip(), remote.port()))
-                    .await
+                let Target::Ip(remote) = target else {
+                    return Err(NetError::Unsupported(
+                        "overlay direct requires an IP".into(),
+                    ));
+                };
+                let remote = Endpoint::overlay(remote.ip(), remote.port());
+                let inner = transport.bind_udp(remote).await?;
+                Ok(Box::new(FixedRemoteDatagram {
+                    inner,
+                    remote,
+                    logical_dest,
+                }))
             }
-            Line::Direct { transport, .. } => {
-                let local = if remote.is_ipv4() { SocketAddr::from(([0;4],0)) } else { SocketAddr::from(([0;8],0)) };
-                transport.bind_udp(Endpoint::direct(local)).await
+            Line::Direct {
+                transport,
+                resolver,
+            } => {
+                let resolved = match target {
+                    Target::Ip(addr) => *addr,
+                    Target::Domain { host, port } => {
+                        let resolver = resolver.as_ref().ok_or_else(|| {
+                            NetError::Unsupported(format!(
+                                "direct line cannot dial domain {host}:{port} without resolution"
+                            ))
+                        })?;
+                        SocketAddr::new(resolver.resolve(host).await?, *port)
+                    }
+                };
+                let local = if resolved.is_ipv4() {
+                    SocketAddr::from(([0; 4], 0))
+                } else {
+                    SocketAddr::from(([0; 8], 0))
+                };
+                let inner = transport.bind_udp(Endpoint::direct(local)).await?;
+                Ok(Box::new(FixedRemoteDatagram {
+                    inner,
+                    remote: Endpoint::direct(resolved),
+                    logical_dest,
+                }))
             }
             Line::Socks5 {
                 transport,
@@ -564,7 +612,11 @@ impl Line {
                     client = client.with_resolver(Arc::clone(resolver));
                 }
                 let association = client.associate_udp().await?;
-                Ok(Box::new(Socks5Datagram { inner: association }))
+                Ok(Box::new(Socks5Datagram {
+                    inner: association,
+                    target: target.clone(),
+                    logical_dest,
+                }))
             }
             Line::AnyTls {
                 transport,
@@ -579,8 +631,12 @@ impl Line {
                 if !udp {
                     return Err(NetError::Unsupported("AnyTLS node has UDP disabled".into()));
                 }
-                let mut client =
-                    AnyTlsClient::new(Arc::clone(transport), server.clone(), password.clone());
+                let lifetime = UdpStreamLifetime(Cancellation::new());
+                let transport = Arc::new(UdpStreamTransport {
+                    inner: Arc::clone(transport),
+                    cancellation: Arc::clone(&lifetime.0),
+                });
+                let mut client = AnyTlsClient::new(transport, server.clone(), password.clone());
                 if let Some(resolver) = resolver {
                     client = client.with_resolver(Arc::clone(resolver));
                 }
@@ -590,9 +646,12 @@ impl Line {
                 let socket = client
                     .with_alpn(alpn.clone())
                     .with_skip_cert_verify(*skip_cert_verify)
-                    .connect_udp(remote)
+                    .connect_udp_target(target, logical_dest)
                     .await?;
-                Ok(Box::new(socket))
+                Ok(Box::new(ScopedAnyTlsDatagram {
+                    socket,
+                    _lifetime: lifetime,
+                }))
             }
             Line::Http { .. } => Err(NetError::Unsupported(
                 "http connect lines do not support udp".into(),
@@ -619,16 +678,167 @@ impl Line {
     }
 }
 
+/// AnyTLS bridges TCP in background tasks. Tie both halves to the UDP socket so
+/// dropping it also closes a stalled upstream connection, including during handshake.
+struct UdpStreamLifetime(Arc<Cancellation>);
+
+impl Drop for UdpStreamLifetime {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+struct ScopedAnyTlsDatagram {
+    socket: znet_proxy::anytls::AnyTlsUdpSocket,
+    _lifetime: UdpStreamLifetime,
+}
+
+impl Datagram for ScopedAnyTlsDatagram {
+    fn send_to<'a>(&'a mut self, buf: &'a [u8], dst: Endpoint) -> BoxFuture<'a, io::Result<usize>> {
+        self.socket.send_to(buf, dst)
+    }
+
+    fn recv_from<'a>(
+        &'a mut self,
+        buf: &'a mut [u8],
+    ) -> BoxFuture<'a, io::Result<(usize, Endpoint)>> {
+        self.socket.recv_from(buf)
+    }
+
+    fn local_endpoint(&self) -> Option<Endpoint> {
+        self.socket.local_endpoint()
+    }
+}
+
+struct UdpStreamTransport {
+    inner: Arc<dyn Transport>,
+    cancellation: Arc<Cancellation>,
+}
+
+impl Transport for UdpStreamTransport {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn dial(&self, dst: Endpoint) -> BoxFuture<'_, NetResult<BoxStreamConn>> {
+        Box::pin(async move {
+            let inner = self.inner.dial(dst).await?;
+            Ok(Box::new(UdpStreamConn {
+                inner,
+                cancellation: Arc::clone(&self.cancellation),
+            }) as BoxStreamConn)
+        })
+    }
+
+    fn listen(&self, local: Endpoint) -> BoxFuture<'_, NetResult<BoxStreamAcceptor>> {
+        self.inner.listen(local)
+    }
+
+    fn bind_udp(&self, local: Endpoint) -> BoxFuture<'_, NetResult<BoxDatagram>> {
+        self.inner.bind_udp(local)
+    }
+}
+
+struct UdpStreamConn {
+    inner: BoxStreamConn,
+    cancellation: Arc<Cancellation>,
+}
+
+impl StreamConn for UdpStreamConn {
+    fn read<'a>(&'a mut self, buf: &'a mut [u8]) -> BoxFuture<'a, io::Result<usize>> {
+        Box::pin(async move {
+            tokio::select! {
+                biased;
+                _ = self.cancellation.cancelled() => Ok(0),
+                result = self.inner.read(buf) => result,
+            }
+        })
+    }
+
+    fn write_all<'a>(&'a mut self, buf: &'a [u8]) -> BoxFuture<'a, io::Result<()>> {
+        Box::pin(async move {
+            tokio::select! {
+                biased;
+                _ = self.cancellation.cancelled() => Err(io::ErrorKind::BrokenPipe.into()),
+                result = self.inner.write_all(buf) => result,
+            }
+        })
+    }
+
+    fn shutdown(&mut self) -> BoxFuture<'_, io::Result<()>> {
+        Box::pin(async move {
+            tokio::time::timeout(Duration::from_millis(200), self.inner.shutdown())
+                .await
+                .unwrap_or(Ok(()))
+        })
+    }
+
+    fn split_conn(self: Box<Self>) -> Option<(BoxStreamConn, BoxStreamConn)> {
+        let (read, write) = self.inner.split_conn()?;
+        Some((
+            Box::new(Self {
+                inner: read,
+                cancellation: Arc::clone(&self.cancellation),
+            }),
+            Box::new(Self {
+                inner: write,
+                cancellation: self.cancellation,
+            }),
+        ))
+    }
+}
+
+/// Adapt a fixed upstream endpoint to the original TUN destination.
+struct FixedRemoteDatagram {
+    inner: BoxDatagram,
+    remote: Endpoint,
+    logical_dest: SocketAddr,
+}
+
+impl Datagram for FixedRemoteDatagram {
+    fn send_to<'a>(
+        &'a mut self,
+        buf: &'a [u8],
+        _dst: Endpoint,
+    ) -> BoxFuture<'a, io::Result<usize>> {
+        self.inner.send_to(buf, self.remote)
+    }
+
+    fn recv_from<'a>(
+        &'a mut self,
+        buf: &'a mut [u8],
+    ) -> BoxFuture<'a, io::Result<(usize, Endpoint)>> {
+        Box::pin(async move {
+            loop {
+                let (len, source) = self.inner.recv_from(buf).await?;
+                if source == self.remote {
+                    return Ok((len, Endpoint::direct(self.logical_dest)));
+                }
+            }
+        })
+    }
+
+    fn local_endpoint(&self) -> Option<Endpoint> {
+        self.inner.local_endpoint()
+    }
+}
+
 /// 把 `Socks5UdpAssociation` 适配成 [`Datagram`]（daemon 内部类型）。
 struct Socks5Datagram {
     inner: znet_proxy::Socks5UdpAssociation,
+    target: Target,
+    logical_dest: SocketAddr,
 }
 
 impl Datagram for Socks5Datagram {
-    fn send_to<'a>(&'a mut self, buf: &'a [u8], dst: Endpoint) -> BoxFuture<'a, io::Result<usize>> {
+    fn send_to<'a>(
+        &'a mut self,
+        buf: &'a [u8],
+        _dst: Endpoint,
+    ) -> BoxFuture<'a, io::Result<usize>> {
         Box::pin(async move {
             self.inner
-                .send_to(&endpoint_target(dst), buf)
+                .send_to(&self.target, buf)
                 .await
                 .map_err(io::Error::other)
         })
@@ -639,26 +849,13 @@ impl Datagram for Socks5Datagram {
         buf: &'a mut [u8],
     ) -> BoxFuture<'a, io::Result<(usize, Endpoint)>> {
         Box::pin(async move {
-            let (target, len) = self.inner.recv_from(buf).await.map_err(io::Error::other)?;
-            match target {
-                Target::Ip(addr) => Ok((len, Endpoint::direct(addr))),
-                Target::Domain { host, port } => Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("socks5 udp replied with domain {host}:{port}, expected an ip"),
-                )),
-            }
+            let (_, len) = self.inner.recv_from(buf).await.map_err(io::Error::other)?;
+            Ok((len, Endpoint::direct(self.logical_dest)))
         })
     }
 
     fn local_endpoint(&self) -> Option<Endpoint> {
         None
-    }
-}
-
-fn endpoint_target(endpoint: Endpoint) -> Target {
-    match endpoint {
-        Endpoint::Direct { addr } => Target::Ip(addr),
-        Endpoint::Overlay { ip, port } => Target::Ip(SocketAddr::new(ip, port)),
     }
 }
 
@@ -864,7 +1061,7 @@ impl LineRouter {
         candidates
     }
 
-    fn requested_name(&self, name: Option<&str>) -> NetResult<String> {
+    pub fn requested_name(&self, name: Option<&str>) -> NetResult<String> {
         match name {
             Some(name) => Ok(name.to_owned()),
             None => self
@@ -914,7 +1111,9 @@ impl LineRouter {
                 }
             }
             return Err(last_error.unwrap_or_else(|| {
-                NetError::Config(format!("urltest group {requested:?} could not dial any member"))
+                NetError::Config(format!(
+                    "urltest group {requested:?} could not dial any member"
+                ))
             }));
         }
         let node = self.resolve_node(&requested).ok_or_else(|| {
@@ -936,6 +1135,26 @@ impl LineRouter {
         name: Option<&str>,
         remote: SocketAddr,
     ) -> NetResult<(String, BoxDatagram)> {
+        let (name, line) = self.udp_line(name)?;
+        Ok((name, line.connect_udp(remote).await?))
+    }
+
+    pub fn supports_udp(&self, name: Option<&str>) -> bool {
+        self.udp_line(name)
+            .is_ok_and(|(_, line)| line.supports_udp())
+    }
+
+    pub async fn dial_udp_target(
+        &self,
+        name: Option<&str>,
+        target: &Target,
+        logical_dest: SocketAddr,
+    ) -> NetResult<(String, BoxDatagram)> {
+        let (name, line) = self.udp_line(name)?;
+        Ok((name, line.connect_udp_target(target, logical_dest).await?))
+    }
+
+    fn udp_line(&self, name: Option<&str>) -> NetResult<(String, &Line)> {
         let requested = self.requested_name(name)?;
         let node = self.resolve_node(&requested).ok_or_else(|| {
             NetError::Config(format!(
@@ -946,8 +1165,44 @@ impl LineRouter {
         let line = self.lines.get(&node).ok_or_else(|| {
             NetError::Config(format!("urltest node {node:?} is not a registered line"))
         })?;
-        let socket = line.connect_udp(remote).await?;
-        Ok((requested, socket))
+        Ok((requested, line))
+    }
+}
+
+/// UDP routing starts before the scene is known, so convergence must also see pending flows.
+pub struct UdpRegistration {
+    registry: Arc<ConnectionRegistry>,
+    id: ConnectionId,
+    pub cancellation: Arc<Cancellation>,
+    target: String,
+}
+
+impl UdpRegistration {
+    pub fn new(registry: Arc<ConnectionRegistry>, target: &Target) -> Self {
+        let target = format!("udp:{target}");
+        let (id, cancellation) = registry.register_pending(target.clone());
+        Self {
+            registry,
+            id,
+            cancellation,
+            target,
+        }
+    }
+
+    pub fn finish_routing(&self, scene: Option<String>, outbound: String) -> bool {
+        self.registry.finish_routing(
+            self.id,
+            ConnectionRecord {
+                target: self.target.clone(),
+                scene,
+                outbound: Some(outbound),
+                peer: None,
+            },
+        )
+    }
+
+    pub fn remove(&self) {
+        self.registry.remove(self.id);
     }
 }
 
@@ -1175,6 +1430,7 @@ impl TcpRelay {
                     .line
                     .clone()
                     .or_else(|| self.router.requested_name(None).ok()),
+                peer: None,
             })
         };
         self.sessions.insert(
@@ -1232,6 +1488,7 @@ impl TcpRelay {
                     target: target.to_string(),
                     scene,
                     outbound: line.clone().or_else(|| router.requested_name(None).ok()),
+                    peer: None,
                 };
                 if !registry.finish_routing(id, record) {
                     return;
@@ -1558,10 +1815,7 @@ mod tests {
 
         struct FixedProber;
         impl Prober for FixedProber {
-            fn probe<'a>(
-                &'a self,
-                _node: &'a str,
-            ) -> BoxFuture<'a, NetResult<StdDuration>> {
+            fn probe<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, NetResult<StdDuration>> {
                 Box::pin(async { Ok(StdDuration::from_millis(10)) })
             }
         }
@@ -1588,7 +1842,11 @@ mod tests {
                 max_failures: 1,
             },
         ));
-        router.insert_urltest("auto", vec!["broken".into(), "good".into()], Arc::clone(&test));
+        router.insert_urltest(
+            "auto",
+            vec!["broken".into(), "good".into()],
+            Arc::clone(&test),
+        );
         router.set_default("auto");
 
         // 候选顺序：首选（缓存为空时是组内第一条）+ 其余成员。
@@ -1596,10 +1854,7 @@ mod tests {
         assert_eq!(candidates, vec!["broken".to_string(), "good".to_string()]);
 
         let outcome = router
-            .dial(
-                Some("auto"),
-                &Target::Ip("1.2.3.4:443".parse().unwrap()),
-            )
+            .dial(Some("auto"), &Target::Ip("1.2.3.4:443".parse().unwrap()))
             .await;
         let (name, _conn) = outcome.expect("dial must fail over to the healthy member");
         assert_eq!(name, "auto", "the logical line stays the group name");
@@ -1826,9 +2081,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_closes_the_udp_stream_after_cancellation() {
+        let transport = MockTransport::new();
+        let addr = "192.0.2.1:8443".parse().unwrap();
+        let mut listener = transport.listen_addr(addr).await.unwrap();
+        let cancellation = Cancellation::new();
+        let mut conn = UdpStreamConn {
+            inner: transport.dial_addr(addr).await.unwrap(),
+            cancellation: cancellation.clone(),
+        };
+        let (mut peer, _) = listener.accept().await.unwrap();
+
+        cancellation.cancel();
+        conn.shutdown().await.unwrap();
+        let mut buf = [0; 1];
+        tokio::select! {
+            biased;
+            result = peer.read(&mut buf) => assert_eq!(result.unwrap(), 0),
+            _ = std::future::ready(()) => panic!("underlying stream is still open"),
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_anytls_udp_dial_closes_the_pending_tcp_connection() {
+        use tokio::io::AsyncReadExt;
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut line = Line::anytls(
+                Arc::new(znet_transport::OsTransport::new()),
+                Endpoint::direct(addr),
+                "secret",
+            );
+            let Line::AnyTls {
+                skip_cert_verify, ..
+            } = &mut line
+            else {
+                unreachable!();
+            };
+            *skip_cert_verify = true;
+
+            let dest: SocketAddr = "198.18.0.2:443".parse().unwrap();
+            let target = Target::domain("udp.example.com", 443).unwrap();
+            let mut dial = Box::pin(line.connect_udp_target(&target, dest));
+            let mut peer = tokio::select! {
+                result = &mut dial => panic!("handshake finished early: {:?}", result.err()),
+                peer = async {
+                    let (mut peer, _) = listener.accept().await.unwrap();
+                    let mut header = [0; 5];
+                    peer.read_exact(&mut header).await.unwrap();
+                    assert_eq!(header[0], 0x16, "expected a TLS handshake record");
+                    let len = u16::from_be_bytes([header[3], header[4]]) as usize;
+                    let mut handshake = vec![0; len];
+                    peer.read_exact(&mut handshake).await.unwrap();
+                    assert_eq!(handshake.first(), Some(&1), "expected ClientHello");
+                    peer
+                } => peer,
+            };
+            drop(dial);
+            assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn direct_udp_binds_ephemeral_wildcard() {
         let line = Line::direct(transport());
-        for remote in ["192.0.2.99:443","[2001:db8::1]:443"] {
+        for remote in ["192.0.2.99:443", "[2001:db8::1]:443"] {
             let remote: SocketAddr = remote.parse().unwrap();
             let socket = line.connect_udp(remote).await.unwrap();
             let local = socket.local_endpoint().unwrap().as_socket_addr().unwrap();
@@ -2052,7 +2373,11 @@ mod tests {
         relay.update_routing(Arc::new(next), Arc::clone(&scene));
 
         // 存量会话仍在，且继续能收发。
-        assert_eq!(relay.active(), 1, "update_routing must not drop live sessions");
+        assert_eq!(
+            relay.active(),
+            1,
+            "update_routing must not drop live sessions"
+        );
         assert_eq!(registry.len(), 1, "registration must survive the hot swap");
 
         let data = build_tcp(
@@ -2355,8 +2680,8 @@ mod tests {
     #[tokio::test]
     async fn process_lookup_timeout_falls_back_and_forwards_tcp() {
         use crate::pipeline::{SceneRouter, SharedDns};
-        use znet_platform::{PlatformError, ProcessMatch, ProcessResolver, SocketKey};
         use znet_core::SceneRuleGroup;
+        use znet_platform::{PlatformError, ProcessMatch, ProcessResolver, SocketKey};
         use znet_proxy::rules::{RuleEngine, RuleTable};
 
         struct BlockedResolver {

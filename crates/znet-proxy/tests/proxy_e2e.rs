@@ -1,4 +1,4 @@
-//! `znet-proxy` 端到端测试：全部跑在 `MockTransport` 的虚拟网上。
+//! `znet-proxy` 端到端测试：TCP 测试使用虚拟网，UDP 测试使用本机回环。
 //!
 //! 覆盖链路：
 //! - SOCKS5 客户端 → SOCKS5 服务端 → 目标回显（TCP CONNECT）
@@ -150,16 +150,18 @@ async fn socks5_tcp_connect_with_password_auth() {
 
 #[tokio::test]
 async fn socks5_udp_associate_end_to_end_1200_bytes() {
-    let transport = transport();
-    let echo_target: SocketAddr = "198.51.100.5:53".parse().unwrap();
-    let proxy: SocketAddr = "10.10.0.2:1080".parse().unwrap();
-    spawn_socks5(&transport, proxy, Auth::None).await;
+    let transport: Arc<dyn Transport> = Arc::new(znet_transport::OsTransport::new());
+    let local = Endpoint::direct("127.0.0.1:0".parse::<SocketAddr>().unwrap());
+    let acceptor = transport.listen(local).await.expect("bind socks5");
+    let proxy = acceptor.local_endpoint().unwrap();
+    let server = Arc::new(Socks5Server::new(Arc::clone(&transport), Auth::None));
+    tokio::spawn(async move {
+        server.serve(acceptor).await.unwrap();
+    });
 
-    // UDP echo：收一个包就原样回给来源。
-    let mut echo = transport
-        .bind_udp(Endpoint::direct(echo_target))
-        .await
-        .expect("bind udp echo");
+    // Use OS sockets so a wildcard relay bind reports a concrete source on receive.
+    let mut echo = transport.bind_udp(local).await.expect("bind udp echo");
+    let echo_target = echo.local_endpoint().unwrap().as_socket_addr().unwrap();
     tokio::spawn(async move {
         let mut buf = vec![0u8; 2048];
         let (len, from) = echo.recv_from(&mut buf).await.expect("udp echo recv");
@@ -167,7 +169,7 @@ async fn socks5_udp_associate_end_to_end_1200_bytes() {
         echo.send_to(&payload, from).await.expect("udp echo send");
     });
 
-    let client = Socks5Client::no_auth(Arc::clone(&transport), Endpoint::direct(proxy));
+    let client = Socks5Client::no_auth(Arc::clone(&transport), proxy);
     let mut association = tokio::time::timeout(Duration::from_secs(5), client.associate_udp())
         .await
         .expect("associate timeout")

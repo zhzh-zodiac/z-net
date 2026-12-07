@@ -305,25 +305,29 @@ pub fn parse_route_has_ifscope(output: &str, dev: &str) -> bool {
             .any(|line| line.trim().starts_with("flags:") && line.contains("IFSCOPE"))
 }
 
+/// Run a network command with a bounded wait, including child cleanup on timeout.
+pub fn run_network_command(program: &str, args: &[&str]) -> Result<String, crate::PlatformError> {
+    use crate::process::{CommandExecutor, SystemExecutor};
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+    SystemExecutor.run_cancellable(
+        program,
+        &args,
+        Duration::from_secs(3),
+        &AtomicBool::new(false),
+    )
+}
+
 /// 探测当前默认 IPv4 路由对应的网关（优先匹配指定物理网卡）。
 pub fn probe_default_gateway(expected_dev: &str) -> Option<Ipv4Addr> {
-    let output = std::process::Command::new("route")
-        .args(["-n", "get", "default"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    if let Some(iface) = parse_route_get_interface(&text) {
-        if iface != expected_dev {
-            let scoped = std::process::Command::new("route")
-                .args(["-n", "get", "-ifscope", expected_dev, "default"])
-                .output()
-                .ok()?;
-            if scoped.status.success() {
-                return parse_route_get_gateway(&String::from_utf8_lossy(&scoped.stdout));
-            }
+    let text = run_network_command("route", &["-n", "get", "default"]).ok()?;
+    if parse_route_get_interface(&text).is_some_and(|iface| iface != expected_dev) {
+        if let Ok(scoped) =
+            run_network_command("route", &["-n", "get", "-ifscope", expected_dev, "default"])
+        {
+            return parse_route_get_gateway(&scoped);
         }
     }
     parse_route_get_gateway(&text)
@@ -331,13 +335,8 @@ pub fn probe_default_gateway(expected_dev: &str) -> Option<Ipv4Addr> {
 
 /// 检查指定物理网卡是否已存在 `-ifscope <dev>` 默认路由。
 pub fn has_ifscope_default_route(dev: &str) -> bool {
-    let Ok(output) = std::process::Command::new("route")
-        .args(["-n", "get", "-ifscope", dev, "1.1.1.1"])
-        .output()
-    else {
-        return false;
-    };
-    output.status.success() && parse_route_has_ifscope(&String::from_utf8_lossy(&output.stdout), dev)
+    run_network_command("route", &["-n", "get", "-ifscope", dev, "1.1.1.1"])
+        .is_ok_and(|output| parse_route_has_ifscope(&output, dev))
 }
 
 /// 确保 `-ifscope <dev>` 默认路由存在（若缺失则补回）。
@@ -346,32 +345,18 @@ pub fn ensure_ifscope_default_route(gateway: Ipv4Addr, dev: &str) -> Result<bool
         return Ok(false);
     }
     let pair = macos_ifscope_default_pair(gateway, dev);
-    let output = std::process::Command::new(&pair.apply.program)
-        .args(&pair.apply.args)
-        .output()
-        .map_err(|err| err.to_string())?;
-    if output.status.success() {
-        Ok(true)
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        if stderr.contains("File exists") {
-            Ok(false)
-        } else {
-            Err(stderr)
-        }
+    let args: Vec<_> = pair.apply.args.iter().map(String::as_str).collect();
+    match run_network_command(&pair.apply.program, &args) {
+        Ok(_) => Ok(true),
+        Err(err) if err.to_string().contains("File exists") => Ok(false),
+        Err(err) => Err(err.to_string()),
     }
 }
 
 /// 查询内核对指定 IPv4 地址实际选择的出口接口名。
 pub fn route_get_interface(ip: &str) -> Option<String> {
-    let output = std::process::Command::new("route")
-        .args(["-n", "get", ip])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    parse_route_get_interface(&String::from_utf8_lossy(&output.stdout))
+    let output = run_network_command("route", &["-n", "get", ip]).ok()?;
+    parse_route_get_interface(&output)
 }
 
 /// 检查关键接管路由是否仍指向当前 `utun`，返回已丢失/漂移的探测目标。
@@ -404,12 +389,8 @@ pub fn reapply_route_specs(specs: &[RouteSpec]) -> (usize, Vec<String>) {
     let mut errors = Vec::new();
     for spec in specs {
         let add_cmd = spec.add_command();
-        let add_ok = std::process::Command::new(&add_cmd.program)
-            .args(&add_cmd.args)
-            .output()
-            .map(|out| out.status.success())
-            .unwrap_or(false);
-        if add_ok {
+        let args: Vec<_> = add_cmd.args.iter().map(String::as_str).collect();
+        if run_network_command(&add_cmd.program, &args).is_ok() {
             restored += 1;
             continue;
         }
@@ -417,15 +398,9 @@ pub fn reapply_route_specs(specs: &[RouteSpec]) -> (usize, Vec<String>) {
         if let Some(pos) = change_args.iter().position(|a| a == "add") {
             change_args[pos] = "change".to_owned();
         }
-        match std::process::Command::new(&add_cmd.program)
-            .args(&change_args)
-            .output()
-        {
-            Ok(out) if out.status.success() => restored += 1,
-            Ok(out) => {
-                let msg = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-                errors.push(format!("{} -> {}", spec.cidr, msg));
-            }
+        let args: Vec<_> = change_args.iter().map(String::as_str).collect();
+        match run_network_command(&add_cmd.program, &args) {
+            Ok(_) => restored += 1,
             Err(err) => errors.push(format!("{} -> {err}", spec.cidr)),
         }
     }

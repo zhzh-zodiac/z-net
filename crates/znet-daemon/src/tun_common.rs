@@ -15,9 +15,13 @@ use std::time::Duration;
 use ipnet::IpNet;
 use tokio::sync::{mpsc, Semaphore};
 use tokio::time::Instant;
-use znet_core::Endpoint;
-use znet_daemon::forward::LineRouter;
+use znet_core::{Endpoint, NetError, Target};
+use znet_daemon::conns::ConnectionRegistry;
+use znet_daemon::dispatch::is_fake_ip;
+use znet_daemon::forward::{LineRouter, UdpRegistration};
+use znet_daemon::pipeline::{SceneRoute, SceneRouter, SharedDns};
 use znet_overlay::OverlayRoutes;
+use znet_platform::SocketProto;
 use znet_stack::{build_udp, UdpDatagram, UdpKey, UDP_MTU};
 use znet_transport::Transport;
 
@@ -56,14 +60,6 @@ pub(super) fn is_ignored_udp_dst(ip: IpAddr) -> bool {
             IpAddr::V4(ip) => ip.is_broadcast() || ip.is_link_local(),
             IpAddr::V6(ip) => ip.segments()[0] & 0xffc0 == 0xfe80,
         }
-}
-
-/// 通过 `LineRouter` 真实线路类型判定目标线路是否解析到直连（而非硬编码名字 `"direct"`）。
-pub(super) fn is_direct_outbound(router: &LineRouter, outbound: &str) -> bool {
-    let resolved = router
-        .resolve_node(outbound)
-        .unwrap_or_else(|| outbound.to_owned());
-    router.kind_of(&resolved) == Some("direct")
 }
 
 /// 仅提取远端对端公告的子网（跳过 `/0`、`/1` 出口接管路由，并排除与本机发布子网重叠的网段，
@@ -376,10 +372,323 @@ async fn udp_worker(
     }
 }
 
-/// 构造 IPv4 ICMP Destination Unreachable (Type 3, Code 3: Port Unreachable)。
+const ROUTED_UDP_CAPACITY: usize = 512;
+const ROUTED_UDP_IDLE: Duration = Duration::from_secs(60);
+const UDP_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
+const UDP_PENDING_PACKETS: usize = 16;
+const UDP_PENDING_FLOWS: usize = 64;
+
+struct RoutedUdpSession {
+    io: UdpSession,
+    registration: Arc<UdpRegistration>,
+    pending: std::sync::Weak<()>,
+}
+
+impl Drop for RoutedUdpSession {
+    fn drop(&mut self) {
+        self.registration.cancellation.cancel();
+        self.registration.remove();
+    }
+}
+
+struct RemoveUdpRegistration(Arc<UdpRegistration>);
+
+impl Drop for RemoveUdpRegistration {
+    fn drop(&mut self) {
+        self.0.remove();
+    }
+}
+
+/// A bounded table of non-DNS UDP flows keyed by their original TUN addresses.
+pub(super) struct RoutedUdpTable {
+    sessions: HashMap<UdpKey, RoutedUdpSession>,
+    router: Arc<LineRouter>,
+    scene_router: Arc<SceneRouter>,
+    dns: Arc<SharedDns>,
+    registry: Arc<ConnectionRegistry>,
+    replies: mpsc::Sender<Vec<u8>>,
+    setup_slots: Arc<Semaphore>,
+    last_fallback_log: Arc<Mutex<Option<Instant>>>,
+    capacity: usize,
+    idle: Duration,
+}
+
+impl RoutedUdpTable {
+    pub(super) fn new(
+        router: Arc<LineRouter>,
+        scene_router: Arc<SceneRouter>,
+        dns: Arc<SharedDns>,
+        registry: Arc<ConnectionRegistry>,
+        replies: mpsc::Sender<Vec<u8>>,
+    ) -> Self {
+        Self {
+            sessions: HashMap::new(),
+            router,
+            scene_router,
+            dns,
+            registry,
+            replies,
+            setup_slots: Arc::new(Semaphore::new(UDP_PENDING_FLOWS)),
+            last_fallback_log: Arc::new(Mutex::new(None)),
+            capacity: ROUTED_UDP_CAPACITY,
+            idle: ROUTED_UDP_IDLE,
+        }
+    }
+
+    pub(super) fn update_routing(
+        &mut self,
+        router: Arc<LineRouter>,
+        scene_router: Arc<SceneRouter>,
+        dns: Arc<SharedDns>,
+    ) {
+        self.sessions.retain(|_, session| {
+            session.pending.strong_count() == 0 && !session.registration.cancellation.is_cancelled()
+        });
+        self.router = router;
+        self.scene_router = scene_router;
+        self.dns = dns;
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.sessions.clear();
+    }
+
+    pub(super) fn purge_finished(&mut self) {
+        self.sessions.retain(|_, session| {
+            !session.io.worker.is_finished() && !session.registration.cancellation.is_cancelled()
+        });
+    }
+
+    pub(super) fn forward(&mut self, mut packet: UdpDatagram, raw_packet: Vec<u8>) {
+        if packet.check_mtu().is_err() {
+            return;
+        }
+        let key = UdpKey::new(packet.src, packet.dst);
+        if let Some(session) = self.sessions.get(&key) {
+            if !session.registration.cancellation.is_cancelled() {
+                match session.io.uplink.try_send(packet.payload) {
+                    Ok(()) => {
+                        *session.io.activity.lock().unwrap() = Instant::now();
+                        return;
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => return,
+                    Err(mpsc::error::TrySendError::Closed(payload)) => packet.payload = payload,
+                }
+            }
+            self.sessions.remove(&key);
+        }
+
+        let fake_ip = is_fake_ip(packet.dst.ip());
+        let target = if fake_ip {
+            let Some(host) = self.dns.lookup_domain(packet.dst.ip()) else {
+                udp_fallback(
+                    &self.replies,
+                    &self.last_fallback_log,
+                    &raw_packet,
+                    packet.dst,
+                    "fake-IP mapping missing",
+                );
+                return;
+            };
+            Target::Domain {
+                host,
+                port: packet.dst.port(),
+            }
+        } else {
+            Target::Ip(packet.dst)
+        };
+        let Ok(permit) = Arc::clone(&self.setup_slots).try_acquire_owned() else {
+            return;
+        };
+        if self.sessions.len() >= self.capacity {
+            self.purge_finished();
+            if self.sessions.len() >= self.capacity {
+                let oldest = self
+                    .sessions
+                    .iter()
+                    .min_by_key(|(_, s)| *s.io.activity.lock().unwrap())
+                    .map(|(k, _)| *k);
+                if let Some(oldest) = oldest {
+                    self.sessions.remove(&oldest);
+                }
+            }
+        }
+
+        let route = self
+            .scene_router
+            .decide_without_process(&target, packet.dst);
+        let registration = Arc::new(UdpRegistration::new(Arc::clone(&self.registry), &target));
+        let cleanup = RemoveUdpRegistration(Arc::clone(&registration));
+        let (uplink, rx) = mpsc::channel(UDP_PENDING_PACKETS);
+        let _ = uplink.try_send(packet.payload);
+        let activity = Arc::new(Mutex::new(Instant::now()));
+        let pending = Arc::new(());
+        let session_pending = Arc::downgrade(&pending);
+        let worker = RoutedUdpWorker {
+            key,
+            target,
+            route,
+            raw_packet,
+            router: Arc::clone(&self.router),
+            scene_router: Arc::clone(&self.scene_router),
+            replies: self.replies.clone(),
+            last_fallback_log: Arc::clone(&self.last_fallback_log),
+            activity: Arc::clone(&activity),
+            idle: self.idle,
+        };
+        let worker = tokio::spawn(async move {
+            let cancellation = Arc::clone(&cleanup.0.cancellation);
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => {}
+                () = worker.run(&cleanup.0, rx, pending, permit) => {}
+            }
+        });
+        self.sessions.insert(
+            key,
+            RoutedUdpSession {
+                io: UdpSession {
+                    uplink,
+                    activity,
+                    worker,
+                },
+                registration,
+                pending: session_pending,
+            },
+        );
+    }
+}
+
+struct RoutedUdpWorker {
+    key: UdpKey,
+    target: Target,
+    route: Option<Option<SceneRoute>>,
+    raw_packet: Vec<u8>,
+    router: Arc<LineRouter>,
+    scene_router: Arc<SceneRouter>,
+    replies: mpsc::Sender<Vec<u8>>,
+    last_fallback_log: Arc<Mutex<Option<Instant>>>,
+    activity: Arc<Mutex<Instant>>,
+    idle: Duration,
+}
+
+impl RoutedUdpWorker {
+    async fn run(
+        self,
+        registration: &UdpRegistration,
+        mut uplink: mpsc::Receiver<Vec<u8>>,
+        pending: Arc<()>,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) {
+        let remote = Endpoint::direct(self.key.remote);
+        let setup = async {
+            let route = match self.route {
+                Some(route) => route,
+                None => {
+                    self.scene_router
+                        .decide_async(
+                            &self.target,
+                            self.key.client,
+                            self.key.remote,
+                            SocketProto::Udp,
+                        )
+                        .await
+                }
+            };
+            let outbound = route.as_ref().map(|route| route.outbound.as_str());
+            let name = self.router.requested_name(outbound)?;
+            if !registration
+                .finish_routing(route.as_ref().and_then(|route| route.scene.clone()), name)
+            {
+                return Ok(None);
+            }
+            self.router
+                .dial_udp_target(outbound, &self.target, self.key.remote)
+                .await
+                .map(|(_, socket)| Some(socket))
+        };
+        let result = tokio::time::timeout(UDP_SETUP_TIMEOUT, setup).await;
+        let mut socket = match result {
+            Ok(Ok(Some(socket))) => socket,
+            Ok(Err(NetError::Unsupported(reason)))
+                if self.key.remote.port() == 443 || is_fake_ip(self.key.remote.ip()) =>
+            {
+                udp_fallback(
+                    &self.replies,
+                    &self.last_fallback_log,
+                    &self.raw_packet,
+                    self.key.remote,
+                    &reason,
+                );
+                return;
+            }
+            _ => return,
+        };
+        drop(self.raw_packet);
+        drop(pending);
+        drop(permit);
+
+        // Allocate a full datagram so an oversized UoT reply can be discarded without losing framing.
+        let mut buf = vec![0; usize::from(u16::MAX)];
+        loop {
+            let deadline = *self.activity.lock().unwrap() + self.idle;
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => {
+                    if self.activity.lock().unwrap().elapsed() >= self.idle {
+                        return;
+                    }
+                    continue;
+                }
+                payload = uplink.recv() => {
+                    let Some(payload) = payload else { return; };
+                    if !matches!(
+                        tokio::time::timeout_at(deadline, socket.send_to(&payload, remote)).await,
+                        Ok(Ok(_))
+                    ) {
+                        return;
+                    }
+                }
+                result = socket.recv_from(&mut buf) => {
+                    let Ok((len, source)) = result else { return; };
+                    if source != remote || len > UDP_MTU {
+                        continue;
+                    }
+                    if let Ok(packet) = build_udp(self.key.remote, self.key.client, &buf[..len]) {
+                        let _ = self.replies.try_send(packet);
+                    }
+                }
+            }
+            *self.activity.lock().unwrap() = Instant::now();
+        }
+    }
+}
+
+fn udp_fallback(
+    replies: &mpsc::Sender<Vec<u8>>,
+    last_log: &Mutex<Option<Instant>>,
+    packet: &[u8],
+    dst: SocketAddr,
+    reason: &str,
+) {
+    if let Some(reply) = build_icmp_port_unreachable(packet) {
+        let _ = replies.try_send(reply);
+    }
+    if znet_daemon::logging::is_enabled() {
+        let mut last_log = last_log.lock().unwrap();
+        if last_log.is_none_or(|last| last.elapsed() >= Duration::from_secs(1)) {
+            *last_log = Some(Instant::now());
+            znet_daemon::logging::debug("udp", format!("port unreachable for {dst}: {reason}"));
+        }
+    }
+}
+
+/// 构造 IPv4 或 IPv6 ICMP Port Unreachable。
 ///
 /// 浏览器收到后会在 `<1ms` 内中止 QUIC (UDP:443) 并回退到 TCP/HTTP2。
 pub(super) fn build_icmp_port_unreachable(original: &[u8]) -> Option<Vec<u8>> {
+    if original.first().is_some_and(|byte| byte >> 4 == 6) {
+        return build_icmpv6_port_unreachable(original);
+    }
     if original.len() < 20 || (original[0] >> 4) != 4 {
         return None;
     }
@@ -409,6 +718,31 @@ pub(super) fn build_icmp_port_unreachable(original: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn build_icmpv6_port_unreachable(original: &[u8]) -> Option<Vec<u8>> {
+    if original.len() < 40 {
+        return None;
+    }
+    // Keep the response within IPv6's minimum MTU, including both headers.
+    let quote = &original[..original.len().min(1280 - 40 - 8)];
+    let payload_len = (8 + quote.len()) as u16;
+    let mut out = vec![0u8; 40 + usize::from(payload_len)];
+    out[0] = 0x60;
+    out[4..6].copy_from_slice(&payload_len.to_be_bytes());
+    out[6] = 58;
+    out[7] = 64;
+    out[8..24].copy_from_slice(&original[24..40]);
+    out[24..40].copy_from_slice(&original[8..24]);
+    out[40] = 1;
+    out[41] = 4;
+    out[48..].copy_from_slice(quote);
+    let mut checksum_input = out[8..40].to_vec();
+    checksum_input.extend_from_slice(&u32::from(payload_len).to_be_bytes());
+    checksum_input.extend_from_slice(&[0, 0, 0, 58]);
+    checksum_input.extend_from_slice(&out[40..]);
+    out[42..44].copy_from_slice(&internet_checksum(&checksum_input).to_be_bytes());
+    Some(out)
+}
+
 fn internet_checksum(data: &[u8]) -> u16 {
     let mut sum: u32 = 0;
     let mut chunks = data.chunks_exact(2);
@@ -435,6 +769,381 @@ mod tests {
     use znet_transport::{
         BoxDatagram, BoxFuture, BoxStreamAcceptor, BoxStreamConn, Datagram, MockTransport,
     };
+
+    use znet_core::SceneRuleGroup;
+    use znet_platform::MockProcessResolver;
+    use znet_proxy::rules::{RuleEngine, RuleTable};
+    use znet_proxy::socks5::udp::{decode_datagram, encode_datagram};
+    use znet_stack::dns::{encode_a_response, parse_query, DnsDecision};
+
+    const TEST_HOST: &str = "udp.example.com";
+    const TEST_PAYLOAD: &[u8] = b"quic";
+    const TEST_WAIT: Duration = Duration::from_secs(2);
+
+    async fn direct_line(transport: &Arc<MockTransport>) -> (Line, tokio::task::JoinHandle<()>) {
+        let upstream = Endpoint::direct("192.0.2.53:53".parse::<SocketAddr>().unwrap());
+        let ip = Ipv4Addr::new(192, 0, 2, 9);
+        let mut dns = transport.bind_udp(upstream).await.unwrap();
+        let mut echo = transport
+            .bind_udp(Endpoint::direct(SocketAddr::from((ip, 443))))
+            .await
+            .unwrap();
+        let server = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (len, from) = dns.recv_from(&mut buf).await.unwrap();
+            let query = parse_query(&buf[..len]).unwrap();
+            assert_eq!(query.name.trim_end_matches('.'), TEST_HOST);
+            dns.send_to(&encode_a_response(&query, ip, 60), from)
+                .await
+                .unwrap();
+            let (len, from) = echo.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..len], TEST_PAYLOAD);
+            echo.send_to(b"reply", from).await.unwrap();
+        });
+        (
+            Line::direct_with_dns(transport.clone(), endpoint_addr(upstream)),
+            server,
+        )
+    }
+
+    fn endpoint_addr(endpoint: Endpoint) -> SocketAddr {
+        let Endpoint::Direct { addr } = endpoint else {
+            panic!("expected direct endpoint")
+        };
+        addr
+    }
+
+    async fn socks_line(transport: &Arc<MockTransport>) -> (Line, tokio::task::JoinHandle<()>) {
+        let proxy = Endpoint::direct("192.0.2.10:1080".parse::<SocketAddr>().unwrap());
+        let relay = Endpoint::direct("192.0.2.10:1081".parse::<SocketAddr>().unwrap());
+        let mut listener = transport.listen(proxy).await.unwrap();
+        let mut udp = transport.bind_udp(relay).await.unwrap();
+        let server = tokio::spawn(async move {
+            let (mut control, _) = listener.accept().await.unwrap();
+            let mut greeting = [0; 3];
+            read_test_stream(&mut control, &mut greeting).await;
+            assert_eq!(greeting, [5, 1, 0]);
+            control.write_all(&[5, 0]).await.unwrap();
+            let mut request = [0; 10];
+            read_test_stream(&mut control, &mut request).await;
+            assert_eq!(request, [5, 3, 0, 1, 0, 0, 0, 0, 0, 0]);
+            let mut response = vec![5, 0, 0];
+            znet_proxy::socks5::encode_address(&mut response, &Target::Ip(endpoint_addr(relay)))
+                .unwrap();
+            control.write_all(&response).await.unwrap();
+
+            let mut buf = [0u8; 512];
+            let (len, from) = udp.recv_from(&mut buf).await.unwrap();
+            assert_eq!(buf[3], 3);
+            let (target, payload) = decode_datagram(&buf[..len]).unwrap();
+            assert_eq!(target, Target::domain(TEST_HOST, 443).unwrap());
+            assert_eq!(payload, TEST_PAYLOAD);
+            for source in [target, Target::Ip("192.0.2.9:443".parse().unwrap())] {
+                udp.send_to(&encode_datagram(&source, b"reply").unwrap(), from)
+                    .await
+                    .unwrap();
+            }
+            // The table or caller must close the control socket without waiting for the proxy.
+            assert_eq!(control.read(&mut buf).await.unwrap(), 0);
+        });
+        (Line::socks5(transport.clone(), proxy), server)
+    }
+
+    async fn read_test_stream(conn: &mut BoxStreamConn, mut buf: &mut [u8]) {
+        while !buf.is_empty() {
+            let n = conn.read(buf).await.unwrap();
+            assert_ne!(n, 0);
+            buf = &mut buf[n..];
+        }
+    }
+
+    async fn check_udp_line(socks: bool) {
+        tokio::time::timeout(TEST_WAIT, async {
+            let transport = Arc::new(MockTransport::new());
+            let (line, server) = if socks {
+                socks_line(&transport).await
+            } else {
+                direct_line(&transport).await
+            };
+            let mut router = LineRouter::new();
+            router.insert("test", line);
+            assert!(router.supports_udp(Some("test")));
+            let dest = "198.18.0.2:443".parse().unwrap();
+            let (name, mut socket) = router
+                .dial_udp_target(Some("test"), &Target::domain(TEST_HOST, 443).unwrap(), dest)
+                .await
+                .unwrap();
+            assert_eq!(name, "test");
+            socket
+                .send_to(TEST_PAYLOAD, Endpoint::direct(dest))
+                .await
+                .unwrap();
+            let mut buf = [0; 512];
+            for _ in 0..if socks { 2 } else { 1 } {
+                let (len, source) = socket.recv_from(&mut buf).await.unwrap();
+                assert_eq!(
+                    (source, &buf[..len]),
+                    (Endpoint::direct(dest), &b"reply"[..])
+                );
+            }
+            drop(socket);
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dial_udp_target_direct_resolves_domain() {
+        check_udp_line(false).await;
+    }
+
+    #[tokio::test]
+    async fn dial_udp_target_socks5_preserves_domain() {
+        check_udp_line(true).await;
+    }
+
+    #[tokio::test]
+    async fn dial_udp_target_rejects_http_and_udp_disabled_anytls() {
+        let transport: Arc<dyn Transport> = Arc::new(MockTransport::new());
+        let server = Endpoint::loopback(1080);
+        let mut anytls = Line::anytls(Arc::clone(&transport), server, "password");
+        if let Line::AnyTls { udp, .. } = &mut anytls {
+            *udp = false;
+        }
+        let mut router = LineRouter::new();
+        router
+            .insert("http", Line::http(transport, server))
+            .insert("anytls", anytls);
+        let dest = "198.18.0.2:443".parse().unwrap();
+        for name in ["http", "anytls"] {
+            assert!(!router.supports_udp(Some(name)));
+            assert!(matches!(
+                router
+                    .dial_udp_target(Some(name), &Target::Ip(dest), dest)
+                    .await,
+                Err(NetError::Unsupported(_))
+            ));
+        }
+    }
+
+    fn test_routed_table(line: Line, rule: &str) -> (RoutedUdpTable, mpsc::Receiver<Vec<u8>>) {
+        test_routed_table_with_process(line, rule, MockProcessResolver::new())
+    }
+
+    fn test_routed_table_with_process(
+        line: Line,
+        rule: &str,
+        process: impl znet_platform::ProcessResolver + 'static,
+    ) -> (RoutedUdpTable, mpsc::Receiver<Vec<u8>>) {
+        let dns = Arc::new(SharedDns::with_settings(60, 16, &[]));
+        let mut router = LineRouter::new();
+        router.insert(
+            "default",
+            Line::http(Arc::new(MockTransport::new()), Endpoint::loopback(9)),
+        );
+        router.set_default("default");
+        router.insert("selected", line);
+        let scenes = [SceneRuleGroup::enabled("udp-scene", "UDP", "selected").with_rules([rule])];
+        let engine = Arc::new(RuleEngine::new(RuleTable::compile(&scenes, None).unwrap()));
+        let scene_router = Arc::new(SceneRouter::new(
+            engine,
+            Arc::new(process),
+            Arc::clone(&dns),
+        ));
+        let (tx, rx) = mpsc::channel(16);
+        (
+            RoutedUdpTable::new(
+                Arc::new(router),
+                scene_router,
+                dns,
+                Arc::new(ConnectionRegistry::new()),
+                tx,
+            ),
+            rx,
+        )
+    }
+
+    fn test_fake_dest(dns: &SharedDns) -> SocketAddr {
+        let mut query = vec![0, 7, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        for label in TEST_HOST.split('.') {
+            query.push(label.len() as u8);
+            query.extend_from_slice(label.as_bytes());
+        }
+        query.extend_from_slice(&[0, 0, 1, 0, 1]);
+        assert!(matches!(
+            dns.handle_query(&query, 1000).unwrap(),
+            DnsDecision::FakeIp { .. }
+        ));
+        SocketAddr::new(dns.lookup_ip(TEST_HOST, 1000).unwrap(), 443)
+    }
+
+    fn forward_test_packet(
+        table: &mut RoutedUdpTable,
+        src: SocketAddr,
+        dst: SocketAddr,
+    ) -> Vec<u8> {
+        let packet = build_udp(src, dst, TEST_PAYLOAD).unwrap();
+        table.forward(parse_udp(&packet).unwrap(), packet.clone());
+        packet
+    }
+
+    async fn check_routed_fake_ip(socks: bool) {
+        tokio::time::timeout(TEST_WAIT, async {
+            let transport = Arc::new(MockTransport::new());
+            let (line, server) = if socks {
+                socks_line(&transport).await
+            } else {
+                direct_line(&transport).await
+            };
+            let (mut table, mut replies) = test_routed_table(line, "DOMAIN,udp.example.com");
+            let dst = test_fake_dest(&table.dns);
+            let src = "100.127.255.1:50000".parse().unwrap();
+            forward_test_packet(&mut table, src, dst);
+            for _ in 0..if socks { 2 } else { 1 } {
+                let reply = parse_udp(&replies.recv().await.unwrap()).unwrap();
+                assert_eq!(
+                    (reply.src, reply.dst, &reply.payload[..]),
+                    (dst, src, &b"reply"[..])
+                );
+            }
+
+            let records = table.registry.snapshot();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].target, "udp:udp.example.com:443");
+            assert_eq!(records[0].scene.as_deref(), Some("udp-scene"));
+            assert_eq!(records[0].outbound.as_deref(), Some("selected"));
+            table.update_routing(
+                Arc::clone(&table.router),
+                Arc::clone(&table.scene_router),
+                Arc::clone(&table.dns),
+            );
+            assert_eq!(table.sessions.len(), 1);
+            assert_eq!(table.registry.converge_scene("other"), 0);
+            assert_eq!(table.registry.converge_scene("udp-scene"), 1);
+            assert!(table.registry.is_empty());
+
+            // For SOCKS5 the server only terminates when convergence closes its control socket.
+            server.await.unwrap();
+            table.purge_finished();
+            assert!(table.sessions.is_empty());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn routed_fake_ip_socks5_rewrites_replies_and_converges() {
+        check_routed_fake_ip(true).await;
+    }
+
+    #[tokio::test]
+    async fn routed_fake_ip_direct_resolves_and_rewrites_replies() {
+        check_routed_fake_ip(false).await;
+    }
+
+    #[tokio::test]
+    async fn routed_udp_returns_icmp_for_unsupported_quic_and_unknown_fake_ip() {
+        let transport = Arc::new(MockTransport::new());
+        let line = Line::http(transport, Endpoint::loopback(8080));
+        let (mut table, mut replies) = test_routed_table(line, "IP-CIDR,192.0.2.0/24");
+        let src = "100.127.255.1:50000".parse().unwrap();
+        for dst in ["192.0.2.9:443", "198.18.0.8:9000"] {
+            let packet = forward_test_packet(&mut table, src, dst.parse().unwrap());
+            let reply = tokio::time::timeout(TEST_WAIT, replies.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&reply[20..22], &[3, 3]);
+            assert_eq!(&reply[12..20], &[&packet[16..20], &packet[12..16]].concat());
+            assert_eq!(&reply[28..], &packet[..28]);
+            assert_eq!(internet_checksum(&reply[20..]), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn routed_udp_coalesces_packets_while_resolving_the_process() {
+        use znet_platform::{PlatformError, ProcessMatch, ProcessResolver, SocketKey};
+
+        struct Resolver {
+            key: SocketKey,
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl ProcessResolver for Resolver {
+            fn resolve(&self, key: &SocketKey) -> Result<Option<ProcessMatch>, PlatformError> {
+                assert_eq!(*key, self.key);
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                Ok(Some(ProcessMatch::new(42, "Browser", "/test/Browser")))
+            }
+        }
+
+        tokio::time::timeout(TEST_WAIT, async {
+            let transport = Arc::new(MockTransport::new());
+            let dst: SocketAddr = "192.0.2.9:443".parse().unwrap();
+            let src = "100.127.255.1:50000".parse().unwrap();
+            let mut echo = transport.bind_udp(Endpoint::direct(dst)).await.unwrap();
+            let server = tokio::spawn(async move {
+                let mut buf = [0; 128];
+                let (len, first) = echo.recv_from(&mut buf).await.unwrap();
+                echo.send_to(&buf[..len], first).await.unwrap();
+                let (len, second) = echo.recv_from(&mut buf).await.unwrap();
+                assert_eq!(first, second);
+                echo.send_to(&buf[..len], second).await.unwrap();
+            });
+            let calls = Arc::new(AtomicUsize::new(0));
+            let process = Resolver {
+                key: SocketKey::connection(SocketProto::Udp, src, dst),
+                calls: Arc::clone(&calls),
+            };
+            let (mut table, mut replies) = test_routed_table_with_process(
+                Line::direct(transport),
+                "PROCESS-NAME,Browser",
+                process,
+            );
+            for _ in 0..2 {
+                forward_test_packet(&mut table, src, dst);
+            }
+            for _ in 0..2 {
+                let reply = parse_udp(&replies.recv().await.unwrap()).unwrap();
+                assert_eq!(
+                    (reply.src, reply.dst, &reply.payload[..]),
+                    (dst, src, TEST_PAYLOAD)
+                );
+            }
+            server.await.unwrap();
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                table.registry.snapshot()[0].scene.as_deref(),
+                Some("udp-scene")
+            );
+            table.clear();
+            assert!(table.registry.is_empty());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn routed_ipv6_quic_gets_icmpv6_port_unreachable() {
+        let transport = Arc::new(MockTransport::new());
+        let line = Line::http(transport, Endpoint::loopback(8080));
+        let (mut table, mut replies) = test_routed_table(line, "IP-CIDR6,2001:db8::/32");
+        let packet = forward_test_packet(
+            &mut table,
+            "[2001:db8::1]:50000".parse().unwrap(),
+            "[2001:db8::2]:443".parse().unwrap(),
+        );
+        let reply = tokio::time::timeout(TEST_WAIT, replies.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply[6], 58);
+        assert_eq!(&reply[40..42], &[1, 4]);
+        assert_eq!(&reply[8..24], &packet[24..40]);
+        assert_eq!(&reply[24..40], &packet[8..24]);
+        assert_eq!(&reply[48..], &packet);
+    }
 
     struct CountingTransport {
         inner: MockTransport,
@@ -506,27 +1215,19 @@ mod tests {
     }
 
     #[test]
-    fn is_direct_outbound_resolves_custom_names_and_select_groups() {
+    fn supports_udp_resolves_select_groups() {
         let transport: Arc<dyn Transport> = Arc::new(MockTransport::new());
         let mut router = LineRouter::new();
         router.insert("home-direct", Line::direct(Arc::clone(&transport)));
-        router.insert(
-            "proxy-a",
-            Line::socks5(
-                Arc::clone(&transport),
-                Endpoint::direct("127.0.0.1:1080".parse::<SocketAddr>().unwrap()),
-            ),
-        );
+        router.insert("proxy-a", Line::http(transport, Endpoint::loopback(1080)));
         router.insert_select(
             "auto-group",
             vec!["home-direct".into(), "proxy-a".into()],
             "home-direct",
         );
-        assert!(is_direct_outbound(&router, "home-direct"));
-        assert!(is_direct_outbound(&router, "auto-group"));
-        assert!(!is_direct_outbound(&router, "proxy-a"));
+        assert!(router.supports_udp(Some("auto-group")));
         router.select_member("auto-group", "proxy-a").unwrap();
-        assert!(!is_direct_outbound(&router, "auto-group"));
+        assert!(!router.supports_udp(Some("auto-group")));
     }
 
     #[tokio::test]

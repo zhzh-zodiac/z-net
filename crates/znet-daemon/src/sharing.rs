@@ -1,5 +1,8 @@
 //! 单机多端口共享编排。
 //!
+//! 当前 `znetd` 使用 `daemon.shared_exits` 配置出口，由 `exit_server.rs`
+//! 提供监听服务，并通过 `sharing.acl` 控制访问。`SharingPlan` 仅作为库级兼容层保留。
+//!
 //! 一台桌面机同时共享多条本地线路时，按**每条可共享线路映射独立虚拟端口**
 //! 暴露（`ARCHITECTURE.md` §2.3）：
 //!

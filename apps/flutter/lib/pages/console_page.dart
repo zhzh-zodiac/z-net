@@ -1376,7 +1376,7 @@ extension _ConsolePageExt on _DashboardState {
     );
     String? autoFilledName;
     var host = hostController.text;
-    var port = '';
+    final portController = TextEditingController();
     var username = '';
     var password = '';
     var sni = '';
@@ -1394,7 +1394,7 @@ extension _ConsolePageExt on _DashboardState {
     await showDialog<void>(
       context: context,
       builder: (dialogContext) => _DisposeOnUnmount(
-        controllers: [nameController, hostController],
+        controllers: [nameController, hostController, portController],
         child: StatefulBuilder(
           builder: (dialogContext, update) => AlertDialog(
             title: const Text(
@@ -1482,7 +1482,7 @@ extension _ConsolePageExt on _DashboardState {
                                 update(() {
                                   discoveryLoading = true;
                                   discoveredExits = [];
-                                  port = '';
+                                  portController.clear();
                                   selectedPeerName = hostname.isEmpty
                                       ? 'peer-$vip'
                                       : hostname.toLowerCase();
@@ -1604,10 +1604,17 @@ extension _ConsolePageExt on _DashboardState {
                                   'peer-exit-discovered-${exit['port']}',
                                 ),
                                 label: Text(
-                                  '${exit['name']} (${exit['port']})',
+                                  [
+                                    '${exit['name']} (${exit['port']})',
+                                    if (exit['udp'] == true) 'UDP',
+                                    if (exit['auth_required'] == true) '需认证',
+                                  ].join(' · '),
                                 ),
                                 onPressed: () => update(() {
-                                  port = '${exit['port']}';
+                                  portController.text = '${exit['port']}';
+                                  if (exit['auth_required'] == true) {
+                                    peerExitAdvanced = true;
+                                  }
                                   final suffix = exit['id'] == 'default'
                                       ? ''
                                       : '-${exit['id']}';
@@ -1676,7 +1683,7 @@ extension _ConsolePageExt on _DashboardState {
                               ? '对端 SOCKS5 代理端口，如 7890 / 1080'
                               : null,
                         ),
-                        onChanged: (value) => port = value,
+                        controller: portController,
                       ),
                     if (type == 'socks5' ||
                         type == 'http' ||
@@ -1744,9 +1751,10 @@ extension _ConsolePageExt on _DashboardState {
                 onPressed: () async {
                   final name = nameController.text;
                   host = hostController.text;
-                  final parsedPort = type == 'peer-exit' && port.trim().isEmpty
+                  final port = portController.text.trim();
+                  final parsedPort = type == 'peer-exit' && port.isEmpty
                       ? _DashboardState._defaultPeerExitPort
-                      : int.tryParse(port.trim());
+                      : int.tryParse(port);
                   if (name.trim().isEmpty ||
                       host.trim().isEmpty ||
                       parsedPort == null ||

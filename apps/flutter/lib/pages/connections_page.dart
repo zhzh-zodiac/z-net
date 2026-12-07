@@ -3,6 +3,36 @@ part of '../app.dart';
 extension _ConnectionsPageExt on _DashboardState {
   // ---------------------------------------------------------------- 实时连接
 
+  Widget _connectionTarget(
+    Map<String, dynamic> conn,
+    ZnetPalette palette, {
+    required bool desktop,
+  }) {
+    final peer = '${conn['peer'] ?? ''}'.trim();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          '${conn['target']}',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: monoStyle(
+            fontSize: desktop ? 11.5 : 12,
+            fontWeight: desktop ? null : FontWeight.w600,
+            color: palette.textPrimary,
+          ),
+        ),
+        if (peer.isNotEmpty)
+          Text(
+            '对端 $peer',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: monoStyle(fontSize: 10, color: palette.textMuted),
+          ),
+      ],
+    );
+  }
+
   Widget _connections(bool desktop) {
     final palette = ZnetColors.of(context);
     final query = _query.toLowerCase();
@@ -96,14 +126,10 @@ extension _ConnectionsPageExt on _DashboardState {
                       children: [
                         Expanded(
                           flex: 4,
-                          child: Text(
-                            '${conn['target']}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: monoStyle(
-                              fontSize: 11.5,
-                              color: palette.textPrimary,
-                            ),
+                          child: _connectionTarget(
+                            conn,
+                            palette,
+                            desktop: true,
                           ),
                         ),
                         Expanded(
@@ -146,16 +172,7 @@ extension _ConnectionsPageExt on _DashboardState {
                 Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      '${conn['target']}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: monoStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        color: palette.textPrimary,
-                      ),
-                    ),
+                    _connectionTarget(conn, palette, desktop: false),
                     const SizedBox(height: 7),
                     Row(
                       children: [
@@ -236,5 +253,4 @@ extension _ConnectionsPageExt on _DashboardState {
     }
     return id?.toString() ?? '默认';
   }
-
 }

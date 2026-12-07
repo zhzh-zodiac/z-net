@@ -4,6 +4,9 @@
 //! 不会让 CLI 编译失败，但**缺少必需字段要如实报出来**（返回错误文本而不是
 //! 打印半截表格）。M1~M2 阶段 CLI 就是主界面，输出稳定性比花哨重要。
 
+use std::fmt::Write;
+
+use serde_json::Value;
 use znet_daemon::api::Response;
 
 use crate::args::Command;
@@ -25,10 +28,17 @@ pub fn render(command: &Command, response: &Response) -> String {
         Command::Sub { .. } | Command::SubImportFile { .. } => render_subscriptions(response),
         Command::Json(_) => serde_json::to_string_pretty(response).unwrap_or_default(),
         Command::Status => render_status(&data),
+        Command::ShareList => render_shared_exits(&data),
+        Command::ShareDiscover { .. } => render_discovered_exits(&data),
+        Command::ShareAdd { .. } | Command::ShareRemove { .. } | Command::ShareAcl { .. } => {
+            render_reload(response)
+        }
         Command::NetRoutes => render_routes(&data),
         Command::SceneList => render_scene_list(&data),
         Command::SceneGroupList { .. } => render_scene_groups(&data),
-        Command::SceneGroupToggle { .. } | Command::SceneGroupSubToggle { .. } => render_reload(response),
+        Command::SceneGroupToggle { .. } | Command::SceneGroupSubToggle { .. } => {
+            render_reload(response)
+        }
         Command::OutboundList => serde_json::to_string_pretty(&data).unwrap_or_default(),
         Command::UpsertOutbound { .. }
         | Command::DeleteOutbound { .. }
@@ -45,11 +55,11 @@ pub fn render(command: &Command, response: &Response) -> String {
         Command::SnapshotExport { .. } => serde_json::to_string_pretty(&data).unwrap_or_default(),
         Command::SnapshotImport { .. } => render_reload(response),
         Command::LogSet { .. } => {
-            let enabled = data.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
-            let path = data
-                .get("log_path")
-                .and_then(|v| v.as_str())
-                .unwrap_or("-");
+            let enabled = data
+                .get("enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let path = data.get("log_path").and_then(|v| v.as_str()).unwrap_or("-");
             format!(
                 "诊断日志已{}（文件：{}）",
                 if enabled { "开启" } else { "关闭" },
@@ -60,11 +70,11 @@ pub fn render(command: &Command, response: &Response) -> String {
             if *clear {
                 "诊断日志已清空".to_owned()
             } else {
-                let enabled = data.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
-                let path = data
-                    .get("log_path")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("-");
+                let enabled = data
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let path = data.get("log_path").and_then(|v| v.as_str()).unwrap_or("-");
                 let lines = data
                     .get("lines")
                     .and_then(|v| v.as_array())
@@ -174,6 +184,89 @@ pub fn render_urltest(data: &serde_json::Value, requested: Option<&str>) -> Stri
                     .unwrap_or_else(|| "-".to_owned()),
             ));
         }
+    }
+    out
+}
+
+fn render_shared_exits(data: &Value) -> String {
+    let acl = &data["sharing_acl"];
+    let mut out = format!(
+        "enable_exit_node: {}\nsharing_acl: allow_any={} allow_loopback={} peers={} auth_required={}\ndiscovery_running: {}",
+        data["enable_exit_node"].as_bool().unwrap_or(false),
+        acl["allow_any"].as_bool().unwrap_or(false),
+        acl["allow_loopback"].as_bool().unwrap_or(true),
+        acl["peers"]
+            .as_array()
+            .map_or_else(|| "[]".into(), |_| acl["peers"].to_string()),
+        acl["auth_required"].as_bool().unwrap_or(false),
+        data["discovery_running"].as_bool().unwrap_or(false),
+    );
+    if let Some(error) = data["discovery_error"].as_str() {
+        let _ = write!(out, "\ndiscovery_error: {error}");
+    }
+    out.push_str("\nshared_exits:");
+    let statuses = data["shared_exit_status"].as_array().into_iter().flatten();
+    let exits = data["shared_exits"].as_array().into_iter().flatten();
+    if !exits.clone().any(|exit| exit["id"] == "default") {
+        if let Some(status) = statuses.clone().find(|status| status["id"] == "default") {
+            let _ = write!(
+                out,
+                "\n  default  默认直连出口  outbound=direct  port={}  listen_addr={}  running={}",
+                status["port"],
+                status["listen_addr"].as_str().unwrap_or("-"),
+                status["running"].as_bool().unwrap_or(false),
+            );
+            if let Some(error) = status["error"].as_str() {
+                let _ = write!(out, "  error: {error}");
+            }
+        }
+    }
+    for exit in exits {
+        let status = statuses.clone().find(|status| status["id"] == exit["id"]);
+        let _ = write!(
+            out,
+            "\n  {}  {}  outbound={}  port={}  enabled={}  allowed_peers={}  listen_addr={}  running={}",
+            exit["id"].as_str().unwrap_or("-"),
+            exit["name"].as_str().unwrap_or("-"),
+            exit["outbound"].as_str().unwrap_or("-"),
+            exit["port"],
+            exit["enabled"].as_bool().unwrap_or(true),
+            exit["allowed_peers"]
+                .as_array()
+                .map_or_else(|| "[]".into(), |_| exit["allowed_peers"].to_string()),
+            status
+                .and_then(|status| status["listen_addr"].as_str())
+                .unwrap_or("-"),
+            status.is_some_and(|status| status["running"].as_bool() == Some(true)),
+        );
+        if let Some(error) = status.and_then(|status| status["error"].as_str()) {
+            let _ = write!(out, "  error: {error}");
+        }
+    }
+    out
+}
+
+fn render_discovered_exits(data: &Value) -> String {
+    let mut out = format!(
+        "shared exits from {}:",
+        data["peer"].as_str().unwrap_or("-")
+    );
+    let Some(exits) = data["exits"].as_array() else {
+        return format!("{out} missing exits");
+    };
+    if exits.is_empty() {
+        out.push_str(" none");
+    }
+    for exit in exits {
+        let _ = write!(
+            out,
+            "\n  {}  {}  port={}  auth_required={}  udp={}",
+            exit["id"].as_str().unwrap_or("-"),
+            exit["name"].as_str().unwrap_or("-"),
+            exit["port"],
+            exit["auth_required"].as_bool().unwrap_or(false),
+            exit["udp"].as_bool().unwrap_or(false),
+        );
     }
     out
 }
@@ -336,15 +429,37 @@ fn render_scene_groups(data: &serde_json::Value) -> String {
         out.push_str("  (none)\n");
     }
     for group in groups {
-        let state = |value: &serde_json::Value| if value["enabled"] == true { "on" } else { "off" };
-        let _ = writeln!(out, "  [{}] {} {} ({}, skipped {})",
-            state(group), group["id"].as_str().unwrap_or("?"), group["name"].as_str().unwrap_or("?"),
-            group["source"]["kind"].as_str().unwrap_or("?"), number(group, "skipped_rule_count"));
+        let state = |value: &serde_json::Value| {
+            if value["enabled"] == true {
+                "on"
+            } else {
+                "off"
+            }
+        };
+        let _ = writeln!(
+            out,
+            "  [{}] {} {} ({}, skipped {})",
+            state(group),
+            group["id"].as_str().unwrap_or("?"),
+            group["name"].as_str().unwrap_or("?"),
+            group["source"]["kind"].as_str().unwrap_or("?"),
+            number(group, "skipped_rule_count")
+        );
         for scene in group["scenes"].as_array().into_iter().flatten() {
-            let _ = writeln!(out, "    [{}] {} -> {} ({} rules)",
-                state(scene), scene["id"].as_str().unwrap_or("?"),
-                scene["outbound"].as_str().unwrap_or("?"), number(scene, "rule_count"));
-            for rule in scene["rules"].as_array().into_iter().flatten().filter_map(|rule| rule.as_str()) {
+            let _ = writeln!(
+                out,
+                "    [{}] {} -> {} ({} rules)",
+                state(scene),
+                scene["id"].as_str().unwrap_or("?"),
+                scene["outbound"].as_str().unwrap_or("?"),
+                number(scene, "rule_count")
+            );
+            for rule in scene["rules"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|rule| rule.as_str())
+            {
                 let _ = writeln!(out, "      {rule}");
             }
         }
@@ -540,6 +655,65 @@ mod tests {
     }
 
     #[test]
+    fn shared_exits_render_configuration_and_runtime_by_id() {
+        let text = render(
+            &Command::ShareList,
+            &ok(json!({
+                "enable_exit_node": true,
+                "sharing_acl": {
+                    "allow_any": false, "allow_loopback": true, "peers": ["10.144.0.0/24"],
+                    "username": "mesh-user", "auth_required": true
+                },
+                "discovery_running": false,
+                "discovery_error": "discovery bind failed",
+                "shared_exits": [
+                    {"id": "office", "name": "Office", "outbound": "direct", "port": 10802},
+                    {"id": "home", "name": "Home", "outbound": "direct", "port": 10803},
+                    {"id": "off", "name": "Off", "outbound": "direct", "port": 10804, "enabled": false}
+                ],
+                "shared_exit_status": [
+                    {"id": "default", "port": 10801, "listen_addr": "10.144.0.2:10801", "running": true},
+                    {"id": "home", "listen_addr": "10.144.0.2:10803", "running": false, "error": "address in use"},
+                    {"id": "office", "listen_addr": "10.144.0.2:10802", "running": true}
+                ]
+            })),
+        );
+        assert!(text.contains("enable_exit_node: true"));
+        assert!(text.contains(
+            "allow_any=false allow_loopback=true peers=[\"10.144.0.0/24\"] auth_required=true"
+        ));
+        assert!(text.contains("default  默认直连出口  outbound=direct  port=10801  listen_addr=10.144.0.2:10801  running=true"));
+        assert!(text.contains("discovery_running: false\ndiscovery_error: discovery bind failed"));
+        assert!(text.contains("office  Office  outbound=direct  port=10802  enabled=true  allowed_peers=[]  listen_addr=10.144.0.2:10802  running=true"));
+        assert!(
+            text.contains("listen_addr=10.144.0.2:10803  running=false  error: address in use")
+        );
+        assert!(text.contains("enabled=false  allowed_peers=[]  listen_addr=-  running=false"));
+    }
+
+    #[test]
+    fn discovered_exits_render_capabilities() {
+        let command = Command::ShareDiscover {
+            peer: "10.144.0.2".parse().unwrap(),
+        };
+        let text = render(
+            &command,
+            &ok(json!({
+                "peer": "10.144.0.2",
+                "exits": [{"id": "office", "name": "Office", "port": 10802, "auth_required": true, "udp": true}]
+            })),
+        );
+        assert_eq!(
+            text,
+            "shared exits from 10.144.0.2:\n  office  Office  port=10802  auth_required=true  udp=true"
+        );
+        assert_eq!(
+            render(&command, &ok(json!({"peer": "10.144.0.2", "exits": []}))),
+            "shared exits from 10.144.0.2: none"
+        );
+    }
+
+    #[test]
     fn scene_list_and_toggle_render() {
         let list = json!([
             {"id": "company-vpn", "name": "公司内网", "enabled": true, "outbound": "atrust", "rules": ["DOMAIN-SUFFIX,corp.example"]},
@@ -581,9 +755,10 @@ mod tests {
         assert!(text.contains("company-vpn"));
         assert!(text.contains("atrust"));
         // 缺场景 / 线路时用 "-" 占位
-        assert!(text
-            .lines()
-            .any(|line| line.starts_with('2') && line.contains("api.openai.com:443")));
+        assert!(
+            text.lines()
+                .any(|line| line.starts_with('2') && line.contains("api.openai.com:443"))
+        );
         assert!(text.lines().any(|line| line.contains(" -         ")));
 
         let non_array = render(&Command::Conns, &ok(json!({"oops": true})));
@@ -682,9 +857,10 @@ mod tests {
         assert!(text.contains("exit-node"));
         assert!(text.contains("10.144.0.2"));
         // 缺 via_vip 时用 "-" 占位
-        assert!(text
-            .lines()
-            .any(|line| line.contains("0.0.0.0/1") && line.trim_end().ends_with('-')));
+        assert!(
+            text.lines()
+                .any(|line| line.contains("0.0.0.0/1") && line.trim_end().ends_with('-'))
+        );
     }
 
     #[test]
@@ -708,6 +884,7 @@ mod tests {
                 network_name: "rea-home".into(),
                 virtual_ipv4: "10.144.0.3/24".into(),
                 peers: vec![],
+                enable_exit_node: None,
             },
             &ok(data),
         );

@@ -73,6 +73,12 @@ pub enum Request {
     /// 场景规则组清单（含开关状态与目标线路）。
     SceneList,
     OutboundList,
+    #[serde(rename = "sharing-acl-set")]
+    SharingAclSet {
+        acl: crate::config::ExitAclConfig,
+        #[serde(default)]
+        keep_password: bool,
+    },
     SharedExitUpsert {
         exit: SharedExitConfig,
     },
@@ -351,6 +357,17 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
             )),
             None => Response::err("outbound list requires a runtime"),
         },
+        Request::SharingAclSet { acl, keep_password } => {
+            mutation_response(state.update_config(None, |config| {
+                let mut next = acl.clone();
+                if *keep_password && next.username.is_some() && next.password.is_none() {
+                    next.password = config.sharing.acl.password.clone();
+                }
+                next.validate()?;
+                config.sharing.acl = next;
+                Ok(())
+            }))
+        }
         Request::SharedExitUpsert { exit } => {
             mutation_response(state.update_config(None, |config| {
                 if let Some(existing) = config
@@ -1183,6 +1200,67 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
             .with_config_path(path)
             .with_outbounds(config.outbounds().unwrap())
             .with_scenes(config.scenes())
+    }
+
+    #[test]
+    fn sharing_acl_set_persists_and_rejects_invalid_updates() {
+        let path =
+            std::env::temp_dir().join(format!("znet-sharing-acl-{}.toml", std::process::id()));
+        let state = configured_state(path.clone());
+        let request: Request = serde_json::from_value(json!({
+            "cmd": "sharing-acl-set",
+            "acl": { "peers": ["10.144.0.0/24"], "username": "mesh", "password": "secret" }
+        }))
+        .unwrap();
+        let Request::SharingAclSet {
+            acl,
+            keep_password: false,
+        } = &request
+        else {
+            panic!("unexpected request")
+        };
+        assert!(handle(&state, &request).is_ok());
+        for invalid in [
+            json!({"username": "mesh"}),
+            json!({"peers": ["10.144.0.0/99"]}),
+        ] {
+            let invalid =
+                serde_json::from_value(json!({"cmd": "sharing-acl-set", "acl": invalid})).unwrap();
+            assert!(!handle(&state, &invalid).is_ok());
+        }
+        assert_eq!(&ZnetConfig::load_validated(&path).unwrap().sharing.acl, acl);
+        let status = state.status();
+        assert!(status.sharing_acl.auth_required);
+        assert_eq!(status.sharing_acl.username.as_deref(), Some("mesh"));
+        let json = serde_json::to_value(&status).unwrap();
+        assert!(json["sharing_acl"].get("password").is_none());
+        assert!(!json.to_string().contains("secret"));
+
+        let update = serde_json::from_value(json!({
+            "cmd": "sharing-acl-set",
+            "keep_password": true,
+            "acl": { "allow_any": true, "peers": ["10.145.0.0/24"], "username": "mesh" }
+        }))
+        .unwrap();
+        assert!(handle(&state, &update).is_ok());
+        let saved = ZnetConfig::load_validated(&path).unwrap().sharing.acl;
+        assert!(saved.allow_any);
+        assert_eq!(saved.peers, ["10.145.0.0/24"]);
+        assert_eq!(saved.password.as_deref(), Some("secret"));
+
+        let clear = serde_json::from_value(json!({
+            "cmd": "sharing-acl-set", "keep_password": true, "acl": {}
+        }))
+        .unwrap();
+        assert!(handle(&state, &clear).is_ok());
+        assert_eq!(state.status().sharing_acl, Default::default());
+        assert!(ZnetConfig::load_validated(&path)
+            .unwrap()
+            .sharing
+            .acl
+            .password
+            .is_none());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

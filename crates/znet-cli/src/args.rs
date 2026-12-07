@@ -21,7 +21,11 @@
 
 use std::ffi::OsString;
 use std::fmt;
+use std::net::IpAddr;
 use std::path::PathBuf;
+
+use znet_core::{DEFAULT_EXIT_DISCOVERY_PORT, DEFAULT_PEER_EXIT_PORT};
+use znet_daemon::config::{ExitAclConfig, SharedExitConfig};
 
 /// CLI 子命令。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,9 +47,23 @@ pub enum Command {
         network_name: String,
         virtual_ipv4: String,
         peers: Vec<String>,
+        enable_exit_node: Option<bool>,
     },
     /// 覆盖网路由清单。
     NetRoutes,
+    ShareList,
+    ShareAdd {
+        exit: SharedExitConfig,
+    },
+    ShareRemove {
+        id: String,
+    },
+    ShareAcl {
+        acl: ExitAclConfig,
+    },
+    ShareDiscover {
+        peer: IpAddr,
+    },
     /// 场景规则组清单（开关状态 + 目标线路）。
     SceneList,
     SceneGroupList { include_rules: bool },
@@ -168,6 +186,7 @@ znet-cli - z-net 控制与压测工具
   znet-cli sub refresh [id] | select <id> [--region <code>] [--auto | --node <node>] | rm <id>
   znet-cli status                       查看守护进程状态
   znet-cli net join --network <名称> --ip <虚拟IP/CIDR> [--peer <uri>]...
+                      [--enable-exit-node | --no-enable-exit-node]
                                         加入组网（生效需重启实例）
   znet-cli net routes                   列出覆盖网路由
   znet-cli scene-group list [--with-rules]
@@ -184,6 +203,15 @@ znet-cli - z-net 控制与压测工具
   znet-cli conns                        查看活跃连接与命中场景/线路
   znet-cli reset-network [--local]      一键还原系统网络配置（关闭接管/EasyTier 并清理路由与 DNS）
   znet-cli exit set --name <线路名>      设置默认出口
+  znet-cli share list                   查看本机共享出口与全局 ACL
+  znet-cli share add --id <id> --name <名称> --outbound <线路> --port <端口>
+                     [--peer <IP>]... [--disabled]
+  znet-cli share remove --id <id>        删除共享出口
+  znet-cli share acl [--allow-any | --no-allow-any]
+                     [--allow-loopback | --no-allow-loopback]
+                     [--peer <IP/CIDR>]... [--username <用户名> --password <密码>]
+                                        替换全局 ACL（默认仅允许本机回环）
+  znet-cli share discover --peer <VIP>   探测对端共享出口
   znet-cli bench [--rounds <次数>]       控制面往返压测（默认 10 次）
   znet-cli validate --config <路径>      本地校验 znet.toml（不需要 daemon）
   znet-cli urltest [--name <组名>]       触发并查看 URLTest 测速结果
@@ -322,6 +350,7 @@ fn parse_command(positional: &[String]) -> Result<Command, UsageError> {
                 "unknown log subcommand: {other} (use on|off|tail|clear)"
             ))),
         },
+        "share" => parse_share(&positional[1..]),
         "exit" => parse_exit(&positional[1..]),
         "bench" => parse_bench(&positional[1..]),
         "validate" => {
@@ -386,7 +415,11 @@ fn parse_command(positional: &[String]) -> Result<Command, UsageError> {
 fn parse_net(rest: &[String]) -> Result<Command, UsageError> {
     match rest.first().map(String::as_str) {
         Some("join") => {
-            let flags = Flags::parse(&rest[1..], &["--name", "--network", "--ip", "--peer"])?;
+            let flags = Flags::parse_with_switches(
+                &rest[1..],
+                &["--name", "--network", "--ip", "--peer"],
+                &["--enable-exit-node", "--no-enable-exit-node"],
+            )?;
             let instance_name = flags.single("--name")?;
             let network_name = flags
                 .single("--network")?
@@ -399,6 +432,7 @@ fn parse_net(rest: &[String]) -> Result<Command, UsageError> {
                 network_name,
                 virtual_ipv4,
                 peers: flags.multi("--peer"),
+                enable_exit_node: flags.toggle("--enable-exit-node", "--no-enable-exit-node")?,
             })
         }
         Some("routes") => {
@@ -410,6 +444,97 @@ fn parse_net(rest: &[String]) -> Result<Command, UsageError> {
         ))),
         None => Err(UsageError::new("net requires a subcommand (join / routes)")),
     }
+}
+
+fn parse_share(rest: &[String]) -> Result<Command, UsageError> {
+    match rest.first().map(String::as_str) {
+        Some("list") => {
+            ensure_only(rest, 1, "share list takes no arguments")?;
+            Ok(Command::ShareList)
+        }
+        Some("add") => {
+            let flags = Flags::parse_with_switches(
+                &rest[1..],
+                &["--id", "--name", "--outbound", "--port", "--peer"],
+                &["--disabled"],
+            )?;
+            let id = flags.required("--id")?;
+            let name = flags.required("--name")?;
+            let outbound = flags.required("--outbound")?;
+            let port = flags
+                .required("--port")?
+                .parse::<u16>()
+                .ok()
+                .filter(|port| {
+                    !matches!(
+                        *port,
+                        0 | DEFAULT_EXIT_DISCOVERY_PORT | DEFAULT_PEER_EXIT_PORT
+                    )
+                })
+                .ok_or_else(|| UsageError::new("--port requires a valid, non-reserved port"))?;
+            let allowed_peers = flags
+                .multi("--peer")
+                .iter()
+                .map(|peer| parse_peer(peer))
+                .collect::<Result<_, _>>()?;
+            Ok(Command::ShareAdd {
+                exit: SharedExitConfig {
+                    id,
+                    name,
+                    outbound,
+                    port,
+                    allowed_peers,
+                    enabled: flags.single("--disabled")?.is_none(),
+                },
+            })
+        }
+        Some("remove") => {
+            let flags = Flags::parse(&rest[1..], &["--id"])?;
+            Ok(Command::ShareRemove {
+                id: flags.required("--id")?,
+            })
+        }
+        Some("acl") => {
+            let flags = Flags::parse_with_switches(
+                &rest[1..],
+                &["--peer", "--username", "--password"],
+                &[
+                    "--allow-any",
+                    "--no-allow-any",
+                    "--allow-loopback",
+                    "--no-allow-loopback",
+                ],
+            )?;
+            let acl = ExitAclConfig {
+                allow_any: flags
+                    .toggle("--allow-any", "--no-allow-any")?
+                    .unwrap_or(false),
+                allow_loopback: flags
+                    .toggle("--allow-loopback", "--no-allow-loopback")?
+                    .unwrap_or(true),
+                peers: flags.multi("--peer"),
+                username: flags.single("--username")?,
+                password: flags.single("--password")?,
+            };
+            acl.validate()
+                .map_err(|error| UsageError::new(error.to_string()))?;
+            Ok(Command::ShareAcl { acl })
+        }
+        Some("discover") => {
+            let flags = Flags::parse(&rest[1..], &["--peer"])?;
+            Ok(Command::ShareDiscover {
+                peer: parse_peer(&flags.required("--peer")?)?,
+            })
+        }
+        _ => Err(UsageError::new(
+            "share requires list, add, remove, acl or discover",
+        )),
+    }
+}
+
+fn parse_peer(peer: &str) -> Result<IpAddr, UsageError> {
+    peer.parse()
+        .map_err(|_| UsageError::new(format!("invalid --peer IP address {peer:?}")))
 }
 
 fn parse_scene_group(args: &[String]) -> Result<Command, UsageError> {
@@ -585,10 +710,23 @@ struct Flags {
 
 impl Flags {
     fn parse(args: &[String], allowed: &[&str]) -> Result<Self, UsageError> {
+        Self::parse_with_switches(args, allowed, &[])
+    }
+
+    fn parse_with_switches(
+        args: &[String],
+        allowed: &[&str],
+        switches: &[&str],
+    ) -> Result<Self, UsageError> {
         let mut values = Vec::new();
         let mut index = 0;
         while index < args.len() {
             let flag = args[index].as_str();
+            if switches.contains(&flag) {
+                values.push((flag.to_owned(), String::new()));
+                index += 1;
+                continue;
+            }
             if !allowed.contains(&flag) {
                 return Err(UsageError::new(format!(
                     "unknown option {flag:?} (allowed: {allowed:?})"
@@ -604,6 +742,22 @@ impl Flags {
             index += 2;
         }
         Ok(Self { values })
+    }
+
+    fn required(&self, flag: &str) -> Result<String, UsageError> {
+        self.single(flag)?
+            .ok_or_else(|| UsageError::new(format!("{flag} is required")))
+    }
+
+    fn toggle(&self, on: &str, off: &str) -> Result<Option<bool>, UsageError> {
+        match (self.single(on)?.is_some(), self.single(off)?.is_some()) {
+            (true, true) => Err(UsageError::new(format!(
+                "{on} and {off} cannot be combined"
+            ))),
+            (true, false) => Ok(Some(true)),
+            (false, true) => Ok(Some(false)),
+            (false, false) => Ok(None),
+        }
     }
 
     fn single(&self, flag: &str) -> Result<Option<String>, UsageError> {
@@ -778,12 +932,80 @@ mod tests {
                 instance_name: None,
                 network_name: "rea-home".into(),
                 virtual_ipv4: "10.144.0.3/24".into(),
+                enable_exit_node: None,
                 peers: vec![
                     "tcp://router.lan:11010".into(),
                     "udp://10.0.0.9:11010".into()
                 ],
             }
         );
+    }
+
+    #[test]
+    fn parses_exit_node_switches() {
+        let base = ["net", "join", "--network", "mesh", "--ip", "10.144.0.3/24"];
+        for (flag, expected) in [
+            ("--enable-exit-node", true),
+            ("--no-enable-exit-node", false),
+        ] {
+            let mut args = base.to_vec();
+            args.push(flag);
+            assert!(matches!(parse(&args).unwrap().command,
+                Command::NetJoin { enable_exit_node: Some(value), .. } if value == expected
+            ));
+        }
+        let mut args = base.to_vec();
+        args.extend(["--enable-exit-node", "--no-enable-exit-node"]);
+        assert!(parse(&args)
+            .unwrap_err()
+            .to_string()
+            .contains("cannot be combined"));
+    }
+
+    #[test]
+    fn rejects_invalid_sharing_arguments() {
+        for (args, message) in [
+            (&["share", "list", "extra"][..], "takes no arguments"),
+            (
+                &["share", "add", "--id", "office"][..],
+                "--name is required",
+            ),
+            (
+                &[
+                    "share",
+                    "add",
+                    "--id",
+                    "office",
+                    "--name",
+                    "Office",
+                    "--outbound",
+                    "direct",
+                    "--port",
+                    "70000",
+                ][..],
+                "--port requires a valid",
+            ),
+            (&["share", "remove"][..], "--id is required"),
+            (
+                &["share", "acl", "--username", "user"][..],
+                "requires both username and password",
+            ),
+            (
+                &["share", "acl", "--password", "secret"][..],
+                "requires both username and password",
+            ),
+            (
+                &["share", "acl", "--allow-any", "--no-allow-any"][..],
+                "cannot be combined",
+            ),
+            (
+                &["share", "discover", "--peer", "wrong"][..],
+                "invalid --peer IP address",
+            ),
+        ] {
+            let error = parse(args).unwrap_err().to_string();
+            assert!(error.contains(message), "{error}");
+        }
     }
 
     #[test]

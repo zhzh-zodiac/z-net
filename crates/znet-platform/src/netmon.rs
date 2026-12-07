@@ -23,7 +23,7 @@
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::error::PlatformError;
 use crate::process::CommandExecutor;
@@ -31,6 +31,41 @@ use crate::process::CommandExecutor;
 /// 默认轮询间隔。
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const PROBE_COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Detects elapsed wall time that the monotonic clock did not count.
+pub struct ClockJumpWakeDetector {
+    previous: Option<(SystemTime, Instant)>,
+    threshold: Duration,
+}
+
+impl Default for ClockJumpWakeDetector {
+    fn default() -> Self {
+        Self::new(Duration::from_secs(5))
+    }
+}
+
+impl ClockJumpWakeDetector {
+    pub fn new(threshold: Duration) -> Self {
+        Self {
+            previous: None,
+            threshold,
+        }
+    }
+
+    /// Updates the baseline even if either clock moved backwards.
+    pub fn check(&mut self, wall: SystemTime, mono: Instant) -> bool {
+        let Some((previous_wall, previous_mono)) = self.previous.replace((wall, mono)) else {
+            return false;
+        };
+        let (Ok(wall_delta), Some(mono_delta)) = (
+            wall.duration_since(previous_wall),
+            mono.checked_duration_since(previous_mono),
+        ) else {
+            return false;
+        };
+        wall_delta.saturating_sub(mono_delta) > self.threshold
+    }
+}
 
 /// 物理接口类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -143,7 +178,9 @@ pub trait NetworkMonitor: Send + Sync {
 /// 订阅句柄；drop 时停止订阅并等待监听线程退出。
 pub struct MonitorHandle {
     stop: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+    #[cfg(target_os = "macos")]
+    power_run_loop: Option<Arc<mac_power::RunLoop>>,
     mock_subscription: Option<Arc<MockSubscription>>,
 }
 
@@ -152,7 +189,9 @@ impl MonitorHandle {
     pub fn inert() -> Self {
         Self {
             stop: Arc::new(AtomicBool::new(false)),
-            thread: None,
+            threads: Vec::new(),
+            #[cfg(target_os = "macos")]
+            power_run_loop: None,
             mock_subscription: None,
         }
     }
@@ -161,7 +200,9 @@ impl MonitorHandle {
     pub(crate) fn with_thread(stop: Arc<AtomicBool>, thread: std::thread::JoinHandle<()>) -> Self {
         Self {
             stop,
-            thread: Some(thread),
+            threads: vec![thread],
+            #[cfg(target_os = "macos")]
+            power_run_loop: None,
             mock_subscription: None,
         }
     }
@@ -174,8 +215,12 @@ impl MonitorHandle {
     /// 主动停止。
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
-        if let Some(thread) = &self.thread {
+        for thread in &self.threads {
             thread.thread().unpark();
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(run_loop) = &self.power_run_loop {
+            run_loop.stop();
         }
     }
 }
@@ -184,7 +229,7 @@ impl Drop for MonitorHandle {
     fn drop(&mut self) {
         self.stop();
         self.mock_subscription.take();
-        if let Some(thread) = self.thread.take() {
+        for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
     }
@@ -195,6 +240,7 @@ fn spawn_polling(
     monitor: MacNetworkMonitor,
     sink: Arc<dyn NetworkEventSink>,
     interval: Duration,
+    wake_detector: Arc<Mutex<ClockJumpWakeDetector>>,
 ) -> Result<MonitorHandle, PlatformError> {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_for_thread = Arc::clone(&stop);
@@ -206,6 +252,13 @@ fn spawn_polling(
                 std::thread::park_timeout(interval);
                 if stop_for_thread.load(Ordering::SeqCst) {
                     break;
+                }
+                if wake_detector
+                    .lock()
+                    .unwrap()
+                    .check(SystemTime::now(), Instant::now())
+                {
+                    sink.on_event(NetworkEvent::Wake);
                 }
                 match monitor.probe_cancellable(&stop_for_thread) {
                     Ok(current) => {
@@ -229,7 +282,7 @@ fn spawn_polling(
     Ok(MonitorHandle::with_thread(stop, thread))
 }
 
-/// macOS 默认监听器：命令探测 + 轮询订阅。
+/// macOS 默认监听器：命令探测、轮询订阅与原生唤醒通知。
 pub struct MacNetworkMonitor {
     exec: Arc<dyn CommandExecutor>,
 }
@@ -301,7 +354,239 @@ impl NetworkMonitor for MacNetworkMonitor {
         sink: Arc<dyn NetworkEventSink>,
         interval: Duration,
     ) -> Result<MonitorHandle, PlatformError> {
-        spawn_polling(Self::with_executor(Arc::clone(&self.exec)), sink, interval)
+        let mut detector = ClockJumpWakeDetector::default();
+        detector.check(SystemTime::now(), Instant::now());
+        let detector = Arc::new(Mutex::new(detector));
+        let handle = spawn_polling(
+            Self::with_executor(Arc::clone(&self.exec)),
+            Arc::clone(&sink),
+            interval,
+            Arc::clone(&detector),
+        )?;
+        #[cfg(target_os = "macos")]
+        let handle = mac_power::attach(handle, sink, detector)?;
+        Ok(handle)
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod mac_power {
+    use super::*;
+    use std::cell::Cell;
+    use std::ffi::c_void;
+    use std::ptr;
+
+    const CAN_SYSTEM_SLEEP: u32 = 0xe000_0270;
+    const SYSTEM_WILL_SLEEP: u32 = 0xe000_0280;
+    const SYSTEM_HAS_POWERED_ON: u32 = 0xe000_0300;
+
+    #[link(name = "IOKit", kind = "framework")]
+    unsafe extern "C" {
+        fn IORegisterForSystemPower(
+            context: *mut c_void,
+            port: *mut *mut c_void,
+            callback: extern "C" fn(*mut c_void, u32, u32, *mut c_void),
+            notifier: *mut u32,
+        ) -> u32;
+        fn IOAllowPowerChange(connection: u32, notification: isize) -> i32;
+        fn IODeregisterForSystemPower(notifier: *mut u32) -> i32;
+        fn IOServiceClose(connection: u32) -> i32;
+        fn IONotificationPortGetRunLoopSource(port: *mut c_void) -> *mut c_void;
+        fn IONotificationPortDestroy(port: *mut c_void);
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFRunLoopDefaultMode: *const c_void;
+        fn CFRunLoopGetCurrent() -> *mut c_void;
+        fn CFRunLoopAddSource(run_loop: *mut c_void, source: *mut c_void, mode: *const c_void);
+        fn CFRunLoopRemoveSource(run_loop: *mut c_void, source: *mut c_void, mode: *const c_void);
+        fn CFRunLoopRun();
+        fn CFRunLoopObserverCreate(
+            allocator: *const c_void,
+            activities: usize,
+            repeats: u8,
+            order: isize,
+            callback: extern "C" fn(*mut c_void, usize, *mut c_void),
+            context: *mut ObserverContext,
+        ) -> *mut c_void;
+        fn CFRunLoopAddObserver(run_loop: *mut c_void, observer: *mut c_void, mode: *const c_void);
+        fn CFRunLoopRemoveObserver(
+            run_loop: *mut c_void,
+            observer: *mut c_void,
+            mode: *const c_void,
+        );
+        fn CFRelease(object: *const c_void);
+        fn CFRunLoopStop(run_loop: *mut c_void);
+    }
+
+    // The worker publishes its borrowed CFRunLoopRef while it owns the thread.
+    // The lock pins that lifetime across calls to CFRunLoopStop on other threads.
+    #[derive(Default)]
+    pub(super) struct RunLoop(Mutex<Option<usize>>);
+
+    impl RunLoop {
+        #[cfg(test)]
+        pub(super) fn is_running(&self) -> bool {
+            self.0.lock().unwrap().is_some()
+        }
+
+        pub(super) fn stop(&self) {
+            let run_loop = self.0.lock().unwrap();
+            if let Some(address) = *run_loop {
+                // SAFETY: the worker clears the reference under this lock before exiting.
+                // CFRunLoopStop can be called from another thread.
+                unsafe { CFRunLoopStop(address as *mut c_void) };
+            }
+        }
+    }
+
+    #[repr(C)]
+    struct ObserverContext {
+        version: isize,
+        info: *mut c_void,
+        retain: Option<extern "C" fn(*const c_void) -> *const c_void>,
+        release: Option<extern "C" fn(*const c_void)>,
+        copy_description: Option<extern "C" fn(*const c_void) -> *const c_void>,
+    }
+
+    struct LoopEntry<'a> {
+        published: &'a RunLoop,
+        stop: &'a AtomicBool,
+    }
+
+    extern "C" fn on_loop_entry(_: *mut c_void, _: usize, info: *mut c_void) {
+        // SAFETY: the non-repeating observer runs synchronously on the worker
+        // while its stack context is live.
+        unsafe {
+            let entry = &*info.cast::<LoopEntry<'_>>();
+            let run_loop = CFRunLoopGetCurrent();
+            let mut published = entry.published.0.lock().unwrap();
+            if entry.stop.load(Ordering::Acquire) {
+                CFRunLoopStop(run_loop);
+            } else {
+                *published = Some(run_loop as usize);
+            }
+        }
+    }
+
+    struct CallbackState {
+        connection: Cell<u32>,
+        sink: Arc<dyn NetworkEventSink>,
+        wake_detector: Arc<Mutex<ClockJumpWakeDetector>>,
+    }
+
+    extern "C" fn callback(context: *mut c_void, _: u32, message: u32, argument: *mut c_void) {
+        // SAFETY: the worker owns this state until it removes the source and
+        // deregisters. Only that worker's run loop dispatches the callback.
+        let state = unsafe { &*context.cast::<CallbackState>() };
+        match message {
+            CAN_SYSTEM_SLEEP | SYSTEM_WILL_SLEEP => {
+                // SAFETY: IOKit supplies the notification ID in argument and
+                // the registration's connection is open for the callback.
+                unsafe { IOAllowPowerChange(state.connection.get(), argument as isize) };
+            }
+            SYSTEM_HAS_POWERED_ON => {
+                // Advance the polling baseline so it does not rediscover a wake
+                // already delivered by IOKit.
+                state
+                    .wake_detector
+                    .lock()
+                    .unwrap()
+                    .check(SystemTime::now(), Instant::now());
+                state.sink.on_event(NetworkEvent::Wake);
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn attach(
+        mut handle: MonitorHandle,
+        sink: Arc<dyn NetworkEventSink>,
+        wake_detector: Arc<Mutex<ClockJumpWakeDetector>>,
+    ) -> Result<MonitorHandle, PlatformError> {
+        let run_loop = Arc::new(RunLoop::default());
+        let worker_run_loop = Arc::clone(&run_loop);
+        let stop = Arc::clone(&handle.stop);
+        let thread = std::thread::Builder::new()
+            .name("znet-power".into())
+            .spawn(move || listen(&worker_run_loop, &stop, sink, wake_detector))
+            .map_err(|err| PlatformError::Unsupported(format!("spawn power monitor: {err}")))?;
+        handle.power_run_loop = Some(run_loop);
+        handle.threads.push(thread);
+        Ok(handle)
+    }
+
+    fn listen(
+        published: &RunLoop,
+        stop: &AtomicBool,
+        sink: Arc<dyn NetworkEventSink>,
+        wake_detector: Arc<Mutex<ClockJumpWakeDetector>>,
+    ) {
+        let state = CallbackState {
+            connection: Cell::new(0),
+            sink,
+            wake_detector,
+        };
+        let mut port = ptr::null_mut();
+        let mut notifier = 0;
+        // SAFETY: all arguments point to live storage. The callback cannot run
+        // before the source is scheduled, after connection has been assigned.
+        let connection = unsafe {
+            IORegisterForSystemPower(
+                ptr::from_ref(&state).cast_mut().cast(),
+                &mut port,
+                callback,
+                &mut notifier,
+            )
+        };
+        if connection == 0 {
+            // Polling still detects clock jumps when registration is unavailable.
+            return;
+        }
+
+        state.connection.set(connection);
+
+        // SAFETY: port and notifier belong to the successful registration.
+        // The run loop and its default mode remain valid on this thread.
+        unsafe {
+            let run_loop = CFRunLoopGetCurrent();
+            let source = IONotificationPortGetRunLoopSource(port);
+            let mode = kCFRunLoopDefaultMode;
+            if !source.is_null() {
+                CFRunLoopAddSource(run_loop, source, mode);
+                // A stop before CFRunLoopRun enters can be lost. Publish from
+                // the entry observer so every stop targets an active run loop.
+                let entry = LoopEntry { published, stop };
+                let mut context = ObserverContext {
+                    version: 0,
+                    info: ptr::from_ref(&entry).cast_mut().cast(),
+                    retain: None,
+                    release: None,
+                    copy_description: None,
+                };
+                const RUN_LOOP_ENTRY: usize = 1;
+                let observer = CFRunLoopObserverCreate(
+                    ptr::null(),
+                    RUN_LOOP_ENTRY,
+                    0,
+                    0,
+                    on_loop_entry,
+                    &mut context,
+                );
+                if !observer.is_null() {
+                    CFRunLoopAddObserver(run_loop, observer, mode);
+                    CFRunLoopRun();
+                    *published.0.lock().unwrap() = None;
+                    CFRunLoopRemoveObserver(run_loop, observer, mode);
+                    CFRelease(observer);
+                }
+                CFRunLoopRemoveSource(run_loop, source, mode);
+            }
+            IODeregisterForSystemPower(&mut notifier);
+            IOServiceClose(connection);
+            IONotificationPortDestroy(port);
+        }
     }
 }
 
@@ -457,11 +742,7 @@ pub fn find_interface_index_by_ipv4(target: std::net::Ipv4Addr) -> Option<std::n
     }
     #[cfg(target_os = "macos")]
     {
-        let output = std::process::Command::new("ifconfig").output().ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let text = String::from_utf8_lossy(&output.stdout);
+        let text = crate::macos::route::run_network_command("ifconfig", &[]).ok()?;
         let name = find_ifconfig_interface_by_ipv4(&text, target)?;
         std::num::NonZeroU32::new(interface_index(&name))
     }
@@ -493,8 +774,7 @@ fn find_ifconfig_interface_by_ipv4(output: &str, target: std::net::Ipv4Addr) -> 
 
 /// 接口名 → 接口索引。
 ///
-/// 这是本 crate 除 `tun.rs` 之外**唯一**的 FFI 点（`if_nametoindex` 没有纯 Rust
-/// 等价物）；失败时返回 0，调用方据此退化为「由系统选路」而不是绑错接口。
+/// 失败时返回 0，调用方据此退化为「由系统选路」。
 fn interface_index(name: &str) -> u32 {
     #[cfg(target_os = "macos")]
     {
@@ -768,6 +1048,34 @@ impl NetworkMonitor for MockNetworkMonitor {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clock_jump_requires_wall_time_to_exceed_monotonic_time_by_more_than_threshold() {
+        let wall = SystemTime::UNIX_EPOCH;
+        let mono = Instant::now();
+        let mut detector = ClockJumpWakeDetector::default();
+        assert!(!detector.check(wall, mono));
+        assert!(!detector.check(wall + Duration::from_secs(1), mono + Duration::from_secs(1)));
+        assert!(!detector.check(wall + Duration::from_secs(6), mono + Duration::from_secs(1)));
+        assert!(detector.check(
+            wall + Duration::from_secs(12),
+            mono + Duration::from_secs(1)
+        ));
+        assert!(!detector.check(
+            wall + Duration::from_secs(13),
+            mono + Duration::from_secs(2)
+        ));
+    }
+
+    #[test]
+    fn clock_jump_does_not_report_rollback_and_updates_baseline() {
+        let wall = SystemTime::UNIX_EPOCH;
+        let mono = Instant::now();
+        let mut detector = ClockJumpWakeDetector::default();
+        assert!(!detector.check(wall + Duration::from_secs(60), mono));
+        assert!(!detector.check(wall, mono + Duration::from_secs(1)));
+        assert!(detector.check(wall + Duration::from_secs(6), mono + Duration::from_secs(1)));
+    }
+
     use super::*;
 
     const ROUTE_DEFAULT: &str = "   route to: default\n\
@@ -1059,6 +1367,33 @@ mod tests {
             .status()
             .unwrap();
         assert!(!status.success(), "probe process is still present");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_power_run_loop_starts_and_stops_with_watch_handle() {
+        struct IgnoreEvents;
+        impl NetworkEventSink for IgnoreEvents {
+            fn on_event(&self, _: NetworkEvent) {}
+        }
+
+        let monitor = MacNetworkMonitor::with_executor(Arc::new(ScriptedExecutor::new(vec![])));
+        let handle = monitor
+            .watch(Arc::new(IgnoreEvents), Duration::from_secs(60))
+            .unwrap();
+        let run_loop = Arc::clone(handle.power_run_loop.as_ref().unwrap());
+        let start = Instant::now();
+        while !run_loop.is_running() {
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "IOKit listener did not start"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let stop = Instant::now();
+        drop(handle);
+        assert!(stop.elapsed() < Duration::from_secs(1));
+        assert!(!run_loop.is_running());
     }
 
     #[test]

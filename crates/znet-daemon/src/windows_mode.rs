@@ -57,7 +57,9 @@ impl PlatformBackend for WindowsBackend {
     }
 
     fn network_monitor(&self) -> Option<Arc<dyn NetworkMonitor>> {
-        Some(Arc::new(WindowsNetworkMonitor::new(Arc::new(SystemInterfaceSource))))
+        Some(Arc::new(WindowsNetworkMonitor::new(Arc::new(
+            SystemInterfaceSource,
+        ))))
     }
 
     fn prepare_startup(
@@ -127,7 +129,9 @@ impl PlatformBackend for WindowsBackend {
 
         // 双 TUN 解耦：z-net 代理 TUN 只接管自身链路网段、Fake-IP 网段与互联网 /1；
         // EasyTier 虚拟网与对端子网由 EasyTier 原生 TUN 自行维护。
-        let mut virtual_nets = vec![PROXY_TUN_NET.parse::<IpNet>().expect("valid proxy tun cidr")];
+        let mut virtual_nets = vec![PROXY_TUN_NET
+            .parse::<IpNet>()
+            .expect("valid proxy tun cidr")];
         if config.dns.enabled {
             let fake_cidr = config.dns.fake_ip_range.trunc();
             if !virtual_nets.contains(&fake_cidr) {
@@ -248,10 +252,11 @@ impl PlatformBackend for WindowsBackend {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let mut runner = SystemRunner;
         let mut restored = 0usize;
         for pair in &pairs {
-            if runner.run(&pair.apply).is_ok() {
+            let args: Vec<_> = pair.apply.args.iter().map(String::as_str).collect();
+            if znet_platform::macos::route::run_network_command(&pair.apply.program, &args).is_ok()
+            {
                 restored += 1;
             }
         }
@@ -289,16 +294,13 @@ fn check_missing_windows_routes(
     let script = format!(
         "@({ips}) | ForEach-Object {{ $r = Find-NetRoute -RemoteIPAddress $_ -ErrorAction SilentlyContinue | Select-Object -First 1; if ($r) {{ $r.InterfaceIndex }} else {{ -1 }} }}"
     );
-    let Ok(output) = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .output()
-    else {
+    let Ok(output) = znet_platform::macos::route::run_network_command(
+        "powershell.exe",
+        &["-NoProfile", "-NonInteractive", "-Command", &script],
+    ) else {
         return Vec::new();
     };
-    if !output.status.success() {
-        return Vec::new();
-    }
-    let indices: Vec<i64> = String::from_utf8_lossy(&output.stdout)
+    let indices: Vec<i64> = output
         .lines()
         .filter_map(|line| line.trim().parse::<i64>().ok())
         .collect();
@@ -319,18 +321,13 @@ fn adapter_snapshot(
     let script = format!(
         r#"$ErrorActionPreference = 'Stop'; $i={index}; $a=Get-NetIPAddress -InterfaceIndex $i -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1; $m=Get-NetIPInterface -InterfaceIndex $i -AddressFamily IPv4 -ErrorAction Stop; $d=Get-DnsClientServerAddress -InterfaceIndex $i -AddressFamily IPv4 -ErrorAction Stop; [pscustomobject]@{{Address=$a.IPAddress;Prefix=$a.PrefixLength;Mtu=$m.NlMtu;Dns=@($d.ServerAddresses)}} | ConvertTo-Json -Compress"#
     );
-    let output = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .output()
-        .map_err(|e| format!("read Wintun settings: {e}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "read Wintun settings: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-    let value: serde_json::Value = serde_json::from_slice(&output.stdout)
-        .map_err(|e| format!("parse Wintun settings: {e}"))?;
+    let output = znet_platform::macos::route::run_network_command(
+        "powershell.exe",
+        &["-NoProfile", "-NonInteractive", "-Command", &script],
+    )
+    .map_err(|e| format!("read Wintun settings: {e}"))?;
+    let value: serde_json::Value =
+        serde_json::from_str(&output).map_err(|e| format!("parse Wintun settings: {e}"))?;
     let previous = match (value["Address"].as_str(), value["Prefix"].as_u64()) {
         (Some(addr), Some(prefix)) if prefix <= 32 => {
             let address = addr
@@ -372,26 +369,24 @@ pub(super) fn physical_dns_upstreams(index: u32) -> Vec<SocketAddr> {
         "$i={index}; @(Get-DnsClientServerAddress -InterfaceIndex $i -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses"
     );
     let mut servers: Vec<SocketAddr> = Vec::new();
-    if let Ok(output) = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .output()
-    {
-        if output.status.success() {
-            for line in String::from_utf8_lossy(&output.stdout).lines() {
-                let Ok(ip) = line.trim().parse::<IpAddr>() else {
-                    continue;
-                };
-                let IpAddr::V4(v4) = ip else { continue };
-                if v4.is_loopback()
-                    || v4.is_unspecified()
-                    || (v4.octets()[0] == 198 && (v4.octets()[1] & 0xfe) == 18)
-                {
-                    continue;
-                }
-                let addr = SocketAddr::new(ip, 53);
-                if !servers.contains(&addr) {
-                    servers.push(addr);
-                }
+    if let Ok(output) = znet_platform::macos::route::run_network_command(
+        "powershell.exe",
+        &["-NoProfile", "-NonInteractive", "-Command", &script],
+    ) {
+        for line in output.lines() {
+            let Ok(ip) = line.trim().parse::<IpAddr>() else {
+                continue;
+            };
+            let IpAddr::V4(v4) = ip else { continue };
+            if v4.is_loopback()
+                || v4.is_unspecified()
+                || (v4.octets()[0] == 198 && (v4.octets()[1] & 0xfe) == 18)
+            {
+                continue;
+            }
+            let addr = SocketAddr::new(ip, 53);
+            if !servers.contains(&addr) {
+                servers.push(addr);
             }
         }
     }

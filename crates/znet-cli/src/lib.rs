@@ -25,7 +25,7 @@ pub mod render;
 use znet_core::NetResult;
 use znet_daemon::api::Request;
 
-pub use args::{parse_args, parse_env, Command, Parsed, UsageError, USAGE};
+pub use args::{Command, Parsed, USAGE, UsageError, parse_args, parse_env};
 pub use client::{BenchReport, Client};
 pub use render::{
     render, render_bench, render_conns, render_exit, render_join, render_reload, render_routes,
@@ -91,13 +91,31 @@ pub fn request_for(command: &Command) -> Option<Request> {
         Command::Sub { request } => serde_json::from_str(request).ok(),
         Command::SubImportFile { .. } => None,
         Command::Json(command) => request_for(command),
-        Command::Status => Some(Request::Status),
+        Command::Status | Command::ShareList => Some(Request::Status),
+        Command::ShareAdd { exit } => Some(Request::SharedExitUpsert { exit: exit.clone() }),
+        Command::ShareRemove { id } => Some(Request::SharedExitDelete { id: id.clone() }),
+        Command::ShareAcl { acl } => Some(Request::SharingAclSet {
+            acl: acl.clone(),
+            keep_password: false,
+        }),
+        Command::ShareDiscover { peer } => Some(Request::PeerExitsDiscover { peer: *peer }),
         Command::NetRoutes => Some(Request::NetRoutes),
         Command::SceneList => Some(Request::SceneList),
-        Command::SceneGroupList { include_rules } => Some(Request::SceneGroupList { include_rules: *include_rules }),
-        Command::SceneGroupToggle { id, enabled } => Some(Request::SceneGroupToggle { id: id.clone(), enabled: *enabled }),
-        Command::SceneGroupSubToggle { group_id, scene_id, enabled } => Some(Request::SceneGroupSubToggle {
-            group_id: group_id.clone(), scene_id: scene_id.clone(), enabled: *enabled,
+        Command::SceneGroupList { include_rules } => Some(Request::SceneGroupList {
+            include_rules: *include_rules,
+        }),
+        Command::SceneGroupToggle { id, enabled } => Some(Request::SceneGroupToggle {
+            id: id.clone(),
+            enabled: *enabled,
+        }),
+        Command::SceneGroupSubToggle {
+            group_id,
+            scene_id,
+            enabled,
+        } => Some(Request::SceneGroupSubToggle {
+            group_id: group_id.clone(),
+            scene_id: scene_id.clone(),
+            enabled: *enabled,
         }),
         Command::OutboundList => Some(Request::OutboundList),
         Command::DeleteOutbound { name } => Some(Request::DeleteOutbound { name: name.clone() }),
@@ -116,6 +134,7 @@ pub fn request_for(command: &Command) -> Option<Request> {
             network_name,
             virtual_ipv4,
             peers,
+            enable_exit_node,
         } => Some(Request::NetJoin {
             instance_name: instance_name.clone(),
             network_name: network_name.clone(),
@@ -123,7 +142,7 @@ pub fn request_for(command: &Command) -> Option<Request> {
             peers: peers.clone(),
             network_secret: None,
             subnets: None,
-            enable_exit_node: None,
+            enable_exit_node: *enable_exit_node,
         }),
         Command::Bench { rounds } => Some(Request::Bench { rounds: *rounds }),
         Command::UrlTest { group } => Some(Request::UrlTest {
@@ -338,7 +357,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
-    use znet_daemon::{api, DaemonState, Phase, Response};
+    use znet_daemon::{DaemonState, Phase, Response, api};
 
     fn parsed(command: Command) -> Parsed {
         Parsed {
@@ -444,6 +463,7 @@ mod tests {
                 network_name: "rea-home".into(),
                 virtual_ipv4: "10.144.0.3/24".into(),
                 peers: vec!["tcp://a:1".into()],
+                enable_exit_node: Some(true),
             }),
             Some(Request::NetJoin {
                 instance_name: Some("mac-a".into()),
@@ -452,7 +472,7 @@ mod tests {
                 peers: vec!["tcp://a:1".into()],
                 network_secret: None,
                 subnets: None,
-                enable_exit_node: None,
+                enable_exit_node: Some(true),
             })
         );
         assert_eq!(
@@ -460,6 +480,107 @@ mod tests {
             Some(Request::Bench { rounds: 3 })
         );
         assert_eq!(request_for(&Command::Help), None);
+    }
+
+    #[test]
+    fn sharing_commands_construct_requests() {
+        use znet_daemon::config::{ExitAclConfig, SharedExitConfig};
+
+        let request =
+            |args: &[&str]| request_for(&parse_args(args.iter().copied()).unwrap().command);
+        assert_eq!(request(&["share", "list"]), Some(Request::Status));
+        assert_eq!(
+            request(&[
+                "share",
+                "add",
+                "--id",
+                "office",
+                "--name",
+                "Office",
+                "--outbound",
+                "direct",
+                "--port",
+                "10802",
+                "--peer",
+                "10.144.0.2",
+                "--peer",
+                "10.144.0.3",
+                "--disabled"
+            ]),
+            Some(Request::SharedExitUpsert {
+                exit: SharedExitConfig {
+                    id: "office".into(),
+                    name: "Office".into(),
+                    outbound: "direct".into(),
+                    port: 10802,
+                    enabled: false,
+                    allowed_peers: vec![
+                        "10.144.0.2".parse().unwrap(),
+                        "10.144.0.3".parse().unwrap()
+                    ],
+                }
+            })
+        );
+        assert_eq!(
+            request(&["share", "remove", "--id", "office"]),
+            Some(Request::SharedExitDelete {
+                id: "office".into()
+            })
+        );
+        assert_eq!(
+            request(&["share", "discover", "--peer", "10.144.0.2"]),
+            Some(Request::PeerExitsDiscover {
+                peer: "10.144.0.2".parse().unwrap()
+            })
+        );
+        assert_eq!(
+            request(&["share", "acl"]),
+            Some(Request::SharingAclSet {
+                acl: ExitAclConfig::default(),
+                keep_password: false,
+            })
+        );
+        assert_eq!(
+            request(&[
+                "share",
+                "acl",
+                "--allow-any",
+                "--no-allow-loopback",
+                "--peer",
+                "10.144.0.0/24",
+                "--peer",
+                "10.145.0.2",
+                "--username",
+                "user",
+                "--password",
+                "secret"
+            ]),
+            Some(Request::SharingAclSet {
+                acl: ExitAclConfig {
+                    allow_any: true,
+                    allow_loopback: false,
+                    peers: vec!["10.144.0.0/24".into(), "10.145.0.2".into()],
+                    username: Some("user".into()),
+                    password: Some("secret".into()),
+                },
+                keep_password: false,
+            })
+        );
+        assert!(matches!(
+            request(&[
+                "net",
+                "join",
+                "--network",
+                "mesh",
+                "--ip",
+                "10.144.0.3/24",
+                "--no-enable-exit-node"
+            ]),
+            Some(Request::NetJoin {
+                enable_exit_node: Some(false),
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -599,14 +720,17 @@ mod tests {
                 network_name: "rea-home".into(),
                 virtual_ipv4: "10.144.0.3/24".into(),
                 peers: vec!["router.lan:11010".into()],
+                enable_exit_node: None,
             },
             socket: Some(path.clone()),
         })
         .unwrap();
         assert!(outcome.success);
-        assert!(outcome
-            .text
-            .contains("accepted network rea-home with 1 peer(s)"));
+        assert!(
+            outcome
+                .text
+                .contains("accepted network rea-home with 1 peer(s)")
+        );
         // daemon 侧已热生效（overlay 世代推进 -> 后台 supervisor 重启 EasyTier），
         // 不再提示用户重启实例。
         assert!(!outcome.text.contains("restart required"));

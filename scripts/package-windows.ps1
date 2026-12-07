@@ -22,7 +22,8 @@
 [CmdletBinding()]
 param(
   [string]$WintunDll = '',
-  [string]$OutDir = 'dist\z-net-windows-x64'
+  [string]$OutDir = 'dist\z-net-windows-x64',
+  [switch]$SkipBuild
 )
 
 $ErrorActionPreference = 'Stop'
@@ -30,22 +31,38 @@ $ErrorActionPreference = 'Stop'
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $FlutterRelease = Join-Path $RepoRoot 'apps\flutter\build\windows\x64\runner\Release'
 
+if ($WintunDll) {
+  if (-not (Test-Path -LiteralPath $WintunDll -PathType Leaf)) {
+    throw "wintun.dll not found: $WintunDll"
+  }
+  $WintunDll = (Resolve-Path -LiteralPath $WintunDll).Path
+}
+
 Push-Location $RepoRoot
 try {
-  Write-Host '==> cargo build --release (znetd, znet-cli)'
-  cargo build --release -p znet-daemon -p znet-cli
-  if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
+  if (-not $SkipBuild) {
+    Write-Host '==> cargo build --release (znetd, znet-cli)'
+    cargo build --release -p znet-daemon -p znet-cli
+    if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
 
-  Write-Host '==> flutter build windows --release'
-  Push-Location (Join-Path $RepoRoot 'apps\flutter')
-  try {
-    flutter build windows --release
-    if ($LASTEXITCODE -ne 0) { throw 'flutter build failed' }
+    Write-Host '==> flutter build windows --release'
+    Push-Location (Join-Path $RepoRoot 'apps\flutter')
+    try {
+      flutter build windows --release
+      if ($LASTEXITCODE -ne 0) { throw 'flutter build failed' }
+    }
+    finally { Pop-Location }
   }
-  finally { Pop-Location }
 
-  if (-not (Test-Path $FlutterRelease)) {
+  if (-not (Test-Path -LiteralPath $FlutterRelease -PathType Container)) {
     throw "Flutter release directory not found: $FlutterRelease"
+  }
+  $daemonExe = Join-Path $RepoRoot 'target\release\znetd.exe'
+  $cliExe = Join-Path $RepoRoot 'target\release\znet-cli.exe'
+  foreach ($requiredFile in @($daemonExe, $cliExe, (Join-Path $FlutterRelease 'z-net.exe'))) {
+    if (-not (Test-Path -LiteralPath $requiredFile -PathType Leaf)) {
+      throw "Build output not found: $requiredFile"
+    }
   }
 
   $out = if ([System.IO.Path]::IsPathRooted($OutDir)) {
@@ -54,57 +71,66 @@ try {
     Join-Path $RepoRoot $OutDir
   }
 
-  $serviceWasRunning = $false
+  $out = [System.IO.Path]::GetFullPath($out)
+  if ($out -eq [System.IO.Path]::GetPathRoot($out)) {
+    throw "OutDir must be a bundle directory: $out"
+  }
+  $out = $out.TrimEnd([char[]]@('\', '/'))
   $svc = Get-Service -Name ZNetDaemon -ErrorAction SilentlyContinue
-  if ($svc -and $svc.Status -ne 'Stopped') {
+  $serviceWasRunning = $svc -and $svc.Status -ne 'Stopped'
+  if ($serviceWasRunning) {
     $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
     if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-      throw 'ZNetDaemon service is running and locks the output directory. Re-run this script from an Administrator PowerShell.'
-    }
-    Write-Host '==> stopping ZNetDaemon service'
-    & sc.exe stop ZNetDaemon | Out-Null
-    $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
-    $serviceWasRunning = $true
-  }
-
-  $runningUi = Get-Process -Name z-net -ErrorAction SilentlyContinue
-  if ($runningUi) {
-    Write-Host '==> stopping running z-net.exe'
-    $runningUi | Stop-Process -Force
-    Start-Sleep -Milliseconds 500
-  }
-
-  try {
-    if (-not $WintunDll) {
-      $candidates = @(
-        (Join-Path $RepoRoot 'wintun.dll'),
-        (Join-Path $RepoRoot 'apps\flutter\windows\runner\wintun.dll'),
-        (Join-Path $out 'wintun.dll')
+      Write-Host '==> ZNetDaemon is running; requesting Administrator privileges (UAC) to replace output files...'
+      $elevArgs = @(
+        '-NoProfile',
+        '-ExecutionPolicy', 'Bypass',
+        '-File', "`"$PSCommandPath`"",
+        '-SkipBuild',
+        '-OutDir', "`"$out`""
       )
-      $WintunDll = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-    }
-    $stagedWintun = $null
-    if ($WintunDll -and (Test-Path -LiteralPath $WintunDll)) {
-      $resolvedWintun = (Resolve-Path -LiteralPath $WintunDll).Path
-      if ($resolvedWintun.StartsWith($out, [System.StringComparison]::OrdinalIgnoreCase)) {
-        $stagedWintun = Join-Path $env:TEMP ("znet-wintun-" + [guid]::NewGuid().ToString('N') + '.dll')
-        Copy-Item -LiteralPath $resolvedWintun -Destination $stagedWintun -Force
-        $WintunDll = $stagedWintun
+      if ($WintunDll) {
+        $elevArgs += @('-WintunDll', "`"$WintunDll`"")
       }
+      $proc = Start-Process powershell.exe -Verb RunAs -PassThru -Wait -ArgumentList $elevArgs
+      if ($proc.ExitCode -ne 0) {
+        throw "Elevated packaging stage failed with exit code $($proc.ExitCode)."
+      }
+      Write-Host ''
+      Write-Host "Output: $out"
+      return
     }
+  }
 
-    if (Test-Path $out) {
-      Remove-Item -LiteralPath $out -Recurse -Force
-    }
-    New-Item -ItemType Directory -Path $out -Force | Out-Null
+  $staging = "$out.staging"
+  $backup = "$out.bak"
+  if ((Test-Path -LiteralPath $staging) -or (Test-Path -LiteralPath $backup)) {
+    throw "Packaging staging or backup already exists: $staging or $backup"
+  }
 
-    Copy-Item -Path (Join-Path $FlutterRelease '*') -Destination $out -Recurse -Force
-    Copy-Item -Path (Join-Path $RepoRoot 'target\release\znetd.exe') -Destination $out -Force
-    Copy-Item -Path (Join-Path $RepoRoot 'target\release\znet-cli.exe') -Destination $out -Force
+  if (-not $WintunDll) {
+    $candidates = @(
+      (Join-Path $RepoRoot 'wintun.dll'),
+      (Join-Path $RepoRoot 'apps\flutter\windows\runner\wintun.dll'),
+      (Join-Path $out 'wintun.dll')
+    )
+    $WintunDll = $candidates | Where-Object {
+      Test-Path -LiteralPath $_ -PathType Leaf
+    } | Select-Object -First 1
+  }
+  if (-not $WintunDll) {
+    throw 'wintun.dll not found. Pass -WintunDll <path>.'
+  }
+
+  New-Item -ItemType Directory -Path $staging | Out-Null
+  try {
+    Get-ChildItem -LiteralPath $FlutterRelease -Force |
+      Copy-Item -Destination $staging -Recurse -Force
+    Copy-Item -LiteralPath $daemonExe, $cliExe -Destination $staging -Force
     foreach ($resetScript in @('reset-network-windows.ps1', 'reset-network-windows.bat')) {
       $resetPath = Join-Path $PSScriptRoot $resetScript
       if (Test-Path -LiteralPath $resetPath) {
-        Copy-Item -LiteralPath $resetPath -Destination (Join-Path $out $resetScript) -Force
+        Copy-Item -LiteralPath $resetPath -Destination (Join-Path $staging $resetScript) -Force
       }
     }
     foreach ($etBin in @('easytier-core.exe', 'easytier-cli.exe', 'Packet.dll')) {
@@ -114,29 +140,62 @@ try {
       )
       $foundEt = $etCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
       if ($foundEt) {
-        Copy-Item -LiteralPath $foundEt -Destination (Join-Path $out $etBin) -Force
+        Copy-Item -LiteralPath $foundEt -Destination (Join-Path $staging $etBin) -Force
         Write-Host "==> $etBin <- $foundEt"
       }
     }
 
-    if ($WintunDll -and (Test-Path -LiteralPath $WintunDll)) {
-      $dest = Join-Path $out 'wintun.dll'
-      if ((Resolve-Path -LiteralPath $WintunDll).Path -ne $dest) {
-        Copy-Item -LiteralPath $WintunDll -Destination $dest -Force
+    Copy-Item -LiteralPath $WintunDll -Destination (Join-Path $staging 'wintun.dll') -Force
+    Write-Host "==> wintun.dll <- $WintunDll"
+    foreach ($file in @('znetd.exe', 'znet-cli.exe', 'z-net.exe', 'wintun.dll')) {
+      if (-not (Test-Path -LiteralPath (Join-Path $staging $file) -PathType Leaf)) {
+        throw "Staged build output not found: $file"
       }
-      Write-Host "==> wintun.dll <- $WintunDll"
-      if ($stagedWintun -and (Test-Path -LiteralPath $stagedWintun)) {
-        Remove-Item -LiteralPath $stagedWintun -Force -ErrorAction SilentlyContinue
+    }
+
+    try {
+      if ($serviceWasRunning) {
+        Write-Host '==> stopping ZNetDaemon service'
+        Stop-Service -InputObject $svc
+        $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
       }
-    } else {
-      throw 'wintun.dll not found. Pass -WintunDll <path>.'
+
+      $runningUi = Get-Process -Name z-net -ErrorAction SilentlyContinue
+      if ($runningUi) {
+        Write-Host '==> stopping running z-net.exe'
+        $runningUi | Stop-Process -Force
+        Start-Sleep -Milliseconds 500
+      }
+
+      $backedUp = $false
+      if (Test-Path -LiteralPath $out) {
+        [System.IO.Directory]::Move($out, $backup)
+        $backedUp = $true
+      }
+      try {
+        [System.IO.Directory]::Move($staging, $out)
+      }
+      catch {
+        if ($backedUp) {
+          [System.IO.Directory]::Move($backup, $out)
+        }
+        throw
+      }
+      if ($backedUp) {
+        Remove-Item -LiteralPath $backup -Recurse -Force
+      }
+    }
+    finally {
+      if ($serviceWasRunning) {
+        Write-Host '==> starting ZNetDaemon service'
+        Start-Service -Name ZNetDaemon
+        (Get-Service -Name ZNetDaemon).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+      }
     }
   }
   finally {
-    if ($serviceWasRunning) {
-      Write-Host '==> starting ZNetDaemon service'
-      & sc.exe start ZNetDaemon | Out-Null
-      (Get-Service -Name ZNetDaemon).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+    if (Test-Path -LiteralPath $staging) {
+      Remove-Item -LiteralPath $staging -Recurse -Force
     }
   }
 

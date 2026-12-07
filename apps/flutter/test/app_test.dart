@@ -90,6 +90,69 @@ class PeerExitClient extends MockDaemonClient {
   }
 }
 
+class AuthenticatedPeerExitClient extends PeerExitClient {
+  AuthenticatedPeerExitClient()
+    : super([
+        {'hostname': 'office-mac', 'vip': '10.144.0.2', 'cost': 'p2p'},
+      ]);
+
+  @override
+  Future<Map<String, dynamic>> discoverPeerExits(String peerVip) async => {
+    'peer': peerVip,
+    'exits': [
+      {
+        'id': 'office',
+        'name': 'Office',
+        'port': 10802,
+        'auth_required': true,
+        'udp': true,
+      },
+    ],
+  };
+}
+
+class SharedExitStatusClient extends MockDaemonClient {
+  @override
+  Future<Map<String, dynamic>> status() async => {
+    ...await super.status(),
+    'discovery_error': 'Discovery bind failed',
+    'shared_exit_status': [
+      {
+        'id': 'office',
+        'listen_addr': '10.144.0.8:10802',
+        'running': false,
+        'error': 'Address already in use',
+      },
+    ],
+  };
+
+  @override
+  Future<List<Map<String, dynamic>>> conns() async => [
+    {'target': 'example.test:443', 'outbound': 'Direct', 'peer': '10.144.0.2'},
+  ];
+}
+
+class SharingAclClient extends MockDaemonClient {
+  final updates = <(Map<String, dynamic>, bool)>[];
+
+  @override
+  Future<Map<String, dynamic>> sharingAclSet(
+    Map<String, dynamic> acl, {
+    bool keepPassword = false,
+  }) {
+    updates.add((acl, keepPassword));
+    return super.sharingAclSet(acl, keepPassword: keepPassword);
+  }
+}
+
+class UnavailableOutboundClient extends MockDaemonClient {
+  @override
+  Future<List<Map<String, dynamic>>> outboundList() async =>
+      (await super.outboundList())
+          .where((line) => line['name'] != 'Direct')
+          .toList();
+}
+
 class OverlayToggleClient extends MockDaemonClient {
   final toggles = <bool>[];
 
@@ -464,7 +527,7 @@ void main() {
     await tester.tap(add);
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('shared-exit-dialog')), findsOneWidget);
-    expect(find.text('留空遵循全局共享 ACL（默认仅允许本机回环）'), findsOneWidget);
+    expect(find.text('留空遵循全局共享 ACL'), findsOneWidget);
     await tester.tap(find.byKey(const Key('shared-exit-outbound')));
     await tester.pumpAndSettle();
     await tester.tap(find.text('docker-atrust').last);
@@ -473,7 +536,7 @@ void main() {
     await tester.pumpAndSettle();
     expect((await client.status())['shared_exits'], isNotEmpty);
     expect(find.textContaining(':10802'), findsWidgets);
-    expect(find.textContaining('遵循全局 ACL（默认仅本机回环）'), findsOneWidget);
+    expect(find.textContaining('遵循全局 ACL'), findsOneWidget);
     await tester.tap(
       find.byKey(const Key('shared-exit-toggle-docker-atrust-10802')),
     );
@@ -487,6 +550,253 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect((await client.status())['shared_exits'], isEmpty);
+  });
+
+  testWidgets('edits and saves the global sharing ACL', (tester) async {
+    size(tester);
+    final client = SharingAclClient();
+    await tester.pumpWidget(ZnetApp(client: client));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('组网与设备'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('仅本机回环（远端无法连接）'), findsOneWidget);
+
+    final edit = find.byKey(const Key('edit-sharing-acl'));
+    await tester.ensureVisible(edit);
+    await tester.tap(edit);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('sharing-acl-dialog')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('sharing-acl-allow-any')));
+    await tester.tap(find.byKey(const Key('sharing-acl-allow-loopback')));
+    await tester.enterText(
+      find.byKey(const Key('sharing-acl-peers')),
+      '10.144.0.2\n10.145.0.0/24',
+    );
+    await tester.enterText(
+      find.byKey(const Key('sharing-acl-username')),
+      'mesh',
+    );
+    final save = find.byKey(const Key('save-sharing-acl'));
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(find.text('请同时填写用户名和密码'), findsOneWidget);
+    await tester.enterText(
+      find.byKey(const Key('sharing-acl-password')),
+      'secret',
+    );
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+
+    expect((await client.status())['sharing_acl'], {
+      'allow_any': true,
+      'allow_loopback': false,
+      'peers': ['10.144.0.2', '10.145.0.0/24'],
+      'username': 'mesh',
+      'auth_required': true,
+    });
+    expect(find.text('允许全部组网设备 · 要求账密认证'), findsOneWidget);
+
+    Future<void> reopen() async {
+      await tester.tap(edit);
+      await tester.pumpAndSettle();
+    }
+
+    final password = find.byKey(const Key('sharing-acl-password'));
+    await reopen();
+    expect(tester.widget<TextFormField>(password).initialValue, isEmpty);
+    expect(find.text('留空保持当前密码；清空用户名可关闭认证'), findsOneWidget);
+    await tester.enterText(
+      find.byKey(const Key('sharing-acl-peers')),
+      '10.144.0.3',
+    );
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    final (peerEdit, keepPassword) = client.updates.last;
+    expect(keepPassword, isTrue);
+    expect(peerEdit, isNot(contains('password')));
+    expect(peerEdit['peers'], ['10.144.0.3']);
+    expect((await client.status())['sharing_acl']['auth_required'], isTrue);
+
+    await reopen();
+    await tester.enterText(password, 'replacement');
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    final (replacement, keepOnReplace) = client.updates.last;
+    expect(keepOnReplace, isFalse);
+    expect(replacement['password'], 'replacement');
+    expect((await client.status())['sharing_acl'], isNot(contains('password')));
+
+    await reopen();
+    final username = find.byKey(const Key('sharing-acl-username'));
+    await tester.enterText(username, '');
+    await tester.enterText(password, 'orphaned');
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(find.text('请同时填写用户名和密码'), findsOneWidget);
+    expect(client.updates.length, 3);
+    await tester.enterText(password, '');
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    final (clear, keepOnClear) = client.updates.last;
+    expect(keepOnClear, isFalse);
+    expect(clear, isNot(contains('username')));
+    expect(clear, isNot(contains('password')));
+    expect((await client.status())['sharing_acl']['auth_required'], isFalse);
+  });
+
+  testWidgets('edits an existing shared exit and shows its bind error', (
+    tester,
+  ) async {
+    size(tester);
+    final client = SharedExitStatusClient();
+    await client.sharedExitUpsert({
+      'id': 'office',
+      'name': 'Office',
+      'outbound': 'Direct',
+      'port': 10802,
+      'enabled': true,
+      'allowed_peers': ['10.144.0.2'],
+    });
+    await tester.pumpWidget(ZnetApp(client: client));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('组网与设备'));
+    await tester.pumpAndSettle();
+    final edit = find.byKey(const Key('shared-exit-edit-office'));
+    await tester.ensureVisible(edit);
+    expect(find.text('监听异常：Address already in use'), findsOneWidget);
+    expect(find.text('出口发现异常：Discovery bind failed'), findsOneWidget);
+    await tester.tap(edit);
+    await tester.pumpAndSettle();
+    expect(find.text('编辑共享出口'), findsOneWidget);
+
+    final peers = find.byKey(const Key('shared-exit-peers'));
+    expect(tester.widget<TextFormField>(peers).initialValue, '10.144.0.2');
+    await tester.tap(find.byKey(const Key('shared-exit-outbound')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('docker-atrust').last);
+    await tester.pumpAndSettle();
+    final name = find.byKey(const Key('shared-exit-name-docker-atrust'));
+    expect(tester.widget<TextFormField>(name).initialValue, 'Office');
+    await tester.enterText(name, 'Office VPN');
+    await tester.enterText(find.byKey(const Key('shared-exit-port')), '10804');
+    await tester.enterText(peers, '10.144.0.3, 10.144.0.4');
+    await tester.tap(find.byKey(const Key('save-shared-exit')));
+    await tester.pumpAndSettle();
+
+    expect((await client.status())['shared_exits'], [
+      {
+        'id': 'office',
+        'name': 'Office VPN',
+        'outbound': 'docker-atrust',
+        'port': 10804,
+        'enabled': true,
+        'allowed_peers': ['10.144.0.3', '10.144.0.4'],
+      },
+    ]);
+    expect(find.text('Office VPN'), findsOneWidget);
+  });
+
+  testWidgets('preserves an unavailable outbound when editing peers', (
+    tester,
+  ) async {
+    size(tester);
+    final client = UnavailableOutboundClient();
+    final exit = {
+      'id': 'office',
+      'name': 'Office',
+      'outbound': 'Direct',
+      'port': 10802,
+      'enabled': true,
+    };
+    await client.sharedExitUpsert(exit);
+    await tester.pumpWidget(ZnetApp(client: client));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('组网与设备'));
+    await tester.pumpAndSettle();
+    final edit = find.byKey(const Key('shared-exit-edit-office'));
+    await tester.ensureVisible(edit);
+    await tester.tap(edit);
+    await tester.pumpAndSettle();
+    expect(find.text('Direct（当前不可用）'), findsOneWidget);
+    await tester.enterText(
+      find.byKey(const Key('shared-exit-peers')),
+      '10.144.0.3',
+    );
+    await tester.tap(find.byKey(const Key('save-shared-exit')));
+    await tester.pumpAndSettle();
+    expect((await client.status())['shared_exits'], [
+      {
+        ...exit,
+        'allowed_peers': ['10.144.0.3'],
+      },
+    ]);
+  });
+
+  testWidgets('shows discovery and built-in shared exit runtime', (
+    tester,
+  ) async {
+    size(tester);
+    final client = MockDaemonClient();
+    await client.netJoin(
+      networkName: 'mesh',
+      virtualIpv4: '10.144.0.8/24',
+      peers: [],
+      enableExitNode: true,
+    );
+    await tester.pumpWidget(ZnetApp(client: client));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('组网与设备'));
+    await tester.pumpAndSettle();
+    expect(find.text('出口发现：运行中'), findsOneWidget);
+    expect(find.text('默认直连出口 · 运行中 10.144.0.8:10801'), findsOneWidget);
+  });
+
+  testWidgets('connections show the source peer', (tester) async {
+    size(tester);
+    await tester.pumpWidget(ZnetApp(client: SharedExitStatusClient()));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('实时连接'));
+    await tester.pumpAndSettle();
+    expect(find.text('对端 10.144.0.2'), findsOneWidget);
+  });
+
+  testWidgets('authenticated peer exit opens credentials and syncs its port', (
+    tester,
+  ) async {
+    size(tester);
+    final client = AuthenticatedPeerExitClient();
+    await tester.pumpWidget(ZnetApp(client: client));
+    await tester.pumpAndSettle();
+    await openPeerExit(tester);
+    await tester.tap(find.byKey(const Key('peer-exit-pick-10.144.0.2')));
+    await tester.pumpAndSettle();
+
+    final chip = find.byKey(const Key('peer-exit-discovered-10802'));
+    expect(
+      find.descendant(
+        of: chip,
+        matching: find.text('Office (10802) · UDP · 需认证'),
+      ),
+      findsOneWidget,
+    );
+    await tester.ensureVisible(chip);
+    await tester.tap(chip);
+    await tester.pumpAndSettle();
+    final port = find.byKey(const Key('outbound-port'));
+    expect(tester.widget<TextField>(port).controller!.text, '10802');
+    final username = find.byKey(const Key('outbound-username'));
+    final password = find.byKey(const Key('outbound-password'));
+    expect(username, findsOneWidget);
+    expect(password, findsOneWidget);
+    await tester.ensureVisible(username);
+    await tester.enterText(username, 'mesh');
+    await tester.ensureVisible(password);
+    await tester.enterText(password, 'secret');
+    await tester.tap(find.byKey(const Key('save-outbound')));
+    await tester.pumpAndSettle();
+    expect(client.submittedOutbound, containsPair('port', 10802));
+    expect(client.submittedOutbound, containsPair('username', 'mesh'));
+    expect(client.submittedOutbound, containsPair('password', 'secret'));
   });
 
   testWidgets('PeerExit discovers and selects a shared port', (tester) async {
@@ -504,7 +814,11 @@ void main() {
     await tester.ensureVisible(chip);
     await tester.tap(chip);
     await tester.pumpAndSettle();
-    expect(find.byKey(const Key('outbound-port')), findsNothing);
+    final port = find.byKey(const Key('outbound-port'));
+    expect(port, findsNothing);
+    await tester.tap(find.byKey(const Key('peer-exit-advanced-toggle')));
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(port).controller!.text, '10802');
     await tester.tap(find.byKey(const Key('save-outbound')));
     await tester.pumpAndSettle();
     expect(client.submittedOutbound, containsPair('port', 10802));
@@ -610,6 +924,7 @@ void main() {
     await tester.pumpAndSettle();
     final toggle = find.byKey(const Key('mesh-enable-exit-node'));
     await tester.ensureVisible(toggle);
+    expect(find.textContaining('请在「本机共享出口 → 访问控制」放行'), findsOneWidget);
     await tester.tap(toggle);
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('mesh-save')));

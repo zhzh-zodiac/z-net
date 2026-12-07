@@ -191,6 +191,12 @@ class MockDaemonClient implements DaemonClient {
     return {'epoch': ++_epoch};
   }
 
+  Map<String, dynamic> _sharingAcl = {
+    'allow_any': false,
+    'allow_loopback': true,
+    'peers': <String>[],
+  };
+  String? _sharingAclPassword;
   final List<Map<String, dynamic>> _sharedExits = [];
   final List<Map<String, dynamic>> _outbounds = [
     {'type': 'direct', 'name': 'Direct', 'no_resolve': false},
@@ -473,6 +479,30 @@ class MockDaemonClient implements DaemonClient {
     'overlay_running': _overlayEnabled && _peersConfig.isNotEmpty,
     'overlay_enabled': _overlayEnabled,
     'enable_exit_node': _enableExitNode,
+    'sharing_acl': {
+      ..._sharingAcl,
+      'auth_required': _sharingAclPassword != null,
+      'peers': List<String>.from(_sharingAcl['peers']),
+    },
+    'shared_exit_status': [
+      if (_enableExitNode)
+        {
+          'id': 'default',
+          'port': 10801,
+          'listen_addr': '${_virtualIpv4.split('/').first}:10801',
+          'running': true,
+        },
+      for (final exit in _sharedExits)
+        if (exit['enabled'] != false)
+          {
+            'id': exit['id'],
+            'port': exit['port'],
+            'listen_addr': '${_virtualIpv4.split('/').first}:${exit['port']}',
+            'running': true,
+          },
+    ],
+    'discovery_running':
+        _enableExitNode || _sharedExits.any((exit) => exit['enabled'] != false),
     'shared_exits': _sharedExits
         .map((e) => Map<String, dynamic>.from(e))
         .toList(),
@@ -520,6 +550,32 @@ class MockDaemonClient implements DaemonClient {
       }).toList()..addAll(_subscriptionGroups);
 
   @override
+  Future<Map<String, dynamic>> sharingAclSet(
+    Map<String, dynamic> acl, {
+    bool keepPassword = false,
+  }) async {
+    final username = acl['username'];
+    final password =
+        acl['password'] ??
+        (keepPassword && username != null ? _sharingAclPassword : null);
+    if ((username != null || password != null) &&
+        (username is! String ||
+            username.trim().isEmpty ||
+            password is! String ||
+            password.isEmpty)) {
+      throw DaemonException('请同时填写用户名和密码');
+    }
+    _sharingAcl = {
+      'allow_any': acl['allow_any'] == true,
+      'allow_loopback': acl['allow_loopback'] != false,
+      'peers': List<String>.from(acl['peers'] ?? const []),
+      'username': ?username,
+    };
+    _sharingAclPassword = password as String?;
+    return {'epoch': ++_epoch};
+  }
+
+  @override
   Future<Map<String, dynamic>> sharedExitUpsert(
     Map<String, dynamic> exit,
   ) async {
@@ -560,12 +616,16 @@ class MockDaemonClient implements DaemonClient {
               'name': '默认直连出口',
               'outbound': 'direct',
               'port': 10801,
+              'auth_required': false,
+              'udp': true,
             },
             {
               'id': 'atrust',
               'name': 'atrust',
               'outbound': 'docker-atrust',
               'port': 10802,
+              'auth_required': false,
+              'udp': true,
             },
           ]
         : <Map<String, dynamic>>[],

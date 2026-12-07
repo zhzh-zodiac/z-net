@@ -13,8 +13,8 @@
 //!
 //! 真实模式通过 EasyTier 子进程的 SOCKS5 门户拨号；其门户不支持入站监听。
 
-#[cfg(test)]
-use std::net::IpAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 #[cfg(not(windows))]
@@ -27,15 +27,18 @@ mod windows_mode;
 mod windows_service;
 use std::time::Duration;
 
+use tokio::sync::Notify;
 use znet_core::{DEFAULT_EXIT_DISCOVERY_PORT, DEFAULT_PEER_EXIT_PORT};
 use znet_daemon::config::ZnetConfig;
 use znet_daemon::conns::{ConnectionRegistry, DnsCachePurge, NoopDnsPurge, SystemDnsCachePurge};
-use znet_daemon::exit_server::shared_exit_acl;
-use znet_daemon::forward::TcpRelay;
+use znet_daemon::exit_server::{
+    shared_exit_acl, AdvertisedExit, DiscoveredPeerExit, ExitRouter, SharedRouter, UdpRelay,
+};
+use znet_daemon::forward::{Line, TcpRelay};
 use znet_daemon::pipeline::DnsAction;
 use znet_daemon::runtime::Runtime;
-use znet_daemon::state::normalize_virtual_cidr;
 use znet_daemon::server::BoundControlServer;
+use znet_daemon::state::{normalize_virtual_cidr, SharedExitRuntimeStatus};
 use znet_daemon::{ControlServer, DaemonState, Phase};
 #[cfg(feature = "easytier-native")]
 use znet_overlay::NativeEasyTierProvider;
@@ -50,9 +53,8 @@ use znet_overlay::{
 #[cfg(not(target_os = "windows"))]
 use znet_platform::SystemRunner;
 use znet_platform::{DnsPlan, RoutePlan, TakeoverPlan};
-#[cfg(test)]
 use znet_proxy::exit::ExitAcl;
-use znet_transport::{OsTransport, Transport};
+use znet_transport::{BoxStreamAcceptor, OsTransport, Transport};
 
 const USAGE: &str = "\
 znetd - z-net 常驻守护进程
@@ -181,7 +183,11 @@ async fn run(args: Args) -> Result<(), String> {
     println!("config       {}", args.config.display());
     println!(
         "logging      {} ({})",
-        if config.daemon.debug_logging { "on" } else { "off" },
+        if config.daemon.debug_logging {
+            "on"
+        } else {
+            "off"
+        },
         log_path.display()
     );
     let summary = config.summary();
@@ -203,8 +209,11 @@ async fn run(args: Args) -> Result<(), String> {
         .or_else(|| config.daemon.socket.clone())
         .unwrap_or_else(znet_daemon::default_socket_path);
 
-    let server = ControlServer::new(&socket).allow_non_root(args.service).bind().await
-        .map_err(|e| format!("bind control endpoint {}: {e}",socket.display()))?;
+    let server = ControlServer::new(&socket)
+        .allow_non_root(args.service)
+        .bind()
+        .await
+        .map_err(|e| format!("bind control endpoint {}: {e}", socket.display()))?;
 
     #[cfg(windows)]
     let (os_transport, transport, direct_dns): (
@@ -239,20 +248,32 @@ async fn run(args: Args) -> Result<(), String> {
                     eprintln!("znetd: warning: physical interface index is zero; starting unbound");
                     let os = Arc::new(OsTransport::new());
                     let t: Arc<dyn Transport> = os.clone();
-                    (os, t, vec![std::net::SocketAddr::from(([223, 5, 5, 5], 53))])
+                    (
+                        os,
+                        t,
+                        vec![std::net::SocketAddr::from(([223, 5, 5, 5], 53))],
+                    )
                 }
             }
             Ok(None) => {
                 eprintln!("znetd: warning: no physical default IPv4 interface found at startup; will re-probe on takeover");
                 let os = Arc::new(OsTransport::new());
                 let t: Arc<dyn Transport> = os.clone();
-                (os, t, vec![std::net::SocketAddr::from(([223, 5, 5, 5], 53))])
+                (
+                    os,
+                    t,
+                    vec![std::net::SocketAddr::from(([223, 5, 5, 5], 53))],
+                )
             }
             Err(err) => {
                 eprintln!("znetd: warning: physical interface probe failed at startup: {err}");
                 let os = Arc::new(OsTransport::new());
                 let t: Arc<dyn Transport> = os.clone();
-                (os, t, vec![std::net::SocketAddr::from(([223, 5, 5, 5], 53))])
+                (
+                    os,
+                    t,
+                    vec![std::net::SocketAddr::from(([223, 5, 5, 5], 53))],
+                )
             }
         }
     };
@@ -424,11 +445,14 @@ async fn run(args: Args) -> Result<(), String> {
         znet_platform::emergency_reset_network(&mut runner)
     }));
     // 后台覆盖网监督：配置世代变化时热重启 EasyTier，并每 3 秒同步实时对端 / 子网。
+    let overlay_reprobe_notify = Arc::new(Notify::new());
+    let direct_dns = Arc::new(std::sync::RwLock::new(direct_dns));
     let supervisor = spawn_overlay_supervisor(
         Arc::clone(&state),
         provider.clone(),
         Arc::clone(&transport),
         direct_dns.clone(),
+        Arc::clone(&overlay_reprobe_notify),
     );
     let shutdown_provider = provider;
     #[cfg(windows)]
@@ -447,6 +471,7 @@ async fn run(args: Args) -> Result<(), String> {
         server,
         overlay,
         direct_dns,
+        overlay_reprobe_notify,
     )
     .await;
     supervisor.abort();
@@ -461,13 +486,16 @@ fn spawn_overlay_supervisor(
     state: Arc<DaemonState>,
     provider: Option<Arc<dyn EasyTierProvider>>,
     transport: Arc<dyn Transport>,
-    dns: Vec<std::net::SocketAddr>,
+    dns: Arc<std::sync::RwLock<Vec<SocketAddr>>>,
+    overlay_reprobe_notify: Arc<Notify>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let Some(provider) = provider else {
             return;
         };
-        if let Err(err) = supervise_overlay(Arc::clone(&state), provider, transport, dns).await {
+        if let Err(err) =
+            supervise_overlay(state, provider, transport, dns, overlay_reprobe_notify).await
+        {
             eprintln!("znetd: warning: overlay supervisor stopped: {err}");
         }
     })
@@ -485,7 +513,8 @@ async fn supervise_overlay(
     state: Arc<DaemonState>,
     provider: Arc<dyn EasyTierProvider>,
     transport: Arc<dyn Transport>,
-    dns: Vec<std::net::SocketAddr>,
+    dns: Arc<std::sync::RwLock<Vec<SocketAddr>>>,
+    overlay_reprobe_notify: Arc<Notify>,
 ) -> Result<(), String> {
     let overlay_os = Arc::new(OverlayOsTransport::new());
     let mut applied = state.overlay_generation();
@@ -500,17 +529,14 @@ async fn supervise_overlay(
     if running {
         refresh_overlay_transport(&state, &provider, &overlay_os, live_vip);
     }
-    let mut exit_server = if running {
-        start_exit_servers(&state, &provider, &transport, &dns, live_vip).await
-    } else {
-        None
-    };
-    let mut applied_exit_runtime = state.runtime();
-    let mut applied_exit_vip = exit_server.as_ref().and(live_vip);
+    let mut exit_servers = ExitServerManager::default();
     let mut last_poll = std::time::Instant::now();
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     loop {
-        ticker.tick().await;
+        let force_reprobe = tokio::select! {
+            _ = ticker.tick() => false,
+            _ = overlay_reprobe_notify.notified() => true,
+        };
         if state.phase() == Phase::Stopping {
             break;
         }
@@ -522,8 +548,7 @@ async fn supervise_overlay(
         if generation != applied || network != applied_network {
             applied = generation;
             applied_network = network.clone();
-            stop_exit_servers(&mut exit_server).await;
-            applied_exit_vip = None;
+            exit_servers.stop(&state).await;
             overlay_os.update_interface(None);
             state.set_overlay_transport(None);
             if running {
@@ -549,10 +574,6 @@ async fn supervise_overlay(
                     live_vip = (!network.dhcp).then_some(network.virtual_ipv4);
                     state.set_overlay_status(true, None);
                     refresh_overlay_transport(&state, &provider, &overlay_os, live_vip);
-                    exit_server =
-                        start_exit_servers(&state, &provider, &transport, &dns, live_vip).await;
-                    applied_exit_runtime = state.runtime();
-                    applied_exit_vip = exit_server.as_ref().and(live_vip);
                 }
                 Err(err) => {
                     // 起不来不是致命错误：控制面继续活着，用户还能改配置重试。
@@ -561,13 +582,19 @@ async fn supervise_overlay(
                 }
             }
             last_poll = std::time::Instant::now();
-            continue;
+            if running && !force_reprobe {
+                exit_servers
+                    .reconcile(&state, &provider, &transport, &dns, live_vip)
+                    .await;
+            }
+            if !running || !force_reprobe {
+                continue;
+            }
         }
 
         if running && !provider.is_alive() {
             eprintln!("znetd: warning: easytier-core exited unexpectedly; restarting");
-            stop_exit_servers(&mut exit_server).await;
-            applied_exit_vip = None;
+            exit_servers.stop(&state).await;
             overlay_os.update_interface(None);
             state.set_overlay_transport(None);
             let _ = stop_overlay(&provider).await;
@@ -579,27 +606,13 @@ async fn supervise_overlay(
             );
             // 重置 applied_network 触发下一拍按当前配置重新拉起。
             applied_network = None;
+            if force_reprobe {
+                overlay_reprobe_notify.notify_one();
+            }
             continue;
         }
 
-        if running {
-            let current = state.runtime();
-            let runtime_changed = match (&current, &applied_exit_runtime) {
-                (Some(new), Some(old)) => !Arc::ptr_eq(new, old),
-                (None, None) => false,
-                _ => true,
-            };
-            let vip_changed = live_vip.is_some() && live_vip != applied_exit_vip;
-            if runtime_changed || vip_changed {
-                stop_exit_servers(&mut exit_server).await;
-                exit_server =
-                    start_exit_servers(&state, &provider, &transport, &dns, live_vip).await;
-                applied_exit_runtime = current;
-                applied_exit_vip = exit_server.as_ref().and(live_vip);
-            }
-        }
-
-        if running && last_poll.elapsed() >= Duration::from_secs(3) {
+        if running && (force_reprobe || last_poll.elapsed() >= Duration::from_secs(3)) {
             last_poll = std::time::Instant::now();
             match refresh_overlay_snapshot(&provider).await {
                 Ok((peers, routes, node_vip)) => {
@@ -612,12 +625,22 @@ async fn supervise_overlay(
                 }
                 // 查询失败不代表子进程已死（例如 RPC 门户刚好在重启），
                 // 保留运行态等下一轮，避免把一次抖动误报成「覆盖网挂了」。
-                Err(err) => eprintln!("znetd: warning: EasyTier snapshot failed: {err}"),
+                Err(err) => {
+                    if force_reprobe {
+                        refresh_overlay_transport(&state, &provider, &overlay_os, live_vip);
+                    }
+                    eprintln!("znetd: warning: EasyTier snapshot failed: {err}");
+                }
             }
+        }
+        if running {
+            exit_servers
+                .reconcile(&state, &provider, &transport, &dns, live_vip)
+                .await;
         }
     }
 
-    stop_exit_servers(&mut exit_server).await;
+    exit_servers.stop(&state).await;
     overlay_os.update_interface(None);
     state.set_overlay_transport(None);
     stop_overlay(&provider).await?;
@@ -649,30 +672,243 @@ fn refresh_overlay_transport(
     state.set_overlay_transport(Some(Arc::clone(overlay_os) as Arc<dyn Transport>));
 }
 
-async fn stop_exit_servers(tasks: &mut Option<Vec<ExitServerTask>>) {
-    if let Some(tasks) = tasks.take() {
-        for task in &tasks {
-            task.0.abort();
+#[derive(PartialEq, Eq)]
+enum ExitListener {
+    Routed {
+        id: String,
+        vip: IpAddr,
+        outbound: String,
+        acl: ExitAcl,
+    },
+    Discovery {
+        vip: IpAddr,
+        hostname: String,
+        exits: Vec<AdvertisedExit>,
+    },
+}
+
+impl ExitListener {
+    fn vip(&self) -> IpAddr {
+        match self {
+            Self::Routed { vip, .. } | Self::Discovery { vip, .. } => *vip,
         }
-        for mut task in tasks {
-            let _ = (&mut task.0).await;
+    }
+
+    async fn serve(
+        &self,
+        listener: BoxStreamAcceptor,
+        router: SharedRouter,
+        udp: UdpRelay,
+        registry: Arc<ConnectionRegistry>,
+    ) -> std::io::Result<()> {
+        match self {
+            Self::Routed {
+                id, outbound, acl, ..
+            } => {
+                znet_daemon::exit_server::serve_routed(
+                    listener,
+                    router,
+                    outbound.clone(),
+                    Arc::new(acl.clone()),
+                    udp,
+                    id.clone(),
+                    registry,
+                )
+                .await
+            }
+            Self::Discovery {
+                hostname, exits, ..
+            } => {
+                znet_daemon::exit_server::serve_discovery(listener, hostname.clone(), exits.clone())
+                    .await
+            }
         }
     }
 }
 
-async fn start_exit_servers(
-    state: &DaemonState,
-    provider: &Arc<dyn EasyTierProvider>,
-    transport: &Arc<dyn Transport>,
-    dns: &[std::net::SocketAddr],
-    live_vip: Option<ipnet::IpNet>,
-) -> Option<Vec<ExitServerTask>> {
-    let runtime = state.runtime()?;
-    let network = &runtime.config().network;
-    let plane = provider.data_plane();
-    let vip = live_vip
-        .map(|net| net.addr())
-        .or_else(|| (!network.dhcp).then(|| network.virtual_ipv4.addr()))?;
+#[derive(Default)]
+struct ExitServerManager {
+    runtime: Option<Arc<Runtime>>,
+    router: SharedRouter,
+    direct_name: Option<String>,
+    dns: Vec<SocketAddr>,
+    tasks: HashMap<u16, (Arc<ExitListener>, ExitServerTask)>,
+}
+
+impl ExitServerManager {
+    async fn stop(&mut self, state: &DaemonState) {
+        self.remove_stale(&HashMap::new()).await;
+        state.set_shared_exit_status(Vec::new(), false, None);
+        self.runtime = None;
+        self.direct_name = None;
+        *self.router.write().unwrap() = Arc::new(ExitRouter::default());
+    }
+
+    async fn remove_stale(&mut self, desired: &HashMap<u16, Arc<ExitListener>>) {
+        let stale: Vec<_> = self
+            .tasks
+            .iter()
+            .filter_map(|(port, (key, task))| {
+                (desired.get(port) != Some(key) || task.0.is_finished()).then_some(*port)
+            })
+            .collect();
+        for port in stale {
+            if let Some((_, mut task)) = self.tasks.remove(&port) {
+                task.0.abort();
+                let _ = (&mut task.0).await;
+            }
+        }
+    }
+
+    async fn reconcile(
+        &mut self,
+        state: &DaemonState,
+        provider: &Arc<dyn EasyTierProvider>,
+        transport: &Arc<dyn Transport>,
+        dns: &std::sync::RwLock<Vec<SocketAddr>>,
+        live_vip: Option<ipnet::IpNet>,
+    ) {
+        let Some(runtime) = state.runtime() else {
+            self.stop(state).await;
+            return;
+        };
+        let network = &runtime.config().network;
+        let dns = dns.read().unwrap_or_else(|e| e.into_inner()).clone();
+        if self
+            .runtime
+            .as_ref()
+            .is_none_or(|old| !Arc::ptr_eq(old, &runtime))
+            || self.dns != dns
+        {
+            let mut router = runtime.router().clone();
+            self.direct_name = network.enable_exit_node.then(|| {
+                if runtime.config().outbounds.iter().any(|outbound| {
+                    outbound.name() == "direct"
+                        && matches!(outbound, znet_daemon::config::OutboundConfig::Direct { .. })
+                }) {
+                    return "direct".to_owned();
+                }
+                let mut name = "__builtin-direct".to_owned();
+                let names = router.names();
+                while names.contains(&name) {
+                    name.push('_');
+                }
+                Arc::make_mut(&mut router).insert(
+                    &name,
+                    Line::direct_with_dns_list(Arc::clone(transport), dns.clone()),
+                );
+                name
+            });
+            let outbounds = match runtime.all_outbounds() {
+                Ok(outbounds) => outbounds,
+                Err(err) => {
+                    eprintln!("znetd: could not load shared exit outbounds: {err}");
+                    return;
+                }
+            };
+            *self.router.write().unwrap() = Arc::new(ExitRouter::new(
+                router,
+                outbounds,
+                &runtime.config().urltest,
+            ));
+            self.runtime = Some(runtime.clone());
+            self.dns = dns;
+        }
+        let Some(vip) = live_vip
+            .map(|net| net.addr())
+            .or_else(|| (!network.dhcp).then(|| network.virtual_ipv4.addr()))
+        else {
+            self.remove_stale(&HashMap::new()).await;
+            state.set_shared_exit_status(Vec::new(), false, None);
+            return;
+        };
+        let desired = exit_listeners(&runtime, vip, self.direct_name.as_deref());
+        let (listener_transport, overlay): (Arc<dyn Transport>, _) = match provider.data_plane() {
+            Some(plane) => (Arc::new(OverlayTransport::new(plane)), true),
+            None => (Arc::new(OsTransport::new()), false),
+        };
+        self.apply(state, desired, listener_transport, overlay)
+            .await;
+    }
+
+    async fn apply(
+        &mut self,
+        state: &DaemonState,
+        desired: HashMap<u16, Arc<ExitListener>>,
+        transport: Arc<dyn Transport>,
+        overlay: bool,
+    ) {
+        self.remove_stale(&desired).await;
+        let mut statuses = Vec::new();
+        let mut discovery_running = false;
+        let mut discovery_error = None;
+        for (port, key) in desired {
+            let vip = key.vip();
+            let endpoint = |port| {
+                if overlay {
+                    znet_core::Endpoint::overlay(vip, port)
+                } else {
+                    znet_core::Endpoint::direct(SocketAddr::new(vip, port))
+                }
+            };
+            let local = endpoint(port);
+            let mut error = None;
+            if !self.tasks.contains_key(&port) {
+                match transport.listen(local).await {
+                    Ok(listener) => {
+                        let router = self.router.clone();
+                        let registry = state.registry().clone();
+                        let udp = UdpRelay {
+                            transport: transport.clone(),
+                            bind: endpoint(0),
+                        };
+                        let task_key = key.clone();
+                        let task = ExitServerTask(tokio::spawn(async move {
+                            if let Err(err) = task_key.serve(listener, router, udp, registry).await
+                            {
+                                eprintln!(
+                                    "znetd: warning: shared exit listener {local} stopped: {err}"
+                                );
+                            }
+                        }));
+                        self.tasks.insert(port, (key.clone(), task));
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "znetd: warning: shared exit listener {local} unavailable: {err}"
+                        );
+                        error = Some(err.to_string());
+                    }
+                }
+            }
+            let running = self
+                .tasks
+                .get(&port)
+                .is_some_and(|(_, task)| !task.0.is_finished());
+            match key.as_ref() {
+                ExitListener::Routed { id, .. } => statuses.push(SharedExitRuntimeStatus {
+                    id: id.clone(),
+                    port,
+                    listen_addr: SocketAddr::new(vip, port).to_string(),
+                    running,
+                    error,
+                }),
+                ExitListener::Discovery { .. } => {
+                    discovery_running = running;
+                    discovery_error = error;
+                }
+            }
+        }
+        statuses.sort_by_key(|status| status.port);
+        state.set_shared_exit_status(statuses, discovery_running, discovery_error);
+    }
+}
+
+fn exit_listeners(
+    runtime: &Runtime,
+    vip: IpAddr,
+    direct_name: Option<&str>,
+) -> HashMap<u16, Arc<ExitListener>> {
     let global_acl = match runtime.config().sharing.acl.to_exit_acl() {
         Ok(acl) => Some(acl),
         Err(err) => {
@@ -680,40 +916,32 @@ async fn start_exit_servers(
             None
         }
     };
-    let mut tasks = Vec::new();
     let mut exits = Vec::new();
-    let mut listeners = Vec::new();
-    let mut router = runtime.router().as_ref().clone();
-    if network.enable_exit_node {
-        let direct_name = runtime
-            .config()
-            .outbounds
-            .iter()
-            .find(|outbound| matches!(outbound, znet_daemon::config::OutboundConfig::Direct { .. }))
-            .map(|outbound| outbound.name().to_owned())
-            .unwrap_or_else(|| {
-                router.insert(
-                    "__builtin-direct",
-                    znet_daemon::forward::Line::direct_with_dns_list(
-                        Arc::clone(transport),
-                        dns.to_vec(),
-                    ),
-                );
-                "__builtin-direct".into()
-            });
-        exits.push(znet_daemon::exit_server::DiscoveredPeerExit {
-            id: "default".into(),
-            name: "默认直连出口".into(),
-            outbound: "direct".into(),
-            port: DEFAULT_PEER_EXIT_PORT,
+    let mut listeners = HashMap::new();
+    if let Some(direct_name) = direct_name {
+        let id = "default".to_owned();
+        let acl = shared_exit_acl(global_acl.as_ref(), &[]);
+        exits.push(AdvertisedExit {
+            exit: DiscoveredPeerExit {
+                id: id.clone(),
+                name: "默认直连出口".into(),
+                outbound: "direct".into(),
+                port: DEFAULT_PEER_EXIT_PORT,
+                auth_required: acl.credential().is_some(),
+                udp: true,
+            },
+            acl: acl.clone(),
         });
-        listeners.push((
+        listeners.insert(
             DEFAULT_PEER_EXIT_PORT,
-            direct_name,
-            shared_exit_acl(global_acl.as_ref(), &[]),
-        ));
+            Arc::new(ExitListener::Routed {
+                id,
+                vip,
+                outbound: direct_name.into(),
+                acl,
+            }),
+        );
     }
-    let router = Arc::new(router);
     for exit in runtime
         .config()
         .daemon
@@ -721,87 +949,41 @@ async fn start_exit_servers(
         .iter()
         .filter(|exit| exit.enabled)
     {
-        exits.push(znet_daemon::exit_server::DiscoveredPeerExit {
-            id: exit.id.clone(),
-            name: exit.name.clone(),
-            outbound: exit.outbound.clone(),
-            port: exit.port,
+        let acl = shared_exit_acl(global_acl.as_ref(), &exit.allowed_peers);
+        let udp = runtime.router().supports_udp(Some(&exit.outbound));
+        exits.push(AdvertisedExit {
+            exit: DiscoveredPeerExit {
+                id: exit.id.clone(),
+                name: exit.name.clone(),
+                outbound: exit.outbound.clone(),
+                port: exit.port,
+                auth_required: acl.credential().is_some(),
+                udp,
+            },
+            acl: acl.clone(),
         });
-        listeners.push((
+        listeners.insert(
             exit.port,
-            exit.outbound.clone(),
-            shared_exit_acl(global_acl.as_ref(), &exit.allowed_peers),
-        ));
+            Arc::new(ExitListener::Routed {
+                id: exit.id.clone(),
+                vip,
+                outbound: exit.outbound.clone(),
+                acl,
+            }),
+        );
     }
-    if exits.is_empty() {
-        return Some(tasks);
+    if !exits.is_empty() {
+        exits.sort_by_key(|entry| entry.exit.port);
+        listeners.insert(
+            DEFAULT_EXIT_DISCOVERY_PORT,
+            Arc::new(ExitListener::Discovery {
+                vip,
+                hostname: runtime.config().network.instance_name.clone(),
+                exits,
+            }),
+        );
     }
-    let os_listener_transport = OsTransport::new();
-    let mut bind_failed = false;
-    for (port, outbound, acl) in listeners {
-        let local = std::net::SocketAddr::new(vip, port);
-        let listen_res = match &plane {
-            Some(plane) => plane.listen_tcp(local).await.map_err(|e| e.to_string()),
-            None => os_listener_transport
-                .listen(znet_core::Endpoint::direct(local))
-                .await
-                .map_err(|e| e.to_string()),
-        };
-        match listen_res {
-            Ok(listener) => {
-                let router = Arc::clone(&router);
-                tasks.push(ExitServerTask(tokio::spawn(async move {
-                    if let Err(err) = znet_daemon::exit_server::serve_routed(
-                        listener,
-                        router,
-                        outbound,
-                        Arc::new(acl),
-                    )
-                    .await
-                    {
-                        eprintln!("znetd: warning: shared exit listener stopped: {err}");
-                    }
-                })));
-            }
-            Err(err) => {
-                eprintln!("znetd: warning: shared exit {local} unavailable: {err}");
-                bind_failed = true;
-            }
-        }
-    }
-    let disc_local = std::net::SocketAddr::new(vip, DEFAULT_EXIT_DISCOVERY_PORT);
-    let disc_res = match &plane {
-        Some(plane) => plane.listen_tcp(disc_local).await.map_err(|e| e.to_string()),
-        None => os_listener_transport
-            .listen(znet_core::Endpoint::direct(disc_local))
-            .await
-            .map_err(|e| e.to_string()),
-    };
-    match disc_res {
-        Ok(listener) => {
-            let hostname = network.instance_name.clone();
-            tasks.push(ExitServerTask(tokio::spawn(async move {
-                if let Err(err) =
-                    znet_daemon::exit_server::serve_discovery(listener, hostname, exits).await
-                {
-                    eprintln!("znetd: warning: exit discovery stopped: {err}");
-                }
-            })));
-        }
-        Err(err) => {
-            eprintln!("znetd: warning: exit discovery {disc_local} unavailable: {err}");
-            bind_failed = true;
-        }
-    }
-    // 若 EasyTier 网卡刚启动尚未配好 VIP 导致任意端口 bind 失败，中止已启动的局部任务
-    // 并返回 None，让后台 supervisor 在下一轮完整重试，避免部分监听永久缺失。
-    if bind_failed {
-        for task in &tasks {
-            task.0.abort();
-        }
-        return None;
-    }
-    Some(tasks)
+    listeners
 }
 
 async fn start_overlay(
@@ -972,6 +1154,239 @@ fn default_log_path(config_path: &std::path::Path, service: bool) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_exit_catalog_reports_configured_capabilities() {
+        let mut config =
+            ZnetConfig::parse(include_str!("../../../examples/znet.example.toml")).unwrap();
+        config.urltest[0].nodes = vec!["openclash".into(), "anytls-hk".into()];
+        for outbound in &mut config.outbounds {
+            if let znet_daemon::config::OutboundConfig::AnyTls { udp, .. } = outbound {
+                *udp = false;
+            }
+        }
+        for (id, outbound, port) in [
+            ("http", "openclash", 10810),
+            ("anytls", "anytls-hk", 10811),
+            ("urltest", "auto-oversea", 10812),
+        ] {
+            let mut exit = config.daemon.shared_exits[1].clone();
+            exit.id = id.into();
+            exit.outbound = outbound.into();
+            exit.port = port;
+            config.daemon.shared_exits.push(exit);
+        }
+        let vip = config.network.virtual_ipv4.addr();
+        let runtime =
+            Runtime::build(config, Arc::new(znet_transport::MockTransport::new())).unwrap();
+        assert_eq!(
+            runtime.router().resolve_node("auto-oversea").as_deref(),
+            Some("openclash")
+        );
+        let listeners = exit_listeners(&runtime, vip, Some("direct"));
+        let ExitListener::Discovery { exits, .. } =
+            listeners[&DEFAULT_EXIT_DISCOVERY_PORT].as_ref()
+        else {
+            panic!("expected a discovery listener");
+        };
+        let capabilities: Vec<_> = exits
+            .iter()
+            .map(|entry| {
+                (
+                    entry.exit.id.as_str(),
+                    entry.exit.auth_required,
+                    entry.exit.udp,
+                )
+            })
+            .collect();
+        assert_eq!(
+            capabilities,
+            [
+                ("default", true, true),
+                ("direct", true, true),
+                ("atrust", true, true),
+                ("http", true, false),
+                ("anytls", true, false),
+                ("urltest", true, false),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_exit_reconciliation_preserves_unaffected_listeners() {
+        use znet_daemon::config::SharedExitConfig;
+        use znet_transport::MockTransport;
+
+        let first_socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let blocked_socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let first = first_socket.local_addr().unwrap().port();
+        let second = blocked_socket.local_addr().unwrap().port();
+        drop(first_socket);
+        let mut config = ZnetConfig::parse(
+            r#"
+[network]
+instance_name = "local"
+network_name = "mesh"
+virtual_ipv4 = "127.0.0.1/32"
+
+[[outbounds]]
+name = "direct"
+type = "direct"
+"#,
+        )
+        .unwrap();
+        config.daemon.shared_exits = [first, second]
+            .into_iter()
+            .map(|port| SharedExitConfig {
+                id: format!("exit-{port}"),
+                name: format!("Exit {port}"),
+                outbound: "direct".into(),
+                port,
+                enabled: true,
+                allowed_peers: vec![],
+            })
+            .collect();
+        let provider: Arc<dyn EasyTierProvider> =
+            Arc::new(znet_overlay::mock::MockEasyTierProvider::new());
+        let transport: Arc<dyn Transport> = Arc::new(MockTransport::new());
+        let state_for = |config: &ZnetConfig| {
+            let runtime = Runtime::build(config.clone(), transport.clone()).unwrap();
+            DaemonState::new().with_runtime(Arc::new(runtime))
+        };
+        let mut manager = ExitServerManager::default();
+        let state = state_for(&config);
+        manager
+            .reconcile(&state, &provider, &transport, &Default::default(), None)
+            .await;
+        let first_id = manager.tasks[&first].1 .0.id();
+        let discovery_id = manager.tasks[&DEFAULT_EXIT_DISCOVERY_PORT].1 .0.id();
+        let direct_dns = std::sync::RwLock::new(vec![SocketAddr::from(([192, 0, 2, 53], 53))]);
+        let previous_router = manager.router.read().unwrap().clone();
+        manager
+            .reconcile(&state, &provider, &transport, &direct_dns, None)
+            .await;
+        assert!(!Arc::ptr_eq(
+            &previous_router,
+            &manager.router.read().unwrap()
+        ));
+        assert_eq!(manager.tasks[&first].1 .0.id(), first_id);
+        assert_eq!(
+            manager.tasks[&DEFAULT_EXIT_DISCOVERY_PORT].1 .0.id(),
+            discovery_id
+        );
+        assert!(!manager.tasks.contains_key(&second));
+        let status = state.status();
+        assert!(status.discovery_running);
+        assert!(status.discovery_error.is_none());
+        assert_eq!(status.shared_exit_status.len(), 2);
+        for (port, running) in [(first, true), (second, false)] {
+            let entry = status
+                .shared_exit_status
+                .iter()
+                .find(|entry| entry.port == port)
+                .unwrap();
+            assert_eq!(entry.id, format!("exit-{port}"));
+            assert_eq!(entry.listen_addr, format!("127.0.0.1:{port}"));
+            assert_eq!(entry.running, running);
+            assert_eq!(entry.error.is_none(), running);
+        }
+
+        drop(blocked_socket);
+        let previous_router = manager.router.read().unwrap().clone();
+        config.daemon.mtu += 1;
+        let state = state_for(&config);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                manager
+                    .reconcile(&state, &provider, &transport, &Default::default(), None)
+                    .await;
+                if manager.tasks.contains_key(&second) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!Arc::ptr_eq(
+            &previous_router,
+            &manager.router.read().unwrap()
+        ));
+        assert_eq!(manager.tasks[&first].1 .0.id(), first_id);
+        assert_eq!(
+            manager.tasks[&DEFAULT_EXIT_DISCOVERY_PORT].1 .0.id(),
+            discovery_id
+        );
+        let second_id = manager.tasks[&second].1 .0.id();
+        assert!(state
+            .status()
+            .shared_exit_status
+            .iter()
+            .all(|entry| entry.running && entry.error.is_none()));
+
+        config.daemon.shared_exits[0].allowed_peers = vec!["10.144.0.3".parse().unwrap()];
+        let updated = state_for(&config);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                manager
+                    .reconcile(&updated, &provider, &transport, &Default::default(), None)
+                    .await;
+                if manager.tasks.contains_key(&first)
+                    && manager.tasks.contains_key(&DEFAULT_EXIT_DISCOVERY_PORT)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("updated listeners should rebind");
+        assert_ne!(manager.tasks[&first].1 .0.id(), first_id);
+        assert_eq!(manager.tasks[&second].1 .0.id(), second_id);
+        let updated_discovery_id = manager.tasks[&DEFAULT_EXIT_DISCOVERY_PORT].1 .0.id();
+        assert_ne!(updated_discovery_id, discovery_id);
+
+        config.daemon.shared_exits.remove(0);
+        manager
+            .reconcile(
+                &state_for(&config),
+                &provider,
+                &transport,
+                &Default::default(),
+                None,
+            )
+            .await;
+        assert!(!manager.tasks.contains_key(&first));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while std::net::TcpListener::bind(("127.0.0.1", first)).is_err() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            while !manager.tasks.contains_key(&DEFAULT_EXIT_DISCOVERY_PORT) {
+                manager
+                    .reconcile(
+                        &state_for(&config),
+                        &provider,
+                        &transport,
+                        &Default::default(),
+                        None,
+                    )
+                    .await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("removed port should be released and discovery should rebind");
+        assert_eq!(manager.tasks[&second].1 .0.id(), second_id);
+        assert_ne!(
+            manager.tasks[&DEFAULT_EXIT_DISCOVERY_PORT].1 .0.id(),
+            updated_discovery_id
+        );
+        manager.stop(&state).await;
+        let status = state.status();
+        assert!(status.shared_exit_status.is_empty());
+        assert!(!status.discovery_running);
+        assert!(status.discovery_error.is_none());
+    }
 
     #[test]
     fn shared_exit_inherits_or_overrides_global_peer_policy() {

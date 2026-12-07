@@ -430,7 +430,7 @@ impl ZnetConfig {
         self.bypass.validate()?;
         self.sharing.validate(&names)?;
         self.daemon
-            .validate_targets(&self.outbounds, &self.subscription_names())?;
+            .validate_targets(&self.outbounds, &self.subscription_names(), &self.urltest)?;
         if let Some(target) = &self.daemon.default_exit {
             if !self.all_node_names().contains(target) {
                 return Err(NetError::Config(format!("unknown default exit {target:?}")));
@@ -854,6 +854,8 @@ pub enum OutboundConfig {
         password: String,
         #[serde(default)]
         skip_cert_verify: bool,
+        #[serde(default = "default_true")]
+        udp: bool,
     },
     /// Shadowsocks AEAD 出口（SIP004）。
     Shadowsocks {
@@ -1063,6 +1065,7 @@ impl OutboundConfig {
                 sni,
                 password,
                 skip_cert_verify,
+                udp,
             } => {
                 if password.is_empty() {
                     return Err(NetError::Config(format!(
@@ -1076,7 +1079,7 @@ impl OutboundConfig {
                     password: password.clone(),
                     skip_cert_verify: *skip_cert_verify,
                     alpn: Vec::new(),
-                    udp: true,
+                    udp: *udp,
                 })
             }
             OutboundConfig::Shadowsocks {
@@ -1489,6 +1492,7 @@ impl Default for SharingConfig {
 impl SharingConfig {
     /// 校验；`known` 是已配置线路名，用于校验桥接上游引用。
     pub fn validate(&self, known: &[&str]) -> NetResult<()> {
+        self.acl.validate()?;
         if !self.enabled {
             return Ok(());
         }
@@ -1521,7 +1525,7 @@ impl SharingConfig {
                 }
             }
         }
-        self.acl.validate()
+        Ok(())
     }
 }
 
@@ -1623,6 +1627,12 @@ impl ExitAclConfig {
         }
         match (&self.username, &self.password) {
             (Some(user), Some(pass)) => {
+                if user.len() > 255 || pass.len() > 255 {
+                    return Err(NetError::Config(
+                        "sharing.acl username and password must each be at most 255 UTF-8 bytes"
+                            .into(),
+                    ));
+                }
                 if user.trim().is_empty() || pass.is_empty() {
                     return Err(NetError::Config(
                         "sharing.acl username/password must not be empty".into(),
@@ -1734,13 +1744,14 @@ impl Default for DaemonConfig {
 impl DaemonConfig {
     /// 校验。
     pub fn validate(&self, outbounds: &[OutboundConfig]) -> NetResult<()> {
-        self.validate_targets(outbounds, &[])
+        self.validate_targets(outbounds, &[], &[])
     }
 
     fn validate_targets(
         &self,
         outbounds: &[OutboundConfig],
         subscription_names: &[String],
+        urltest: &[UrlTestGroupConfig],
     ) -> NetResult<()> {
         if self
             .easytier_bin
@@ -1783,7 +1794,9 @@ impl DaemonConfig {
                     "shared exit id, name and outbound must be nonempty".into(),
                 ));
             }
-            if !outbounds.iter().any(|item| item.name() == exit.outbound)
+            let group = urltest.iter().find(|group| group.name == exit.outbound);
+            if group.is_none()
+                && !outbounds.iter().any(|item| item.name() == exit.outbound)
                 && !subscription_names.contains(&exit.outbound)
             {
                 return Err(NetError::Config(format!(
@@ -1792,7 +1805,11 @@ impl DaemonConfig {
                 )));
             }
             if outbounds.iter().any(|item| {
-                item.name() == exit.outbound && matches!(item, OutboundConfig::PeerExit { .. })
+                matches!(item, OutboundConfig::PeerExit { .. })
+                    && (item.name() == exit.outbound
+                        || group.is_some_and(|group| {
+                            group.nodes.iter().any(|node| node == item.name())
+                        }))
             }) {
                 return Err(NetError::Config(format!(
                     "shared exit {:?} cannot share a peer-exit outbound",
@@ -1963,6 +1980,23 @@ impl IpNetParseExt for IpNet {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sharing_credentials_respect_socks5_byte_limit() {
+        let limit = "界".repeat(85);
+        let oversized = format!("{limit}a");
+        let mut acl = ExitAclConfig {
+            username: Some(limit.clone()),
+            password: Some(limit.clone()),
+            ..ExitAclConfig::default()
+        };
+        assert!(acl.validate().is_ok());
+        acl.username = Some(oversized.clone());
+        assert!(matches!(acl.validate(), Err(NetError::Config(message)) if message.contains("255")));
+        acl.username = Some(limit);
+        acl.password = Some(oversized);
+        assert!(matches!(acl.validate(), Err(NetError::Config(message)) if message.contains("255")));
+    }
+
     use super::*;
 
     #[test]
@@ -2009,6 +2043,71 @@ enabled = true
             config.validate(),
             Err(NetError::Config(message)) if message == "only one subscription scene group may be enabled"
         ));
+    }
+
+    #[test]
+    fn example_config_parses_and_validates() {
+        let config =
+            ZnetConfig::parse(include_str!("../../../examples/znet.example.toml")).unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.daemon.shared_exits.len(), 2);
+        assert!(config
+            .sharing
+            .acl
+            .to_exit_acl()
+            .unwrap()
+            .credential()
+            .is_some());
+    }
+
+    #[test]
+    fn disabled_sharing_still_validates_acl() {
+        let mut config = ZnetConfig::parse(&format!(
+            "{MINIMAL}\n[[outbounds]]\nname = 'direct'\ntype = 'direct'\n"
+        ))
+        .unwrap();
+        config.sharing.enabled = false;
+        config.validate().unwrap();
+        config.sharing.acl.peers.push("192.0.2.0/99".into());
+        assert!(config
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("invalid cidr"));
+    }
+
+    #[test]
+    fn shared_exit_urltest_rejects_peer_exit_members() {
+        let mut config = ZnetConfig::parse(&format!(
+            r#"{MINIMAL}
+[[outbounds]]
+name = "direct"
+type = "direct"
+
+[[outbounds]]
+name = "remote"
+type = "peer-exit"
+peer = "10.144.0.2"
+
+[[urltest]]
+name = "fast"
+nodes = ["direct"]
+
+[[daemon.shared_exits]]
+id = "office"
+name = "Office"
+outbound = "fast"
+port = 10802
+"#
+        ))
+        .unwrap();
+        config.validate().unwrap();
+        config.urltest[0].nodes.push("remote".into());
+        assert!(config
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("cannot share a peer-exit"));
     }
 
     #[test]

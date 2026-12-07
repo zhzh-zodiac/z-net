@@ -174,11 +174,17 @@ pub struct AnyTlsUdpSocket {
     read: BoxStreamConn,
     write: BoxStreamConn,
     dest: SocketAddr,
+    frame: Vec<u8>,
 }
 
 impl AnyTlsUdpSocket {
     pub fn new(read: BoxStreamConn, write: BoxStreamConn, dest: SocketAddr) -> Self {
-        Self { read, write, dest }
+        Self {
+            read,
+            write,
+            dest,
+            frame: Vec::new(),
+        }
     }
 
     /// 会话固定的对端地址。
@@ -219,10 +225,13 @@ impl Datagram for AnyTlsUdpSocket {
         buf: &'a mut [u8],
     ) -> znet_transport::BoxFuture<'a, io::Result<(usize, Endpoint)>> {
         Box::pin(async move {
-            let mut len_bytes = [0u8; 2];
-            read_exact(&mut self.read, &mut len_bytes).await?;
-            let len = u16::from_be_bytes(len_bytes) as usize;
+            // The routed UDP worker can interrupt a receive to send an uplink packet.
+            // Keep consumed stream bytes on the socket so the next receive resumes the frame.
+            self.read_frame_to(2).await?;
+            let len = u16::from_be_bytes([self.frame[0], self.frame[1]]) as usize;
+            self.read_frame_to(2 + len).await?;
             if len > buf.len() {
+                self.frame.clear();
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
@@ -231,7 +240,8 @@ impl Datagram for AnyTlsUdpSocket {
                     ),
                 ));
             }
-            read_exact(&mut self.read, &mut buf[..len]).await?;
+            buf[..len].copy_from_slice(&self.frame[2..]);
+            self.frame.clear();
             Ok((len, Endpoint::direct(self.dest)))
         })
     }
@@ -241,36 +251,48 @@ impl Datagram for AnyTlsUdpSocket {
     }
 }
 
-async fn read_exact(conn: &mut BoxStreamConn, buf: &mut [u8]) -> io::Result<()> {
-    let mut filled = 0;
-    while filled < buf.len() {
-        let n = conn.read(&mut buf[filled..]).await?;
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "uot stream closed mid-packet",
-            ));
+impl AnyTlsUdpSocket {
+    async fn read_frame_to(&mut self, end: usize) -> io::Result<()> {
+        let mut chunk = [0; 2048];
+        while self.frame.len() < end {
+            let limit = (end - self.frame.len()).min(chunk.len());
+            let n = self.read.read(&mut chunk[..limit]).await?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "uot stream closed mid-packet",
+                ));
+            }
+            self.frame.extend_from_slice(&chunk[..n]);
         }
-        filled += n;
+        Ok(())
     }
-    Ok(())
 }
 
 impl AnyTlsClient {
     /// 为固定 UDP 目标建立 UoT v2（Connect 模式）会话。
     pub async fn connect_udp(&self, dest: SocketAddr) -> NetResult<AnyTlsUdpSocket> {
+        self.connect_udp_target(&Target::Ip(dest), dest).await
+    }
+
+    /// 建立固定目标会话，保留域名并对外使用逻辑地址。
+    pub async fn connect_udp_target(
+        &self,
+        target: &Target,
+        logical_dest: SocketAddr,
+    ) -> NetResult<AnyTlsUdpSocket> {
+        let request = encode_uot_request(true, target)?;
         let magic = Target::Domain {
             host: UOT_MAGIC_HOST.to_string(),
             port: UOT_MAGIC_PORT,
         };
         let mut stream = self.connect(&magic).await?;
-        let request = encode_uot_request(true, &Target::Ip(dest))?;
         stream.write_all(&request).await.map_err(NetError::Io)?;
 
         let (read, write) = stream.split_conn().ok_or_else(|| {
             NetError::Unsupported("anytls stream does not support split_conn".into())
         })?;
-        Ok(AnyTlsUdpSocket::new(read, write, dest))
+        Ok(AnyTlsUdpSocket::new(read, write, logical_dest))
     }
 }
 
@@ -278,6 +300,144 @@ impl AnyTlsClient {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[tokio::test]
+    async fn oversized_frame_is_consumed_even_if_receive_is_interrupted() {
+        let transport = znet_transport::MockTransport::new();
+        let dest = "127.0.0.1:9000".parse().unwrap();
+        let mut listener = transport.listen_addr(dest).await.unwrap();
+        let read = transport.dial_addr(dest).await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let write = transport.dial_addr(dest).await.unwrap();
+        let mut socket = AnyTlsUdpSocket::new(read, write, dest);
+        let mut buf = [0; 3];
+
+        peer.write_all(b"\0\x05ab").await.unwrap();
+        tokio::select! {
+            biased;
+            _ = socket.recv_from(&mut buf) => panic!("oversized frame is still incomplete"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(socket.frame, b"\0\x05ab");
+
+        peer.write_all(b"cde\0\x03dns").await.unwrap();
+        peer.shutdown().await.unwrap();
+        let err = socket.recv_from(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            socket.recv_from(&mut buf).await.unwrap(),
+            (3, Endpoint::direct(dest)),
+        );
+        assert_eq!(&buf, b"dns");
+    }
+
+    #[tokio::test]
+    async fn connect_udp_target_encodes_domain_and_round_trips() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio_rustls::TlsAcceptor;
+        use znet_transport::OsTransport;
+
+        use crate::anytls::session::{Frame, FrameReader, CMD_PSH};
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+            let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()));
+            let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.cert.der().clone()], key)
+            .unwrap();
+            let acceptor = TlsAcceptor::from(Arc::new(config));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (partial_tx, partial_rx) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut tls = acceptor.accept(tcp).await.unwrap();
+                let mut auth = [0; 34];
+                tls.read_exact(&mut auth).await.unwrap();
+                let pad_len = u16::from_be_bytes([auth[32], auth[33]]);
+                tls.read_exact(&mut vec![0; usize::from(pad_len)])
+                    .await
+                    .unwrap();
+                let (reader, mut writer) = tokio::io::split(tls);
+                let mut reader = FrameReader::new(reader);
+                let target = next_psh(&mut reader).await;
+                assert_eq!(
+                    target.data,
+                    encode_target(&Target::Domain {
+                        host: UOT_MAGIC_HOST.to_owned(),
+                        port: UOT_MAGIC_PORT,
+                    })
+                    .unwrap()
+                );
+                let request = next_psh(&mut reader).await;
+                assert_eq!(request.data, b"\x01\x03\x0bdns.example\x01\xbb");
+
+                let uplink = next_psh(&mut reader).await;
+                assert_eq!(uplink.data, b"\0\x04quic");
+                let partial = Frame::new(CMD_PSH, target.sid, vec![0]).encode();
+                writer.write_all(&partial).await.unwrap();
+                partial_tx.send(()).unwrap();
+
+                // Complete the reply after an interrupted receive and a second uplink.
+                assert_eq!(next_psh(&mut reader).await.data, b"\0\x05retry");
+                let remaining = Frame::new(CMD_PSH, target.sid, b"\x05reply".to_vec()).encode();
+                writer.write_all(&remaining).await.unwrap();
+                writer.shutdown().await.unwrap();
+            });
+
+            async fn next_psh<R: tokio::io::AsyncRead + Unpin + Send>(
+                reader: &mut FrameReader<R>,
+            ) -> Frame {
+                loop {
+                    let frame = reader.next().await.unwrap().unwrap();
+                    if frame.cmd == CMD_PSH {
+                        return frame;
+                    }
+                }
+            }
+
+            let client = AnyTlsClient::new(
+                Arc::new(OsTransport::new()),
+                Endpoint::direct(addr),
+                "secret",
+            )
+            .with_sni("localhost")
+            .with_skip_cert_verify(true);
+            let dest: SocketAddr = "198.18.0.7:443".parse().unwrap();
+            let mut udp = client
+                .connect_udp_target(&Target::domain("dns.example", 443).unwrap(), dest)
+                .await
+                .unwrap();
+            udp.send_to(b"quic", Endpoint::direct(dest)).await.unwrap();
+            partial_rx.await.unwrap();
+            let mut buf = [0; 32];
+            while udp.frame.is_empty() {
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(20), udp.recv_from(&mut buf))
+                        .await
+                        .is_err()
+                );
+            }
+            assert_eq!(udp.frame, [0]);
+            udp.send_to(b"retry", Endpoint::direct(dest)).await.unwrap();
+            let (len, source) = udp.recv_from(&mut buf).await.unwrap();
+            assert_eq!(source, Endpoint::direct(dest));
+            assert_eq!(&buf[..len], b"reply");
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn request_starts_with_is_connect_and_socks_address() {
