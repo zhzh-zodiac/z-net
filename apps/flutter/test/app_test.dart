@@ -117,6 +117,110 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  testWidgets('scene group drills into searchable rules and saves edits', (
+    tester,
+  ) async {
+    size(tester);
+    final client = MockDaemonClient();
+    final originalRules = [
+      'DOMAIN,example.test',
+      'DOMAIN,remove-me.test',
+      for (var i = 0; i < 3500; i++) 'DOMAIN,bulk-$i.test',
+    ];
+    await client.updateSceneGroupSub(
+      'sub:demo',
+      'direct',
+      rules: originalRules,
+    );
+    await tester.pumpWidget(ZnetApp(client: client));
+    await tester.pumpAndSettle();
+
+    final card = find.byKey(const Key('scene-group-sub:demo'));
+    expect(
+      find.descendant(of: card, matching: find.text('场景组 · 订阅')),
+      findsOneWidget,
+    );
+    final details = find.byKey(const Key('scene-group-details-sub:demo'));
+    await tester.ensureVisible(details);
+    await tester.tap(details);
+    await tester.pumpAndSettle();
+
+    final toggle = find.byKey(const Key('scene-group-sub-sub:demo-direct'));
+    expect(tester.widget<ZnetSwitch>(toggle).value, isTrue);
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(tester.widget<ZnetSwitch>(toggle).value, isFalse);
+
+    final edit = find.byKey(const Key('scene-group-sub-edit-sub:demo-direct'));
+    await tester.tap(edit);
+    await tester.pumpAndSettle();
+    expect(find.text('编辑「直连规则」'), findsOneWidget);
+    expect(find.text('共 3502 条'), findsOneWidget);
+    expect(find.text('DOMAIN,example.test'), findsOneWidget);
+    expect(
+      find.text('DOMAIN,bulk-3499.test', skipOffstage: false),
+      findsNothing,
+    );
+
+    final ruleList = find.byKey(const ValueKey('scene-group-sub-rules:'));
+    final laterRule = find.text('DOMAIN,bulk-35.test');
+    await tester.scrollUntilVisible(
+      laterRule,
+      250,
+      scrollable: find.descendant(
+        of: ruleList,
+        matching: find.byType(Scrollable),
+      ),
+    );
+    expect(laterRule.hitTestable(), findsOneWidget);
+
+    final search = find.byKey(const Key('scene-group-sub-search'));
+    await tester.enterText(search, 'REMOVE-ME');
+    await tester.pumpAndSettle();
+    expect(find.text('命中 1 / 共 3502 条'), findsOneWidget);
+    expect(find.text('DOMAIN,example.test'), findsNothing);
+    expect(find.text('DOMAIN,remove-me.test'), findsOneWidget);
+    await tester.tap(find.byTooltip('删除规则'));
+    await tester.pumpAndSettle();
+    expect(find.text('命中 0 / 共 3501 条'), findsOneWidget);
+
+    final input = find.byKey(const Key('scene-group-sub-new-rule'));
+    await tester.enterText(input, 'new.test');
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pumpAndSettle();
+    await tester.enterText(input, 'DOMAIN,full.test');
+    await tester.tap(find.byKey(const Key('scene-group-sub-add-rule')));
+    await tester.pumpAndSettle();
+    await tester.enterText(search, 'NEW.TEST');
+    await tester.pumpAndSettle();
+    expect(find.text('命中 1 / 共 3503 条'), findsOneWidget);
+    expect(find.text('DOMAIN-SUFFIX,new.test'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('scene-group-sub-outbound')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('sub:demo').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('scene-group-sub-save')));
+    await tester.pumpAndSettle();
+
+    final saved = (await client.listSceneGroups(
+      includeRules: true,
+    )).single.scenes.first;
+    expect(saved.enabled, isFalse);
+    expect(saved.outbound, 'sub:demo');
+    expect(saved.ruleCount, 3503);
+    expect(saved.rules, [
+      ...originalRules.where((rule) => rule != 'DOMAIN,remove-me.test'),
+      'DOMAIN-SUFFIX,new.test',
+      'DOMAIN,full.test',
+    ]);
+
+    await tester.tap(find.byKey(const Key('scene-group-sub-back')));
+    await tester.pumpAndSettle();
+    expect(toggle, findsOneWidget);
+    expect(find.text('→ sub:demo · 3503 条规则'), findsOneWidget);
+  });
+
   testWidgets(
     'subscription scene groups switch exclusively and expose child controls',
     (tester) async {

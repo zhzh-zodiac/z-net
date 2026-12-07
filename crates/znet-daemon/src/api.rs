@@ -145,6 +145,18 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         enabled: Option<bool>,
     },
+    SceneGroupSubUpdate {
+        group_id: String,
+        scene_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outbound: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rules: Option<Vec<String>>,
+    },
     UpsertSceneGroup {
         group: znet_core::SceneGroup,
     },
@@ -274,6 +286,30 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
             scene.enabled = enabled.unwrap_or(!scene.enabled);
             Ok(())
         })),
+        Request::SceneGroupSubUpdate { group_id, scene_id, name, enabled, outbound, rules } => {
+            mutation_response(state.update_config(None, |config| {
+                let scene = config.scene_groups.iter_mut().find(|group| group.id == *group_id)
+                    .and_then(|group| group.scenes.iter_mut().find(|scene| scene.id == *scene_id))
+                    .ok_or_else(|| NetError::Config(format!("unknown scene {group_id}/{scene_id}")))?;
+                if let Some(name) = name {
+                    let name = name.trim();
+                    if name.is_empty() {
+                        return Err(NetError::Config("scene name must not be empty".into()));
+                    }
+                    scene.name = name.to_owned();
+                }
+                if let Some(enabled) = enabled {
+                    scene.enabled = *enabled;
+                }
+                if let Some(outbound) = outbound {
+                    scene.outbound.clone_from(outbound);
+                }
+                if let Some(rules) = rules {
+                    scene.rules.clone_from(rules);
+                }
+                Ok(())
+            }))
+        }
         Request::UpsertSceneGroup { group } => mutation_response(state.update_config(None, |config| {
             let existing = config.scene_groups.iter_mut().find(|existing| existing.id == group.id);
             if group.is_subscription() || existing.as_ref().is_some_and(|existing| existing.is_subscription()) {
@@ -999,8 +1035,22 @@ pub fn encode_request(request: &Request) -> NetResult<String> {
 
 /// 解析一行请求。
 pub fn decode_request(line: &str) -> NetResult<Request> {
-    serde_json::from_str(line.trim())
-        .map_err(|err| NetError::Protocol(format!("decode request: {err}")))
+    let line = line.trim();
+    let err = match serde_json::from_str(line) {
+        Ok(request) => return Ok(request),
+        Err(err) => err,
+    };
+    if let Ok(Value::Object(mut fields)) = serde_json::from_str(line) {
+        if !fields.contains_key("cmd")
+            && fields.get("type").and_then(Value::as_str) == Some("scene-group-sub-update")
+        {
+            fields.remove("type");
+            fields.insert("cmd".into(), json!("scene-group-sub-update"));
+            return serde_json::from_value(Value::Object(fields))
+                .map_err(|err| NetError::Protocol(format!("decode request: {err}")));
+        }
+    }
+    Err(NetError::Protocol(format!("decode request: {err}")))
 }
 
 /// 编码一条响应为 JSON Lines 文本（带结尾换行）。

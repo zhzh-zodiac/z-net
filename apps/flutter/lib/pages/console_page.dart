@@ -1,5 +1,19 @@
 part of '../app.dart';
 
+class _SubSceneDraft {
+  _SubSceneDraft(this.scene)
+    : enabled = scene.enabled,
+      outbound = scene.outbound,
+      rules = List.of(scene.rules);
+
+  final SubSceneSummary scene;
+  bool enabled;
+  String outbound;
+  final List<String> rules;
+  String query = '';
+  String ruleType = 'DOMAIN-SUFFIX';
+}
+
 extension _ConsolePageExt on _DashboardState {
   // -------------------------------------------------------------- 主控台 Hero
 
@@ -360,17 +374,6 @@ extension _ConsolePageExt on _DashboardState {
                     child: Text(group.name, overflow: TextOverflow.ellipsis),
                   ),
                   const SizedBox(width: 6),
-                  if (group.isSubscription)
-                    Padding(
-                      padding: const EdgeInsets.only(right: 6),
-                      child: Text(
-                        '订阅',
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: palette.textMuted,
-                        ),
-                      ),
-                    ),
                   Text(
                     group.enabled ? '已开启' : '未开启',
                     style: TextStyle(
@@ -396,13 +399,16 @@ extension _ConsolePageExt on _DashboardState {
                 overflow: TextOverflow.ellipsis,
                 style: monoStyle(fontSize: 12, color: palette.textSecondary),
               ),
-              Align(
-                alignment: Alignment.centerRight,
-                child: TextButton(
-                  key: Key('scene-group-details-${group.id}'),
-                  onPressed: () => _openSceneGroupDrawer(group.id),
-                  child: const Text('详情 ↗'),
-                ),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  _sceneGroupBadge(group),
+                  TextButton(
+                    key: Key('scene-group-details-${group.id}'),
+                    onPressed: () => _openSceneGroupDrawer(group.id),
+                    child: const Text('详情 ↗'),
+                  ),
+                ],
               ),
             ],
           ),
@@ -411,78 +417,364 @@ extension _ConsolePageExt on _DashboardState {
     );
   }
 
-  Future<void> _openSceneGroupDrawer(String id) async {
+  Widget _sceneGroupBadge(SceneGroupSummary group) {
+    final palette = ZnetColors.of(context);
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: palette.surfaceHover,
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: palette.border),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+        child: Text(
+          group.isSubscription ? '场景组 · 订阅' : '场景组',
+          style: TextStyle(fontSize: 11, color: palette.textSecondary),
+        ),
+      ),
+    );
+  }
+
+  void _openSceneGroupDrawer(String id) {
     _updateState(() {
       _editing = null;
       _inspectedSceneGroup = id;
-      _inspectedSkippedSamples = const [];
+      _subSceneEditor = null;
+      _sceneGroupDetails = _loadSceneGroup(id)..ignore();
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted && _inspectedSceneGroup == id) {
         _scaffold.currentState?.openEndDrawer();
       }
     });
-    try {
-      final groups = await _client.listSceneGroups();
-      if (!mounted || _inspectedSceneGroup != id) return;
-      _updateState(() {
-        _inspectedSkippedSamples = groups
-            .where((group) => group.id == id)
-            .expand((group) => group.skippedSamples)
-            .toList();
-      });
-    } catch (error) {
-      if (mounted) _toast('读取场景组详情失败：$error');
-    }
   }
 
-  Widget _sceneGroupDrawer(String id) {
-    final groups = _sceneGroups.where((group) => group.id == id);
-    final group = groups.firstOrNull;
+  Future<SceneGroupSummary> _loadSceneGroup(
+    String id, {
+    bool includeRules = false,
+  }) async {
+    final groups = await _client.listSceneGroups(includeRules: includeRules);
+    return groups.firstWhere(
+      (group) => group.id == id,
+      orElse: () => throw DaemonException('场景组已移除'),
+    );
+  }
+
+  void _openSubSceneEditor(SceneGroupSummary group, SubSceneSummary scene) {
+    _updateState(() {
+      _ruleInput.clear();
+      _subSceneEditor = _loadSceneGroup(group.id, includeRules: true).then(
+        (details) => _SubSceneDraft(
+          details.scenes.firstWhere(
+            (item) => item.id == scene.id,
+            orElse: () => throw DaemonException('子场景已移除'),
+          ),
+        ),
+      )..ignore();
+    });
+  }
+
+  Widget _sceneGroupCloseButton() => IconButton(
+    tooltip: '关闭',
+    onPressed: () => _scaffold.currentState?.closeEndDrawer(),
+    icon: const Icon(Icons.close_rounded),
+  );
+
+  Widget _sceneGroupDrawer(String id, double availableWidth) {
+    final group = _sceneGroups.where((group) => group.id == id).firstOrNull;
+    final editor = _subSceneEditor;
     return Drawer(
+      width: availableWidth.clamp(0.0, 420.0).toDouble(),
+      backgroundColor: ZnetColors.of(context).surface,
       child: SafeArea(
-        child: ListView(
-          padding: const EdgeInsets.all(16),
-          children: [
-            ListTile(
-              title: Text(group?.name ?? '场景组已移除'),
-              trailing: IconButton(
-                tooltip: '关闭',
-                onPressed: () => _scaffold.currentState?.closeEndDrawer(),
-                icon: const Icon(Icons.close),
+        child: group == null
+            ? ListTile(
+                title: const Text('场景组已移除'),
+                trailing: _sceneGroupCloseButton(),
+              )
+            : editor == null
+            ? _sceneGroupOverview(group)
+            : FutureBuilder<_SubSceneDraft>(
+                key: ObjectKey(editor),
+                future: editor,
+                builder: (context, snapshot) =>
+                    _subSceneEditorView(group, snapshot),
+              ),
+      ),
+    );
+  }
+
+  Widget _sceneGroupOverview(SceneGroupSummary group) {
+    final palette = ZnetColors.of(context);
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        ListTile(
+          contentPadding: EdgeInsets.zero,
+          title: Text(group.name),
+          subtitle: Align(
+            alignment: Alignment.centerLeft,
+            child: _sceneGroupBadge(group),
+          ),
+          trailing: _sceneGroupCloseButton(),
+        ),
+        const SizedBox(height: 12),
+        for (final scene in group.scenes)
+          Card(
+            color: palette.surfaceHover,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(10),
+              side: BorderSide(color: palette.border),
+            ),
+            margin: const EdgeInsets.only(bottom: 8),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 10, 8, 4),
+              child: Column(
+                children: [
+                  Row(
+                    children: [
+                      Expanded(child: Text(scene.name)),
+                      ZnetSwitch(
+                        key: Key('scene-group-sub-${group.id}-${scene.id}'),
+                        value: scene.enabled,
+                        onChanged: _busy
+                            ? null
+                            : (enabled) => _action(
+                                () => _client.toggleSceneGroupSub(
+                                  group.id,
+                                  scene.id,
+                                  enabled: enabled,
+                                ),
+                                (_) =>
+                                    '已${enabled ? '开启' : '关闭'}「${scene.name}」',
+                              ),
+                      ),
+                    ],
+                  ),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          '→ ${scene.outbound} · ${scene.ruleCount} 条规则',
+                          style: monoStyle(
+                            fontSize: 11,
+                            color: palette.textSecondary,
+                          ),
+                        ),
+                      ),
+                      TextButton(
+                        key: Key(
+                          'scene-group-sub-edit-${group.id}-${scene.id}',
+                        ),
+                        onPressed: _busy
+                            ? null
+                            : () => _openSubSceneEditor(group, scene),
+                        child: const Text('编辑 ›'),
+                      ),
+                    ],
+                  ),
+                ],
               ),
             ),
-            if (group != null) ...[
-              for (final scene in group.scenes)
-                SwitchListTile(
-                  key: Key('scene-group-sub-${group.id}-${scene.id}'),
-                  title: Text(scene.name),
-                  subtitle: Text('${scene.outbound} · ${scene.ruleCount} 条规则'),
-                  value: scene.enabled,
-                  onChanged: _busy
-                      ? null
-                      : (enabled) => _action(
-                          () => _client.toggleSceneGroupSub(
-                            group.id,
-                            scene.id,
-                            enabled: enabled,
-                          ),
-                          (_) => '已${enabled ? '开启' : '关闭'}「${scene.name}」',
-                        ),
+          ),
+        if (group.skippedRuleCount > 0) ...[
+          ListTile(title: Text('跳过规则 ${group.skippedRuleCount} 条')),
+          FutureBuilder<SceneGroupSummary>(
+            future: _sceneGroupDetails,
+            builder: (context, snapshot) {
+              if (snapshot.hasError) {
+                return Text('读取跳过规则失败：${snapshot.error}');
+              }
+              final samples = snapshot.data?.skippedSamples;
+              if (samples == null) return const LinearProgressIndicator();
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  for (final sample in samples)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 4,
+                      ),
+                      child: SelectableText(sample),
+                    ),
+                ],
+              );
+            },
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _subSceneEditorView(
+    SceneGroupSummary group,
+    AsyncSnapshot<_SubSceneDraft> snapshot,
+  ) {
+    final draft = snapshot.data;
+    final palette = ZnetColors.of(context);
+    return Padding(
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              TextButton(
+                key: const Key('scene-group-sub-back'),
+                onPressed: () => _updateState(() => _subSceneEditor = null),
+                child: const Text('← 返回'),
+              ),
+              Expanded(
+                child: Text(
+                  draft == null ? '编辑子场景' : '编辑「${draft.scene.name}」',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.center,
                 ),
-              ListTile(title: Text('跳过规则 ${group.skippedRuleCount} 条')),
-              for (final sample in _inspectedSkippedSamples)
-                Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 16,
-                    vertical: 4,
-                  ),
-                  child: SelectableText(sample),
-                ),
+              ),
+              _sceneGroupCloseButton(),
             ],
+          ),
+          Expanded(
+            child: switch (draft) {
+              final draft? => LayoutBuilder(
+                builder: (context, size) => SingleChildScrollView(
+                  child: SizedBox(
+                    height: size.maxHeight
+                        .clamp(480.0, double.infinity)
+                        .toDouble(),
+                    child: _subSceneEditorFields(group, draft, palette),
+                  ),
+                ),
+              ),
+              null when snapshot.hasError => Center(
+                child: Text('读取子场景失败：${snapshot.error}'),
+              ),
+              null => const Center(child: CircularProgressIndicator()),
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _subSceneEditorFields(
+    SceneGroupSummary group,
+    _SubSceneDraft draft,
+    ZnetPalette palette,
+  ) {
+    final query = draft.query.trim().toLowerCase();
+    final matches = [
+      for (var i = 0; i < draft.rules.length; i++)
+        if (query.isEmpty || draft.rules[i].toLowerCase().contains(query)) i,
+    ];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            const Expanded(child: Text('启用此子场景')),
+            ZnetSwitch(
+              value: draft.enabled,
+              onChanged: _busy
+                  ? null
+                  : (value) => _updateState(() => draft.enabled = value),
+            ),
           ],
         ),
-      ),
+        const SizedBox(height: 10),
+        DropdownButtonFormField<String>(
+          key: const Key('scene-group-sub-outbound'),
+          isExpanded: true,
+          decoration: const InputDecoration(labelText: '目标线路'),
+          initialValue: draft.outbound,
+          items: [
+            for (final name in {draft.outbound, ..._outbounds})
+              DropdownMenuItem(
+                value: name,
+                child: Text(name, overflow: TextOverflow.ellipsis),
+              ),
+          ],
+          onChanged: _busy
+              ? null
+              : (value) => _updateState(
+                  () => draft.outbound = value ?? draft.outbound,
+                ),
+        ),
+        const SizedBox(height: 10),
+        TextField(
+          key: const Key('scene-group-sub-search'),
+          decoration: const InputDecoration(
+            labelText: '搜索规则',
+            prefixIcon: Icon(Icons.search),
+          ),
+          onChanged: (value) => _updateState(() => draft.query = value),
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 6),
+          child: Text(
+            query.isEmpty
+                ? '共 ${draft.rules.length} 条'
+                : '命中 ${matches.length} / 共 ${draft.rules.length} 条',
+            style: TextStyle(fontSize: 12, color: palette.textSecondary),
+          ),
+        ),
+        Expanded(
+          child: ListView.builder(
+            key: ValueKey('scene-group-sub-rules:$query'),
+            primary: false,
+            itemCount: matches.length,
+            itemBuilder: (context, index) {
+              final ruleIndex = matches[index];
+              return _ruleRow(
+                palette,
+                draft.rules[ruleIndex],
+                _busy
+                    ? null
+                    : () => _updateState(() => draft.rules.removeAt(ruleIndex)),
+              );
+            },
+          ),
+        ),
+        const SizedBox(height: 6),
+        _ruleEntry(
+          typeKey: const Key('scene-group-sub-rule-type'),
+          inputKey: const Key('scene-group-sub-new-rule'),
+          addKey: const Key('scene-group-sub-add-rule'),
+          type: draft.ruleType,
+          onTypeChanged: (value) => _updateState(() => draft.ruleType = value),
+          onAdd: _busy ? null : () => _addRule(draft.rules, draft.ruleType),
+        ),
+        if (group.isSubscription)
+          Padding(
+            padding: const EdgeInsets.only(top: 10),
+            child: Text(
+              '订阅刷新时将覆盖手动修改，如需永久自定义请使用独立场景',
+              style: TextStyle(fontSize: 11, color: palette.textSecondary),
+            ),
+          ),
+        const SizedBox(height: 10),
+        SizedBox(
+          width: double.infinity,
+          child: FilledButton(
+            key: const Key('scene-group-sub-save'),
+            onPressed: _busy
+                ? null
+                : () => _action(
+                    () => _client.updateSceneGroupSub(
+                      group.id,
+                      draft.scene.id,
+                      enabled: draft.enabled,
+                      outbound: draft.outbound,
+                      rules: List.of(draft.rules),
+                    ),
+                    (_) => '已保存「${draft.scene.name}」',
+                  ),
+            child: const Text('保存并热生效'),
+          ),
+        ),
+      ],
     );
   }
 
@@ -1504,6 +1796,8 @@ extension _ConsolePageExt on _DashboardState {
   void _openEditor(Map<String, dynamic>? scene) {
     _updateState(() {
       _inspectedSceneGroup = null;
+      _sceneGroupDetails = null;
+      _subSceneEditor = null;
       _editing = scene ?? <String, dynamic>{};
       _draftId = '${scene?['id'] ?? ''}';
       _draftName = '${scene?['name'] ?? ''}';
@@ -1515,6 +1809,109 @@ extension _ConsolePageExt on _DashboardState {
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _scaffold.currentState?.openEndDrawer();
+    });
+  }
+
+  Widget _ruleRow(ZnetPalette palette, String rule, VoidCallback? onDelete) =>
+      Container(
+        margin: const EdgeInsets.only(bottom: 4),
+        padding: const EdgeInsets.fromLTRB(8, 2, 2, 2),
+        decoration: BoxDecoration(
+          color: palette.surfaceHover,
+          borderRadius: BorderRadius.circular(6),
+          border: Border.all(color: palette.border),
+        ),
+        child: Row(
+          children: [
+            Expanded(
+              child: Text(
+                rule,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: monoStyle(fontSize: 11, color: palette.textPrimary),
+              ),
+            ),
+            IconButton(
+              tooltip: '删除规则',
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+              iconSize: 14,
+              onPressed: onDelete,
+              icon: const Icon(Icons.close_rounded),
+            ),
+          ],
+        ),
+      );
+
+  Widget _ruleEntry({
+    required Key typeKey,
+    required Key inputKey,
+    required Key addKey,
+    required String type,
+    required ValueChanged<String> onTypeChanged,
+    required VoidCallback? onAdd,
+  }) => Row(
+    children: [
+      Flexible(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 138),
+          child: DropdownButtonFormField<String>(
+            key: typeKey,
+            isExpanded: true,
+            initialValue: type,
+            items: [
+              for (final option in const [
+                'DOMAIN-SUFFIX',
+                'DOMAIN',
+                'IP-CIDR',
+                'PROCESS-PATH',
+                'PROCESS-NAME',
+                'GEOIP',
+              ])
+                DropdownMenuItem(
+                  value: option,
+                  child: Text(
+                    option,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 11),
+                  ),
+                ),
+            ],
+            onChanged: onAdd == null
+                ? null
+                : (value) {
+                    if (value != null) onTypeChanged(value);
+                  },
+          ),
+        ),
+      ),
+      const SizedBox(width: 8),
+      Expanded(
+        flex: 2,
+        child: TextField(
+          key: inputKey,
+          controller: _ruleInput,
+          enabled: onAdd != null,
+          decoration: const InputDecoration(hintText: 'example.com'),
+          onSubmitted: (_) => onAdd?.call(),
+        ),
+      ),
+      const SizedBox(width: 4),
+      IconButton(
+        key: addKey,
+        tooltip: '添加规则',
+        onPressed: onAdd,
+        icon: const Icon(Icons.add_rounded, size: 18),
+      ),
+    ],
+  );
+
+  void _addRule(List<String> rules, String type) {
+    final value = _ruleInput.text.trim();
+    if (value.isEmpty) return;
+    _updateState(() {
+      rules.add(value.contains(',') ? value : '$type,$value');
+      _ruleInput.clear();
     });
   }
 
@@ -1622,113 +2019,26 @@ extension _ConsolePageExt on _DashboardState {
               const SizedBox(height: 6),
               Expanded(
                 child: ListView(
-                  children: _draftRules
-                      .asMap()
-                      .entries
-                      .map(
-                        (entry) => Container(
-                          margin: const EdgeInsets.only(bottom: 4),
-                          padding: const EdgeInsets.fromLTRB(8, 2, 2, 2),
-                          decoration: BoxDecoration(
-                            color: palette.surfaceHover,
-                            borderRadius: BorderRadius.circular(6),
-                            border: Border.all(color: palette.border),
-                          ),
-                          child: Row(
-                            children: [
-                              Expanded(
-                                child: Text(
-                                  entry.value,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: monoStyle(
-                                    fontSize: 11,
-                                    color: palette.textPrimary,
-                                  ),
-                                ),
-                              ),
-                              IconButton(
-                                tooltip: '删除规则',
-                                padding: EdgeInsets.zero,
-                                constraints: const BoxConstraints(
-                                  minWidth: 26,
-                                  minHeight: 26,
-                                ),
-                                iconSize: 14,
-                                onPressed: () => _updateState(
-                                  () => _draftRules.removeAt(entry.key),
-                                ),
-                                icon: const Icon(Icons.close_rounded),
-                              ),
-                            ],
-                          ),
-                        ),
-                      )
-                      .toList(),
+                  children: [
+                    for (final entry in _draftRules.asMap().entries)
+                      _ruleRow(
+                        palette,
+                        entry.value,
+                        () =>
+                            _updateState(() => _draftRules.removeAt(entry.key)),
+                      ),
+                  ],
                 ),
               ),
               const SizedBox(height: 6),
-              Row(
-                children: [
-                  SizedBox(
-                    width: 138,
-                    child: DropdownButtonFormField<String>(
-                      key: const Key('rule-type'),
-                      isExpanded: true,
-                      initialValue: _draftRuleType,
-                      items:
-                          const [
-                                'DOMAIN-SUFFIX',
-                                'DOMAIN',
-                                'IP-CIDR',
-                                'PROCESS-PATH',
-                                'PROCESS-NAME',
-                                'GEOIP',
-                              ]
-                              .map(
-                                (type) => DropdownMenuItem(
-                                  value: type,
-                                  child: Text(
-                                    type,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(fontSize: 11),
-                                  ),
-                                ),
-                              )
-                              .toList(),
-                      onChanged: (value) => _updateState(
-                        () => _draftRuleType = value ?? _draftRuleType,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: TextField(
-                      key: const Key('new-rule'),
-                      controller: _ruleInput,
-                      decoration: const InputDecoration(
-                        hintText: 'example.com',
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 4),
-                  IconButton(
-                    key: const Key('add-rule'),
-                    onPressed: () {
-                      final value = _ruleInput.text.trim();
-                      if (value.isEmpty) return;
-                      _updateState(() {
-                        _draftRules.add(
-                          value.contains(',')
-                              ? value
-                              : '$_draftRuleType,$value',
-                        );
-                        _ruleInput.clear();
-                      });
-                    },
-                    icon: const Icon(Icons.add_rounded, size: 18),
-                  ),
-                ],
+              _ruleEntry(
+                typeKey: const Key('rule-type'),
+                inputKey: const Key('new-rule'),
+                addKey: const Key('add-rule'),
+                type: _draftRuleType,
+                onTypeChanged: (value) =>
+                    _updateState(() => _draftRuleType = value),
+                onAdd: () => _addRule(_draftRules, _draftRuleType),
               ),
               const SizedBox(height: 10),
               SizedBox(

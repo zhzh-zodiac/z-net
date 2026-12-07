@@ -141,7 +141,8 @@ class _DashboardState extends State<Dashboard> {
   Map<String, dynamic>? _snapshot;
   Map<String, dynamic>? _editing;
   String? _inspectedSceneGroup;
-  List<String> _inspectedSkippedSamples = const [];
+  Future<SceneGroupSummary>? _sceneGroupDetails;
+  Future<_SubSceneDraft>? _subSceneEditor;
   String _draftId = '';
   String _draftName = '';
   bool _draftEnabled = false;
@@ -593,7 +594,7 @@ class _DashboardState extends State<Dashboard> {
         key: _scaffold,
         backgroundColor: palette.bg,
         endDrawer: _inspectedSceneGroup != null
-            ? SizedBox(width: 400, child: _sceneGroupDrawer(_inspectedSceneGroup!))
+            ? _sceneGroupDrawer(_inspectedSceneGroup!, size.maxWidth)
             : _editing == null
             ? null
             : SizedBox(width: 400, child: _editDrawer()),

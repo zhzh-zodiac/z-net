@@ -118,6 +118,15 @@ abstract class DaemonClient {
     bool? enabled,
   });
 
+  Future<Map<String, dynamic>> updateSceneGroupSub(
+    String groupId,
+    String sceneId, {
+    String? name,
+    bool? enabled,
+    String? outbound,
+    List<String>? rules,
+  });
+
   Future<Map<String, dynamic>> status();
   Future<List<Map<String, dynamic>>> sceneList();
   Future<List<Map<String, dynamic>>> outboundList();
@@ -275,6 +284,25 @@ abstract class _SocketDaemonClient implements DaemonClient {
       'group_id': groupId,
       'scene_id': sceneId,
       'enabled': ?enabled,
+    }),
+  );
+
+  @override
+  Future<Map<String, dynamic>> updateSceneGroupSub(
+    String groupId,
+    String sceneId, {
+    String? name,
+    bool? enabled,
+    String? outbound,
+    List<String>? rules,
+  }) async => DaemonProtocol.object(
+    await request('scene-group-sub-update', {
+      'group_id': groupId,
+      'scene_id': sceneId,
+      'name': ?name,
+      'enabled': ?enabled,
+      'outbound': ?outbound,
+      'rules': ?rules,
     }),
   );
 

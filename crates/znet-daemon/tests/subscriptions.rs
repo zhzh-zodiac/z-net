@@ -824,6 +824,93 @@ rules:
     assert_eq!(persisted.scene_groups[0].subscription_id(), Some("offline"));
 }
 
+#[tokio::test]
+async fn editing_subscription_scene_persists_until_refresh_and_rejects_invalid_updates() {
+    let f = Fixture::new();
+    let call = |request| {
+        let response = handle(&f.state, &request);
+        assert!(response.ok, "{response:?}");
+        response.data.unwrap()
+    };
+    let scenes = || call(Request::SceneGroupList { include_rules: true })[0]["scenes"].clone();
+    let yaml = r#"
+proxies:
+  - {name: HK, type: socks5, server: 192.0.2.1, port: 1080}
+rules:
+  - DOMAIN,original.example,DIRECT
+"#;
+    call(Request::SubscriptionImportText {
+        id: "demo".into(),
+        name: None,
+        import_rules: Some(true),
+        content: yaml.into(),
+    });
+    let mut subscription = f.state.runtime().unwrap().config().subscriptions[0].clone();
+    subscription.url = "http://192.0.2.10/sub".into();
+    call(Request::SubscriptionUpsert { subscription, refresh: false });
+
+    let request = znet_daemon::api::decode_request(r#"{
+        "type": "scene-group-sub-update",
+        "group_id": "sub:demo",
+        "scene_id": "direct",
+        "enabled": false,
+        "outbound": "sub:demo",
+        "rules": ["DOMAIN,edited.example"]
+    }"#).unwrap();
+    call(request);
+    let edited = scenes();
+    assert_eq!(edited[0]["enabled"], false);
+    assert_eq!(edited[0]["outbound"], "sub:demo");
+    assert_eq!(edited[0]["rules"], serde_json::json!(["DOMAIN,edited.example"]));
+    let path = f.dir.join("znet.toml");
+    let persisted = ZnetConfig::load_validated(&path).unwrap();
+    let child = &persisted.scene_groups[0].scenes[0];
+    assert!(!child.enabled);
+    assert_eq!(child.outbound, "sub:demo");
+    assert_eq!(child.rules, ["DOMAIN,edited.example"]);
+
+    let original_bytes = std::fs::read(&path).unwrap();
+    for (outbound, rules) in [
+        (None, Some(vec!["NOT-A-RULE,example".into()])),
+        (Some("missing-outbound".into()), None),
+    ] {
+        let response = handle(&f.state, &Request::SceneGroupSubUpdate {
+            group_id: "sub:demo".into(),
+            scene_id: "direct".into(),
+            name: Some("Should not be saved".into()),
+            enabled: None,
+            outbound,
+            rules,
+        });
+        assert!(!response.ok, "{response:?}");
+        assert_eq!(scenes(), edited);
+        assert_eq!(std::fs::read(&path).unwrap(), original_bytes);
+    }
+
+    let mut listener = f.transport.listen_addr("192.0.2.10:80".parse().unwrap()).await.unwrap();
+    let server = tokio::spawn(async move {
+        let (mut conn, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            assert_eq!(conn.read(&mut byte).await.unwrap(), 1);
+            request.push(byte[0]);
+        }
+        let body = yaml.replace("original.example", "refreshed.example");
+        let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        conn.write_all(response.as_bytes()).await.unwrap();
+    });
+    let response = handle_async(
+        &f.state,
+        &Request::SubscriptionRefresh { id: Some("demo".into()) },
+    ).await;
+    assert!(response.ok, "{response:?}");
+    server.await.unwrap();
+    let refreshed = scenes();
+    assert_eq!(refreshed[0]["enabled"], false);
+    assert_eq!(refreshed[0]["rules"], serde_json::json!(["DOMAIN,refreshed.example"]));
+}
+
 #[test]
 fn managed_scene_groups_preserve_switches_and_enforce_routing_order() {
     use znet_core::{SceneGroup, SceneGroupSource, SceneRuleGroup};

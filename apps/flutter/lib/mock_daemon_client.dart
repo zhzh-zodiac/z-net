@@ -310,7 +310,7 @@ class MockDaemonClient implements DaemonClient {
   final List<String> _logs = [];
 
   String? _activeSceneGroup;
-  final Set<(String, String)> _disabledSubScenes = {};
+  final Map<(String, String), Map<String, dynamic>> _subSceneOverrides = {};
 
   bool _hasSceneGroup(Map<String, dynamic> sub) =>
       sub['enabled'] == true &&
@@ -323,7 +323,7 @@ class MockDaemonClient implements DaemonClient {
         .map((sub) => 'sub:${sub['id']}')
         .toSet();
     if (!ids.contains(_activeSceneGroup)) _activeSceneGroup = null;
-    _disabledSubScenes.removeWhere((entry) => !ids.contains(entry.$1));
+    _subSceneOverrides.removeWhere((key, _) => !ids.contains(key.$1));
   }
 
   List<Map<String, dynamic>> _sceneGroupViews({bool includeRules = false}) => [
@@ -341,20 +341,35 @@ class MockDaemonClient implements DaemonClient {
             ('proxy', '代理规则', 'sub:${sub['id']}'),
           ])
             if (sub['${rule.$1}_rule_count'] != 0)
-              {
-                'id': rule.$1,
-                'name': rule.$2,
-                'enabled': !_disabledSubScenes.contains((
-                  'sub:${sub['id']}',
-                  rule.$1,
-                )),
-                'outbound': rule.$3,
-                'rule_count': sub['${rule.$1}_rule_count'],
-                if (includeRules) 'rules': ['DOMAIN,example.test'],
-              },
+              _subSceneView(
+                ('sub:${sub['id']}', rule.$1),
+                name: rule.$2,
+                outbound: rule.$3,
+                ruleCount: sub['${rule.$1}_rule_count'],
+                includeRules: includeRules,
+              ),
         ],
       },
   ];
+
+  Map<String, dynamic> _subSceneView(
+    (String, String) key, {
+    required String name,
+    required String outbound,
+    required Object? ruleCount,
+    required bool includeRules,
+  }) {
+    final overrides = _subSceneOverrides[key];
+    final rules = overrides?['rules'] as List<String>?;
+    return {
+      'id': key.$2,
+      'name': overrides?['name'] ?? name,
+      'enabled': overrides?['enabled'] ?? true,
+      'outbound': overrides?['outbound'] ?? outbound,
+      'rule_count': rules?.length ?? ruleCount,
+      if (includeRules) 'rules': rules ?? ['DOMAIN,example.test'],
+    };
+  }
 
   @override
   Future<List<SceneGroupSummary>> listSceneGroups({
@@ -386,16 +401,51 @@ class MockDaemonClient implements DaemonClient {
     String groupId,
     String sceneId, {
     bool? enabled,
+  }) => _updateSubScene(groupId, sceneId, toggle: true, enabled: enabled);
+
+  @override
+  Future<Map<String, dynamic>> updateSceneGroupSub(
+    String groupId,
+    String sceneId, {
+    String? name,
+    bool? enabled,
+    String? outbound,
+    List<String>? rules,
+  }) => _updateSubScene(
+    groupId,
+    sceneId,
+    name: name,
+    enabled: enabled,
+    outbound: outbound,
+    rules: rules,
+  );
+
+  Future<Map<String, dynamic>> _updateSubScene(
+    String groupId,
+    String sceneId, {
+    bool toggle = false,
+    String? name,
+    bool? enabled,
+    String? outbound,
+    List<String>? rules,
   }) async {
-    final group = (await listSceneGroups()).firstWhere(
-      (group) => group.id == groupId,
+    final group = _sceneGroupViews()
+        .map(SceneGroupSummary.fromJson)
+        .firstWhere(
+          (group) => group.id == groupId,
+          orElse: () => throw DaemonException('unknown scene group'),
+        );
+    final scene = group.scenes.firstWhere(
+      (scene) => scene.id == sceneId,
+      orElse: () => throw DaemonException('unknown sub-scene'),
     );
-    final scene = group.scenes.firstWhere((scene) => scene.id == sceneId);
-    if (enabled ?? !scene.enabled) {
-      _disabledSubScenes.remove((groupId, sceneId));
-    } else {
-      _disabledSubScenes.add((groupId, sceneId));
-    }
+    final nextEnabled = enabled ?? (toggle ? !scene.enabled : null);
+    _subSceneOverrides.putIfAbsent((groupId, sceneId), () => {}).addAll({
+      'name': ?name,
+      'enabled': ?nextEnabled,
+      'outbound': ?outbound,
+      if (rules != null) 'rules': List<String>.of(rules),
+    });
     _connections.clear();
     return {'epoch': ++_epoch};
   }
