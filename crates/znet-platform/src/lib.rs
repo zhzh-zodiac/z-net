@@ -42,10 +42,11 @@ pub use macos::{
     TakeoverPlan, TunDevice, CAPTURE_ROUTE_A, CAPTURE_ROUTE_B, DEFAULT_SERVICE,
 };
 pub use netmon::{
-    kind_for_port_label, parse_default_route_interface, parse_hardware_ports, parse_ifconfig_inet,
-    parse_network_service_for_device, InterfaceKind, MacNetworkMonitor, MockNetworkMonitor,
-    MonitorHandle, NetworkEvent, NetworkEventSink, NetworkMonitor, PhysicalInterface, RecoveryLog,
-    RecoverySink, RecoverySnapshot, RecoverySupervisor, DEFAULT_POLL_INTERVAL,
+    find_interface_index_by_ipv4, kind_for_port_label, parse_default_route_interface,
+    parse_hardware_ports, parse_ifconfig_inet, parse_network_service_for_device, InterfaceKind,
+    MacNetworkMonitor, MockNetworkMonitor, MonitorHandle, NetworkEvent, NetworkEventSink,
+    NetworkMonitor, PhysicalInterface, RecoveryLog, RecoverySink, RecoverySnapshot,
+    RecoverySupervisor, DEFAULT_POLL_INTERVAL,
 };
 pub use process::{
     app_bundle_of, parse_lsof_path, parse_lsof_sockets, CachedProcessResolver, CommandExecutor,

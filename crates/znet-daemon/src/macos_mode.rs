@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 
 use znet_daemon::config::ZnetConfig;
 use znet_daemon::logging;
-use znet_daemon::state::{normalize_virtual_cidr, DaemonState};
+use znet_daemon::state::DaemonState;
 use znet_platform::macos::{
     check_missing_takeover_routes, cleanup_stale_fake_dns, ensure_ifscope_default_route,
     has_ifscope_default_route, macos_ifscope_default_pair, probe_default_gateway,
@@ -27,7 +27,7 @@ use znet_platform::{
     MAX_PACKET_LEN,
 };
 
-use super::tun_common::FAKE_DNS_IP;
+use super::tun_common::{FAKE_DNS_IP, PROXY_TUN_IPV4, PROXY_TUN_NET, PROXY_TUN_PREFIX};
 use super::tun_runner::{
     HealthCheck, PacketWriter, PhysicalEndpoint, PlatformBackend, TakeoverSession,
 };
@@ -153,16 +153,9 @@ impl PlatformBackend for MacosBackend {
             .clone()
             .ok_or("macOS utun is not initialized")?;
 
-        let address = match config.network.virtual_ipv4.addr() {
-            IpAddr::V4(ip) => ip,
-            IpAddr::V6(_) => return Err("macOS utun requires a virtual IPv4 address".into()),
-        };
-        let prefix = config.network.virtual_ipv4.prefix_len();
-        let mask = Ipv4Addr::from(if prefix == 0 {
-            0
-        } else {
-            u32::MAX << (32 - prefix)
-        });
+        let _ = remote_subnets;
+        let address = PROXY_TUN_IPV4;
+        let mask = Ipv4Addr::from(u32::MAX << (32 - PROXY_TUN_PREFIX));
 
         let active_dev = physical
             .map(|p| p.name.clone())
@@ -171,10 +164,13 @@ impl PlatformBackend for MacosBackend {
             .and_then(|p| p.gateway)
             .or_else(|| active_dev.as_deref().and_then(probe_default_gateway));
 
+        // 双 TUN 解耦：z-net 代理 TUN 只接管自身链路网段、Fake-IP 网段与互联网 /1；
+        // 虚拟网段与对端子网由 EasyTier 原生 TUN 自行维护。
+        let proxy_net: IpNet = PROXY_TUN_NET.parse().expect("valid proxy tun cidr");
         let mut route_plan = RoutePlan::build(
             tun.name(),
-            [normalize_virtual_cidr(config.network.virtual_ipv4)],
-            remote_subnets.iter().copied(),
+            [proxy_net],
+            std::iter::empty::<IpNet>(),
             config.daemon.capture_internet,
         )
         .map_err(|err| format!("route plan: {err}"))?;

@@ -243,19 +243,70 @@ pub fn attach_subnets(peers: &mut [PeerInfo], routes: &[SubnetRoute]) {
     }
 }
 
-/// 解析 `easytier-cli node -o json` 里的本机 VIP（`ipv4` 形如 `"10.144.0.3/24"`）。
+/// 本机节点实时信息（来自 `easytier-cli -o json node`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalNodeInfo {
+    /// 实时虚拟 IP（静态或 DHCP 分配，含前缀，如 `10.144.144.10/24`）。
+    pub vip: Option<IpNet>,
+    /// 实例名 / 主机名。
+    pub hostname: Option<String>,
+    /// 上游版本号。
+    pub version: Option<String>,
+    /// NAT 类型。
+    pub nat_type: Option<String>,
+}
+
+/// 解析 `easytier-cli node -o json` 输出。
 ///
-/// 单独实现成裸函数，是因为 `status()` 只需要这两行，没必要跑一次 peer 表。
-pub fn parse_node_ipv4(input: &str) -> NetResult<Option<IpNet>> {
-    #[derive(Deserialize)]
-    struct NodeRow {
-        #[serde(default)]
-        ipv4: String,
+/// 兼容 EasyTier 2.6/2.7 两种 JSON 形状：
+/// - 单个对象：`{"ipv4_addr":"10.144.0.3/24","hostname":"...","version":"..."}`
+/// - 对象数组：`[{"ipv4":"10.144.0.3/24",...}]` 或 `[{"ipv4_addr":"10.144.0.3/24",...}]`
+pub fn parse_node_info(input: &str) -> NetResult<LocalNodeInfo> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Ok(LocalNodeInfo::default());
     }
-    let rows: Vec<NodeRow> = parse_rows(input, "node")?;
-    Ok(rows
-        .first()
-        .and_then(|row| row.ipv4.trim().parse::<IpNet>().ok()))
+    let value: serde_json::Value = serde_json::from_str(trimmed)
+        .map_err(|err| NetError::Protocol(format!("invalid easytier-cli node json: {err}")))?;
+    let obj = match &value {
+        serde_json::Value::Object(map) => Some(map),
+        serde_json::Value::Array(arr) => arr.first().and_then(|v| v.as_object()),
+        _ => None,
+    };
+    let Some(map) = obj else {
+        return Ok(LocalNodeInfo::default());
+    };
+    let get_str = |keys: &[&str]| -> Option<String> {
+        for key in keys {
+            if let Some(s) = map.get(*key).and_then(|v| v.as_str()) {
+                if let Some(clean) = opt_string(s) {
+                    return Some(clean);
+                }
+            }
+        }
+        None
+    };
+    let vip = get_str(&["ipv4_addr", "ipv4"]).and_then(|raw| raw.parse::<IpNet>().ok());
+    let hostname = get_str(&["hostname"]);
+    let version = get_str(&["version"]);
+    let nat_type = map
+        .get("stun_info")
+        .and_then(|v| v.as_object())
+        .and_then(|stun| stun.get("udp_nat_type"))
+        .and_then(|v| v.as_str())
+        .and_then(opt_string)
+        .or_else(|| get_str(&["nat_type", "udp_nat_type"]));
+    Ok(LocalNodeInfo {
+        vip,
+        hostname,
+        version,
+        nat_type,
+    })
+}
+
+/// 解析 `easytier-cli node -o json` 里的本机 VIP（`ipv4` / `ipv4_addr` 形如 `"10.144.0.3/24"`）。
+pub fn parse_node_ipv4(input: &str) -> NetResult<Option<IpNet>> {
+    Ok(parse_node_info(input)?.vip)
 }
 
 /// 无实际用途，仅为让 `SocketAddr` 参与诊断用的类型别名占位保持可读。

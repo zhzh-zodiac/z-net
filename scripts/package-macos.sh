@@ -67,6 +67,20 @@ mkdir -p "$out"
 cp -R "$app_src" "$out/z-net.app"
 install -m 755 "$znetd_src" "$out/z-net.app/Contents/MacOS/znetd"
 install -m 755 "$cli_src" "$out/z-net.app/Contents/MacOS/znet-cli"
+for et_bin in easytier-core easytier-cli; do
+  et_src=""
+  for cand in "$repo_root/$et_bin" "$repo_root/easytier/$et_bin" "$(command -v "$et_bin" 2>/dev/null || true)"; do
+    if [[ -n "$cand" && -f "$cand" ]]; then
+      et_src="$cand"
+      break
+    fi
+  done
+  if [[ -n "$et_src" ]]; then
+    install -m 755 "$et_src" "$out/z-net.app/Contents/MacOS/$et_bin"
+    install -m 755 "$et_src" "$out/$et_bin"
+    echo "==> $et_bin <- $et_src"
+  fi
+done
 
 # Re-sign ad-hoc after embedding binaries into Contents/MacOS so Apple Silicon
 # AMFI does not reject the modified bundle.

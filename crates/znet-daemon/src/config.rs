@@ -4,7 +4,7 @@
 //! 手写脚本三份配置（见 `ARCHITECTURE.md` §2.1）：
 //!
 //! ```toml
-//! [network]              # EasyTier 组网（恒 no-tun）
+//! [network]              # EasyTier 组网（完整原生 TUN 模式）
 //! [[outbounds]]          # 多条命名线路：Direct / Socks5 / Http / AnyTls / PeerExit
 //! [[urltest]]            # URLTest 节点组（自动测速选优）
 //! [[scenes]]             # 场景规则组（域名 / IP / 进程 + enabled 开关）
@@ -19,7 +19,7 @@
 //! [`ZnetConfig::validate`] 是**纯函数**，不碰 I/O，覆盖四类容易配错的地方：
 //!
 //! 1. 线路名重复，或场景 / URLTest 引用了不存在的线路；
-//! 2. EasyTier 配置违反 `no-tun` 与回环 RPC 两条硬底线；
+//! 2. EasyTier 配置违反回环 RPC 等安全底线；
 //! 3. 共享端口冲突，或桥接线路用了非 SOCKS5 协议；
 //! 4. `fake-ip-filter` 模式非法、旁路 CIDR 写错。
 //!
@@ -61,14 +61,11 @@ pub const DEFAULT_DNS_UPSTREAM_TIMEOUT_MILLIS: u64 = 3_000;
 /// 默认恢复监听轮询间隔（毫秒）。
 pub const DEFAULT_RECOVERY_POLL_MILLIS: u64 = 2_000;
 
-/// z-net 内嵌 EasyTier 实例的默认 RPC 门户端口。
-///
-/// 刻意避开上游默认的 `15888`：宿主机上常驻着一份独立 EasyTier（`11010` /
-/// `15888`）时，两边会互相抢端口，z-net 就只能以「启动失败」的方式暴露问题。
-pub const DEFAULT_NETWORK_RPC_PORTAL: &str = "127.0.0.1:16888";
+/// EasyTier 官方默认 RPC 门户端口（回环）。
+pub const DEFAULT_NETWORK_RPC_PORTAL: &str = "127.0.0.1:15888";
 
-/// z-net 内嵌 EasyTier 实例的默认监听端口（同上，避开上游默认的 `11010`）。
-pub const DEFAULT_NETWORK_PORT: u16 = 11020;
+/// EasyTier 官方默认监听端口。
+pub const DEFAULT_NETWORK_PORT: u16 = 11010;
 
 /// 一份完整的 `znet.toml`。
 ///
@@ -450,7 +447,7 @@ impl ZnetConfig {
                 "network_name": self.network.network_name,
                 "instance_name": self.network.instance_name,
                 "virtual_ipv4": self.network.virtual_ipv4.to_string(),
-                "no_tun": true,
+                "no_tun": false,
                 "peers": self.network.peers.len(),
             },
             "outbounds": self.outbounds.iter().map(|outbound| serde_json::json!({
@@ -494,7 +491,7 @@ impl ZnetConfig {
 /// EasyTier 组网配置。
 ///
 /// 字段与 [`EasyTierConfig`] 一一对应，但全部用「人写 TOML 友好」的字符串，
-/// 转换时再解析；`no_tun` 不接受配置，恒为 `true`。
+/// 转换时再解析；默认以完整原生 TUN 模式（`no_tun = false`、`bind_device = true`）运行。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkConfig {
@@ -508,17 +505,26 @@ pub struct NetworkConfig {
     /// 网络密钥；空串表示开放网络。
     #[serde(default)]
     pub network_secret: String,
-    /// 本机虚拟 IP / 前缀（`10.144.0.10/24`）。
+    /// 本机虚拟 IP / 前缀（`10.144.0.10/24`）；开启 `dhcp = true` 时可忽略。
     pub virtual_ipv4: IpNet,
+    /// 是否启用 EasyTier DHCP 自动分配 VIP。
+    #[serde(default)]
+    pub dhcp: bool,
     /// 静态对端（`tcp://router.lan:11010`）。
     #[serde(default)]
     pub peers: Vec<String>,
-    /// 本机监听地址；缺省用 z-net 自己的 11020，避开宿主独立 EasyTier 的 11010。
+    /// 本机监听地址；缺省使用 EasyTier 官方标准 `11010`。
     #[serde(default = "default_network_listeners")]
     pub listeners: Vec<String>,
-    /// RPC 监听地址，必须是回环。
+    /// RPC 监听地址，必须是回环（缺省 `127.0.0.1:15888`）。
     #[serde(default = "default_rpc_portal")]
     pub rpc_portal: String,
+    /// 指定 EasyTier 虚拟网卡名（如 Windows 下的 `et0`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dev_name: Option<String>,
+    /// 绑定物理网卡防环路（默认 `true`）。
+    #[serde(default = "default_true")]
+    pub bind_device: bool,
     /// 允许其它节点经本机访问本机物理子网。
     #[serde(default)]
     pub proxy_network: bool,
@@ -531,6 +537,33 @@ pub struct NetworkConfig {
     /// 虚拟网 MTU。
     #[serde(default = "default_mtu")]
     pub mtu: u16,
+    /// 默认传输协议（`tcp` / `udp` / `quic` / `wg` / `ws` / `wss`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_protocol: Option<String>,
+    /// 禁用 P2P 打洞。
+    #[serde(default)]
+    pub disable_p2p: bool,
+    /// 延迟优先模式。
+    #[serde(default)]
+    pub latency_first: bool,
+    /// 开启 KCP 代理加速。
+    #[serde(default)]
+    pub enable_kcp_proxy: bool,
+    /// 开启 QUIC 代理加速。
+    #[serde(default)]
+    pub enable_quic_proxy: bool,
+    /// 私有模式。
+    #[serde(default)]
+    pub private_mode: bool,
+    /// 启用 EasyTier MagicDNS（由 z-net 内置 DNS 按后缀桥接转发，不修改宿主机 DNS）。
+    #[serde(default)]
+    pub enable_magic_dns: bool,
+    /// MagicDNS 顶级域后缀（默认 `et.net`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tld_dns_zone: Option<String>,
+    /// 额外原生 EasyTier TOML 片段透传。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_toml: Option<String>,
 }
 
 impl Default for NetworkConfig {
@@ -541,19 +574,39 @@ impl Default for NetworkConfig {
             network_name: "znet".into(),
             network_secret: String::new(),
             virtual_ipv4: "10.144.0.10/24".parse().expect("static cidr is valid"),
+            dhcp: false,
             peers: Vec::new(),
             listeners: default_network_listeners(),
             rpc_portal: default_rpc_portal(),
+            dev_name: default_easytier_dev_name(),
+            bind_device: true,
             proxy_network: false,
             enable_exit_node: false,
             subnets: Vec::new(),
             mtu: default_mtu(),
+            default_protocol: None,
+            disable_p2p: false,
+            latency_first: false,
+            enable_kcp_proxy: false,
+            enable_quic_proxy: false,
+            private_mode: false,
+            enable_magic_dns: false,
+            tld_dns_zone: None,
+            raw_toml: None,
         }
     }
 }
 
+fn default_easytier_dev_name() -> Option<String> {
+    if cfg!(windows) {
+        Some("et0".to_owned())
+    } else {
+        None
+    }
+}
+
 impl NetworkConfig {
-    /// 实际生效的监听地址：显式配置为空时回落到 z-net 的默认端口（11020）。
+    /// 实际生效的监听地址：显式配置为空时回落到 EasyTier 官方标准端口（11010）。
     pub fn effective_listeners(&self) -> Vec<String> {
         if self.listeners.is_empty() {
             default_network_listeners()
@@ -562,7 +615,7 @@ impl NetworkConfig {
         }
     }
 
-    /// 实际生效的 RPC 门户：显式配置为空时回落到 `127.0.0.1:16888`。
+    /// 实际生效的 RPC 门户：显式配置为空时回落到 `127.0.0.1:15888`。
     pub fn effective_rpc_portal(&self) -> String {
         if self.rpc_portal.trim().is_empty() {
             default_rpc_portal()
@@ -571,7 +624,7 @@ impl NetworkConfig {
         }
     }
 
-    /// 校验并转成 EasyTier 配置。
+    /// 校验并转成 EasyTier 配置（完整原生 TUN 模式，`no_tun = false`）。
     pub fn to_easytier(&self) -> NetResult<EasyTierConfig> {
         self.validate()?;
         let mut peers = Vec::with_capacity(self.peers.len());
@@ -583,14 +636,26 @@ impl NetworkConfig {
             network_name: self.network_name.clone(),
             network_secret: self.network_secret.clone(),
             ipv4: self.virtual_ipv4,
+            dhcp: self.dhcp,
             peers,
             listeners: self.effective_listeners(),
             rpc_portal: self.effective_rpc_portal(),
-            no_tun: true,
+            no_tun: false,
+            dev_name: self.dev_name.clone().or_else(default_easytier_dev_name),
+            bind_device: self.bind_device,
             proxy_network: self.proxy_network,
             enable_exit_node: self.enable_exit_node,
             subnets: self.subnets.clone(),
             mtu: self.mtu,
+            default_protocol: self.default_protocol.clone(),
+            disable_p2p: self.disable_p2p,
+            latency_first: self.latency_first,
+            enable_kcp_proxy: self.enable_kcp_proxy,
+            enable_quic_proxy: self.enable_quic_proxy,
+            private_mode: self.private_mode,
+            enable_magic_dns: self.enable_magic_dns,
+            tld_dns_zone: self.tld_dns_zone.clone(),
+            raw_toml: self.raw_toml.clone(),
             socks5: None,
         })
     }
@@ -602,7 +667,7 @@ impl NetworkConfig {
                 "network.instance_name must not be empty".into(),
             ));
         }
-        if self.virtual_ipv4.prefix_len() == 0 {
+        if !self.dhcp && self.virtual_ipv4.prefix_len() == 0 {
             return Err(NetError::Config(
                 "network.virtual_ipv4 must carry the virtual network prefix (e.g. 10.144.0.10/24)"
                     .into(),
@@ -639,14 +704,26 @@ impl NetworkConfig {
             network_name: self.network_name.clone(),
             network_secret: self.network_secret.clone(),
             ipv4: self.virtual_ipv4,
+            dhcp: self.dhcp,
             peers: Vec::new(),
             listeners: Vec::new(),
             rpc_portal: self.effective_rpc_portal(),
-            no_tun: true,
+            no_tun: false,
+            dev_name: self.dev_name.clone(),
+            bind_device: self.bind_device,
             proxy_network: self.proxy_network,
             enable_exit_node: self.enable_exit_node,
             subnets: Vec::new(),
             mtu: self.mtu,
+            default_protocol: self.default_protocol.clone(),
+            disable_p2p: self.disable_p2p,
+            latency_first: self.latency_first,
+            enable_kcp_proxy: self.enable_kcp_proxy,
+            enable_quic_proxy: self.enable_quic_proxy,
+            private_mode: self.private_mode,
+            enable_magic_dns: self.enable_magic_dns,
+            tld_dns_zone: self.tld_dns_zone.clone(),
+            raw_toml: self.raw_toml.clone(),
             socks5: None,
         }
     }
@@ -1953,21 +2030,23 @@ virtual_ipv4 = "10.144.0.3/24"
     }
 
     #[test]
-    fn network_defaults_avoid_the_standalone_easytier_ports() {
+    fn network_defaults_use_standard_easytier_ports() {
         let config = ZnetConfig::parse(MINIMAL).unwrap();
-        // 宿主上的独立 EasyTier 常用 11010 / 15888，z-net 默认必须错开。
-        assert_eq!(config.network.rpc_portal, "127.0.0.1:16888");
+        // 使用 EasyTier 官方标准端口 11010 / 15888。
+        assert_eq!(config.network.rpc_portal, "127.0.0.1:15888");
         assert_eq!(
             config.network.listeners,
             vec![
-                "tcp://0.0.0.0:11020".to_owned(),
-                "udp://0.0.0.0:11020".to_owned()
+                "tcp://0.0.0.0:11010".to_owned(),
+                "udp://0.0.0.0:11010".to_owned()
             ]
         );
 
         let easytier = config.network.to_easytier().unwrap();
-        assert_eq!(easytier.rpc_portal, "127.0.0.1:16888");
+        assert_eq!(easytier.rpc_portal, "127.0.0.1:15888");
         assert_eq!(easytier.listeners, config.network.listeners);
+        assert!(!easytier.no_tun);
+        assert!(easytier.bind_device);
         assert!(easytier.validate().is_ok());
     }
 
@@ -1988,13 +2067,13 @@ rpc_portal = "127.0.0.1:26888"
         assert_eq!(easytier.rpc_portal, "127.0.0.1:26888");
         assert_eq!(easytier.listeners, vec!["tcp://0.0.0.0:21020".to_owned()]);
 
-        // 程序化构造出的空值仍然回落到 z-net 自己的默认端口。
+        // 程序化构造出的空值仍然回落到默认端口 15888 / 11010。
         let empty = NetworkConfig {
             listeners: Vec::new(),
             rpc_portal: String::new(),
             ..NetworkConfig::default()
         };
-        assert_eq!(empty.effective_rpc_portal(), "127.0.0.1:16888");
+        assert_eq!(empty.effective_rpc_portal(), "127.0.0.1:15888");
         assert_eq!(empty.effective_listeners().len(), 2);
         assert!(empty.to_easytier().is_ok());
     }

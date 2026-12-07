@@ -36,7 +36,7 @@ pub struct AdapterInfo {
 }
 
 pub fn select_best_physical_interface(routes: &[InterfaceRoute], adapters: &[AdapterInfo]) -> Option<u32> {
-    const VIRTUAL: &[&str] = &["wintun","tap","wireguard","clash","mihomo","tailscale","zerotier","hyper-v","vethernet","vmware","virtualbox","wsl","sangfor","atrust"];
+    const VIRTUAL: &[&str] = &["wintun","tap","wireguard","clash","mihomo","tailscale","zerotier","easytier","et0","hyper-v","vethernet","vmware","virtualbox","wsl","sangfor","atrust"];
     let mut candidates = adapters.iter().filter_map(|a| {
         let name = format!("{} {}",a.alias,a.description).to_lowercase();
         if !a.up || a.index == 0 || a.if_type == 24 || name.contains("loopback") || name.contains("znet0") { return None; }
@@ -196,6 +196,36 @@ mod tests {
             matches!(&sink.0.lock().unwrap()[0], NetworkEvent::InterfaceChanged { current: Some(iface), .. } if iface == &b)
         );
     }
+}
+
+#[cfg(target_os = "windows")]
+pub fn find_interface_index_by_ipv4(target: std::net::Ipv4Addr) -> Option<std::num::NonZeroU32> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GetIpAddrTable, MIB_IPADDRROW_XP};
+    let mut size = 0u32;
+    let rc = unsafe { GetIpAddrTable(std::ptr::null_mut(), &mut size, 0) };
+    if rc != 122 || size < 4 {
+        return None;
+    }
+    let mut buf = vec![0u8; size as usize];
+    let rc = unsafe { GetIpAddrTable(buf.as_mut_ptr().cast(), &mut size, 0) };
+    if rc != 0 {
+        return None;
+    }
+    let count = u32::from_ne_bytes(buf[..4].try_into().ok()?) as usize;
+    let row_size = std::mem::size_of::<MIB_IPADDRROW_XP>();
+    let target_u32 = u32::from_ne_bytes(target.octets());
+    for i in 0..count {
+        let offset = 4 + i * row_size;
+        if offset + row_size > buf.len() {
+            break;
+        }
+        // SAFETY: MIB_IPADDRROW_XP is POD and bounds are checked above.
+        let row = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(offset) as *const MIB_IPADDRROW_XP) };
+        if row.dwAddr == target_u32 {
+            return std::num::NonZeroU32::new(row.dwIndex);
+        }
+    }
+    None
 }
 
 #[cfg(target_os = "windows")]

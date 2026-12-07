@@ -11,10 +11,14 @@
 //! （见 `znet-core::Endpoint` 的文档），静默接受 `Direct` 会把组网流量漏到物理网卡。
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use znet_core::{Endpoint, NetError, NetResult};
-use znet_transport::{BoxDatagram, BoxFuture, BoxStreamAcceptor, BoxStreamConn, Transport};
+use znet_transport::{
+    BoxDatagram, BoxFuture, BoxStreamAcceptor, BoxStreamConn, InterfaceBinding, OsTransport,
+    Transport,
+};
 
 use crate::provider::{EasyTierProvider, OverlayDataPlane};
 
@@ -92,6 +96,93 @@ impl Transport for OverlayTransport {
         Box::pin(async move {
             let local = result?;
             plane.bind_udp(local).await.map_err(NetError::Io)
+        })
+    }
+}
+
+/// 基于 EasyTier 原生系统 TUN 的 `Transport` 实现（双 TUN 解耦架构）。
+///
+/// - 只接受 `Endpoint::Overlay`；
+/// - 必须显式绑定到 EasyTier 原生 TUN 的接口索引（`IP_BOUND_IF` / `IP_UNICAST_IF`）；
+/// - 当 EasyTier 未就绪或断线（接口索引为空）时，**直接快速失败**，绝不回落到系统默认路由，
+///   彻底杜绝 `capture_internet = true` 时的断线环路风暴。
+pub struct OverlayOsTransport {
+    inner: OsTransport,
+    bound: AtomicBool,
+}
+
+impl OverlayOsTransport {
+    /// 构造一个初始未绑定（安全拦截）的传输实例。
+    pub fn new() -> Self {
+        Self {
+            inner: OsTransport::new(),
+            bound: AtomicBool::new(false),
+        }
+    }
+
+    /// 更新 EasyTier 原生 TUN 接口绑定；传入 `None` 立即开启防环路拦截。
+    pub fn update_interface(&self, binding: Option<InterfaceBinding>) {
+        let is_bound = binding.is_some();
+        self.inner.update_interface(binding);
+        self.bound.store(is_bound, Ordering::Release);
+    }
+
+    /// 当前是否已绑定到有效的 EasyTier 网卡接口。
+    pub fn is_bound(&self) -> bool {
+        self.bound.load(Ordering::Acquire)
+    }
+
+    fn require_bound(&self, role: &str) -> NetResult<()> {
+        if !self.is_bound() {
+            return Err(NetError::Unsupported(format!(
+                "overlay interface not ready for {role} (anti-loop guard)"
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl Default for OverlayOsTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Transport for OverlayOsTransport {
+    fn name(&self) -> &str {
+        "overlay-os"
+    }
+
+    fn dial(&self, dst: Endpoint) -> BoxFuture<'_, NetResult<BoxStreamConn>> {
+        let result = self
+            .require_bound("dial")
+            .and_then(|()| OverlayTransport::overlay_addr(dst, "dial"));
+        Box::pin(async move {
+            let addr = result?;
+            self.inner.dial(Endpoint::direct(addr)).await
+        })
+    }
+
+    fn listen(&self, local: Endpoint) -> BoxFuture<'_, NetResult<BoxStreamAcceptor>> {
+        let result = OverlayTransport::overlay_addr(local, "listen");
+        Box::pin(async move {
+            let addr = result?;
+            self.inner.listen(Endpoint::direct(addr)).await
+        })
+    }
+
+    fn bind_udp(&self, local: Endpoint) -> BoxFuture<'_, NetResult<BoxDatagram>> {
+        let result = self
+            .require_bound("bind_udp")
+            .and_then(|()| OverlayTransport::overlay_addr(local, "bind_udp"));
+        Box::pin(async move {
+            let addr = result?;
+            let bind_addr = if addr.is_ipv4() {
+                SocketAddr::from(([0, 0, 0, 0], 0))
+            } else {
+                SocketAddr::from(([0u16; 8], 0))
+            };
+            self.inner.bind_udp(Endpoint::direct(bind_addr)).await
         })
     }
 }
@@ -226,5 +317,34 @@ mod tests {
         )
         .unwrap();
         assert_eq!(v6.port(), 1);
+    }
+
+    #[tokio::test]
+    async fn overlay_os_transport_guards_against_loop_when_unbound() {
+        let t = OverlayOsTransport::new();
+        assert!(!t.is_bound());
+        let err = t
+            .dial(Endpoint::overlay(ip("10.144.0.2"), 7893))
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(err, NetError::Unsupported(_)));
+        assert!(err.to_string().contains("anti-loop guard"));
+
+        let udp_err = t
+            .bind_udp(Endpoint::overlay(ip("10.144.0.2"), 53))
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(udp_err, NetError::Unsupported(_)));
+
+        // Direct endpoint is rejected even after binding.
+        t.update_interface(Some(InterfaceBinding::Name("et0".into())));
+        assert!(t.is_bound());
+        let direct_err = t.dial(Endpoint::loopback(1080)).await.err().unwrap();
+        assert!(matches!(direct_err, NetError::InvalidEndpoint(_)));
+
+        t.update_interface(None);
+        assert!(!t.is_bound());
     }
 }

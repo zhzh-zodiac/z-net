@@ -894,8 +894,8 @@ fn apply_net_join(
         "subnets": subnets_view,
         "enable_exit_node": state.runtime().is_some_and(|runtime| runtime.config().network.enable_exit_node),
         "applied": true,
-        // CLI 展示用：EasyTier 恒以 no-tun 运行，且本次变更已在运行期生效。
-        "no_tun": true,
+        // 桌面端双 TUN 架构：EasyTier 以完整原生 TUN 运行，且本次变更已在运行期生效。
+        "no_tun": false,
         "restart_required": false,
     }))
 }
@@ -1552,7 +1552,7 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
         assert_eq!(data["instance_name"], "mac-pro");
         assert_eq!(data["network_name"], "rea-home");
         assert_eq!(data["virtual_ipv4"], "10.144.0.3/24");
-        assert_eq!(data["no_tun"], true);
+        assert_eq!(data["no_tun"], false);
         assert_eq!(data["peers"][0], "tcp://router.lan:11010");
         // 组网配置已在运行期生效，不需要重启 daemon。
         assert_eq!(data["applied"], true);

@@ -107,6 +107,7 @@ fn config(port_hint: u16) -> EasyTierConfig {
         .with_peers(["tcp://router.lan:11010"])
         .unwrap()
         .with_subnets(["192.168.1.0/24".parse().unwrap()]);
+    cfg.no_tun = true;
     cfg.rpc_portal = format!("127.0.0.1:{port_hint}");
     cfg
 }
@@ -262,6 +263,50 @@ fn core_args_omit_optional_flags_by_default() {
 // ---------------------------------------------------------------------------
 // 生命周期
 // ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+#[test]
+fn native_tun_mode_spawns_config_file_and_waits_for_rpc_portal() {
+    let dir = TempDir::new("native-tun");
+    let (rpc_port, _held) = hold_listener();
+    let argv_file = dir.path().join("argv.txt");
+    let script = write_script(
+        dir.path(),
+        "easytier-core",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{argv}'\ntrap 'exit 0' TERM\nwhile true; do sleep 0.1; done\n",
+            argv = argv_file.display()
+        ),
+    );
+
+    let mut cfg = EasyTierConfig::new(
+        "mac-a",
+        "zodiac_net",
+        "10.144.144.10/24".parse().unwrap(),
+    );
+    cfg.rpc_portal = format!("127.0.0.1:{rpc_port}");
+    assert!(!cfg.no_tun, "default must be full native TUN mode");
+
+    let provider = SubprocessEasyTierProvider::new(&script)
+        .with_cli(MockCli::healthy())
+        .with_readiness_timeout(Duration::from_secs(5));
+    provider.start(&cfg).unwrap();
+    assert!(provider.is_running());
+    assert!(provider.data_plane().is_none());
+
+    let argv = wait_for(&argv_file, Duration::from_secs(5));
+    let lines: Vec<&str> = argv.lines().collect();
+    assert_eq!(lines.first().copied(), Some("-c"));
+    let toml_path = PathBuf::from(lines[1]);
+    let toml = std::fs::read_to_string(&toml_path).unwrap();
+    assert!(toml.contains("no_tun = false"), "{toml}");
+    assert!(toml.contains("bind_device = true"), "{toml}");
+    assert!(toml.contains("accept_dns = false"), "{toml}");
+
+    provider.stop().unwrap();
+    assert!(!provider.is_running());
+    assert!(!toml_path.exists(), "temp toml must be cleaned up on stop");
+}
 
 #[cfg(unix)]
 #[test]

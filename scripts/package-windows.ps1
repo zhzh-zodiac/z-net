@@ -101,9 +101,16 @@ try {
     Copy-Item -Path (Join-Path $FlutterRelease '*') -Destination $out -Recurse -Force
     Copy-Item -Path (Join-Path $RepoRoot 'target\release\znetd.exe') -Destination $out -Force
     Copy-Item -Path (Join-Path $RepoRoot 'target\release\znet-cli.exe') -Destination $out -Force
-    foreach ($oldBinary in @('easytier-core.exe', 'easytier-cli.exe', 'Packet.dll')) {
-      $stale = Join-Path $out $oldBinary
-      if (Test-Path -LiteralPath $stale) { Remove-Item -LiteralPath $stale -Force }
+    foreach ($etBin in @('easytier-core.exe', 'easytier-cli.exe', 'Packet.dll')) {
+      $etCandidates = @(
+        (Join-Path $RepoRoot $etBin),
+        (Join-Path $RepoRoot (Join-Path 'easytier' $etBin))
+      )
+      $foundEt = $etCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+      if ($foundEt) {
+        Copy-Item -LiteralPath $foundEt -Destination (Join-Path $out $etBin) -Force
+        Write-Host "==> $etBin <- $foundEt"
+      }
     }
 
     if ($WintunDll -and (Test-Path -LiteralPath $WintunDll)) {

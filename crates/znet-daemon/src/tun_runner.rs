@@ -18,8 +18,7 @@ use ipnet::IpNet;
 use tokio::sync::{mpsc, Notify, Semaphore};
 use tokio::task::JoinSet;
 
-use znet_daemon::dispatch::{is_fake_ip, Dispatcher, Egress};
-use znet_daemon::forward::{Line, LineRouter};
+use znet_daemon::dispatch::is_fake_ip;
 use znet_daemon::logging;
 use znet_daemon::pipeline::{RecoveryBridge, RecoveryHook};
 use znet_platform::{NetworkMonitor, PhysicalInterface, RecoverySupervisor};
@@ -28,7 +27,8 @@ use znet_transport::InterfaceBinding;
 
 use super::tun_common::{
     build_icmp_port_unreachable, is_direct_outbound, is_ignored_udp_dst, is_tcp,
-    remote_overlay_subnets, spawn_bypass_dns, UdpSessionTable, MAX_BYPASS_DNS_CONCURRENCY,
+    matches_magic_dns_zone, remote_overlay_subnets, spawn_bypass_dns, spawn_magic_dns,
+    UdpSessionTable, MAX_BYPASS_DNS_CONCURRENCY,
 };
 use super::*;
 
@@ -381,23 +381,9 @@ async fn data_loop(
     initial_physical: Option<PhysicalEndpoint>,
     recovery_jobs: &mut JoinSet<bool>,
 ) -> Result<(), String> {
-    let make_dispatcher = |config: &ZnetConfig| {
-        Dispatcher::new(state.overlay_routes(), false)
-            .with_default_bypass()
-            .with_bypass(config.bypass.cidrs.iter().copied())
-            .with_fallback_bypass(config.bypass.default_cidrs())
-    };
-    let mut dispatcher = make_dispatcher(config);
     let mut router = Arc::clone(runtime.router());
     let mut tcp = TcpRelay::new(Arc::clone(&router), Arc::clone(state.registry()))
         .with_scene_router(Arc::new(runtime.scene_router()));
-    let mut overlay_router = LineRouter::new();
-    overlay_router.insert(
-        "overlay",
-        Line::overlay_direct(Arc::clone(runtime.transport())),
-    );
-    overlay_router.set_default("overlay");
-    let mut overlay_tcp = TcpRelay::new(Arc::new(overlay_router), Arc::clone(state.registry()));
     let mut dns = runtime.dns_interceptor();
     let mut scene_router = runtime.scene_router();
     let mut active_epoch = state.epoch();
@@ -407,8 +393,6 @@ async fn data_loop(
 
     let (reply_tx, mut reply_rx) = mpsc::channel::<Vec<u8>>(256);
     let mut stack_udp = UdpSessionTable::new(Arc::clone(&transport), false, reply_tx.clone());
-    let mut overlay_udp =
-        UdpSessionTable::new(Arc::clone(runtime.transport()), true, reply_tx.clone());
     let dns_limit = Arc::new(Semaphore::new(MAX_BYPASS_DNS_CONCURRENCY));
     let mut tick = tokio::time::interval(Duration::from_millis(10));
     let mut quic_routes = JoinSet::<(u64, (SocketAddr, SocketAddr), bool)>::new();
@@ -441,7 +425,6 @@ async fn data_loop(
             _ = shutdown_signal() => {
                 state.set_phase(Phase::Stopping);
                 stack_udp.clear();
-                overlay_udp.clear();
                 return Ok(());
             }
             reply = reply_rx.recv() => {
@@ -514,7 +497,6 @@ async fn data_loop(
                 match result {
                     Some(Ok(true)) => {
                         stack_udp.clear();
-                        overlay_udp.clear();
                         return Ok(());
                     }
                     Some(Err(err)) => {
@@ -526,7 +508,6 @@ async fn data_loop(
             _ = tick.tick() => {
                 if state.phase() == Phase::Stopping || !state.takeover_desired() {
                     stack_udp.clear();
-                    overlay_udp.clear();
                     return Ok(());
                 }
                 let next_epoch = state.epoch();
@@ -541,12 +522,10 @@ async fn data_loop(
                         scene_router = current.scene_router();
                         quic_routes = JoinSet::new();
                         pending_quic.clear();
-                        dispatcher = make_dispatcher(current.config());
                         dns_enabled = current.config().dns.enabled;
                         *active_config.write().unwrap_or_else(|e| e.into_inner()) =
                             current.config().clone();
                         stack_udp.clear();
-                        overlay_udp.clear();
                     }
                     active_epoch = next_epoch;
                 }
@@ -554,11 +533,7 @@ async fn data_loop(
                 for packet in tcp.pump(now).await.map_err(|err| err.to_string())? {
                     writer.write_packet(&packet)?;
                 }
-                for packet in overlay_tcp.pump(now).await.map_err(|err| err.to_string())? {
-                    writer.write_packet(&packet)?;
-                }
                 stack_udp.purge_finished();
-                overlay_udp.purge_finished();
             }
             frame = rx.recv() => {
                 let Some(frame) = frame else {
@@ -566,6 +541,37 @@ async fn data_loop(
                 };
                 let packet = frame?;
                 let now = znet_daemon::pipeline::now_millis();
+
+                // 0) EasyTier MagicDNS 桥接：当启用 MagicDNS 且查询命中后缀（默认 *.et.net）时，
+                // 直接经 OverlayOsTransport 转发到 EasyTier 内部 DNS，不走 Fake-IP。
+                if let Ok(datagram) = parse_udp(&packet) {
+                    if datagram.dst.port() == 53 && dns_enabled {
+                        let magic_zone = {
+                            let cfg = active_config.read().unwrap_or_else(|e| e.into_inner());
+                            cfg.network.enable_magic_dns.then(|| {
+                                cfg.network
+                                    .tld_dns_zone
+                                    .clone()
+                                    .unwrap_or_else(|| "et.net".to_owned())
+                            })
+                        };
+                        if let Some(zone) = magic_zone {
+                            if matches_magic_dns_zone(&datagram.payload, &zone) {
+                                let overlay_transport = state
+                                    .runtime()
+                                    .map(|r| Arc::clone(r.transport()))
+                                    .unwrap_or_else(|| Arc::clone(runtime.transport()));
+                                spawn_magic_dns(
+                                    &dns_limit,
+                                    overlay_transport,
+                                    datagram,
+                                    reply_tx.clone(),
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                }
 
                 // 1) 内置 Fake-IP DNS 优先：UDP:53 命中则直接应答。
                 if let DnsAction::Respond(reply) = dns.handle(&packet, now) {
@@ -600,83 +606,59 @@ async fn data_loop(
                     }
                 }
 
-                let family = if packet.first().map(|byte| byte >> 4) == Some(6) {
-                    znet_platform::IpFamily::V6
-                } else {
-                    znet_platform::IpFamily::V4
-                };
-                dispatcher.replace_routes(state.overlay_routes());
-                let Some(egress) = dispatcher.decide_packet(family, &packet) else {
-                    continue;
-                };
-                match egress {
-                    Egress::Overlay => {
-                        if let Ok(datagram) = parse_udp(&packet) {
-                            overlay_udp.forward(datagram);
-                        } else if is_tcp(&packet) {
-                            for packet in overlay_tcp
-                                .on_packet(packet, now)
-                                .await
-                                .map_err(|err| err.to_string())?
-                            {
-                                writer.write_packet(&packet)?;
+                // 双 TUN 解耦架构下，组网 VIP 与对端子网由操作系统路由直接进出 EasyTier 原生 TUN，
+                // 进入 z-net 代理 TUN 的所有报文统一走 znet-stack + 规则引擎分流。
+                if let Ok(datagram) = parse_udp(&packet) {
+                    if is_fake_ip(datagram.dst.ip()) {
+                        if let Some(icmp) = build_icmp_port_unreachable(&packet) {
+                            let _ = writer.write_packet(&icmp);
+                        }
+                        continue;
+                    }
+                    if datagram.dst.port() == 443 {
+                        let key = (datagram.src, datagram.dst);
+                        if let Some((_, packets)) = pending_quic.get_mut(&key) {
+                            if packets.len() < MAX_PENDING_QUIC_PACKETS_PER_FLOW {
+                                packets.push((datagram, packet));
                             }
+                            continue;
+                        }
+                        let target = znet_core::Target::Ip(datagram.dst);
+                        let Some(route) = scene_router.decide_without_process(&target, datagram.dst) else {
+                            if quic_routes.len() < MAX_PENDING_QUIC_ROUTES {
+                                let scene_router = scene_router.clone();
+                                let router = Arc::clone(&router);
+                                let task = quic_routes.spawn(async move {
+                                    let route = scene_router.decide_async(
+                                        &target, key.0, key.1,
+                                        znet_platform::SocketProto::Udp,
+                                    ).await;
+                                    let proxied = route.as_ref()
+                                        .is_some_and(|r| !is_direct_outbound(&router, &r.outbound));
+                                    (active_epoch, key, proxied)
+                                });
+                                pending_quic.insert(key, (task.id(), vec![(datagram, packet)]));
+                            }
+                            continue;
+                        };
+                        let proxied_quic = route
+                            .as_ref()
+                            .is_some_and(|r| !is_direct_outbound(&router, &r.outbound));
+                        if proxied_quic {
+                            if let Some(icmp) = build_icmp_port_unreachable(&packet) {
+                                let _ = writer.write_packet(&icmp);
+                            }
+                            continue;
                         }
                     }
-                    Egress::Stack => {
-                        if let Ok(datagram) = parse_udp(&packet) {
-                            if is_fake_ip(datagram.dst.ip()) {
-                                if let Some(icmp) = build_icmp_port_unreachable(&packet) {
-                                    let _ = writer.write_packet(&icmp);
-                                }
-                                continue;
-                            }
-                            if datagram.dst.port() == 443 {
-                                let key = (datagram.src, datagram.dst);
-                                if let Some((_, packets)) = pending_quic.get_mut(&key) {
-                                    if packets.len() < MAX_PENDING_QUIC_PACKETS_PER_FLOW {
-                                        packets.push((datagram, packet));
-                                    }
-                                    continue;
-                                }
-                                let target = znet_core::Target::Ip(datagram.dst);
-                                let Some(route) = scene_router.decide_without_process(&target, datagram.dst) else {
-                                    if quic_routes.len() < MAX_PENDING_QUIC_ROUTES {
-                                        let scene_router = scene_router.clone();
-                                        let router = Arc::clone(&router);
-                                        let task = quic_routes.spawn(async move {
-                                            let route = scene_router.decide_async(
-                                                &target, key.0, key.1,
-                                                znet_platform::SocketProto::Udp,
-                                            ).await;
-                                            let proxied = route.as_ref()
-                                                .is_some_and(|r| !is_direct_outbound(&router, &r.outbound));
-                                            (active_epoch, key, proxied)
-                                        });
-                                        pending_quic.insert(key, (task.id(), vec![(datagram, packet)]));
-                                    }
-                                    continue;
-                                };
-                                let proxied_quic = route
-                                    .as_ref()
-                                    .is_some_and(|r| !is_direct_outbound(&router, &r.outbound));
-                                if proxied_quic {
-                                    if let Some(icmp) = build_icmp_port_unreachable(&packet) {
-                                        let _ = writer.write_packet(&icmp);
-                                    }
-                                    continue;
-                                }
-                            }
-                            stack_udp.forward(datagram);
-                        } else if is_tcp(&packet) {
-                            for packet in tcp
-                                .on_packet(packet, now)
-                                .await
-                                .map_err(|err| err.to_string())?
-                            {
-                                writer.write_packet(&packet)?;
-                            }
-                        }
+                    stack_udp.forward(datagram);
+                } else if is_tcp(&packet) {
+                    for packet in tcp
+                        .on_packet(packet, now)
+                        .await
+                        .map_err(|err| err.to_string())?
+                    {
+                        writer.write_packet(&packet)?;
                     }
                 }
             }

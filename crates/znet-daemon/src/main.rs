@@ -43,7 +43,9 @@ use znet_overlay::NativeEasyTierProvider;
 use znet_overlay::SubprocessEasyTierProvider;
 #[cfg(all(test, unix, feature = "easytier-native"))]
 use znet_overlay::SubprocessEasyTierProvider;
-use znet_overlay::{EasyTierConfig, EasyTierProvider, OverlayTransport, PeerInfo, SubnetRoute};
+use znet_overlay::{
+    EasyTierConfig, EasyTierProvider, OverlayOsTransport, OverlayTransport, PeerInfo, SubnetRoute,
+};
 #[cfg(windows)]
 use znet_platform::SystemRunner;
 use znet_platform::{DnsPlan, RoutePlan, TakeoverPlan};
@@ -312,7 +314,7 @@ async fn run(args: Args) -> Result<(), String> {
     let mut overlay_running = false;
     let mut overlay_error = None;
     if let Some(provider) = &provider {
-        if config.network.enabled && !config.network.peers.is_empty() {
+        if config.network.enabled {
             match provider.start(&config.network.to_easytier().map_err(|e| e.to_string())?) {
                 Ok(()) => overlay_running = true,
                 Err(err) => {
@@ -327,14 +329,12 @@ async fn run(args: Args) -> Result<(), String> {
     } else {
         None
     };
-    let overlay_transport = overlay
-        .as_ref()
-        .map(|session| {
-            OverlayTransport::from_provider(session.0.as_ref())
-                .map(|t| Arc::new(t) as Arc<dyn Transport>)
-        })
-        .transpose()
-        .map_err(|e| e.to_string())?;
+    let overlay_transport = overlay.as_ref().and_then(|session| {
+        session
+            .0
+            .data_plane()
+            .map(|plane| Arc::new(OverlayTransport::new(plane)) as Arc<dyn Transport>)
+    });
     let overlay_slot = Arc::new(std::sync::RwLock::new(overlay_transport));
     let runtime = Arc::new(
         Runtime::build_with_overlay_slot(
@@ -469,22 +469,26 @@ async fn supervise_overlay(
     transport: Arc<dyn Transport>,
     dns: Vec<std::net::SocketAddr>,
 ) -> Result<(), String> {
-    // 启动期已经按配置同步拉起过（见 `run`），这里把当前世代视为「已应用」。
+    let overlay_os = Arc::new(OverlayOsTransport::new());
     let mut applied = state.overlay_generation();
     let mut running = state.status().overlay_running;
     let mut applied_network = state
         .runtime()
         .map(|runtime| runtime.config().network.clone())
         .filter(|network| running && network.enabled);
+    let mut live_vip = applied_network
+        .as_ref()
+        .and_then(|n| (!n.dhcp).then_some(n.virtual_ipv4));
     if running {
-        refresh_overlay_transport(&state, &provider);
+        refresh_overlay_transport(&state, &provider, &overlay_os, live_vip);
     }
     let mut exit_server = if running {
-        start_exit_servers(&state, &provider, &transport, &dns).await
+        start_exit_servers(&state, &provider, &transport, &dns, live_vip).await
     } else {
         None
     };
     let mut applied_exit_runtime = state.runtime();
+    let mut applied_exit_vip = exit_server.as_ref().and(live_vip);
     let mut last_poll = std::time::Instant::now();
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     loop {
@@ -501,6 +505,8 @@ async fn supervise_overlay(
             applied = generation;
             applied_network = network.clone();
             stop_exit_servers(&mut exit_server).await;
+            applied_exit_vip = None;
+            overlay_os.update_interface(None);
             state.set_overlay_transport(None);
             if running {
                 if let Err(err) = stop_overlay(&provider).await {
@@ -508,6 +514,7 @@ async fn supervise_overlay(
                 }
                 running = false;
             }
+            live_vip = None;
             let Some(network) = network else {
                 continue;
             };
@@ -517,21 +524,17 @@ async fn supervise_overlay(
                 last_poll = std::time::Instant::now();
                 continue;
             }
-            if network.peers.is_empty() {
-                // 没有静态对端：干净的「未加入」状态，等下一次 `net join`。
-                state.set_overlay_status(false, None);
-                state.update_overlay_snapshot(Vec::new(), Vec::new());
-                last_poll = std::time::Instant::now();
-                continue;
-            }
             let easytier = network.to_easytier().map_err(|err| err.to_string())?;
             match start_overlay(&provider, easytier).await {
                 Ok(()) => {
                     running = true;
+                    live_vip = (!network.dhcp).then_some(network.virtual_ipv4);
                     state.set_overlay_status(true, None);
-                    refresh_overlay_transport(&state, &provider);
-                    exit_server = start_exit_servers(&state, &provider, &transport, &dns).await;
+                    refresh_overlay_transport(&state, &provider, &overlay_os, live_vip);
+                    exit_server =
+                        start_exit_servers(&state, &provider, &transport, &dns, live_vip).await;
                     applied_exit_runtime = state.runtime();
+                    applied_exit_vip = exit_server.as_ref().and(live_vip);
                 }
                 Err(err) => {
                     // 起不来不是致命错误：控制面继续活着，用户还能改配置重试。
@@ -545,22 +548,31 @@ async fn supervise_overlay(
 
         if running {
             let current = state.runtime();
-            let changed = match (&current, &applied_exit_runtime) {
+            let runtime_changed = match (&current, &applied_exit_runtime) {
                 (Some(new), Some(old)) => !Arc::ptr_eq(new, old),
                 (None, None) => false,
                 _ => true,
             };
-            if changed {
+            let vip_changed = live_vip.is_some() && live_vip != applied_exit_vip;
+            if runtime_changed || vip_changed {
                 stop_exit_servers(&mut exit_server).await;
-                exit_server = start_exit_servers(&state, &provider, &transport, &dns).await;
+                exit_server =
+                    start_exit_servers(&state, &provider, &transport, &dns, live_vip).await;
                 applied_exit_runtime = current;
+                applied_exit_vip = exit_server.as_ref().and(live_vip);
             }
         }
 
         if running && last_poll.elapsed() >= Duration::from_secs(3) {
             last_poll = std::time::Instant::now();
             match refresh_overlay_snapshot(&provider).await {
-                Ok((peers, routes)) => state.update_overlay_snapshot(peers, routes),
+                Ok((peers, routes, node_vip)) => {
+                    if let Some(vip) = node_vip {
+                        live_vip = Some(vip);
+                    }
+                    refresh_overlay_transport(&state, &provider, &overlay_os, live_vip);
+                    state.update_overlay_snapshot(peers, routes);
+                }
                 // 查询失败不代表子进程已死（例如 RPC 门户刚好在重启），
                 // 保留运行态等下一轮，避免把一次抖动误报成「覆盖网挂了」。
                 Err(err) => eprintln!("znetd: warning: EasyTier snapshot failed: {err}"),
@@ -569,18 +581,35 @@ async fn supervise_overlay(
     }
 
     stop_exit_servers(&mut exit_server).await;
+    overlay_os.update_interface(None);
     state.set_overlay_transport(None);
     stop_overlay(&provider).await?;
     state.set_overlay_status(false, None);
     Ok(())
 }
 
-fn refresh_overlay_transport(state: &DaemonState, provider: &Arc<dyn EasyTierProvider>) {
-    state.set_overlay_transport(
-        provider
-            .data_plane()
-            .map(|plane| Arc::new(OverlayTransport::new(plane)) as Arc<dyn Transport>),
-    );
+fn refresh_overlay_transport(
+    state: &DaemonState,
+    provider: &Arc<dyn EasyTierProvider>,
+    overlay_os: &Arc<OverlayOsTransport>,
+    live_vip: Option<ipnet::IpNet>,
+) {
+    if let Some(plane) = provider.data_plane() {
+        state.set_overlay_transport(Some(
+            Arc::new(OverlayTransport::new(plane)) as Arc<dyn Transport>
+        ));
+        return;
+    }
+    // 双 TUN 解耦模式：把 OverlayOsTransport 强绑定到 EasyTier 原生 TUN 接口索引，
+    // 未就绪或断线时传 None 触发防环路拦截。
+    let binding = live_vip
+        .and_then(|net| match net.addr() {
+            std::net::IpAddr::V4(v4) => znet_platform::find_interface_index_by_ipv4(v4),
+            std::net::IpAddr::V6(_) => None,
+        })
+        .map(znet_transport::InterfaceBinding::Index);
+    overlay_os.update_interface(binding);
+    state.set_overlay_transport(Some(Arc::clone(overlay_os) as Arc<dyn Transport>));
 }
 
 async fn stop_exit_servers(tasks: &mut Option<Vec<ExitServerTask>>) {
@@ -599,11 +628,14 @@ async fn start_exit_servers(
     provider: &Arc<dyn EasyTierProvider>,
     transport: &Arc<dyn Transport>,
     dns: &[std::net::SocketAddr],
+    live_vip: Option<ipnet::IpNet>,
 ) -> Option<Vec<ExitServerTask>> {
     let runtime = state.runtime()?;
     let network = &runtime.config().network;
-    let plane = provider.data_plane()?;
-    let vip = network.virtual_ipv4.addr();
+    let plane = provider.data_plane();
+    let vip = live_vip
+        .map(|net| net.addr())
+        .or_else(|| (!network.dhcp).then(|| network.virtual_ipv4.addr()))?;
     let global_acl = match runtime.config().sharing.acl.to_exit_acl() {
         Ok(acl) => Some(acl),
         Err(err) => {
@@ -667,9 +699,18 @@ async fn start_exit_servers(
     if exits.is_empty() {
         return Some(tasks);
     }
+    let os_listener_transport = OsTransport::new();
+    let mut bind_failed = false;
     for (port, outbound, acl) in listeners {
         let local = std::net::SocketAddr::new(vip, port);
-        match plane.listen_tcp(local).await {
+        let listen_res = match &plane {
+            Some(plane) => plane.listen_tcp(local).await.map_err(|e| e.to_string()),
+            None => os_listener_transport
+                .listen(znet_core::Endpoint::direct(local))
+                .await
+                .map_err(|e| e.to_string()),
+        };
+        match listen_res {
             Ok(listener) => {
                 let router = Arc::clone(&router);
                 tasks.push(ExitServerTask(tokio::spawn(async move {
@@ -685,13 +726,21 @@ async fn start_exit_servers(
                     }
                 })));
             }
-            Err(err) => eprintln!("znetd: warning: shared exit {port} unavailable: {err}"),
+            Err(err) => {
+                eprintln!("znetd: warning: shared exit {local} unavailable: {err}");
+                bind_failed = true;
+            }
         }
     }
-    match plane
-        .listen_tcp(std::net::SocketAddr::new(vip, DEFAULT_EXIT_DISCOVERY_PORT))
-        .await
-    {
+    let disc_local = std::net::SocketAddr::new(vip, DEFAULT_EXIT_DISCOVERY_PORT);
+    let disc_res = match &plane {
+        Some(plane) => plane.listen_tcp(disc_local).await.map_err(|e| e.to_string()),
+        None => os_listener_transport
+            .listen(znet_core::Endpoint::direct(disc_local))
+            .await
+            .map_err(|e| e.to_string()),
+    };
+    match disc_res {
         Ok(listener) => {
             let hostname = network.instance_name.clone();
             tasks.push(ExitServerTask(tokio::spawn(async move {
@@ -702,7 +751,15 @@ async fn start_exit_servers(
                 }
             })));
         }
-        Err(err) => eprintln!("znetd: warning: exit discovery unavailable: {err}"),
+        Err(err) => {
+            eprintln!("znetd: warning: exit discovery {disc_local} unavailable: {err}");
+            bind_failed = true;
+        }
+    }
+    // 若 EasyTier 网卡刚启动尚未配好 VIP 导致 bind 失败，清理局部任务并返回 None，
+    // 让后台 supervisor 在下一轮自动重试，避免 DHCP/异步就绪竞态。
+    if bind_failed && tasks.is_empty() {
+        return None;
     }
     Some(tasks)
 }
@@ -724,9 +781,9 @@ async fn stop_overlay(provider: &Arc<dyn EasyTierProvider>) -> Result<(), String
         .map_err(|err| format!("overlay stop task failed: {err}"))?
 }
 
-type OverlaySnapshot = (Vec<PeerInfo>, Vec<SubnetRoute>);
+type OverlaySnapshot = (Vec<PeerInfo>, Vec<SubnetRoute>, Option<ipnet::IpNet>);
 
-/// 拉一次实时对端与子网路由（`easytier-cli` 是阻塞调用，必须挪出 async 上下文）。
+/// 拉一次实时对端、子网路由与本机 VIP（`easytier-cli` 是阻塞调用，必须挪出 async 上下文）。
 async fn refresh_overlay_snapshot(
     provider: &Arc<dyn EasyTierProvider>,
 ) -> Result<OverlaySnapshot, String> {
@@ -734,7 +791,12 @@ async fn refresh_overlay_snapshot(
     tokio::task::spawn_blocking(move || -> Result<OverlaySnapshot, String> {
         let peers = provider.peers().map_err(|err| err.to_string())?;
         let routes = provider.subnet_routes().map_err(|err| err.to_string())?;
-        Ok((peers, routes))
+        let node_vip = provider
+            .local_node()
+            .ok()
+            .flatten()
+            .and_then(|node| node.vip);
+        Ok((peers, routes, node_vip))
     })
     .await
     .map_err(|err| format!("overlay snapshot task failed: {err}"))?
@@ -949,12 +1011,10 @@ mod tests {
             std::env::temp_dir().join(format!("znetd-fake-core-{}-{port}", std::process::id()));
         std::fs::write(&path, "#!/bin/sh\nexec sleep 30\n").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let provider = Arc::new(
-            SubprocessEasyTierProvider::new(&path)
-                .with_socks5(std::net::SocketAddr::from(([127, 0, 0, 1], port))),
-        );
+        let provider = Arc::new(SubprocessEasyTierProvider::new(&path));
         let config = znet_daemon::config::NetworkConfig {
             listeners: vec!["tcp://127.0.0.1:11010".into()],
+            rpc_portal: format!("127.0.0.1:{port}"),
             ..znet_daemon::config::NetworkConfig::default()
         };
         provider.start(&config.to_easytier().unwrap()).unwrap();

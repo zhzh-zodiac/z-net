@@ -21,6 +21,14 @@ use znet_overlay::OverlayRoutes;
 use znet_stack::{build_udp, UdpDatagram, UdpKey, UDP_MTU};
 use znet_transport::Transport;
 
+/// z-net 代理 TUN 专用内部链路地址（`100.127.255.1/30`）。
+///
+/// 独立于 `FakeIpPool`（`198.18.0.0/15`）以及 EasyTier 虚拟网段（如 `10.144.0.0/24`），
+/// 避免把假 IP 或组网 VIP 当成本机回环地址。
+pub(super) const PROXY_TUN_IPV4: Ipv4Addr = Ipv4Addr::new(100, 127, 255, 1);
+pub(super) const PROXY_TUN_PREFIX: u8 = 30;
+pub(super) const PROXY_TUN_NET: &str = "100.127.255.0/30";
+
 /// 系统 DNS 接管后指向的虚拟 DNS 地址（位于 Fake-IP 网段 `198.18.0.0/15` 内）。
 ///
 /// 发往该地址的 UDP:53 请求进入 TUN 后由内置 `DnsInterceptor` 拦截；
@@ -119,6 +127,64 @@ pub(super) async fn bypass_dns(
         }
     }
     Err(format!("no DNS upstream answered: {}", errors.join(", ")))
+}
+
+/// EasyTier 内置 MagicDNS 监听地址。
+pub(super) const EASYTIER_MAGIC_DNS_ADDR: SocketAddr =
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 100, 100, 101)), 53);
+
+/// 判定 DNS 查询域名是否命中 EasyTier MagicDNS 后缀（默认 `et.net`）。
+pub(super) fn matches_magic_dns_zone(payload: &[u8], zone: &str) -> bool {
+    let zone = zone.trim().trim_matches('.').to_ascii_lowercase();
+    if zone.is_empty() {
+        return false;
+    }
+    let Ok(query) = znet_stack::dns::parse_query(payload) else {
+        return false;
+    };
+    let domain = query.name.trim_end_matches('.').to_ascii_lowercase();
+    domain == zone || domain.ends_with(&format!(".{zone}"))
+}
+
+/// 将 MagicDNS 查询经 `OverlayOsTransport` 转发至 EasyTier 内部 DNS，避免与 z-net 系统 DNS 接管冲突。
+pub(super) fn spawn_magic_dns(
+    limit: &Arc<Semaphore>,
+    transport: Arc<dyn Transport>,
+    datagram: UdpDatagram,
+    replies: mpsc::Sender<Vec<u8>>,
+) {
+    let Ok(permit) = Arc::clone(limit).try_acquire_owned() else {
+        return;
+    };
+    tokio::spawn(async move {
+        let _permit = permit;
+        let query = async {
+            let upstream = Endpoint::overlay(
+                EASYTIER_MAGIC_DNS_ADDR.ip(),
+                EASYTIER_MAGIC_DNS_ADDR.port(),
+            );
+            let mut socket = transport
+                .bind_udp(upstream)
+                .await
+                .map_err(|e| e.to_string())?;
+            socket
+                .send_to(&datagram.payload, upstream)
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut answer = [0u8; 4096];
+            loop {
+                let (size, _source) = socket
+                    .recv_from(&mut answer)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                return build_udp(datagram.dst, datagram.src, &answer[..size])
+                    .map_err(|e| e.to_string());
+            }
+        };
+        if let Ok(Ok(reply)) = tokio::time::timeout(Duration::from_secs(3), query).await {
+            let _ = replies.try_send(reply);
+        }
+    });
 }
 
 /// 在并发上限内异步转发 Bypass DNS，并用非阻塞 `try_send` 写回 TUN 队列。

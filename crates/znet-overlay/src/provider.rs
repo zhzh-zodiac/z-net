@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use znet_core::NetResult;
 use znet_transport::{BoxDatagram, BoxFuture, BoxStreamAcceptor, BoxStreamConn};
 
+use crate::cli_json::LocalNodeInfo;
 use crate::config::EasyTierConfig;
 use crate::routes::SubnetRoute;
 
@@ -217,7 +218,12 @@ pub trait EasyTierProvider: Send + Sync {
         Ok(routes)
     }
 
-    /// 虚拟 Socket 数据面；未运行时返回 `None`。
+    /// 本机节点实时信息（含 DHCP 分配后的真实 VIP 等）；默认返回 `None`。
+    fn local_node(&self) -> NetResult<Option<LocalNodeInfo>> {
+        Ok(None)
+    }
+
+    /// 虚拟 Socket 数据面；未运行时或使用原生 OS TUN 模式时返回 `None`。
     fn data_plane(&self) -> Option<Arc<dyn OverlayDataPlane>> {
         None
     }

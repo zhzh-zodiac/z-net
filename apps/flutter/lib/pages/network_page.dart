@@ -600,10 +600,10 @@ extension _NetworkPageExt on _DashboardState {
     final overlayLabel = !overlayEnabled
         ? '组网已关闭'
         : overlayRunning
-        ? 'overlay 已联通'
+        ? 'EasyTier 已联通'
         : overlayError.isNotEmpty
-        ? 'overlay 未联通'
-        : 'overlay 未配置';
+        ? 'EasyTier 未联通'
+        : 'EasyTier 未启动';
     final overlayColor = !overlayEnabled
         ? palette.textMuted
         : overlayRunning

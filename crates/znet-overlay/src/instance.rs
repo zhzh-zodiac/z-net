@@ -155,11 +155,11 @@ mod tests {
     fn invalid_config_never_reaches_provider() {
         let provider = provider();
         let mut bad = config();
-        bad.no_tun = false;
+        bad.rpc_portal = "0.0.0.0:15888".into();
         let err = EasyTierInstance::new(Arc::clone(&provider), bad)
             .err()
             .unwrap();
-        assert!(err.to_string().contains("no_tun"));
+        assert!(err.to_string().contains("loopback"));
         assert_eq!(provider.start_calls(), 0);
     }
 

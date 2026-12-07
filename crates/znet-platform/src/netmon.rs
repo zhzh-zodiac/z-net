@@ -446,6 +446,51 @@ fn kind_from_interface_name(name: &str) -> InterfaceKind {
     }
 }
 
+/// 按 IPv4 地址反查本机网卡索引（macOS 用 `ifconfig` + `if_nametoindex`，Windows 用 `GetIpAddrTable`）。
+///
+/// 供 `OverlayOsTransport` 定位 EasyTier 原生 TUN 接口索引以强制绑定、防止 EasyTier 断线时
+/// 代理拨号回落到默认路由形成环路。
+pub fn find_interface_index_by_ipv4(target: std::net::Ipv4Addr) -> Option<std::num::NonZeroU32> {
+    #[cfg(target_os = "windows")]
+    {
+        crate::windows::find_interface_index_by_ipv4(target)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("ifconfig").output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let name = find_ifconfig_interface_by_ipv4(&text, target)?;
+        std::num::NonZeroU32::new(interface_index(&name))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = target;
+        None
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn find_ifconfig_interface_by_ipv4(output: &str, target: std::net::Ipv4Addr) -> Option<String> {
+    let target_str = target.to_string();
+    let mut current: Option<&str> = None;
+    for line in output.lines() {
+        if !line.starts_with(char::is_whitespace) {
+            current = line.split(':').next().map(str::trim);
+            continue;
+        }
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("inet ") {
+            if rest.split_whitespace().next() == Some(target_str.as_str()) {
+                return current.map(str::to_owned);
+            }
+        }
+    }
+    None
+}
+
 /// 接口名 → 接口索引。
 ///
 /// 这是本 crate 除 `tun.rs` 之外**唯一**的 FFI 点（`if_nametoindex` 没有纯 Rust

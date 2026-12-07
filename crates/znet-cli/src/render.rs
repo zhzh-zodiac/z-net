@@ -204,14 +204,35 @@ pub fn render_status(data: &serde_json::Value) -> String {
         "tun support  {}\n",
         yes_no(data.get("tun_available").and_then(|v| v.as_bool()))
     ));
-    out.push_str(&format!(
-        "overlay      {}\n",
-        match data.get("overlay_wired").and_then(|v| v.as_bool()) {
-            Some(true) => "easytier-core wired".to_owned(),
-            Some(false) => "adapter only (easytier-core not wired)".to_owned(),
-            None => "unknown".to_owned(),
+    let overlay_summary = if data.get("overlay_enabled").and_then(|v| v.as_bool()) == Some(false) {
+        "disabled".to_owned()
+    } else {
+        let mode = match data.get("overlay_wired").and_then(|v| v.as_bool()) {
+            Some(true) => Some("embedded"),
+            Some(false) => Some("managed subprocess"),
+            None => None,
+        };
+        let err = data
+            .get("overlay_error")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (
+            mode,
+            data.get("overlay_running").and_then(|v| v.as_bool()),
+            err,
+        ) {
+            (Some(mode), Some(true), _) => format!("easytier-core ({mode}, running)"),
+            (Some(mode), _, Some(err)) => format!("easytier-core ({mode}, error: {err})"),
+            (Some(mode), Some(false), None) | (Some(mode), None, None) => {
+                format!("easytier-core ({mode}, stopped)")
+            }
+            (None, Some(true), _) => "easytier-core (running)".to_owned(),
+            (None, _, Some(err)) => format!("easytier-core (error: {err})"),
+            (None, _, None) => "unknown".to_owned(),
         }
-    ));
+    };
+    out.push_str(&format!("overlay      {overlay_summary}\n"));
 
     let exit = data
         .get("exit")
@@ -422,11 +443,15 @@ pub fn render_join(data: &serde_json::Value) -> String {
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+    let mode = match data.get("no_tun").and_then(|v| v.as_bool()) {
+        Some(true) => "no-tun",
+        Some(false) => "native-tun",
+        None => "unknown",
+    };
     let mut out = format!(
-        "accepted network {} with {} peer(s); no-tun={}\n",
+        "accepted network {} with {} peer(s); mode={mode}\n",
         text(data, "network_name"),
         peers.len(),
-        yes_no(data.get("no_tun").and_then(|v| v.as_bool())),
     );
     out.push_str(&format!("virtual ipv4 {}\n", text(data, "virtual_ipv4")));
     for peer in peers {
@@ -563,6 +588,7 @@ mod tests {
             "tun": "utun7",
             "virtual_ipv4": "10.144.0.0/24",
             "overlay_wired": false,
+            "overlay_running": true,
             "platform": "macos-utun",
             "tun_available": true,
             "exit": "atrust",
@@ -583,7 +609,7 @@ mod tests {
             "phase        running",
             "tun          utun7",
             "platform     macos-utun",
-            "overlay      adapter only",
+            "overlay      easytier-core (managed subprocess, running)",
             "default exit atrust",
             "epoch        2",
             "connections  3",
@@ -662,7 +688,7 @@ mod tests {
             &ok(data),
         );
         assert!(text.contains("accepted network rea-home with 2 peer(s)"));
-        assert!(text.contains("no-tun=yes"));
+        assert!(text.contains("mode=no-tun"));
         assert!(text.contains("peer tcp://router.lan:11010"));
         assert!(text.contains("restart required"));
     }

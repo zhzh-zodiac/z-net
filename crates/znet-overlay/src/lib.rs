@@ -36,7 +36,9 @@ mod socks5;
 mod subprocess;
 mod transport;
 
-pub use cli_json::{parse_node_ipv4, parse_peers_json, parse_routes_json};
+pub use cli_json::{
+    parse_node_info, parse_node_ipv4, parse_peers_json, parse_routes_json, LocalNodeInfo,
+};
 pub use config::{EasyTierConfig, PeerScheme, PeerUri, DEFAULT_MTU, DEFAULT_RPC_PORTAL};
 pub use instance::EasyTierInstance;
 #[cfg(feature = "easytier-native")]
@@ -50,7 +52,7 @@ pub use subprocess::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_READINESS_TIMEOUT, DEFAULT_SHUTDOWN_TIMEOUT,
     DEFAULT_SOCKS5_PORT,
 };
-pub use transport::{OverlayTransport, OVERLAY_TRANSPORT_NAME};
+pub use transport::{OverlayOsTransport, OverlayTransport, OVERLAY_TRANSPORT_NAME};
 
 /// 架构要求的 EasyTier 目标版本（需 git 依赖）。
 pub const EASYTIER_TARGET_VERSION: &str = "2.7";

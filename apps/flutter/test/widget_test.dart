@@ -507,7 +507,7 @@ void main() {
     await tester.pumpAndSettle();
     await page(tester, '组网与设备');
     expect(find.text('网络 rea-home'), findsOneWidget);
-    expect(find.text('overlay 已联通'), findsOneWidget);
+    expect(find.text('EasyTier 已联通'), findsOneWidget);
 
     await tester.tap(find.byKey(const Key('mesh-config-button')));
     await tester.pumpAndSettle();

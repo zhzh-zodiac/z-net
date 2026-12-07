@@ -44,7 +44,8 @@ use znet_core::{NetError, NetResult};
 use znet_transport::{BoxDatagram, BoxFuture, BoxStreamAcceptor, BoxStreamConn};
 
 use crate::cli_json::{
-    attach_next_hops, attach_subnets, mark_exit_nodes, parse_peers_json, parse_routes_json,
+    attach_next_hops, attach_subnets, mark_exit_nodes, parse_node_info, parse_peers_json,
+    parse_routes_json, LocalNodeInfo,
 };
 use crate::config::EasyTierConfig;
 use crate::provider::{EasyTierProvider, OverlayDataPlane, OverlayStatus, PeerInfo};
@@ -71,6 +72,11 @@ pub trait EasyTierCli: Send + Sync {
 
     /// 执行 `easytier-cli -p <rpc> -o json route`，返回原始 stdout。
     fn route_json(&self, rpc_portal: &SocketAddr) -> NetResult<String>;
+
+    /// 执行 `easytier-cli -p <rpc> -o json node`，返回原始 stdout。
+    fn node_json(&self, _rpc_portal: &SocketAddr) -> NetResult<String> {
+        Ok(String::new())
+    }
 }
 
 /// 真机实现：fork 一次 `easytier-cli` 并读取 stdout。
@@ -153,6 +159,10 @@ impl EasyTierCli for ProcessEasyTierCli {
     fn route_json(&self, rpc_portal: &SocketAddr) -> NetResult<String> {
         self.query(rpc_portal, "route")
     }
+
+    fn node_json(&self, rpc_portal: &SocketAddr) -> NetResult<String> {
+        self.query(rpc_portal, "node")
+    }
 }
 
 /// 基于「外部 `easytier-core` 子进程 + 内置 SOCKS5 门户」的提供者。
@@ -184,10 +194,10 @@ impl std::fmt::Debug for SubprocessEasyTierProvider {
 
 struct RunningCore {
     child: Child,
-    socks5: SocketAddr,
     rpc_portal: SocketAddr,
-    plane: Arc<SubprocessDataPlane>,
-    virtual_ipv4: ipnet::IpNet,
+    plane: Option<Arc<SubprocessDataPlane>>,
+    virtual_ipv4: Option<ipnet::IpNet>,
+    config_file: Option<PathBuf>,
 }
 
 impl SubprocessEasyTierProvider {
@@ -294,6 +304,9 @@ impl Drop for SubprocessEasyTierProvider {
         {
             let _ = running.child.kill();
             let _ = running.child.wait();
+            if let Some(path) = running.config_file.take() {
+                let _ = std::fs::remove_file(path);
+            }
         }
     }
 }
@@ -305,7 +318,6 @@ impl EasyTierProvider for SubprocessEasyTierProvider {
 
     fn start(&self, config: &EasyTierConfig) -> NetResult<()> {
         config.validate()?;
-        let socks5 = self.socks5_for(config)?;
         let rpc_portal = Self::rpc_portal_for(config)?;
 
         {
@@ -319,35 +331,57 @@ impl EasyTierProvider for SubprocessEasyTierProvider {
             }
         }
 
-        let args = core_args(config, socks5.port());
-        let mut child = Command::new(&self.core_bin)
-            .args(&args)
+        let (args, readiness_addr, plane, config_file) = if config.no_tun {
+            let socks5 = self.socks5_for(config)?;
+            let args = core_args(config, socks5.port());
+            let plane = Arc::new(SubprocessDataPlane::new(socks5, self.connect_timeout));
+            (args, socks5, Some(plane), None)
+        } else {
+            let cfg_path = write_temp_easytier_config(config, rpc_portal.port())?;
+            let args = vec!["-c".to_owned(), cfg_path.to_string_lossy().into_owned()];
+            (args, rpc_portal, None, Some(cfg_path))
+        };
+
+        let mut cmd = Command::new(&self.core_bin);
+        cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|err| {
-                NetError::Io(io::Error::new(
-                    err.kind(),
-                    format!(
-                        "failed to spawn {} {:?}: {err}",
-                        self.core_bin.display(),
-                        args
-                    ),
-                ))
-            })?;
+            .stderr(Stdio::piped());
+        if let Some(parent) = self.core_bin.parent().filter(|p| !p.as_os_str().is_empty()) {
+            cmd.current_dir(parent);
+        }
+        let mut child = cmd.spawn().map_err(|err| {
+            if let Some(path) = &config_file {
+                let _ = std::fs::remove_file(path);
+            }
+            NetError::Io(io::Error::new(
+                err.kind(),
+                format!(
+                    "failed to spawn {} {:?}: {err}",
+                    self.core_bin.display(),
+                    args
+                ),
+            ))
+        })?;
 
-        if let Err(err) = wait_until_port_open(socks5, self.readiness_timeout, &mut child) {
+        if let Err(err) = wait_until_port_open(readiness_addr, self.readiness_timeout, &mut child) {
+            if let Some(path) = &config_file {
+                let _ = std::fs::remove_file(path);
+            }
             return Err(err);
         }
 
-        let plane = Arc::new(SubprocessDataPlane::new(socks5, self.connect_timeout));
+        let virtual_ipv4 = if config.dhcp {
+            None
+        } else {
+            Some(config.ipv4)
+        };
         *self.lock() = Some(RunningCore {
             child,
-            socks5,
             rpc_portal,
             plane,
-            virtual_ipv4: config.ipv4.trunc(),
+            virtual_ipv4,
+            config_file,
         });
         Ok(())
     }
@@ -357,28 +391,38 @@ impl EasyTierProvider for SubprocessEasyTierProvider {
             return Ok(());
         };
         let shutdown_timeout = self.shutdown_timeout;
-        let _ = running.socks5;
-        terminate(&mut running.child, shutdown_timeout)
+        let result = terminate(&mut running.child, shutdown_timeout);
+        if let Some(path) = running.config_file.take() {
+            let _ = std::fs::remove_file(path);
+        }
+        result
     }
 
     fn status(&self) -> NetResult<OverlayStatus> {
-        let Some(running) = self.lock().as_ref().map(|r| r.virtual_ipv4) else {
-            return Ok(OverlayStatus::stopped(None));
+        let (rpc, fallback_vip) = {
+            let guard = self.lock();
+            let Some(running) = guard.as_ref() else {
+                return Ok(OverlayStatus::stopped(None));
+            };
+            (running.rpc_portal, running.virtual_ipv4)
         };
-        let rpc = self.lock().as_ref().map(|r| r.rpc_portal);
-        let (peer_count, subnet_route_count) = match rpc {
-            Some(rpc) => match self.query_peers(&rpc) {
-                Ok(peers) => (
-                    peers.len(),
-                    peers.iter().map(|p| p.subnet_routes.len()).sum(),
-                ),
-                Err(_) => (0, 0),
-            },
-            None => (0, 0),
+        let live_vip = self
+            .local_node()
+            .ok()
+            .flatten()
+            .and_then(|n| n.vip)
+            .or(fallback_vip)
+            .map(|net| net.trunc());
+        let (peer_count, subnet_route_count) = match self.query_peers(&rpc) {
+            Ok(peers) => (
+                peers.len(),
+                peers.iter().map(|p| p.subnet_routes.len()).sum(),
+            ),
+            Err(_) => (0, 0),
         };
         Ok(OverlayStatus {
             running: true,
-            virtual_ipv4: Some(running),
+            virtual_ipv4: live_vip,
             peer_count,
             subnet_route_count,
         })
@@ -393,11 +437,41 @@ impl EasyTierProvider for SubprocessEasyTierProvider {
         self.query_peers(&rpc)
     }
 
+    fn local_node(&self) -> NetResult<Option<LocalNodeInfo>> {
+        let (rpc, fallback_vip) = {
+            let guard = self.lock();
+            let Some(running) = guard.as_ref() else {
+                return Ok(None);
+            };
+            (running.rpc_portal, running.virtual_ipv4)
+        };
+        let mut info = match self.cli.node_json(&rpc) {
+            Ok(raw) if !raw.trim().is_empty() => parse_node_info(&raw).unwrap_or_default(),
+            _ => LocalNodeInfo::default(),
+        };
+        if info.vip.is_none() {
+            info.vip = fallback_vip;
+        }
+        Ok(Some(info))
+    }
+
     fn data_plane(&self) -> Option<Arc<dyn OverlayDataPlane>> {
         self.lock()
             .as_ref()
-            .map(|running| Arc::clone(&running.plane) as Arc<dyn OverlayDataPlane>)
+            .and_then(|running| running.plane.as_ref())
+            .map(|plane| Arc::clone(plane) as Arc<dyn OverlayDataPlane>)
     }
+}
+
+fn write_temp_easytier_config(config: &EasyTierConfig, rpc_port: u16) -> NetResult<PathBuf> {
+    let dir = std::env::temp_dir();
+    let path = dir.join(format!(
+        "znet-easytier-{}-{}.toml",
+        std::process::id(),
+        rpc_port
+    ));
+    std::fs::write(&path, config.to_toml()).map_err(NetError::Io)?;
+    Ok(path)
 }
 
 impl SubprocessEasyTierProvider {
@@ -514,8 +588,7 @@ fn wait_until_port_open(addr: SocketAddr, timeout: Duration, child: &mut Child) 
                 let _ = child.wait();
                 let stderr = read_child_stderr(child);
                 return Err(NetError::Timeout(format!(
-                    "socks5 portal {addr} was not ready within {timeout:?} \
-                     (easytier-core built without `socks5` feature?){}",
+                    "easytier-core readiness port {addr} was not ready within {timeout:?}{}",
                     if stderr.is_empty() {
                         String::new()
                     } else {

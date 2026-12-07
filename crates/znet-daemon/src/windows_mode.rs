@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 
 use znet_daemon::config::ZnetConfig;
 use znet_daemon::logging;
-use znet_daemon::state::{normalize_virtual_cidr, DaemonState};
+use znet_daemon::state::DaemonState;
 use znet_platform::windows::{
     cleanup_managed_nrpt, AdapterDnsSnapshot, SystemInterfaceSource, WindowsDnsPlan,
     WindowsNetworkMonitor, WindowsRoutePlan, WindowsTakeoverPlan, WintunDevice,
@@ -24,7 +24,7 @@ use znet_platform::{
     CommandPair, CommandRunner, NetworkMonitor, SystemRunner, Takeover, MAX_PACKET_LEN,
 };
 
-use super::tun_common::FAKE_DNS_IP;
+use super::tun_common::{FAKE_DNS_IP, PROXY_TUN_IPV4, PROXY_TUN_NET, PROXY_TUN_PREFIX};
 use super::tun_runner::{
     HealthCheck, PacketWriter, PhysicalEndpoint, PlatformBackend, TakeoverSession,
 };
@@ -115,16 +115,9 @@ impl PlatformBackend for WindowsBackend {
             .interface_index()
             .ok_or("Wintun interface index unavailable")?;
         let (previous_address, previous_mtu, dns_snapshot) = adapter_snapshot(index)?;
-        let address = match config.network.virtual_ipv4.addr() {
-            IpAddr::V4(ip) => ip,
-            IpAddr::V6(_) => return Err("Windows Wintun requires a virtual IPv4 address".into()),
-        };
-        let prefix = config.network.virtual_ipv4.prefix_len();
-        let mask = Ipv4Addr::from(if prefix == 0 {
-            0
-        } else {
-            u32::MAX << (32 - prefix)
-        });
+        let _ = remote_subnets;
+        let address = PROXY_TUN_IPV4;
+        let mask = Ipv4Addr::from(u32::MAX << (32 - PROXY_TUN_PREFIX));
         let mut pairs: Vec<CommandPair> = vec![
             tun.ipv4_address_pair(address, mask, previous_address)
                 .map_err(|e| e.to_string())?,
@@ -132,7 +125,9 @@ impl PlatformBackend for WindowsBackend {
                 .map_err(|e| e.to_string())?,
         ];
 
-        let mut virtual_nets = vec![normalize_virtual_cidr(config.network.virtual_ipv4)];
+        // 双 TUN 解耦：z-net 代理 TUN 只接管自身链路网段、Fake-IP 网段与互联网 /1；
+        // EasyTier 虚拟网与对端子网由 EasyTier 原生 TUN 自行维护。
+        let mut virtual_nets = vec![PROXY_TUN_NET.parse::<IpNet>().expect("valid proxy tun cidr")];
         if config.dns.enabled {
             let fake_cidr = config.dns.fake_ip_range.trunc();
             if !virtual_nets.contains(&fake_cidr) {
@@ -142,7 +137,7 @@ impl PlatformBackend for WindowsBackend {
         let routes = WindowsRoutePlan::build(
             index,
             virtual_nets,
-            remote_subnets.iter().copied(),
+            std::iter::empty::<IpNet>(),
             config.daemon.capture_internet,
         )
         .map_err(|e| format!("Windows route plan: {e}"))?;

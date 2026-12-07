@@ -1,16 +1,11 @@
-//! EasyTier 配置模型与 `no-tun` 配置生成。
+//! EasyTier 配置模型与 `config.toml` / CLI 参数生成。
 //!
-//! z-net 只在客户端内管理**唯一一个 TUN**，EasyTier 必须以 `no-tun` 模式运行：
-//! 不创建系统网卡、不下发系统路由，虚拟 IP 只存在于 EasyTier 自己的用户态栈里
-//! （见 `ARCHITECTURE.md` §2.1）。因此：
-//!
-//! - [`EasyTierConfig::new`] 直接产出 `no_tun = true` 的配置；
-//! - [`EasyTierConfig::validate`] 把 `no_tun == false` 判为**配置错误**，
-//!   从源头杜绝「EasyTier 自己建 utun」这种事；
-//! - [`EasyTierConfig::to_cli_args`] / [`EasyTierConfig::to_toml`] 两条落地路径
-//!   都保证带上 `--no-tun` / `no_tun = true`。
-//!
-//! 配置生成是**纯函数**，不接触任何 I/O，因此可以在单测里逐字断言。
+//! 桌面端采用「双 TUN 解耦架构」（托管完整原生 `easytier-core` 子进程）：
+//! - [`EasyTierConfig::new`] 默认 `no_tun = false`、`bind_device = true`，由 EasyTier
+//!   原生创建并管理自己的系统虚拟网卡，保证 P2P 打洞、入站访问、UDP 透传与 ICMP 完整可用；
+//! - 保留 `no_tun = true` 兼容（用于特殊单 TUN 嵌入或测试场景）；
+//! - 始终禁止 EasyTier 修改宿主机系统 DNS（`accept_dns = false`），MagicDNS 由 z-net 内置 DNS 桥接转发；
+//! - `rpc_portal` 必须落在回环地址，防止运行时管理端口暴露。
 
 use std::net::SocketAddr;
 
@@ -152,7 +147,7 @@ impl std::fmt::Display for PeerUri {
 
 /// EasyTier 实例配置。
 ///
-/// 字段命名尽量贴近 EasyTier 2.7 的 `config.toml`，减少两套模型的翻译成本。
+/// 字段命名贴近 EasyTier 2.6/2.7 的 `config.toml`，支持托管完整原生 `easytier-core`。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EasyTierConfig {
     /// 本机实例名（`hostname`），用于对端列表展示。
@@ -163,7 +158,11 @@ pub struct EasyTierConfig {
     #[serde(default)]
     pub network_secret: String,
     /// 本机在虚拟网内的 VIP（如 `10.144.0.3/24`，前缀是虚拟网 CIDR）。
+    /// 当 `dhcp = true` 时可忽略。
     pub ipv4: IpNet,
+    /// 是否由 EasyTier DHCP 自动分配虚拟 IP。
+    #[serde(default)]
+    pub dhcp: bool,
     /// 静态对端列表。
     #[serde(default)]
     pub peers: Vec<PeerUri>,
@@ -173,9 +172,15 @@ pub struct EasyTierConfig {
     /// RPC 监听地址，必须是回环。
     #[serde(default = "default_rpc_portal")]
     pub rpc_portal: String,
-    /// **恒为 `true`**：EasyTier 不得创建系统网卡。
-    #[serde(default = "default_true")]
+    /// 是否禁用 TUN；默认 `false`（桌面端双 TUN 架构下由 EasyTier 原生管理自己的虚拟网卡）。
+    #[serde(default)]
     pub no_tun: bool,
+    /// 指定 EasyTier 虚拟网卡名（如 Windows 下的 `et0`）；为空时由 EasyTier 自动决定。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dev_name: Option<String>,
+    /// 是否将 EasyTier 底层隧道绑定到物理网卡（默认 `true`，与 z-net 代理接管共存防环路）。
+    #[serde(default = "default_true")]
+    pub bind_device: bool,
     /// 允许其它节点经本机访问本机所在的物理子网（旁路由能力）。
     #[serde(default)]
     pub proxy_network: bool,
@@ -188,7 +193,34 @@ pub struct EasyTierConfig {
     /// 虚拟网 MTU。
     #[serde(default = "default_mtu")]
     pub mtu: u16,
-    /// 原型期便捷开关：EasyTier 自带的 SOCKS5 监听端口。
+    /// 默认传输协议（如 `tcp` / `udp` / `quic` / `wg` / `ws` / `wss`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_protocol: Option<String>,
+    /// 禁用 P2P 打洞，强制走中继。
+    #[serde(default)]
+    pub disable_p2p: bool,
+    /// 延迟优先路由模式。
+    #[serde(default)]
+    pub latency_first: bool,
+    /// 开启 KCP 代理加速。
+    #[serde(default)]
+    pub enable_kcp_proxy: bool,
+    /// 开启 QUIC 代理加速。
+    #[serde(default)]
+    pub enable_quic_proxy: bool,
+    /// 私有模式（拒绝其他网络借道中继）。
+    #[serde(default)]
+    pub private_mode: bool,
+    /// 启用 EasyTier 内部 MagicDNS（系统 DNS 仍由 z-net 接管并按后缀转发，不让 EasyTier 改系统 DNS）。
+    #[serde(default)]
+    pub enable_magic_dns: bool,
+    /// MagicDNS 顶级域后缀（默认 `et.net`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tld_dns_zone: Option<String>,
+    /// 额外原生 TOML 片段透传（追加在生成配置末尾，用于透传 EasyTier 新版高级参数）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_toml: Option<String>,
+    /// 可选：EasyTier 自带的 SOCKS5 监听端口（仅 `no_tun = true` 兼容场景使用）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub socks5: Option<SocketAddr>,
 }
@@ -206,7 +238,7 @@ fn default_rpc_portal() -> String {
 }
 
 impl EasyTierConfig {
-    /// 构造一个最小可用配置：**固定 `no-tun`**，其余能力默认关闭。
+    /// 构造一个最小可用配置：默认完整原生 TUN 模式（`no_tun = false`、`bind_device = true`）。
     pub fn new(
         instance_name: impl Into<String>,
         network_name: impl Into<String>,
@@ -217,14 +249,26 @@ impl EasyTierConfig {
             network_name: network_name.into(),
             network_secret: String::new(),
             ipv4,
+            dhcp: false,
             peers: Vec::new(),
             listeners: Vec::new(),
             rpc_portal: DEFAULT_RPC_PORTAL.to_owned(),
-            no_tun: true,
+            no_tun: false,
+            dev_name: None,
+            bind_device: true,
             proxy_network: false,
             enable_exit_node: false,
             subnets: Vec::new(),
             mtu: DEFAULT_MTU,
+            default_protocol: None,
+            disable_p2p: false,
+            latency_first: false,
+            enable_kcp_proxy: false,
+            enable_quic_proxy: false,
+            private_mode: false,
+            enable_magic_dns: false,
+            tld_dns_zone: None,
+            raw_toml: None,
             socks5: None,
         }
     }
@@ -258,9 +302,7 @@ impl EasyTierConfig {
 
     /// 校验配置是否可用于启动。
     ///
-    /// 除字段合法性外，有两条安全底线：
-    /// 1. `no_tun` 必须为 `true`——否则 EasyTier 会自己建 utun，破坏单 TUN 架构；
-    /// 2. `rpc_portal` 必须落在回环地址——否则出口机的运行时可被任意人改写。
+    /// 安全底线：`rpc_portal` 必须落在回环地址，否则运行时配置可被任意人改写。
     pub fn validate(&self) -> NetResult<()> {
         if self.network_name.trim().is_empty() {
             return Err(NetError::Config("network_name must not be empty".into()));
@@ -271,14 +313,9 @@ impl EasyTierConfig {
                 self.network_name
             )));
         }
-        if !self.no_tun {
+        if !self.dhcp && self.ipv4.prefix_len() == 0 {
             return Err(NetError::Config(
-                "no_tun must be true: z-net owns the only TUN device".into(),
-            ));
-        }
-        if self.ipv4.prefix_len() == 0 {
-            return Err(NetError::Config(
-                "ipv4 must carry the virtual network prefix".into(),
+                "ipv4 must carry the virtual network prefix when dhcp is false".into(),
             ));
         }
         if self.mtu < 576 {
@@ -311,16 +348,28 @@ impl EasyTierConfig {
             self.instance_name.clone(),
             "--network-name".to_owned(),
             self.network_name.clone(),
-            "--ipv4".to_owned(),
-            self.ipv4.to_string(),
+        ];
+        if self.dhcp {
+            args.push("--dhcp".to_owned());
+        } else {
+            args.push("--ipv4".to_owned());
+            args.push(self.ipv4.to_string());
+        }
+        args.extend([
             "--rpc-portal".to_owned(),
             self.rpc_portal.clone(),
             "--mtu".to_owned(),
             self.mtu.to_string(),
-            // 无条件携带：即使结构体被反序列化成 no_tun=false，启动参数也不允许建网卡。
-            "--no-tun".to_owned(),
-        ];
-
+        ]);
+        if self.no_tun {
+            args.push("--no-tun".to_owned());
+        }
+        if let Some(dev_name) = &self.dev_name {
+            if !dev_name.trim().is_empty() {
+                args.push("--dev-name".to_owned());
+                args.push(dev_name.clone());
+            }
+        }
         if !self.network_secret.is_empty() {
             args.push("--network-secret".to_owned());
             args.push(self.network_secret.clone());
@@ -334,7 +383,7 @@ impl EasyTierConfig {
             args.push(listener.clone());
         }
         for subnet in &self.subnets {
-            args.push("--subnet".to_owned());
+            args.push("--proxy-networks".to_owned());
             args.push(subnet.to_string());
         }
         if self.proxy_network {
@@ -350,13 +399,13 @@ impl EasyTierConfig {
         args
     }
 
-    /// 生成 EasyTier 2.7 的 `config.toml` 文本。
+    /// 生成 EasyTier 2.6/2.7 原生 `config.toml` 文本。
     ///
-    /// 进程内嵌入时直接喂给 `easytier-core`；独立进程方案则写盘后 `--config-file`。
-    /// `no_tun` 恒定写入 `true`（理由同 [`Self::to_cli_args`]）。
+    /// 供 `easytier-core -c <file>` 直接加载，完整保留原生组网能力，并强制
+    /// `accept_dns = false` 防止与 z-net 系统 DNS 接管冲突。
     pub fn to_toml(&self) -> String {
         let mut out = String::new();
-        out.push_str("# generated by z-net; EasyTier must never create a TUN device\n");
+        out.push_str("# generated by z-net (native EasyTier mode)\n");
         out.push_str(&format!(
             "instance_name = {}\n",
             toml_string(&self.instance_name)
@@ -365,12 +414,12 @@ impl EasyTierConfig {
             "hostname = {}\n",
             toml_string(&self.instance_name)
         ));
-        out.push_str(&format!("ipv4 = {}\n", toml_string(&self.ipv4.to_string())));
-        out.push_str(&format!("mtu = {}\n", self.mtu));
+        if self.dhcp {
+            out.push_str("dhcp = true\n");
+        } else {
+            out.push_str(&format!("ipv4 = {}\n", toml_string(&self.ipv4.to_string())));
+        }
         out.push_str(&format!("rpc_portal = {}\n", toml_string(&self.rpc_portal)));
-        out.push_str("no_tun = true\n");
-        out.push_str(&format!("proxy_network = {}\n", self.proxy_network));
-        out.push_str(&format!("enable_exit_node = {}\n", self.enable_exit_node));
         if let Some(socks5) = self.socks5 {
             out.push_str(&format!(
                 "socks5_proxy = {}\n",
@@ -386,11 +435,9 @@ impl EasyTierConfig {
             out.push_str("]\n");
         }
 
-        if !self.subnets.is_empty() {
-            out.push_str("\n[[proxy_network_ranges]]\n");
-            for subnet in &self.subnets {
-                out.push_str(&format!("cidr = {}\n", toml_string(&subnet.to_string())));
-            }
+        for subnet in &self.subnets {
+            out.push_str("\n[[proxy_network]]\n");
+            out.push_str(&format!("cidr = {}\n", toml_string(&subnet.to_string())));
         }
 
         out.push_str("\n[network_identity]\n");
@@ -404,11 +451,55 @@ impl EasyTierConfig {
         ));
 
         if self.peers.is_empty() {
-            out.push_str("\n# no static peers: this node only listens\n");
+            out.push_str("\n# no static peers: this node listens for inbound peers\n");
         } else {
             for peer in &self.peers {
                 out.push_str("\n[[peer]]\n");
                 out.push_str(&format!("uri = {}\n", toml_string(&peer.to_uri())));
+            }
+        }
+
+        out.push_str("\n[flags]\n");
+        out.push_str(&format!("no_tun = {}\n", self.no_tun));
+        out.push_str(&format!("bind_device = {}\n", self.bind_device));
+        out.push_str(&format!("enable_exit_node = {}\n", self.enable_exit_node));
+        out.push_str(&format!("mtu = {}\n", self.mtu));
+        // 禁止 EasyTier 修改宿主机系统 DNS；MagicDNS 由 z-net 内置 DNS 按后缀桥接转发。
+        out.push_str("accept_dns = false\n");
+        if let Some(dev_name) = &self.dev_name {
+            if !dev_name.trim().is_empty() {
+                out.push_str(&format!("dev_name = {}\n", toml_string(dev_name.trim())));
+            }
+        }
+        if let Some(proto) = &self.default_protocol {
+            if !proto.trim().is_empty() {
+                out.push_str(&format!(
+                    "default_protocol = {}\n",
+                    toml_string(proto.trim())
+                ));
+            }
+        }
+        if self.disable_p2p {
+            out.push_str("disable_p2p = true\n");
+        }
+        if self.latency_first {
+            out.push_str("latency_first = true\n");
+        }
+        if self.enable_kcp_proxy {
+            out.push_str("enable_kcp_proxy = true\n");
+        }
+        if self.enable_quic_proxy {
+            out.push_str("enable_quic_proxy = true\n");
+        }
+        if self.private_mode {
+            out.push_str("private_mode = true\n");
+        }
+        if let Some(raw) = &self.raw_toml {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                out.push('\n');
+                out.push_str(trimmed);
+                out.push('\n');
             }
         }
         out
@@ -450,35 +541,31 @@ mod tests {
     }
 
     #[test]
-    fn new_config_is_no_tun_and_valid() {
+    fn new_config_is_native_tun_and_valid() {
         let cfg = EasyTierConfig::new("n1", "net", vnet());
-        assert!(cfg.no_tun, "must default to no-tun");
+        assert!(!cfg.no_tun, "must default to full native tun mode");
+        assert!(cfg.bind_device, "must default to bind_device=true");
         cfg.validate().unwrap();
     }
 
     #[test]
-    fn validate_rejects_tun_mode() {
+    fn dhcp_config_allows_zero_prefix_ipv4() {
         let mut cfg = sample_cfg();
-        cfg.no_tun = false;
-        let err = cfg.validate().unwrap_err();
-        assert!(
-            err.to_string().contains("no_tun must be true"),
-            "unexpected: {err}"
-        );
+        cfg.dhcp = true;
+        cfg.ipv4 = "0.0.0.0/0".parse().unwrap();
+        cfg.validate().unwrap();
+        let toml = cfg.to_toml();
+        assert!(toml.contains("dhcp = true"), "{toml}");
+        assert!(!toml.contains("ipv4 ="), "{toml}");
     }
 
     #[test]
-    fn cli_args_always_carry_no_tun() {
+    fn cli_args_carry_no_tun_only_when_requested() {
         let mut cfg = sample_cfg();
-        // 即便有人把它反序列化成 false，启动参数也必须带 --no-tun。
-        cfg.no_tun = false;
+        assert!(!cfg.to_cli_args().iter().any(|a| a == "--no-tun"));
+        cfg.no_tun = true;
         let args = cfg.to_cli_args();
-        assert!(args.iter().any(|a| a == "--no-tun"));
-        assert_eq!(
-            args.iter().filter(|a| *a == "--no-tun").count(),
-            1,
-            "no-tun must be emitted exactly once"
-        );
+        assert_eq!(args.iter().filter(|a| *a == "--no-tun").count(), 1);
     }
 
     #[test]
@@ -497,7 +584,6 @@ mod tests {
                 "127.0.0.1:15888",
                 "--mtu",
                 "1380",
-                "--no-tun",
                 "--network-secret",
                 "s3cret",
                 "--peers",
@@ -516,19 +602,30 @@ mod tests {
         cfg.enable_exit_node = true;
         cfg.socks5 = Some("127.0.0.1:1080".parse().unwrap());
         let args = cfg.to_cli_args();
-        assert!(args.windows(2).any(|w| w == ["--subnet", "192.168.1.0/24"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--proxy-networks", "192.168.1.0/24"]));
         assert!(args.contains(&"--proxy-network".to_owned()));
         assert!(args.contains(&"--enable-exit-node".to_owned()));
         assert!(args.windows(2).any(|w| w == ["--socks5", "127.0.0.1:1080"]));
     }
 
     #[test]
-    fn toml_forces_no_tun_and_contains_peers() {
+    fn toml_emits_native_flags_and_peers() {
         let mut cfg = sample_cfg();
-        cfg.no_tun = false; // 仍然必须输出 true
+        cfg.dev_name = Some("et0".into());
+        cfg.enable_kcp_proxy = true;
+        cfg.latency_first = true;
+        cfg.subnets.push("192.168.110.0/24".parse().unwrap());
         let toml = cfg.to_toml();
-        assert!(toml.contains("no_tun = true"), "{toml}");
-        assert!(!toml.contains("no_tun = false"));
+        assert!(toml.contains("no_tun = false"), "{toml}");
+        assert!(toml.contains("bind_device = true"), "{toml}");
+        assert!(toml.contains("accept_dns = false"), "{toml}");
+        assert!(toml.contains("dev_name = \"et0\""), "{toml}");
+        assert!(toml.contains("enable_kcp_proxy = true"), "{toml}");
+        assert!(toml.contains("latency_first = true"), "{toml}");
+        assert!(toml.contains("[[proxy_network]]"), "{toml}");
+        assert!(toml.contains("cidr = \"192.168.110.0/24\""), "{toml}");
         assert!(toml.contains("ipv4 = \"10.144.0.3/24\""));
         assert!(toml.contains("network_name = \"rea-home\""));
         assert!(toml.contains("network_secret = \"s3cret\""));

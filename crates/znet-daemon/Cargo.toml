@@ -12,7 +12,7 @@ name = "znetd"
 path = "src/main.rs"
 
 [features]
-default = ["easytier-native"]
+default = []
 easytier-native = ["znet-overlay/easytier-native"]
 
 [dependencies]

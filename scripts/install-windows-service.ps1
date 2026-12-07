@@ -36,6 +36,17 @@ $command = '"{0}" --service --config "{1}" --socket tcp://127.0.0.1:17777' -f $d
 if ($LASTEXITCODE -ne 0) { throw 'Failed to register service' }
 & sc.exe failure ZNetDaemon reset= 86400 actions= restart/5000/restart/10000/restart/30000 | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'Failed to configure service recovery' }
+
+# Allow inbound connections for znetd (shared exits on EasyTier VIP) and easytier-core (P2P/listeners).
+foreach ($rule in @(
+  @{ Name = 'z-net daemon (znetd)'; Program = $daemon },
+  @{ Name = 'z-net EasyTier (easytier-core)'; Program = (Join-Path $DistDir 'easytier-core.exe') }
+)) {
+  if (Test-Path -LiteralPath $rule.Program) {
+    Remove-NetFirewallRule -DisplayName $rule.Name -ErrorAction SilentlyContinue
+    New-NetFirewallRule -DisplayName $rule.Name -Direction Inbound -Action Allow -Program $rule.Program -Profile Any | Out-Null
+  }
+}
 & sc.exe start ZNetDaemon | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'Failed to start service' }
 (Get-Service ZNetDaemon).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))

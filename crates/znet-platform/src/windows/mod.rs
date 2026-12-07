@@ -28,7 +28,7 @@ pub use route::WindowsRoutePlan;
 #[cfg(target_os = "windows")]
 pub use network::bind_unicast_if;
 #[cfg(target_os = "windows")]
-pub use network::SystemInterfaceSource;
+pub use network::{find_interface_index_by_ipv4, SystemInterfaceSource};
 #[cfg(target_os = "windows")]
 pub use process::SystemIpHelper;
 #[cfg(target_os = "windows")]
