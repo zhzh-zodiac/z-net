@@ -10,14 +10,15 @@
 //! 本实现刻意**只接受** [`Endpoint::Overlay`]：虚拟 VIP 绝不能交给内核路由
 //! （见 `znet-core::Endpoint` 的文档），静默接受 `Direct` 会把组网流量漏到物理网卡。
 
+use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use znet_core::{Endpoint, NetError, NetResult};
 use znet_transport::{
-    BoxDatagram, BoxFuture, BoxStreamAcceptor, BoxStreamConn, InterfaceBinding, OsTransport,
-    Transport,
+    BoxDatagram, BoxFuture, BoxStreamAcceptor, BoxStreamConn, Datagram, InterfaceBinding,
+    OsTransport, Transport,
 };
 
 use crate::provider::{EasyTierProvider, OverlayDataPlane};
@@ -182,7 +183,49 @@ impl Transport for OverlayOsTransport {
             } else {
                 SocketAddr::from(([0u16; 8], 0))
             };
-            self.inner.bind_udp(Endpoint::direct(bind_addr)).await
+            let inner = self.inner.bind_udp(Endpoint::direct(bind_addr)).await?;
+            Ok(Box::new(OverlayOsDatagram(inner)) as BoxDatagram)
+        })
+    }
+}
+
+/// 将底层 `OsDatagram` 的 `Endpoint::Direct` 与上层 `Endpoint::Overlay` 互相翻译，
+/// 使 MagicDNS、组网 SOCKS5 UDP 等上层调用方可以透明向 `Endpoint::Overlay` 收发 UDP。
+struct OverlayOsDatagram(BoxDatagram);
+
+impl Datagram for OverlayOsDatagram {
+    fn send_to<'a>(&'a mut self, buf: &'a [u8], dst: Endpoint) -> BoxFuture<'a, io::Result<usize>> {
+        let translated = match dst {
+            Endpoint::Overlay { ip, port } => Ok(Endpoint::direct(SocketAddr::new(ip, port))),
+            Endpoint::Direct { addr } => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("overlay-os datagram only accepts Endpoint::Overlay, got direct:{addr}"),
+            )),
+        };
+        Box::pin(async move {
+            let dst = translated?;
+            self.0.send_to(buf, dst).await
+        })
+    }
+
+    fn recv_from<'a>(
+        &'a mut self,
+        buf: &'a mut [u8],
+    ) -> BoxFuture<'a, io::Result<(usize, Endpoint)>> {
+        Box::pin(async move {
+            let (n, src) = self.0.recv_from(buf).await?;
+            let overlay_src = match src {
+                Endpoint::Direct { addr } => Endpoint::overlay(addr.ip(), addr.port()),
+                other => other,
+            };
+            Ok((n, overlay_src))
+        })
+    }
+
+    fn local_endpoint(&self) -> Option<Endpoint> {
+        self.0.local_endpoint().map(|ep| match ep {
+            Endpoint::Direct { addr } => Endpoint::overlay(addr.ip(), addr.port()),
+            other => other,
         })
     }
 }

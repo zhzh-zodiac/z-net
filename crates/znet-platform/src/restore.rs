@@ -238,6 +238,34 @@ impl Takeover {
     }
 }
 
+/// 无状态强制网络还原的执行报告（不依赖内存中的 [`Takeover`] 会话）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NetworkResetReport {
+    /// 尝试执行的所有系统命令（单行可读格式）。
+    pub executed: Vec<String>,
+    /// 返回成功（退出码 0）的命令数量。
+    pub succeeded: usize,
+    /// 非致命告警（例如某条残留路由原本就不存在时 `route delete` 返回非零）。
+    pub warnings: Vec<String>,
+}
+
+/// 逐条执行无状态清理命令：单条失败（如目标路由/进程原本不存在）不阻断后续清理。
+pub fn run_best_effort(
+    commands: &[SystemCommand],
+    runner: &mut dyn CommandRunner,
+) -> NetworkResetReport {
+    let mut report = NetworkResetReport::default();
+    for command in commands {
+        let line = command.display_line();
+        report.executed.push(line.clone());
+        match runner.run(command) {
+            Ok(()) => report.succeeded += 1,
+            Err(err) => report.warnings.push(format!("{line}: {err}")),
+        }
+    }
+    report
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

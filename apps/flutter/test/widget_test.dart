@@ -533,7 +533,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byKey(const Key('mesh-network-name')), findsNothing);
-    expect(find.text('znet0 · macbook-studio · EasyTier Mesh'), findsOneWidget);
+    expect(find.text('macbook-studio · EasyTier Mesh'), findsOneWidget);
     expect(find.text('网络 rea-lab'), findsOneWidget);
     expect(find.text('10.144.0.9/24'), findsWidgets);
     expect(find.text('已配置 1 个节点'), findsOneWidget);

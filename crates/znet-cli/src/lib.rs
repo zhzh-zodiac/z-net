@@ -80,6 +80,7 @@ fn timeout_for(command: &Command) -> Option<std::time::Duration> {
         Command::Json(inner) => timeout_for(inner),
         Command::Sub { .. } | Command::SubImportFile { .. } => Some(SUBSCRIPTION_TIMEOUT),
         Command::UrlTest { .. } => Some(URLTEST_TIMEOUT),
+        Command::ResetNetwork { .. } => Some(std::time::Duration::from_secs(15)),
         _ => None,
     }
 }
@@ -136,6 +137,8 @@ pub fn request_for(command: &Command) -> Option<Request> {
             limit: *limit,
             clear: *clear,
         }),
+        Command::ResetNetwork { local: false } => Some(Request::ResetNetwork),
+        Command::ResetNetwork { local: true } => None,
         Command::Validate { .. } => None,
         Command::Help => None,
     }
@@ -184,6 +187,33 @@ pub fn run(parsed: &Parsed) -> NetResult<Outcome> {
         let mut text = format!("config {} OK\n", config.display());
         text.push_str(&serde_json::to_string_pretty(&loaded.summary()).unwrap_or_default());
         return Ok(Outcome::ok(text));
+    }
+
+    if let Command::ResetNetwork { local } = &parsed.command {
+        if *local {
+            let mut runner = znet_platform::SystemRunner;
+            let report = znet_platform::emergency_reset_network(&mut runner);
+            return Ok(Outcome::ok(render_local_reset(&report, None)));
+        }
+        let socket = resolve_socket_path(parsed.socket.as_ref());
+        let client = Client::new(socket).with_timeout(std::time::Duration::from_secs(15));
+        match client.call(&Request::ResetNetwork) {
+            Ok(response) => {
+                let success = response.is_ok();
+                return Ok(Outcome {
+                    text: render(&parsed.command, &response),
+                    success,
+                });
+            }
+            Err(err) => {
+                let mut runner = znet_platform::SystemRunner;
+                let report = znet_platform::emergency_reset_network(&mut runner);
+                return Ok(Outcome::ok(render_local_reset(
+                    &report,
+                    Some(&err.to_string()),
+                )));
+            }
+        }
     }
 
     let socket = resolve_socket_path(parsed.socket.as_ref());
@@ -279,6 +309,25 @@ pub fn run(parsed: &Parsed) -> NetResult<Outcome> {
         text: render(&parsed.command, &response),
         success,
     })
+}
+
+fn render_local_reset(
+    report: &znet_platform::NetworkResetReport,
+    daemon_err: Option<&str>,
+) -> String {
+    let mut lines = Vec::new();
+    if let Some(err) = daemon_err {
+        lines.push(format!("后台服务无响应（{err}），已切换本地强制还原："));
+    } else {
+        lines.push("已执行本地强制网络还原：".to_owned());
+    }
+    lines.push(format!(
+        "共执行 {} 项清理命令（成功 {} 项，忽略/告警 {} 项）",
+        report.executed.len(),
+        report.succeeded,
+        report.warnings.len()
+    ));
+    lines.join("\n")
 }
 
 #[cfg(all(test, unix))]

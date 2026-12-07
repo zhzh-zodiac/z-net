@@ -75,4 +75,23 @@ void main() {
     expect(config, contains('instance_name = "Office-PC"'));
     expect(config, isNot(contains('instance_name = "znet-desktop"')));
   });
+
+  test('emergency network reset scripts clean NRPT/DNS, routes, and processes', () {
+    final win = DaemonLauncher.windowsNetworkResetScript();
+    expect(win, contains('Stop-Service -Name ZNetDaemon'));
+    expect(win, contains('easytier-core'));
+    expect(win, contains('z-net-managed'));
+    expect(win, contains('Remove-DnsClientNrptRule'));
+    expect(win, contains('route delete 0.0.0.0 mask 128.0.0.0'));
+    expect(win, contains('route delete 128.0.0.0 mask 128.0.0.0'));
+    expect(win, contains('route delete 198.18.0.0 mask 255.254.0.0'));
+    expect(win, contains('ipconfig /flushdns'));
+
+    final mac = DaemonLauncher.macosNetworkResetScript();
+    expect(mac, contains('com.znet.daemon'));
+    expect(mac, contains('easytier-core'));
+    expect(mac, contains('198.18.0.1'));
+    expect(mac, contains('route -n delete -net 0.0.0.0/1'));
+    expect(mac, contains('dscacheutil -flushcache'));
+  });
 }

@@ -512,4 +512,54 @@ void main() {
     await tester.pumpAndSettle();
     expect(client.submittedEnableExitNode, true);
   });
+
+  testWidgets('Settings reset-network button resets online and falls back when daemon fails', (
+    tester,
+  ) async {
+    size(tester);
+    final client = MockDaemonClient();
+    await tester.pumpWidget(ZnetApp(client: client));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('同步与设置'));
+    await tester.pumpAndSettle();
+    final resetBtn = find.byKey(const Key('reset-network-button'));
+    await tester.ensureVisible(resetBtn);
+    await tester.tap(resetBtn);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('confirm-reset-network')));
+    await tester.pumpAndSettle();
+    final after = await client.status();
+    expect(after['takeover'], false);
+    expect(after['overlay_enabled'], false);
+
+    // Offline fallback path when daemon RPC fails
+    var fallbackCalled = false;
+    final failing = _FailingResetClient();
+    await tester.pumpWidget(
+      ZnetApp(
+        key: const ValueKey('fallback-reset-app'),
+        client: failing,
+        onEmergencyResetNetwork: () async {
+          fallbackCalled = true;
+          return true;
+        },
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('同步与设置').first);
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(resetBtn);
+    await tester.tap(resetBtn);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('confirm-reset-network')));
+    await tester.pumpAndSettle();
+    expect(fallbackCalled, true);
+  });
+}
+
+class _FailingResetClient extends MockDaemonClient {
+  @override
+  Future<Map<String, dynamic>> resetNetwork() async {
+    throw Exception('daemon unreachable');
+  }
 }

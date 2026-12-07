@@ -101,6 +101,12 @@ try {
     Copy-Item -Path (Join-Path $FlutterRelease '*') -Destination $out -Recurse -Force
     Copy-Item -Path (Join-Path $RepoRoot 'target\release\znetd.exe') -Destination $out -Force
     Copy-Item -Path (Join-Path $RepoRoot 'target\release\znet-cli.exe') -Destination $out -Force
+    foreach ($resetScript in @('reset-network-windows.ps1', 'reset-network-windows.bat')) {
+      $resetPath = Join-Path $PSScriptRoot $resetScript
+      if (Test-Path -LiteralPath $resetPath) {
+        Copy-Item -LiteralPath $resetPath -Destination (Join-Path $out $resetScript) -Force
+      }
+    }
     foreach ($etBin in @('easytier-core.exe', 'easytier-cli.exe', 'Packet.dll')) {
       $etCandidates = @(
         (Join-Path $RepoRoot $etBin),

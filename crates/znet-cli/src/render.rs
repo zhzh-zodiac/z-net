@@ -91,6 +91,30 @@ pub fn render(command: &Command, response: &Response) -> String {
                 }
             }
         }
+        Command::ResetNetwork { .. } => {
+            let executed = data
+                .get("executed")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.len())
+                .unwrap_or(0);
+            let succeeded = data.get("succeeded").and_then(|v| v.as_u64()).unwrap_or(0);
+            let warnings = data
+                .get("warnings")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.len())
+                .unwrap_or(0);
+            let sys = data
+                .get("system_reset_executed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if sys {
+                format!(
+                    "已关闭代理接管与 EasyTier，并完成系统网络还原（执行 {executed} 项，成功 {succeeded} 项，告警 {warnings} 项）"
+                )
+            } else {
+                "已关闭代理接管与 EasyTier（当前为 dry-run 模式，未改动系统路由/DNS）".to_owned()
+            }
+        }
         Command::Help => crate::args::USAGE.to_owned(),
     }
 }

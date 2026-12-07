@@ -658,8 +658,8 @@ extension _NetworkPageExt on _DashboardState {
                               final instanceName =
                                   '${_status['instance_name'] ?? ''}'.trim();
                               return instanceName.isNotEmpty
-                                  ? 'znet0 · $instanceName · EasyTier Mesh'
-                                  : 'znet0 · EasyTier Mesh';
+                                  ? '$instanceName · EasyTier Mesh'
+                                  : 'EasyTier Mesh';
                             }(),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
@@ -753,8 +753,7 @@ extension _NetworkPageExt on _DashboardState {
             overlayEnabled: overlayEnabled,
             instanceName: '${_status['instance_name'] ?? ''}'.trim(),
             virtualIpv4: '${_status['virtual_ipv4'] ?? ''}'.trim(),
-            tunAvailable:
-                _status['tun_available'] == true && _status['takeover'] == true,
+            tunAvailable: overlayRunning,
             onCopyVip: (vip) async {
               await Clipboard.setData(ClipboardData(text: vip));
               _toast('已复制 $vip');

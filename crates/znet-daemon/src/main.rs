@@ -47,6 +47,7 @@ use znet_overlay::{
     EasyTierConfig, EasyTierProvider, OverlayOsTransport, OverlayTransport, PeerInfo, SubnetRoute,
 };
 #[cfg(windows)]
+#[cfg(not(target_os = "windows"))]
 use znet_platform::SystemRunner;
 use znet_platform::{DnsPlan, RoutePlan, TakeoverPlan};
 #[cfg(test)]
@@ -415,6 +416,10 @@ async fn run(args: Args) -> Result<(), String> {
     if args.dry_run {
         return dry_run(config, runtime, state, socket, server).await;
     }
+    state.set_network_reset_hook(Arc::new(|| {
+        let mut runner = znet_platform::SystemRunner;
+        znet_platform::emergency_reset_network(&mut runner)
+    }));
     // 后台覆盖网监督：配置世代变化时热重启 EasyTier，并每 3 秒同步实时对端 / 子网。
     let supervisor = spawn_overlay_supervisor(
         Arc::clone(&state),
@@ -556,6 +561,24 @@ async fn supervise_overlay(
             continue;
         }
 
+        if running && !provider.is_alive() {
+            eprintln!("znetd: warning: easytier-core exited unexpectedly; restarting");
+            stop_exit_servers(&mut exit_server).await;
+            applied_exit_vip = None;
+            overlay_os.update_interface(None);
+            state.set_overlay_transport(None);
+            let _ = stop_overlay(&provider).await;
+            running = false;
+            live_vip = None;
+            state.set_overlay_status(
+                false,
+                Some("easytier-core exited unexpectedly; restarting".into()),
+            );
+            // 重置 applied_network 触发下一拍按当前配置重新拉起。
+            applied_network = None;
+            continue;
+        }
+
         if running {
             let current = state.runtime();
             let runtime_changed = match (&current, &applied_exit_runtime) {
@@ -579,6 +602,7 @@ async fn supervise_overlay(
                 Ok((peers, routes, node_vip)) => {
                     if let Some(vip) = node_vip {
                         live_vip = Some(vip);
+                        state.set_live_virtual_ipv4(vip);
                     }
                     refresh_overlay_transport(&state, &provider, &overlay_os, live_vip);
                     state.update_overlay_snapshot(peers, routes);
@@ -766,9 +790,12 @@ async fn start_exit_servers(
             bind_failed = true;
         }
     }
-    // 若 EasyTier 网卡刚启动尚未配好 VIP 导致 bind 失败，清理局部任务并返回 None，
-    // 让后台 supervisor 在下一轮自动重试，避免 DHCP/异步就绪竞态。
-    if bind_failed && tasks.is_empty() {
+    // 若 EasyTier 网卡刚启动尚未配好 VIP 导致任意端口 bind 失败，中止已启动的局部任务
+    // 并返回 None，让后台 supervisor 在下一轮完整重试，避免部分监听永久缺失。
+    if bind_failed {
+        for task in &tasks {
+            task.0.abort();
+        }
         return None;
     }
     Some(tasks)

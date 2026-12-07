@@ -14,68 +14,75 @@ z-net 把 **虚拟组网（EasyTier）** 与 **多线路分流代理（借鉴 `s
 
 ## 2. 整体架构
 
-### 2.1 核心思路：单 TUN + 统一多 Outbound 模型
+### 2.1 核心思路：双 TUN 解耦 + 统一多 Outbound 模型
 
-每台客户端只由 z-net 管理**唯一一个 TUN**，EasyTier 以 `no-tun` 模式运行，不创建系统网卡、不下发系统路由。
+桌面端（Windows / macOS / Linux）采用 **双 TUN 解耦架构**，让虚拟组网与代理分流各自独立、互不阉割：
+
+1. **网卡 1：EasyTier 原生 TUN（托管官方 `easytier-core` 子进程，`no_tun = false`）**：
+   - `z-net` 默认托管官方原版 `easytier-core`（端口恢复官方标准 `11010`，RPC `127.0.0.1:15888`，默认 `bind_device = true`、`accept_dns = false`）。
+   - EasyTier 原生管理自己的系统虚拟网卡（如 Windows `et0` / macOS `utunY`）、VIP（支持静态或 DHCP）、MTU、对端子网路由、入站/出站、UDP 原端口透传、ICMP/PMTUD、P2P 打洞、KCP/QUIC 代理等全部完整能力。
+   - CrossDesk、SSH、RDP、SMB、Ping 等组网内双向直连流量直接进出 EasyTier 原生 TUN，**完全不经过 `z-net` 代理栈**。
+2. **网卡 2：`z-net` 代理 TUN（如 Windows `znet0` / macOS `utunX`）**：
+   - 使用独立内部链路地址 **`100.127.255.1/30`**（与 `FakeIpPool` `198.18.0.0/15` 及 EasyTier 虚拟网段严格隔离），仅下发自身链路、Fake-IP（`198.18.0.0/15`）及互联网捕获路由（`0.0.0.0/1 + 128.0.0.0/1`）。
+   - **生命周期完全解耦**：主控台「系统接管」开关与「EasyTier 组网」开关互相独立；开关代理接管、热重载规则不会断开 EasyTier 组网与 CrossDesk 连接。
+   - 操作系统按**最长前缀匹配（LPM）**自动分流：虚拟网 CIDR / 家庭子网 → EasyTier 原生 TUN；Fake-IP 与互联网流量 → `z-net` 代理 TUN。
 
 在代理引擎眼里，所有出网目标统一抽象为**命名的 Outbound（线路）**，可并行存在、按规则命中，也可整体切换默认出口：
 
 | 线路类型 | 典型示例 | 承载方式 | 说明 |
 | --- | --- | --- | --- |
-| **本地直连** | `Direct` | 物理网卡直连（绑定物理接口） | 国内流量、私网段、容器 VPN 网关 IP 旁路 |
+| **本地直连** | `Direct` | 物理网卡直连（`OsTransport` 绑定物理接口） | 国内流量、私网段、容器 VPN 网关 IP 旁路 |
 | **本地服务出口** | `docker-atrust`（`127.0.0.1:1080`） | 本机 SOCKS5 / HTTP CONNECT | 无需写 Clash 脚本，且可进一步经 EasyTier 共享给手机/其他设备 |
-| **应用型组网出口** | 组网内 Mac/Windows 或旁路由代理（如 `OpenClash` `vip:7893`） | 经 EasyTier 虚拟 Socket 走标准 SOCKS5（TCP+UDP）或 HTTP CONNECT | 桌面端无需开启系统转发/NAT，天然兼容第三方 SOCKS5/HTTP 代理 |
-| **路由器型组网出口** | 已有 EasyTier 的 OpenWrt 旁路由 | EasyTier 原生 L3 exit node / 子网代理 | 旁路由无需安装 z-net，适合家庭网段访问与整机 L3 出网 |
-| **外部代理节点** | Trojan / Hysteria2 / SS / Snell 等 | `rea-proto-*` 直连上游 | 复用已有协议栈 |
+| **应用型组网出口** | 组网内 Mac/Windows 或旁路由代理（如 `OpenClash` `vip:7893`） | 经 `OverlayOsTransport`（强绑定 EasyTier TUN 接口索引）走标准 SOCKS5（TCP+UDP）或 HTTP CONNECT | 零双层 `smoltcp` 损耗；EasyTier 断线时快速失败防环路 |
+| **路由器型组网出口** | 已有 EasyTier 的 OpenWrt 旁路由 | EasyTier 原生子网代理 / L3 exit | 旁路由无需安装 z-net，家庭网段由 EasyTier 原生路由直达 |
+| **外部代理节点** | AnyTLS / Trojan / Hysteria2 / SS / VMess 等 | `znet-proxy` 经物理网卡直连上游 | 复用已有协议栈 |
 
 ### 2.2 架构图
 
 ```mermaid
 flowchart LR
-    UI["z-net App UI<br/>(组网 / 线路管理 / 场景一键开关)"]
-    TUN["单 TUN + 内置 DNS (fake-IP)<br/>(utun / Wintun / iOS packetFlow)"]
-    ROUTE{"按地址分流"}
+    UI["z-net App UI<br/>(独立开关: EasyTier 组网 / 系统代理接管 / 场景)"]
 
-    subgraph ClientEngine["客户端分流与协议栈"]
-        STACK["四元组 TCP/UDP 终结 (smoltcp)<br/>+ 进程路径识别 (桌面端)"]
-        RULE["规则引擎 (域名 / IP / 进程)<br/>+ 场景开关状态 (enabled)"]
+    subgraph OSRoute["操作系统路由表 (最长前缀匹配 LPM)"]
+        R1["精确路由: 虚拟网 CIDR / 家庭子网<br/>(由 easytier-core 自行维护)"]
+        R2["接管路由: Fake-IP + 互联网 /1<br/>(198.18.0.0/15, 0.0.0.0/1, 128.0.0.0/1)"]
     end
 
-    subgraph TransportLayer["统一传输层 (Transport)"]
-        OS["OsTransport (物理网卡 / 回环)"]
-        OV["OverlayTransport (EasyTier 虚拟 Socket)"]
+    subgraph Overlay["托管官方 easytier-core (no_tun = false)"]
+        ET_TUN["EasyTier 原生 TUN (et0 / utunY)<br/>持有真实 VIP (静态 / DHCP)"]
+        MESH["完整原生能力: P2P打洞 / 入站 / UDP透传 / ICMP / 子网"]
     end
 
-    subgraph Overlay["EasyTier 覆盖网 (no-tun)"]
-        MESH["P2P 穿透 / 发现 / 中继 / 子网路由"]
+    subgraph ClientEngine["z-net 代理引擎"]
+        TUN["z-net 代理 TUN (znet0 / utunX)<br/>独立地址 100.127.255.1/30"]
+        DNS["内置 DNS (Fake-IP + MagicDNS 后缀桥接)"]
+        STACK["四元组 TCP/UDP 终结 (znet-stack)<br/>+ 进程路径识别"]
+        RULE["规则引擎 (域名 / IP / 进程 / 场景开关)"]
+        OS["OsTransport (绑定物理网卡)"]
+        OV["OverlayOsTransport (强绑定 EasyTier TUN 索引)"]
+        EXIT["共享出口服务端 (exit_server)<br/>直接 bind VIP:Port"]
     end
 
-    ATRUST["本机 docker-atrust<br/>(127.0.0.1:1080 SOCKS5)"]
-    ROUTER["旁路由 (已有 EasyTier)<br/>子网代理 / OpenClash HTTP / L3 Exit"]
-    LAN["家庭局域网 (NAS)"]
-    PEER_EXIT["组网内桌面出口 (Windows / macOS)<br/>SOCKS5/HTTP 服务端 → 直连或上游"]
-    UP["外部代理节点 / 互联网"]
+    ATRUST["本机 docker-atrust (127.0.0.1:1080)"]
+    PEER["组网对端 (CrossDesk / 旁路由 / 共享出口)"]
+    UP["物理网卡 / 外部代理 / 互联网"]
 
+    UI -.-> MESH
     UI -.-> TUN
     UI -.-> RULE
-    TUN --> ROUTE
-    ROUTE -->|"1. 虚拟网 IP / 家庭子网 / 整机 L3 出口"| MESH
-    ROUTE -->|"2. 规则分流流量 (含 fake-IP)"| STACK
-    STACK --> RULE
 
-    RULE -->|"公司内网场景"| OS
-    OS -->|"SOCKS5 (ATYP=3 传域名)"| ATRUST
-    RULE -->|"直连 / 外部代理"| OS
+    R1 <-->|"双向 L3 透传 (CrossDesk / SSH / Ping)"| ET_TUN
+    ET_TUN <--> MESH
+    MESH -->|"bind_device=true 防环路"| UP
+    MESH <-->|"P2P / 中继"| PEER
+
+    R2 --> TUN --> DNS --> STACK --> RULE
+    DNS -->|"*.et.net MagicDNS"| OV
+    RULE -->|"公司内网 / 直连 / 外部代理"| OS
+    OS --> ATRUST
     OS --> UP
-
-    RULE -->|"AI 专线 / 组网出口场景"| OV
-    OV <--> MESH
-
-    MESH -->|"子网路由 / L3 Exit"| ROUTER
-    ROUTER --> LAN
-    MESH -->|"HTTP / SOCKS5"| ROUTER
-    MESH -->|"SOCKS5 / HTTP"| PEER_EXIT
-    PEER_EXIT --> UP
+    RULE -->|"组网代理出口 (如 10.144.0.2:7893)"| OV --> ET_TUN
+    ET_TUN -->|"对端访问共享出口"| EXIT --> OS
 ```
 
 ### 2.3 关键数据流与防坑约定
@@ -124,12 +131,17 @@ pub trait Transport: Send + Sync {
 }
 ```
 
-### 3.2 EasyTier 接入方式（基于 EasyTier 2.7 实查）
+### 3.2 EasyTier 接入方式（双 TUN 托管官方子进程）
 
-EasyTier 2.7 的 `portable-core` 重构提供了 `proxy-smoltcp-stack` feature 与 `DATA_PLANE_ABI` 虚拟 socket 接口（`data_plane_tcp_connect` / `data_plane_udp_bind` 等），核心许可为 **LGPL-3.0**。工程上有两条清晰路径：
+桌面端默认采用 **托管官方 `easytier-core` 子进程（`no_tun = false`）**：
 
-1. **进程内嵌入（适合自用 / 开源分发 / iOS）**：引入锁定 commit 的 `easytier-core`（启用 `proxy-smoltcp-stack`、`no-tun`），由 `OverlayTransport` 对接虚拟 socket。
-2. **独立进程 + 本机 IPC / 内置 SOCKS5（适合桌面端闭源分发，或作为低成本 Plan B）**：桌面端将 `easytier-core` 作为子进程运行，彻底隔离 LGPL 链接边界与上游 API 漂移；原型期也可直接利用 EasyTier 原生 `--no-tun` + `--socks5` 快速验证。
+1. **零阉割与强隔离**：直接运行官方发行版 `easytier-core -c <temp.toml>`，默认恢复官方标准端口 `11010` 与回环 RPC `127.0.0.1:15888`，支持 `easytier-cli` 零参数排障，彻底隔离 LGPL-3.0 静态链接边界与上游编译依赖；支持透传完整原生参数（DHCP、`dev_name`、KCP/QUIC 代理、P2P/延迟优先、MagicDNS、原始 TOML 片段）。
+2. **双 TUN 防环路与 DNS 协同**：
+   - EasyTier 侧默认开启 `bind_device = true` 且 `accept_dns = false`（不修改宿主机 DNS）；
+   - `z-net` 侧 `OverlayOsTransport` 强制绑定到 EasyTier 原生 TUN 的实时接口索引（`IP_BOUND_IF` / `IP_UNICAST_IF`），EasyTier 未就绪或断线时直接报错拦截（anti-loop guard），绝不回落默认路由；
+   - `z-net` 内置 DNS 将 `*.et.net`（或配置的 `tld_dns_zone`）后缀经 `OverlayOsTransport` 桥接转发至 EasyTier MagicDNS（`100.100.100.101:53`）；
+   - `exit_server` 严格 `bind(vip, port)` 监听在 EasyTier 实时 VIP 上，并在 DHCP/网卡异步就绪期间由 supervisor 自动重试，同时监控子进程存活并在意外退出时自动拉起。
+3. **可选嵌入模式（`easytier-native` feature）**：保留给未来 iOS `NEPacketTunnelProvider` 等单 TUN 沙箱平台按需启用，不再绑架桌面端架构。
 
 ### 3.3 借鉴 `surge/surge-rs` 的逻辑（基于实查代码）
 

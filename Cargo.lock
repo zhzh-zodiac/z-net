@@ -5342,6 +5342,7 @@ dependencies = [
  "serde_json",
  "znet-core",
  "znet-daemon",
+ "znet-platform",
 ]
 
 [[package]]

@@ -34,10 +34,11 @@ pub const DEFAULT_PATTERNS: &[&str] = &[
     "*.time.apple.com",
     // STUN：NAT 类型探测必须直达
     "stun.*",
-    // EasyTier 中继 / 发现
+    // EasyTier 中继 / 发现 / MagicDNS
     "*.easytier.cn",
     "*.easytier.top",
     "easytier.*",
+    "*.et.net",
     // aTrust 登录 / 认证
     "*.sangfor.com",
     "*.sangfor.com.cn",

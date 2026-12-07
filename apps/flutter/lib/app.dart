@@ -25,6 +25,7 @@ class ZnetApp extends StatefulWidget {
     this.launcher,
     this.onEnsureDaemon,
     this.onInstallService,
+    this.onEmergencyResetNetwork,
     this.onDisposeDaemon,
   });
   final DaemonClient client;
@@ -32,6 +33,7 @@ class ZnetApp extends StatefulWidget {
   final DaemonLauncher? launcher;
   final Future<void> Function()? onEnsureDaemon;
   final Future<bool> Function()? onInstallService;
+  final Future<bool> Function()? onEmergencyResetNetwork;
   final VoidCallback? onDisposeDaemon;
 
   @override
@@ -78,6 +80,7 @@ class _ZnetAppState extends State<ZnetApp> {
       launcher: widget.launcher,
       onEnsureDaemon: widget.onEnsureDaemon,
       onInstallService: widget.onInstallService,
+      onEmergencyResetNetwork: widget.onEmergencyResetNetwork,
       themeMode: mode,
       onThemeChanged: (next) => setState(() => mode = next),
     ),
@@ -92,6 +95,7 @@ class Dashboard extends StatefulWidget {
     this.launcher,
     this.onEnsureDaemon,
     this.onInstallService,
+    this.onEmergencyResetNetwork,
     this.themeMode = ThemeMode.system,
     this.onThemeChanged,
   });
@@ -100,6 +104,7 @@ class Dashboard extends StatefulWidget {
   final DaemonLauncher? launcher;
   final Future<void> Function()? onEnsureDaemon;
   final Future<bool> Function()? onInstallService;
+  final Future<bool> Function()? onEmergencyResetNetwork;
   final ThemeMode themeMode;
   final ValueChanged<ThemeMode>? onThemeChanged;
 

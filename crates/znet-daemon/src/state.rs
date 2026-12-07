@@ -202,6 +202,10 @@ struct Inner {
     overlay_generation: u64,
 }
 
+/// 无状态强制网络还原回调（由真实模式 `znetd` 注入；`--dry-run` 与单测缺省为 `None`）。
+pub type NetworkResetHook =
+    Arc<dyn Fn() -> znet_platform::NetworkResetReport + Send + Sync>;
+
 /// 守护进程共享状态。
 pub struct DaemonState {
     inner: Mutex<Inner>,
@@ -211,6 +215,7 @@ pub struct DaemonState {
     overlay_transport: crate::runtime::OverlaySlot,
     config_path: Option<PathBuf>,
     mutation: Mutex<()>,
+    network_reset_hook: Mutex<Option<NetworkResetHook>>,
 }
 
 impl Default for DaemonState {
@@ -250,7 +255,24 @@ impl DaemonState {
             overlay_transport: Default::default(),
             config_path: None,
             mutation: Mutex::new(()),
+            network_reset_hook: Mutex::new(None),
         }
+    }
+
+    /// 注入系统级强制网络还原回调（仅真实模式启用）。
+    pub fn set_network_reset_hook(&self, hook: NetworkResetHook) {
+        *self.network_reset_hook.lock().unwrap() = Some(hook);
+    }
+
+    /// 获取系统级强制网络还原回调的克隆（供异步任务放到阻塞线程池执行）。
+    pub fn clone_network_reset_hook(&self) -> Option<NetworkResetHook> {
+        self.network_reset_hook.lock().unwrap().clone()
+    }
+
+    /// 执行系统级强制网络还原；未注入（如 `--dry-run`）时返回 `None`。
+    pub fn run_network_reset(&self) -> Option<znet_platform::NetworkResetReport> {
+        let hook = self.clone_network_reset_hook()?;
+        Some(hook())
     }
 
     pub fn with_config_path(mut self, path: PathBuf) -> Self {
@@ -657,6 +679,12 @@ impl DaemonState {
     /// 当前配置里的静态对端。
     pub fn peers_config(&self) -> Vec<String> {
         self.inner.lock().unwrap().peers_config.clone()
+    }
+
+    /// 更新实时虚拟 IP（用于 DHCP 模式下同步 EasyTier 动态分配的 VIP）。
+    pub fn set_live_virtual_ipv4(&self, virtual_ipv4: IpNet) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.virtual_ipv4 = Some(virtual_ipv4);
     }
 
     /// 记录 EasyTier 子进程状态（后台 supervisor 维护）。

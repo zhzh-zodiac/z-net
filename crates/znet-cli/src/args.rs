@@ -108,6 +108,10 @@ pub enum Command {
         limit: Option<usize>,
         clear: bool,
     },
+    /// 紧急一键还原网络配置（默认走 daemon，连不上或传 `--local` 时直接本地清理）。
+    ResetNetwork {
+        local: bool,
+    },
     /// 帮助。
     Help,
 }
@@ -178,6 +182,7 @@ znet-cli - z-net 控制与压测工具
   znet-cli scene toggle <名称> [--on|--off]
                                         一键开关场景（缺省为翻转）
   znet-cli conns                        查看活跃连接与命中场景/线路
+  znet-cli reset-network [--local]      一键还原系统网络配置（关闭接管/EasyTier 并清理路由与 DNS）
   znet-cli exit set --name <线路名>      设置默认出口
   znet-cli bench [--rounds <次数>]       控制面往返压测（默认 10 次）
   znet-cli validate --config <路径>      本地校验 znet.toml（不需要 daemon）
@@ -269,6 +274,16 @@ fn parse_command(positional: &[String]) -> Result<Command, UsageError> {
             ensure_only(positional, 1, "conns takes no arguments")?;
             Ok(Command::Conns)
         }
+        "reset-network" => match positional.get(1).map(String::as_str) {
+            None => Ok(Command::ResetNetwork { local: false }),
+            Some("--local") => {
+                ensure_only(positional, 2, "reset-network --local takes no extra arguments")?;
+                Ok(Command::ResetNetwork { local: true })
+            }
+            Some(other) => Err(UsageError::new(format!(
+                "unknown reset-network option: {other} (use --local)"
+            ))),
+        },
         "log" => match positional.get(1).map(String::as_str) {
             Some("on") => {
                 ensure_only(positional, 2, "log on takes no extra arguments")?;

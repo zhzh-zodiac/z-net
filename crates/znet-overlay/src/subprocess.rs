@@ -119,15 +119,20 @@ impl ProcessEasyTierCli {
     }
 
     fn query(&self, rpc_portal: &SocketAddr, sub: &str) -> NetResult<String> {
-        let output = Command::new(&self.bin)
-            .arg("-p")
+        let mut cmd = Command::new(&self.bin);
+        cmd.arg("-p")
             .arg(rpc_portal.to_string())
             .arg("-o")
             .arg("json")
             .arg(sub)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|err| {
+            .stdin(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let output = cmd.output().map_err(|err| {
                 NetError::Io(io::Error::new(
                     err.kind(),
                     format!(
@@ -350,6 +355,12 @@ impl EasyTierProvider for SubprocessEasyTierProvider {
         if let Some(parent) = self.core_bin.parent().filter(|p| !p.as_os_str().is_empty()) {
             cmd.current_dir(parent);
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
         let mut child = cmd.spawn().map_err(|err| {
             if let Some(path) = &config_file {
                 let _ = std::fs::remove_file(path);
@@ -435,6 +446,10 @@ impl EasyTierProvider for SubprocessEasyTierProvider {
             .map(|running| running.rpc_portal)
             .ok_or_else(|| NetError::Unsupported("easytier-core is not running".into()))?;
         self.query_peers(&rpc)
+    }
+
+    fn is_alive(&self) -> bool {
+        self.is_running()
     }
 
     fn local_node(&self) -> NetResult<Option<LocalNodeInfo>> {

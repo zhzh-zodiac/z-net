@@ -197,6 +197,8 @@ pub enum Request {
         #[serde(default)]
         clear: bool,
     },
+    /// 紧急一键还原网络配置：关闭代理接管与 EasyTier（保留配置），并执行无状态强制路由/DNS 清理。
+    ResetNetwork,
 }
 
 /// 控制响应。
@@ -600,6 +602,66 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
             state.set_phase(crate::state::Phase::Stopping);
             Response::ok(json!({ "shutdown": true }))
         }
+        Request::ResetNetwork => {
+            if let Err(err) = disable_takeover_and_overlay(state) {
+                return Response::err(err);
+            }
+            let report = state.run_network_reset();
+            reset_network_response(state, report)
+        }
+    }
+}
+
+fn disable_takeover_and_overlay(state: &DaemonState) -> Result<(), String> {
+    state.set_takeover_desired(false);
+    state.set_takeover_error(None);
+    if state.runtime().is_some() {
+        state
+            .update_config(None, |config| {
+                config.daemon.auto_takeover = false;
+                config.network.enabled = false;
+                Ok(())
+            })
+            .map_err(|err| err.to_string())?;
+        if let Some(runtime) = state.runtime() {
+            let network = &runtime.config().network;
+            state.set_network_config(
+                network.network_name.clone(),
+                Some(network.virtual_ipv4),
+                network.peers.clone(),
+                network.subnets.iter().map(ToString::to_string).collect(),
+            );
+            state.update_overlay(Vec::new(), Some(network.virtual_ipv4));
+        }
+    }
+    state.set_overlay_status(false, None);
+    state.registry().converge_all();
+    Ok(())
+}
+
+fn reset_network_response(
+    state: &DaemonState,
+    report: Option<znet_platform::NetworkResetReport>,
+) -> Response {
+    match report {
+        Some(report) => Response::ok(json!({
+            "takeover_disabled": true,
+            "overlay_disabled": true,
+            "system_reset_executed": true,
+            "phase": state.phase().as_str(),
+            "executed": report.executed,
+            "succeeded": report.succeeded,
+            "warnings": report.warnings,
+        })),
+        None => Response::ok(json!({
+            "takeover_disabled": true,
+            "overlay_disabled": true,
+            "system_reset_executed": false,
+            "phase": state.phase().as_str(),
+            "executed": Vec::<String>::new(),
+            "succeeded": 0usize,
+            "warnings": Vec::<String>::new(),
+        })),
     }
 }
 
@@ -709,6 +771,26 @@ fn outbound_view(outbound: &OutboundConfig) -> Value {
 ///
 /// `server` 用这个入口；其它命令仍然走同步的 [`handle`]，保持既有行为不变。
 pub async fn handle_async(state: &DaemonState, request: &Request) -> Response {
+    if matches!(request, Request::ResetNetwork) {
+        if let Err(err) = disable_takeover_and_overlay(state) {
+            return Response::err(err);
+        }
+        // 给正在运行的 takeover_cycle 最多 3 秒完成优雅释放（销毁 Wintun / 逆序回滚），
+        // 再执行无状态强清兜底。
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while state.status().takeover && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let report = tokio::task::spawn_blocking({
+            let hook = state.clone_network_reset_hook();
+            move || hook.map(|f| f())
+        })
+        .await
+        .ok()
+        .flatten();
+        crate::logging::warn("reset-network", "completed emergency network reset");
+        return reset_network_response(state, report);
+    }
     if matches!(
         request,
         Request::SubscriptionRefresh { .. } | Request::SubscriptionUpsert { refresh: true, .. }
@@ -1892,6 +1974,47 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
         let decoded = decode_response(&encode_response(&err).unwrap()).unwrap();
         assert!(!decoded.ok);
         assert_eq!(decoded.error.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn reset_network_disables_takeover_and_overlay_preserves_config_and_runs_hook() {
+        let path = std::env::temp_dir().join(format!(
+            "znet-api-reset-network-{}.toml",
+            std::process::id()
+        ));
+        let state = configured_state(path.clone());
+        let original_network = state.runtime().unwrap().config().network.clone();
+        assert_eq!(
+            encode_request(&Request::ResetNetwork).unwrap(),
+            "{\"cmd\":\"reset-network\"}\n"
+        );
+        assert!(handle(&state, &Request::SetTakeover { enabled: true }).is_ok());
+        assert!(handle(&state, &Request::SetOverlay { enabled: true }).is_ok());
+        assert!(state.takeover_desired());
+        assert!(state.status().overlay_enabled);
+
+        state.set_network_reset_hook(std::sync::Arc::new(|| znet_platform::NetworkResetReport {
+            executed: vec!["cleanup-nrpt".into(), "ipconfig /flushdns".into()],
+            succeeded: 2,
+            warnings: Vec::new(),
+        }));
+
+        let resp = handle(&state, &Request::ResetNetwork);
+        assert!(resp.is_ok(), "{:?}", resp.error);
+        let data = resp.data.unwrap();
+        assert_eq!(data["takeover_disabled"], true);
+        assert_eq!(data["overlay_disabled"], true);
+        assert_eq!(data["system_reset_executed"], true);
+        assert_eq!(data["succeeded"], 2);
+        assert!(!state.takeover_desired());
+        assert!(!state.status().overlay_enabled);
+
+        let saved = ZnetConfig::load_validated(&path).unwrap();
+        assert!(!saved.daemon.auto_takeover);
+        assert!(!saved.network.enabled);
+        assert_eq!(saved.network.network_name, original_network.network_name);
+        assert_eq!(saved.network.virtual_ipv4, original_network.virtual_ipv4);
+        let _ = std::fs::remove_file(path);
     }
 
     fn stdlib_net(s: &str) -> ipnet::IpNet {

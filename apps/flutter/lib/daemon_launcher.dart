@@ -310,6 +310,88 @@ if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
     return false;
   }
 
+  /// Elevated Windows PowerShell script used as an offline fallback when
+  /// `znetd` is unreachable or wedged. Stops the service/processes, removes
+  /// z-net NRPT rules and residual routes, and flushes the DNS cache.
+  static String windowsNetworkResetScript() => '''
+\$ErrorActionPreference = 'Continue'
+Stop-Service -Name ZNetDaemon -Force -ErrorAction SilentlyContinue
+Get-Process -Name znetd, easytier-core -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { \$_.Comment -eq 'z-net-managed' } | ForEach-Object { Remove-DnsClientNrptRule -Name \$_.Name -Force -ErrorAction SilentlyContinue }
+& route delete 0.0.0.0 mask 128.0.0.0 2>\$null | Out-Null
+& route delete 128.0.0.0 mask 128.0.0.0 2>\$null | Out-Null
+& route delete 198.18.0.0 mask 255.254.0.0 2>\$null | Out-Null
+& route delete 10.144.144.0 mask 255.255.255.0 2>\$null | Out-Null
+& ipconfig /flushdns | Out-Null
+exit 0
+''';
+
+  /// Elevated macOS shell script used as an offline fallback when `znetd` is
+  /// unreachable or wedged.
+  static String macosNetworkResetScript() => r'''
+#!/bin/bash
+set +e
+launchctl bootout system/com.znet.daemon 2>/dev/null || true
+pkill -9 znetd easytier-core 2>/dev/null || true
+route -n delete -net 0.0.0.0/1 2>/dev/null || true
+route -n delete -net 128.0.0.0/1 2>/dev/null || true
+route -n delete -net 198.18.0.0/15 2>/dev/null || true
+route -n delete -net 10.144.144.0/24 2>/dev/null || true
+networksetup -listallnetworkservices 2>/dev/null | tail -n +2 | grep -v '^\*' | while IFS= read -r s; do
+  if networksetup -getdnsservers "$s" 2>/dev/null | grep -qx '198.18.0.1'; then
+    networksetup -setdnsservers "$s" Empty 2>/dev/null || true
+  fi
+done
+dscacheutil -flushcache 2>/dev/null || true
+killall -HUP mDNSResponder 2>/dev/null || true
+exit 0
+''';
+
+  /// Runs an elevated local cleanup script directly (without relying on
+  /// `znetd` RPC) so the user can recover connectivity even if the daemon is
+  /// hung or crashed.
+  Future<bool> emergencyResetNetworkElevated() async {
+    if (!Platform.isWindows && !Platform.isMacOS) return false;
+    Directory? tempDir;
+    try {
+      tempDir = await Directory.systemTemp.createTemp('znet-net-reset-');
+      if (Platform.isWindows) {
+        final script = File(
+          '${tempDir.path}${Platform.pathSeparator}reset-network.ps1',
+        );
+        await script.writeAsString(windowsNetworkResetScript());
+        final scriptArgument = _psQuote('"${script.path}"');
+        final command =
+            "\$p = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden "
+            "-PassThru -Wait -ArgumentList @('-NoProfile','-ExecutionPolicy',"
+            "'Bypass','-File','$scriptArgument'); exit \$p.ExitCode";
+        final result = await _commandRunner('powershell.exe', [
+          '-NoProfile',
+          '-Command',
+          command,
+        ]);
+        return result.exitCode == 0;
+      } else {
+        final script = File('${tempDir.path}/reset-network.sh');
+        await script.writeAsString(macosNetworkResetScript());
+        final escapedPath = _appleScriptQuote(script.path);
+        final appleScript =
+            'do shell script "/bin/bash " & quoted form of "$escapedPath" '
+            'with administrator privileges';
+        final result = await _commandRunner('osascript', ['-e', appleScript]);
+        return result.exitCode == 0;
+      }
+    } catch (_) {
+      return false;
+    } finally {
+      if (tempDir != null) {
+        try {
+          await tempDir.delete(recursive: true);
+        } catch (_) {}
+      }
+    }
+  }
+
   /// Derives a safe default EasyTier `instance_name` from the OS hostname.
   static String defaultInstanceName({String? rawHostname}) {
     var name = (rawHostname ?? Platform.localHostname).trim();

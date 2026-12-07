@@ -2,6 +2,7 @@
 
 pub mod dns;
 pub mod plan;
+pub mod reset;
 pub mod route;
 pub mod tun;
 
@@ -11,6 +12,7 @@ pub use dns::{
     resolve_dns_service, snapshot_service_dns, DnsPlan, DEFAULT_SERVICE,
 };
 pub use plan::TakeoverPlan;
+pub use reset::{emergency_reset, emergency_reset_commands};
 pub use route::{
     check_missing_takeover_routes, ensure_ifscope_default_route, has_ifscope_default_route,
     macos_ifscope_default_pair, parse_route_get_gateway, parse_route_get_interface,

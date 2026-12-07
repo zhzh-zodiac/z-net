@@ -141,6 +141,7 @@ abstract class DaemonClient {
   });
   Future<Map<String, dynamic>> setTakeover(bool enabled);
   Future<Map<String, dynamic>> setOverlay(bool enabled);
+  Future<Map<String, dynamic>> resetNetwork();
   Future<Map<String, dynamic>> setLogging(bool enabled);
   Future<Map<String, dynamic>> logs({int limit = 200, bool clear = false});
   Future<Map<String, dynamic>> netJoin({
@@ -372,6 +373,11 @@ abstract class _SocketDaemonClient implements DaemonClient {
   @override
   Future<Map<String, dynamic>> setOverlay(bool enabled) async =>
       DaemonProtocol.object(await request('set-overlay', {'enabled': enabled}));
+
+  @override
+  Future<Map<String, dynamic>> resetNetwork() async => DaemonProtocol.object(
+    await request('reset-network', const {}, const Duration(seconds: 15)),
+  );
 
   @override
   Future<Map<String, dynamic>> setLogging(bool enabled) async =>

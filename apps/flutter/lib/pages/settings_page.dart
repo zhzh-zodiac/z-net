@@ -121,6 +121,79 @@ extension _SettingsPageExt on _DashboardState {
     );
   }
 
+  Future<void> _confirmResetNetwork() async {
+    if (_busy) return;
+    final palette = ZnetColors.of(context);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text(
+          '还原网络配置',
+          style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+        ),
+        content: SizedBox(
+          width: 440,
+          child: Text(
+            '将立即关闭代理接管与 EasyTier，强制清理残留虚拟路由与系统 DNS 规则并刷新 DNS 缓存，使本机快速恢复直连上网。\n\n你的节点、订阅和组网配置都会保留，不会被删除。',
+            style: TextStyle(
+              fontSize: 12.5,
+              height: 1.5,
+              color: palette.textSecondary,
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            key: const Key('confirm-reset-network'),
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('立即还原'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    await _resetNetwork();
+  }
+
+  Future<void> _resetNetwork() async {
+    if (_busy) return;
+    _updateState(() => _busy = true);
+    _toast('正在还原系统网络配置...');
+    try {
+      await _client.resetNetwork();
+      if (!mounted) return;
+      await _refresh(silent: true);
+      if (!mounted) return;
+      _toast('网络配置已还原，已恢复直连上网');
+    } catch (error) {
+      if (!mounted) return;
+      if (!_demo && widget.onEmergencyResetNetwork != null) {
+        _toast('后台服务无响应，正在请求管理员权限执行离线急救还原...');
+        try {
+          final ok = await widget.onEmergencyResetNetwork!();
+          if (!mounted) return;
+          if (ok) {
+            await _refresh(silent: true);
+            if (!mounted) return;
+            _toast('已通过离线急救脚本还原系统网络');
+          } else {
+            _toast('离线还原未完成，请检查管理员授权或运行急救脚本');
+          }
+        } catch (fallbackError) {
+          if (mounted) _toast('还原失败：$fallbackError');
+        }
+      } else {
+        _toast('还原失败：$error');
+      }
+    } finally {
+      if (mounted) _updateState(() => _busy = false);
+    }
+  }
+
   Future<void> _setLogging(bool enabled) async {
     if (_busy) return;
     _updateState(() => _busy = true);
@@ -330,6 +403,21 @@ extension _SettingsPageExt on _DashboardState {
                               : '安装 / 重装后台服务（免 UAC）',
                         ),
                       ),
+                    OutlinedButton.icon(
+                      key: const Key('reset-network-button'),
+                      onPressed: _busy ? null : _confirmResetNetwork,
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: palette.amber,
+                        side: BorderSide(
+                          color: palette.amber.withValues(alpha: 0.55),
+                        ),
+                      ),
+                      icon: const Icon(
+                        Icons.settings_backup_restore_rounded,
+                        size: 16,
+                      ),
+                      label: const Text('还原网络配置'),
+                    ),
                     if (json != null)
                       OutlinedButton.icon(
                         key: const Key('copy-snapshot'),

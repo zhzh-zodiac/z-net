@@ -48,6 +48,9 @@ Future<void> main() async {
           : Platform.isMacOS
           ? () => launcher.installMacosHelper(client)
           : null,
+      onEmergencyResetNetwork: launcher == null
+          ? null
+          : () => launcher.emergencyResetNetworkElevated(),
       onDisposeDaemon: launcher?.dispose,
     ),
   );

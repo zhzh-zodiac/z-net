@@ -720,6 +720,29 @@ class MockDaemonClient implements DaemonClient {
   }
 
   @override
+  Future<Map<String, dynamic>> resetNetwork() async {
+    _takeover = false;
+    _overlayEnabled = false;
+    _connections.clear();
+    _epoch++;
+    return {
+      'takeover_disabled': true,
+      'overlay_disabled': true,
+      'system_reset_executed': true,
+      'phase': 'paused',
+      'executed': [
+        'cleanup-managed-nrpt',
+        'route delete 0.0.0.0 mask 128.0.0.0',
+        'route delete 128.0.0.0 mask 128.0.0.0',
+        'route delete 198.18.0.0 mask 255.254.0.0',
+        'ipconfig /flushdns',
+      ],
+      'succeeded': 5,
+      'warnings': <String>[],
+    };
+  }
+
+  @override
   Future<Map<String, dynamic>> netJoin({
     String? instanceName,
     required String networkName,

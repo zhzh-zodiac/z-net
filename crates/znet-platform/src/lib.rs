@@ -53,7 +53,31 @@ pub use process::{
     LsofSocket, MacProcessResolver, MockProcessResolver, ProcessMatch, ProcessResolver, SocketKey,
     SocketProto, SystemExecutor,
 };
-pub use restore::{CommandPair, CommandRunner, DryRun, SystemCommand, SystemRunner, Takeover};
+pub use restore::{
+    run_best_effort, CommandPair, CommandRunner, DryRun, NetworkResetReport, SystemCommand,
+    SystemRunner, Takeover,
+};
+
+/// 按当前编译目标平台返回无状态强制网络还原命令清单。
+pub fn emergency_reset_commands() -> Vec<SystemCommand> {
+    #[cfg(windows)]
+    {
+        windows::emergency_reset_commands()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::emergency_reset_commands()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        Vec::new()
+    }
+}
+
+/// 按当前编译目标平台执行无状态强制网络还原。
+pub fn emergency_reset_network(runner: &mut dyn CommandRunner) -> NetworkResetReport {
+    run_best_effort(&emergency_reset_commands(), runner)
+}
 
 /// 本 crate 当前实现的平台形态。
 pub const PLATFORM_IMPL: &str = "macos-utun";

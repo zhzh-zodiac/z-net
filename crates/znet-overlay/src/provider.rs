@@ -218,6 +218,11 @@ pub trait EasyTierProvider: Send + Sync {
         Ok(routes)
     }
 
+    /// 实例进程是否仍存活（用于后台 supervisor 及时发现子进程异常退出并自动拉起）。
+    fn is_alive(&self) -> bool {
+        true
+    }
+
     /// 本机节点实时信息（含 DHCP 分配后的真实 VIP 等）；默认返回 `None`。
     fn local_node(&self) -> NetResult<Option<LocalNodeInfo>> {
         Ok(None)

@@ -7,6 +7,7 @@ mod dns;
 mod network;
 mod plan;
 mod process;
+mod reset;
 mod route;
 #[cfg(windows)]
 mod service;
@@ -23,6 +24,7 @@ pub use process::{
     matches_exe, matches_path_prefix, normalize_windows_path, IpHelperConnection, IpHelperSource,
     WindowsProcessResolver,
 };
+pub use reset::{emergency_reset, emergency_reset_commands};
 pub use route::WindowsRoutePlan;
 
 #[cfg(target_os = "windows")]
