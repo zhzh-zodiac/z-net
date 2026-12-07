@@ -105,101 +105,165 @@ pub struct ZnetConfig {
     pub daemon: DaemonConfig,
 }
 
-impl ZnetConfig {
-    /// Write a complete configuration through a temporary file in the same directory.
-    pub fn save_atomic(&self, path: impl AsRef<Path>) -> NetResult<()> {
-        use std::io::Write;
-        let path = path.as_ref();
-        let text = toml::to_string_pretty(self)
-            .map_err(|err| NetError::Config(format!("cannot serialize config: {err}")))?;
-        let directory = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let filename = path
-            .file_name()
-            .ok_or_else(|| NetError::Config("config path has no filename".into()))?;
-        for nonce in 0..100 {
-            let temporary = directory.join(format!(
-                ".{}.{}.{}.tmp",
-                filename.to_string_lossy(),
-                std::process::id(),
-                nonce
-            ));
-            let file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary);
-            let mut file = match file {
-                Ok(file) => file,
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(err) => {
-                    return Err(NetError::Config(format!(
-                        "cannot create temporary config: {err}"
-                    )))
-                }
-            };
-            let permissions = std::fs::metadata(path)
-                .ok()
-                .map(|metadata| metadata.permissions());
-            #[cfg(unix)]
-            let permissions = permissions.or_else(|| {
-                use std::os::unix::fs::PermissionsExt;
-                Some(std::fs::Permissions::from_mode(0o600))
-            });
-            if let Some(permissions) = permissions {
-                if let Err(err) = file.set_permissions(permissions) {
-                    let _ = std::fs::remove_file(&temporary);
-                    return Err(NetError::Config(format!(
-                        "cannot preserve config permissions: {err}"
-                    )));
-                }
-            }
-            let result = (|| -> std::io::Result<()> {
-                file.write_all(text.as_bytes())?;
-                file.sync_all()?;
-                drop(file);
-                std::fs::rename(&temporary, path)?;
-                if let Ok(directory_file) = std::fs::File::open(directory) {
-                    let _ = directory_file.sync_all();
-                }
-                Ok(())
-            })();
-            if let Err(err) = result {
-                let _ = std::fs::remove_file(&temporary);
+/// 读取配置文件原始文本，优先按 UTF-8 解码，失败时回退到 GB18030（兼容 GBK / CP936）。
+///
+/// 返回 `(去除 UTF-8 BOM 后的文本, 是否经历了 GBK/GB18030 转码)`。
+pub fn read_config_text(path: impl AsRef<Path>) -> NetResult<(String, bool)> {
+    let path = path.as_ref();
+    let bytes = std::fs::read(path).map_err(|err| {
+        NetError::Config(format!("cannot read config {}: {err}", path.display()))
+    })?;
+    match String::from_utf8(bytes) {
+        Ok(text) => {
+            let cleaned = text
+                .strip_prefix('\u{feff}')
+                .map(str::to_owned)
+                .unwrap_or(text);
+            Ok((cleaned, false))
+        }
+        Err(err) => {
+            let bytes = err.into_bytes();
+            let (decoded, _, had_errors) = encoding_rs::GB18030.decode(&bytes);
+            if had_errors {
                 return Err(NetError::Config(format!(
-                    "cannot write config {}: {err}",
+                    "cannot read config {}: file is neither valid UTF-8 nor GBK/GB18030",
                     path.display()
                 )));
             }
-            return Ok(());
+            Ok((decoded.into_owned(), true))
         }
-        Err(NetError::Config(
-            "cannot allocate temporary config filename".into(),
-        ))
     }
-    /// 从文件读取并解析（不做校验）。
+}
+
+/// 原子写入配置文本（通过同目录临时文件 + sync + rename，并保留原文件权限）。
+///
+/// Windows 上自动添加 UTF-8 BOM，避免 PowerShell 5.1 或旧版记事本将无 BOM UTF-8
+/// 误判为系统默认 GBK（CP936）导致再次保存时中文乱码。
+fn write_text_atomic(path: &Path, text: &str) -> NetResult<()> {
+    use std::io::Write;
+    let directory = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let filename = path
+        .file_name()
+        .ok_or_else(|| NetError::Config("config path has no filename".into()))?;
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    for nonce in 0..100 {
+        let temporary = directory.join(format!(
+            ".{}.{}.{}.tmp",
+            filename.to_string_lossy(),
+            std::process::id(),
+            nonce
+        ));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary);
+        let mut file = match file {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(NetError::Config(format!(
+                    "cannot create temporary config: {err}"
+                )))
+            }
+        };
+        let permissions = std::fs::metadata(path)
+            .ok()
+            .map(|metadata| metadata.permissions());
+        #[cfg(unix)]
+        let permissions = permissions.or_else(|| {
+            use std::os::unix::fs::PermissionsExt;
+            Some(std::fs::Permissions::from_mode(0o600))
+        });
+        if let Some(permissions) = permissions {
+            if let Err(err) = file.set_permissions(permissions) {
+                let _ = std::fs::remove_file(&temporary);
+                return Err(NetError::Config(format!(
+                    "cannot preserve config permissions: {err}"
+                )));
+            }
+        }
+        let result = (|| -> std::io::Result<()> {
+            #[cfg(windows)]
+            file.write_all(b"\xEF\xBB\xBF")?;
+            file.write_all(body.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&temporary, path)?;
+            if let Ok(directory_file) = std::fs::File::open(directory) {
+                let _ = directory_file.sync_all();
+            }
+            Ok(())
+        })();
+        if let Err(err) = result {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(NetError::Config(format!(
+                "cannot write config {}: {err}",
+                path.display()
+            )));
+        }
+        return Ok(());
+    }
+    Err(NetError::Config(
+        "cannot allocate temporary config filename".into(),
+    ))
+}
+
+impl ZnetConfig {
+    /// Write a complete configuration through a temporary file in the same directory.
+    pub fn save_atomic(&self, path: impl AsRef<Path>) -> NetResult<()> {
+        let text = toml::to_string_pretty(self)
+            .map_err(|err| NetError::Config(format!("cannot serialize config: {err}")))?;
+        write_text_atomic(path.as_ref(), &text)
+    }
+
+    /// 从文件读取并解析（不做校验；自动兼容 UTF-8 BOM 与 GBK/GB18030）。
     pub fn load(path: impl AsRef<Path>) -> NetResult<Self> {
         let path = path.as_ref();
-        let text = std::fs::read_to_string(path).map_err(|err| {
-            NetError::Config(format!("cannot read config {}: {err}", path.display()))
-        })?;
+        let (text, _) = read_config_text(path)?;
         let mut config = Self::parse(&text)
             .map_err(|err| NetError::Config(format!("invalid config {}: {err}", path.display())))?;
         config.source_path = Some(path.to_path_buf());
         Ok(config)
     }
 
-    /// 解析 TOML 文本（不做校验）。
+    /// 解析 TOML 文本（不做校验；自动忽略开头的 UTF-8 BOM）。
     pub fn parse(text: &str) -> NetResult<Self> {
+        let text = text.trim_start_matches('\u{feff}');
         toml::from_str(text).map_err(|err| NetError::Config(format!("toml parse error: {err}")))
     }
 
-    /// 从文件读取、解析并校验。
+    /// 从文件读取、解析并校验（纯读，不改写原文件）。
     pub fn load_validated(path: impl AsRef<Path>) -> NetResult<Self> {
         let config = Self::load(path)?;
         config.validate()?;
         Ok(config)
+    }
+
+    /// 从文件读取、解析并校验；若原文件为 GBK/GB18030，校验通过后自动原子重写为 UTF-8（保留注释与排版）。
+    ///
+    /// 返回 `(配置, 是否已从 GBK/GB18030 转换为 UTF-8)`。
+    pub fn load_validated_and_normalize_encoding(
+        path: impl AsRef<Path>,
+    ) -> NetResult<(Self, bool)> {
+        let path = path.as_ref();
+        let (text, converted_from_gbk) = read_config_text(path)?;
+        let mut config = Self::parse(&text)
+            .map_err(|err| NetError::Config(format!("invalid config {}: {err}", path.display())))?;
+        config.source_path = Some(path.to_path_buf());
+        config.validate()?;
+        if converted_from_gbk {
+            if let Err(err) = write_text_atomic(path, &text) {
+                eprintln!(
+                    "warn: config {} was decoded from GBK/GB18030 but could not be rewritten as UTF-8: {err}",
+                    path.display()
+                );
+                return Ok((config, false));
+            }
+        }
+        Ok((config, converted_from_gbk))
     }
 
     /// 全量校验。任何一条不合格都返回 `NetError::Config`。
@@ -2204,5 +2268,97 @@ down_mbps = 100
             udp: true,
         };
         assert!(empty_pw.to_outbound().is_err());
+    }
+
+    #[test]
+    fn parse_strips_utf8_bom() {
+        let with_bom = format!("\u{feff}{MINIMAL}");
+        let cfg = ZnetConfig::parse(&with_bom).expect("UTF-8 BOM config should parse");
+        assert_eq!(cfg.network.instance_name, "node");
+    }
+
+    #[test]
+    fn load_normalizes_gbk_config_to_utf8_preserving_comments() {
+        let unique = format!(
+            "znet-gbk-test-{}-{}.toml",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(unique);
+        let source = format!(
+            "# 中文注释应当被保留\n{MINIMAL}\n\
+             [[outbounds]]\n\
+             name = \"direct\"\n\
+             type = \"direct\"\n\
+             \n\
+             [[scenes]]\n\
+             id = \"lan\"\n\
+             name = \"内网\"\n\
+             outbound = \"direct\"\n\
+             rules = [\"DOMAIN-SUFFIX,corp.internal\"]\n\
+             \n\
+             [[scenes]]\n\
+             id = \"wall\"\n\
+             name = \"墙外\"\n\
+             outbound = \"direct\"\n\
+             rules = [\"DOMAIN-SUFFIX,example.com\"]\n"
+        );
+        let (gbk_bytes, _, had_unmappable) = encoding_rs::GB18030.encode(&source);
+        assert!(!had_unmappable);
+        assert!(
+            std::str::from_utf8(&gbk_bytes).is_err(),
+            "test fixture must be non-UTF-8 GBK bytes"
+        );
+        std::fs::write(&path, &gbk_bytes).unwrap();
+
+        let (cfg, converted) = ZnetConfig::load_validated_and_normalize_encoding(&path).unwrap();
+        assert!(converted, "should report GBK -> UTF-8 conversion");
+        assert_eq!(cfg.scenes[0].name, "内网");
+        assert_eq!(cfg.scenes[1].name, "墙外");
+
+        // 文件已被重写为合法 UTF-8，且保留注释。
+        let rewritten = std::fs::read_to_string(&path).expect("rewritten file must be valid UTF-8");
+        assert!(rewritten.contains("# 中文注释应当被保留"));
+        assert!(rewritten.contains("name = \"内网\""));
+        assert!(rewritten.contains("name = \"墙外\""));
+
+        // 二次加载不再触发转码。
+        let (cfg2, converted2) = ZnetConfig::load_validated_and_normalize_encoding(&path).unwrap();
+        assert!(!converted2);
+        assert_eq!(cfg2.scenes[0].name, "内网");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn load_does_not_overwrite_invalid_gbk_config() {
+        let unique = format!(
+            "znet-gbk-invalid-{}-{}.toml",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(unique);
+        let source = format!(
+            "{MINIMAL}\n\
+             [[scenes]]\n\
+             id = \"broken\"\n\
+             name = \"内网\"\n\
+             outbound = \"nonexistent-outbound\"\n\
+             rules = [\"DOMAIN-SUFFIX,corp.internal\"]\n"
+        );
+        let (gbk_bytes, _, _) = encoding_rs::GB18030.encode(&source);
+        std::fs::write(&path, &gbk_bytes).unwrap();
+
+        assert!(ZnetConfig::load_validated_and_normalize_encoding(&path).is_err());
+        let after = std::fs::read(&path).unwrap();
+        assert_eq!(after, gbk_bytes.as_ref(), "invalid config must not be overwritten");
+
+        let _ = std::fs::remove_file(&path);
     }
 }

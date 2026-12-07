@@ -5356,6 +5356,7 @@ dependencies = [
 name = "znet-daemon"
 version = "0.1.0"
 dependencies = [
+ "encoding_rs",
  "ipnet",
  "nix",
  "rcgen",

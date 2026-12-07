@@ -161,11 +161,21 @@ where
 }
 
 async fn run(args: Args) -> Result<(), String> {
-    let config = ZnetConfig::load_validated(&args.config)
-        .map_err(|err| format!("config {}: {err}", args.config.display()))?;
+    let (config, converted_from_gbk) =
+        ZnetConfig::load_validated_and_normalize_encoding(&args.config)
+            .map_err(|err| format!("config {}: {err}", args.config.display()))?;
 
     let log_path = default_log_path(&args.config, args.service);
     znet_daemon::logging::init(config.daemon.debug_logging, Some(log_path.clone()));
+
+    if converted_from_gbk {
+        let msg = format!(
+            "detected GBK/GB18030 encoding in {}, converted and saved as UTF-8",
+            args.config.display()
+        );
+        println!("encoding     {msg}");
+        znet_daemon::logging::info("config", &msg);
+    }
 
     println!("config       {}", args.config.display());
     println!(

@@ -199,9 +199,7 @@ pub fn run(parsed: &Parsed) -> NetResult<Outcome> {
 
     // `reload` 把配置文本一起发给 daemon，由 daemon 做最终校验与热替换。
     if let Command::Reload { config } = &parsed.command {
-        let text = std::fs::read_to_string(config).map_err(|err| {
-            znet_core::NetError::Config(format!("cannot read config {}: {err}", config.display()))
-        })?;
+        let (text, _) = znet_daemon::config::read_config_text(config)?;
         let response = client.call(&Request::Reload { config: Some(text) })?;
         let success = response.is_ok();
         return Ok(Outcome {

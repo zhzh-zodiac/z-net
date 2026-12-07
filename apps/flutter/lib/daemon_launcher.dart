@@ -612,7 +612,10 @@ auto_takeover = false
       }
     }
     if (!configFile.existsSync()) {
-      await configFile.writeAsString(buildDefaultConfig());
+      final initial = Platform.isWindows
+          ? '\uFEFF${buildDefaultConfig()}'
+          : buildDefaultConfig();
+      await configFile.writeAsString(initial);
     }
     return configFile.path;
   }
