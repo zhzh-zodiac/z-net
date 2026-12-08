@@ -48,6 +48,10 @@ pub struct MetricsConfig {
     pub record_domains: bool,
     /// 是否记录本机进程明细（隐私开关，默认 true）。
     pub record_processes: bool,
+    /// 可选内嵌只读 Web 监控面板监听地址（如 `"127.0.0.1:17780"` 或 EasyTier VIP `"10.144.0.1:17780"`）。
+    /// 默认关闭（`None`），适合无 GUI Linux 服务器在组网内或通过 SSH 转发查看图表。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_listen: Option<String>,
 }
 
 impl Default for MetricsConfig {
@@ -62,6 +66,7 @@ impl Default for MetricsConfig {
             closed_conns_limit: DEFAULT_CLOSED_CONNS_LIMIT,
             record_domains: true,
             record_processes: true,
+            web_listen: None,
         }
     }
 }

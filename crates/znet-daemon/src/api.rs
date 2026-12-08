@@ -1899,6 +1899,8 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
                 "windows-wintun"
             } else if cfg!(target_os = "macos") {
                 "macos-utun"
+            } else if cfg!(target_os = "linux") {
+                "linux-headless"
             } else {
                 "generic"
             }

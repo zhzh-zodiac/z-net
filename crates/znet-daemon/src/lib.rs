@@ -45,6 +45,7 @@ pub mod server;
 pub mod sharing;
 pub mod snapshot;
 pub mod state;
+pub mod web_metrics;
 
 use std::path::PathBuf;
 

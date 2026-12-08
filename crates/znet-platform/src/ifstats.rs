@@ -359,7 +359,78 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+/// Parse Linux `/proc/net/dev` content into [`InterfaceBytes`] entries.
+///
+/// `flags_lookup` returns `(is_up, is_loopback)` for a given interface name.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_proc_net_dev<F>(content: &str, flags_lookup: F) -> Vec<InterfaceBytes>
+where
+    F: Fn(&str) -> (bool, bool),
+{
+    let mut entries = Vec::new();
+    for line in content.lines().skip(2) {
+        let Some((raw_name, stats)) = line.split_once(':') else {
+            continue;
+        };
+        let name = raw_name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let mut fields = stats.split_whitespace();
+        let Some(rx_bytes) = fields.next().and_then(|v| v.parse::<u64>().ok()) else {
+            continue;
+        };
+        // /proc/net/dev columns after ':':
+        // 0: rx_bytes, 1..=7: rx_packets..rx_multicast, 8: tx_bytes
+        let Some(tx_bytes) = fields.nth(7).and_then(|v| v.parse::<u64>().ok()) else {
+            continue;
+        };
+        let (is_up, is_loopback) = flags_lookup(name);
+        entries.push(InterfaceBytes {
+            name: name.to_owned(),
+            rx_bytes,
+            tx_bytes,
+            is_up,
+            is_loopback,
+        });
+    }
+    entries
+}
+
+/// Parse Linux `/sys/class/net/<iface>/flags` hex string into `(is_up, is_loopback)`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_linux_iface_flags(raw: &str) -> Option<(bool, bool)> {
+    const IFF_UP: u32 = 0x1;
+    const IFF_LOOPBACK: u32 = 0x8;
+    let trimmed = raw.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    let flags = u32::from_str_radix(hex, 16).ok()?;
+    Some(((flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) != 0))
+}
+
+#[cfg(target_os = "linux")]
+mod platform {
+    use std::fs;
+    use std::io;
+
+    use super::{parse_linux_iface_flags, parse_proc_net_dev, InterfaceBytes};
+
+    pub(super) fn sample_interface_bytes() -> io::Result<Vec<InterfaceBytes>> {
+        let content = fs::read_to_string("/proc/net/dev")?;
+        Ok(parse_proc_net_dev(&content, |name| {
+            let flags_path = format!("/sys/class/net/{name}/flags");
+            fs::read_to_string(&flags_path)
+                .ok()
+                .and_then(|raw| parse_linux_iface_flags(&raw))
+                .unwrap_or_else(|| (true, name == "lo"))
+        }))
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 mod platform {
     use std::io;
 
@@ -571,5 +642,46 @@ mod tests {
         let layered = sample_layered_bytes(None, None, None)
             .expect("sample_layered_bytes should succeed");
         let _ = (entries.len(), layered);
+    }
+
+    #[test]
+    fn parse_proc_net_dev_extracts_linux_counters_and_flags() {
+        let sample = "\
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo: 123456      100    0    0    0     0          0         0   123456      100    0    0    0     0       0          0
+  eth0: 987654321  5000    0    0    0     0          0         0 123456789   4000    0    0    0     0       0          0
+   et0: 111222      300    0    0    0     0          0         0   333444      200    0    0    0     0       0          0
+docker0: 999          1    0    0    0     0          0         0      888        1    0    0    0     0       0          0
+";
+        let entries = parse_proc_net_dev(sample, |name| match name {
+            "lo" => parse_linux_iface_flags("0x9\n").unwrap(),
+            "docker0" => parse_linux_iface_flags("0x1002\n").unwrap(), // down
+            _ => parse_linux_iface_flags("0x1003\n").unwrap(),         // up
+        });
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].name, "lo");
+        assert!(entries[0].is_up && entries[0].is_loopback);
+        assert_eq!(entries[1].name, "eth0");
+        assert_eq!(entries[1].rx_bytes, 987654321);
+        assert_eq!(entries[1].tx_bytes, 123456789);
+        assert!(entries[1].is_up && !entries[1].is_loopback);
+        assert_eq!(entries[2].name, "et0");
+        assert_eq!(entries[2].rx_bytes, 111222);
+        assert_eq!(entries[2].tx_bytes, 333444);
+        assert!(!entries[3].is_up);
+
+        let layered = aggregate_interface_bytes(&entries, None, None, Some("eth0"));
+        assert_eq!(
+            layered,
+            LayeredInterfaceBytes {
+                physical_rx: 987654321,
+                physical_tx: 123456789,
+                znet_tun_rx: 0,
+                znet_tun_tx: 0,
+                easytier_tun_rx: 111222,
+                easytier_tun_tx: 333444,
+            }
+        );
     }
 }

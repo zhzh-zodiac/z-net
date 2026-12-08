@@ -1231,6 +1231,8 @@ impl DaemonState {
                 "windows-wintun"
             } else if cfg!(target_os = "macos") {
                 "macos-utun"
+            } else if cfg!(target_os = "linux") {
+                "linux-headless"
             } else {
                 "generic"
             }
@@ -1389,6 +1391,8 @@ mod tests {
                 "windows-wintun"
             } else if cfg!(target_os = "macos") {
                 "macos-utun"
+            } else if cfg!(target_os = "linux") {
+                "linux-headless"
             } else {
                 "generic"
             }

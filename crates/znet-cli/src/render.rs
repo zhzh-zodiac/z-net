@@ -125,6 +125,11 @@ pub fn render(command: &Command, response: &Response) -> String {
                 "已关闭代理接管与 EasyTier（当前为 dry-run 模式，未改动系统路由/DNS）".to_owned()
             }
         }
+        Command::MetricsOverview { .. } => render_metrics_overview(&data),
+        Command::MetricsBreakdown { .. } => render_metrics_breakdown(&data),
+        Command::MetricsHistory { .. } => render_metrics_history(&data),
+        Command::MetricsReset { .. } => render_metrics_reset(&data),
+        Command::MetricsTop { .. } => "metrics top: interactive live mode".to_owned(),
         Command::Help => crate::args::USAGE.to_owned(),
     }
 }
@@ -984,5 +989,304 @@ mod subscription_render_tests {
             assert!(text.contains(expected), "{text}");
         }
         assert!(render_subscriptions(&Response::err("failed")).contains("failed"));
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut val = bytes as f64;
+    let mut idx = 0usize;
+    while val >= 1024.0 && idx < UNITS.len() - 1 {
+        val /= 1024.0;
+        idx += 1;
+    }
+    if val >= 100.0 {
+        format!("{val:.0} {}", UNITS[idx])
+    } else if val >= 10.0 {
+        format!("{val:.1} {}", UNITS[idx])
+    } else {
+        format!("{val:.2} {}", UNITS[idx])
+    }
+}
+
+fn format_speed(bps: u64) -> String {
+    format!("{}/s", format_bytes(bps))
+}
+
+/// 将一组数值序列渲染为 Unicode Sparkline 波形（`▁▂▃▄▅▆▇█`）。
+pub fn render_sparkline(values: &[u64]) -> String {
+    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    if values.is_empty() {
+        return "-".to_owned();
+    }
+    let max = values.iter().copied().max().unwrap_or(0);
+    if max == 0 {
+        return "▁".repeat(values.len());
+    }
+    values
+        .iter()
+        .map(|&v| {
+            let idx = ((v as f64 / max as f64) * 7.0).round() as usize;
+            BARS[idx.min(7)]
+        })
+        .collect()
+}
+
+fn render_layer_line(label: &str, layer: Option<&Value>) -> String {
+    let Some(l) = layer else {
+        return format!("{label:<14} -");
+    };
+    let up = l.get("up_bps").and_then(Value::as_u64).unwrap_or(0);
+    let down = l.get("down_bps").and_then(Value::as_u64).unwrap_or(0);
+    let b_up = l.get("bytes_up").and_then(Value::as_u64).unwrap_or(0);
+    let b_down = l.get("bytes_down").and_then(Value::as_u64).unwrap_or(0);
+    let p_up = l.get("peak_up_bps").and_then(Value::as_u64).unwrap_or(0);
+    let p_down = l.get("peak_down_bps").and_then(Value::as_u64).unwrap_or(0);
+    format!(
+        "{label:<14} 实时 ↑ {:<11} ↓ {:<11} | 累计 ↑ {:<9} ↓ {:<9} | 峰值 ↑ {:<11} ↓ {}",
+        format_speed(up),
+        format_speed(down),
+        format_bytes(b_up),
+        format_bytes(b_down),
+        format_speed(p_up),
+        format_speed(p_down),
+    )
+}
+
+fn extract_series_totals(data: &Value, field: &str) -> Vec<u64> {
+    data.get(field)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|p| {
+                    let up = p.get("up_bps").and_then(Value::as_u64).unwrap_or(0);
+                    let dn = p.get("down_bps").and_then(Value::as_u64).unwrap_or(0);
+                    up.saturating_add(dn)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 渲染 `metrics overview`。
+pub fn render_metrics_overview(data: &Value) -> String {
+    let mut out = String::new();
+    let enabled = data.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    let active = data
+        .get("active_connections")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let closed = data
+        .get("closed_connections_buffered")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let db_size = data.get("db_size_bytes").and_then(Value::as_u64).unwrap_or(0);
+    let db_max = data.get("db_max_bytes").and_then(Value::as_u64).unwrap_or(0);
+
+    let _ = writeln!(
+        out,
+        "监控状态: {} | 活跃连接: {} (已关闭缓冲: {}) | DB: {} / {}",
+        if enabled { "已开启" } else { "已关闭" },
+        active,
+        closed,
+        format_bytes(db_size),
+        format_bytes(db_max)
+    );
+    let _ = writeln!(out, "{}", render_layer_line("整机物理网卡", data.get("host_physical")));
+    let _ = writeln!(out, "{}", render_layer_line("EasyTier 隧道", data.get("easytier")));
+    let _ = writeln!(out, "{}", render_layer_line("共享出口代转", data.get("proxy_shared")));
+    let _ = writeln!(out, "{}", render_layer_line("本机代理流量", data.get("proxy_local")));
+
+    let host_wave = render_sparkline(&extract_series_totals(data, "series_host"));
+    let et_wave = render_sparkline(&extract_series_totals(data, "series_easytier"));
+    let shared_wave = render_sparkline(&extract_series_totals(data, "series_proxy"));
+    let _ = writeln!(out, "物理波形:     {host_wave}");
+    let _ = writeln!(out, "EasyTier波形: {et_wave}");
+    let _ = write!(out, "代理/出口波形:{shared_wave}");
+    out
+}
+
+/// 渲染 `metrics breakdown`。
+pub fn render_metrics_breakdown(data: &Value) -> String {
+    let dim = data.get("dim").and_then(Value::as_str).unwrap_or("-");
+    let range = data.get("range").and_then(Value::as_str).unwrap_or("-");
+    let total_up = data.get("total_bytes_up").and_then(Value::as_u64).unwrap_or(0);
+    let total_dn = data.get("total_bytes_down").and_then(Value::as_u64).unwrap_or(0);
+    let mut out = format!(
+        "维度: {dim} | 范围: {range} | 总计 ↑ {} / ↓ {}\n",
+        format_bytes(total_up),
+        format_bytes(total_dn)
+    );
+    let items = data
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if items.is_empty() {
+        out.push_str("（暂无流量记录）");
+        return out;
+    }
+    let _ = writeln!(
+        out,
+        "{:<24} {:>12} {:>12} {:>10} {:>10} {:>7} {:>6}",
+        "对象", "实时上行", "实时下行", "累计上行", "累计下行", "连接", "占比"
+    );
+    for it in &items {
+        let key = it.get("key").and_then(Value::as_str).unwrap_or("-");
+        let up_bps = it.get("up_bps").and_then(Value::as_u64).unwrap_or(0);
+        let dn_bps = it.get("down_bps").and_then(Value::as_u64).unwrap_or(0);
+        let b_up = it.get("bytes_up").and_then(Value::as_u64).unwrap_or(0);
+        let b_dn = it.get("bytes_down").and_then(Value::as_u64).unwrap_or(0);
+        let act = it.get("active_conns").and_then(Value::as_u64).unwrap_or(0);
+        let tot_c = it.get("total_conns").and_then(Value::as_u64).unwrap_or(0);
+        let pct = it.get("share_pct").and_then(Value::as_f64).unwrap_or(0.0);
+        let _ = writeln!(
+            out,
+            "{:<24} {:>12} {:>12} {:>10} {:>10} {:>7} {:>5.1}%",
+            key,
+            format_speed(up_bps),
+            format_speed(dn_bps),
+            format_bytes(b_up),
+            format_bytes(b_dn),
+            format!("{act}/{tot_c}"),
+            pct
+        );
+    }
+    out.trim_end().to_owned()
+}
+
+/// 渲染 `metrics history`。
+pub fn render_metrics_history(data: &Value) -> String {
+    let scope = data.get("scope_type").and_then(Value::as_str).unwrap_or("total");
+    let key = data.get("scope_key").and_then(Value::as_str).unwrap_or("");
+    let range = data.get("range").and_then(Value::as_str).unwrap_or("-");
+    let bucket_secs = data.get("bucket_secs").and_then(Value::as_u64).unwrap_or(0);
+    let points = data
+        .get("points")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut out = format!("历史趋势: {scope}");
+    if !key.is_empty() {
+        let _ = write!(out, " ({key})");
+    }
+    let _ = writeln!(out, " | 范围: {range} | 分桶粒度: {bucket_secs}s | 点数: {}", points.len());
+    if points.is_empty() {
+        out.push_str("（暂无历史分桶数据）");
+        return out;
+    }
+    let totals: Vec<u64> = points
+        .iter()
+        .map(|p| {
+            p.get("bytes_up").and_then(Value::as_u64).unwrap_or(0)
+                + p.get("bytes_down").and_then(Value::as_u64).unwrap_or(0)
+        })
+        .collect();
+    let sum_up: u64 = points
+        .iter()
+        .map(|p| p.get("bytes_up").and_then(Value::as_u64).unwrap_or(0))
+        .sum();
+    let sum_dn: u64 = points
+        .iter()
+        .map(|p| p.get("bytes_down").and_then(Value::as_u64).unwrap_or(0))
+        .sum();
+    let _ = writeln!(
+        out,
+        "区间累计: ↑ {} / ↓ {} | 趋势: {}",
+        format_bytes(sum_up),
+        format_bytes(sum_dn),
+        render_sparkline(&totals)
+    );
+    out.trim_end().to_owned()
+}
+
+/// 渲染 `metrics reset`。
+pub fn render_metrics_reset(data: &Value) -> String {
+    let target = data.get("target").and_then(Value::as_str).unwrap_or("-");
+    let db_size = data.get("db_size_bytes").and_then(Value::as_u64).unwrap_or(0);
+    format!("监控统计已重置（target={target}，当前 DB 大小 {}）", format_bytes(db_size))
+}
+
+/// 渲染 `metrics top` 单帧终端实时看板。
+pub fn render_metrics_top_frame(
+    status: Option<&Value>,
+    overview: Option<&Value>,
+    breakdown: Option<&Value>,
+    dim: znet_daemon::metrics::MetricDimension,
+    interval_secs: u64,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "=== z-net 实时监控看板 (每 {}s 刷新, Ctrl-C 退出) ===",
+        interval_secs
+    );
+    if let Some(st) = status {
+        let platform = st.get("platform").and_then(Value::as_str).unwrap_or("-");
+        let vip = st.get("virtual_ipv4").and_then(Value::as_str).unwrap_or("-");
+        let overlay_ok = st
+            .get("overlay_running")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let peers_cnt = st
+            .get("peers")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let exits_ok = st
+            .get("shared_exit_status")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter(|e| e.get("running").and_then(Value::as_bool).unwrap_or(false))
+                    .count()
+            })
+            .unwrap_or(0);
+        let _ = writeln!(
+            out,
+            "平台: {platform} | EasyTier: {} | VIP: {vip} | 在线对端: {peers_cnt} | 共享出口运行中: {exits_ok}",
+            if overlay_ok { "在线" } else { "离线" }
+        );
+    }
+    let _ = writeln!(out, "------------------------------------------------------------------");
+    if let Some(ov) = overview {
+        let _ = writeln!(out, "{}", render_metrics_overview(ov));
+    }
+    let _ = writeln!(out, "------------------------------------------------------------------");
+    let _ = writeln!(out, "Top 流量排行 (dim={}):", dim.as_str());
+    if let Some(bd) = breakdown {
+        let _ = writeln!(out, "{}", render_metrics_breakdown(bd));
+    }
+    out
+}
+
+#[cfg(test)]
+mod metrics_render_tests {
+    use super::*;
+
+    #[test]
+    fn sparkline_and_metrics_overview_render_cleanly() {
+        assert_eq!(render_sparkline(&[0, 50, 100]), "▁▅█");
+        let ov = serde_json::json!({
+            "enabled": true,
+            "active_connections": 4,
+            "closed_connections_buffered": 12,
+            "db_size_bytes": 4096,
+            "db_max_bytes": 52428800,
+            "host_physical": {"up_bps": 2048, "down_bps": 10240, "bytes_up": 1048576, "bytes_down": 2097152, "peak_up_bps": 4096, "peak_down_bps": 20480},
+            "easytier": {"up_bps": 1024, "down_bps": 5120, "bytes_up": 524288, "bytes_down": 1048576, "peak_up_bps": 2048, "peak_down_bps": 10240},
+            "proxy_shared": {"up_bps": 1024, "down_bps": 5120, "bytes_up": 524288, "bytes_down": 1048576, "peak_up_bps": 2048, "peak_down_bps": 10240},
+            "proxy_local": {"up_bps": 0, "down_bps": 0, "bytes_up": 0, "bytes_down": 0, "peak_up_bps": 0, "peak_down_bps": 0},
+            "series_host": [{"ts": 1, "up_bps": 100, "down_bps": 200}, {"ts": 2, "up_bps": 300, "down_bps": 600}],
+            "series_easytier": [],
+            "series_proxy": []
+        });
+        let text = render_metrics_overview(&ov);
+        assert!(text.contains("整机物理网卡"), "{text}");
+        assert!(text.contains("共享出口代转"), "{text}");
+        assert!(text.contains("活跃连接: 4"), "{text}");
     }
 }

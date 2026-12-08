@@ -746,11 +746,119 @@ pub fn find_interface_index_by_ipv4(target: std::net::Ipv4Addr) -> Option<std::n
         let name = find_ifconfig_interface_by_ipv4(&text, target)?;
         std::num::NonZeroU32::new(interface_index(&name))
     }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        let output = std::process::Command::new("ip")
+            .args(["-o", "-4", "addr", "show"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let name = parse_ip_addr_ipv4(&text, target)?;
+        std::num::NonZeroU32::new(interface_index(&name))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         let _ = target;
         None
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn parse_ip_addr_ipv4(output: &str, target: std::net::Ipv4Addr) -> Option<String> {
+    let target_str = target.to_string();
+    for line in output.lines() {
+        // Format: "2: eth0    inet 10.0.0.5/24 brd ... scope global eth0\ ..."
+        let mut fields = line.split_whitespace();
+        let _idx = fields.next()?;
+        let iface = fields.next()?;
+        while let Some(tok) = fields.next() {
+            if tok == "inet" {
+                if let Some(cidr) = fields.next() {
+                    let ip = cidr.split('/').next().unwrap_or(cidr);
+                    if ip == target_str {
+                        return Some(iface.trim_end_matches(':').to_owned());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 解析 Linux `/proc/net/route` 中的默认 IPv4 路由，返回 `(interface_name, gateway_ipv4)`。
+///
+/// 按 Metric 从小到大选取第一条 Destination 为 `00000000` 且处于 UP 状态的路由。
+pub fn parse_proc_net_route_default(content: &str) -> Option<(String, Option<std::net::Ipv4Addr>)> {
+    const RTF_UP: u32 = 0x1;
+    let mut best: Option<(u32, String, Option<std::net::Ipv4Addr>)> = None;
+    for line in content.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 7 {
+            continue;
+        }
+        let iface = cols[0];
+        let dest = cols[1];
+        let gw_hex = cols[2];
+        let flags = u32::from_str_radix(cols[3], 16).unwrap_or(0);
+        let metric = cols[6].parse::<u32>().unwrap_or(u32::MAX);
+        if dest != "00000000" || (flags & RTF_UP) == 0 {
+            continue;
+        }
+        let gw = u32::from_str_radix(gw_hex, 16)
+            .ok()
+            .filter(|&v| v != 0)
+            .map(|raw| {
+                // Linux /proc/net/route stores IPv4 in host-endian hex of network-order u32.
+                let bytes = raw.to_ne_bytes();
+                std::net::Ipv4Addr::from(bytes)
+            });
+        let replace = best
+            .as_ref()
+            .is_none_or(|(best_metric, _, _)| metric < *best_metric);
+        if replace {
+            best = Some((metric, iface.to_owned(), gw));
+        }
+    }
+    best.map(|(_, iface, gw)| (iface, gw))
+}
+
+/// 解析 Linux `/etc/resolv.conf` 中的 `nameserver` 列表。
+pub fn parse_resolv_conf_nameservers(content: &str) -> Vec<std::net::SocketAddr> {
+    let mut out = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        let Some(rest) = trimmed.strip_prefix("nameserver") else {
+            continue;
+        };
+        let Some(ip_str) = rest.split_whitespace().next() else {
+            continue;
+        };
+        if let Ok(ip) = ip_str.parse::<std::net::IpAddr>() {
+            let addr = std::net::SocketAddr::new(ip, 53);
+            if !out.contains(&addr) {
+                out.push(addr);
+            }
+        }
+    }
+    out
+}
+
+/// 探测 Linux 当前默认物理网卡 `(name, index, gateway)`。
+pub fn probe_linux_default_interface() -> Option<(String, Option<std::num::NonZeroU32>, Option<std::net::Ipv4Addr>)> {
+    let content = std::fs::read_to_string("/proc/net/route").ok()?;
+    let (name, gateway) = parse_proc_net_route_default(&content)?;
+    let idx = std::num::NonZeroU32::new(interface_index(&name));
+    Some((name, idx, gateway))
+}
+
+/// 探测 Linux `/etc/resolv.conf` 上游 DNS 列表。
+pub fn probe_linux_dns_upstreams() -> Vec<std::net::SocketAddr> {
+    std::fs::read_to_string("/etc/resolv.conf")
+        .map(|content| parse_resolv_conf_nameservers(&content))
+        .unwrap_or_default()
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -785,7 +893,14 @@ fn interface_index(name: &str) -> u32 {
         // `c_name` 在整个调用期间存活。
         unsafe { libc::if_nametoindex(c_name.as_ptr()) }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string(format!("/sys/class/net/{name}/ifindex"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = name;
         0
@@ -1490,5 +1605,63 @@ An asterisk (*) denotes that a network service is disabled.
             Some("Wi-Fi")
         );
         assert_eq!(parse_network_service_for_device(sample, "en99"), None);
+    }
+
+    #[test]
+    fn parse_ip_addr_ipv4_finds_matching_linux_interface() {
+        let sample = "\
+1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever
+2: eth0    inet 192.168.1.20/24 brd 192.168.1.255 scope global eth0\\       valid_lft forever preferred_lft forever
+3: et0    inet 10.144.0.1/24 scope global et0\\       valid_lft forever preferred_lft forever
+";
+        assert_eq!(
+            parse_ip_addr_ipv4(sample, std::net::Ipv4Addr::new(10, 144, 0, 1)).as_deref(),
+            Some("et0")
+        );
+        assert_eq!(
+            parse_ip_addr_ipv4(sample, std::net::Ipv4Addr::new(192, 168, 1, 20)).as_deref(),
+            Some("eth0")
+        );
+        assert_eq!(
+            parse_ip_addr_ipv4(sample, std::net::Ipv4Addr::new(10, 144, 0, 99)),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_proc_net_route_default_picks_lowest_metric_up_route() {
+        // 0101A8C0 in little-endian = 192.168.1.1; 0100000A = 10.0.0.1
+        let gw1 = u32::from_ne_bytes([192, 168, 1, 1]);
+        let gw2 = u32::from_ne_bytes([10, 0, 0, 1]);
+        let sample = format!(
+            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n\
+             eth1\t00000000\t{gw2:08X}\t0003\t0\t0\t200\t00000000\n\
+             eth0\t00000000\t{gw1:08X}\t0003\t0\t0\t100\t00000000\n\
+             et0\t0000900A\t00000000\t0001\t0\t0\t0\t00FFFFFF\n"
+        );
+        assert_eq!(
+            parse_proc_net_route_default(&sample),
+            Some(("eth0".to_owned(), Some(std::net::Ipv4Addr::new(192, 168, 1, 1))))
+        );
+    }
+
+    #[test]
+    fn parse_resolv_conf_nameservers_parses_and_deduplicates() {
+        let sample = "\
+# Generated by systemd-resolved
+search example.local
+nameserver 1.1.1.1 # primary
+nameserver 8.8.8.8
+nameserver 1.1.1.1
+nameserver not-an-ip
+";
+        let addrs = parse_resolv_conf_nameservers(sample);
+        assert_eq!(
+            addrs,
+            vec![
+                "1.1.1.1:53".parse().unwrap(),
+                "8.8.8.8:53".parse().unwrap(),
+            ]
+        );
     }
 }

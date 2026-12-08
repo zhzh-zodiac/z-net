@@ -158,6 +158,36 @@ pub fn request_for(command: &Command) -> Option<Request> {
         }),
         Command::ResetNetwork { local: false } => Some(Request::ResetNetwork),
         Command::ResetNetwork { local: true } => None,
+        Command::MetricsOverview { series_secs } => Some(Request::MetricsOverview {
+            series_secs: *series_secs,
+        }),
+        Command::MetricsBreakdown {
+            dim,
+            range,
+            origin,
+            limit,
+            sort,
+        } => Some(Request::MetricsBreakdown {
+            dim: *dim,
+            range: *range,
+            origin: origin.clone(),
+            limit: *limit,
+            sort: *sort,
+        }),
+        Command::MetricsHistory {
+            scope_type,
+            scope_key,
+            range,
+        } => Some(Request::MetricsHistory {
+            scope_type: scope_type.clone(),
+            scope_key: scope_key.clone(),
+            range: *range,
+        }),
+        Command::MetricsReset { target, key } => Some(Request::MetricsReset {
+            target: *target,
+            key: key.clone(),
+        }),
+        Command::MetricsTop { .. } => None,
         Command::Validate { .. } => None,
         Command::Help => None,
     }
@@ -244,6 +274,39 @@ pub fn run(parsed: &Parsed) -> NetResult<Outcome> {
     if let Command::Bench { rounds } = parsed.command {
         let report = client.bench(rounds)?;
         return Ok(Outcome::ok(render_bench(&report)));
+    }
+
+    if let Command::MetricsTop {
+        interval_secs,
+        dim,
+        limit,
+    } = parsed.command
+    {
+        use std::io::Write;
+        let mut stdout = std::io::stdout();
+        loop {
+            let status_resp = client.call(&Request::Status)?;
+            let overview_resp = client.call(&Request::MetricsOverview {
+                series_secs: Some(60),
+            })?;
+            let breakdown_resp = client.call(&Request::MetricsBreakdown {
+                dim,
+                range: znet_daemon::metrics::TimeRange::Session,
+                origin: None,
+                limit: Some(limit),
+                sort: znet_daemon::metrics::BreakdownSort::Total,
+            })?;
+            let frame = render::render_metrics_top_frame(
+                status_resp.data.as_ref(),
+                overview_resp.data.as_ref(),
+                breakdown_resp.data.as_ref(),
+                dim,
+                interval_secs,
+            );
+            let _ = write!(stdout, "\x1b[2J\x1b[H{frame}");
+            let _ = stdout.flush();
+            std::thread::sleep(std::time::Duration::from_secs(interval_secs));
+        }
     }
 
     // `reload` 把配置文本一起发给 daemon，由 daemon 做最终校验与热替换。

@@ -26,6 +26,7 @@ use std::path::PathBuf;
 
 use znet_core::{DEFAULT_EXIT_DISCOVERY_PORT, DEFAULT_PEER_EXIT_PORT};
 use znet_daemon::config::{ExitAclConfig, SharedExitConfig};
+use znet_daemon::metrics::{BreakdownSort, MetricDimension, ResetTarget, TimeRange};
 
 /// CLI 子命令。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,6 +131,35 @@ pub enum Command {
     ResetNetwork {
         local: bool,
     },
+    /// 实时流量监控总览（整机 / EasyTier / 共享出口速率与波形）。
+    MetricsOverview {
+        series_secs: Option<usize>,
+    },
+    /// 多维流量排行（对端 / 出口 / 域名 / IP / 进程）。
+    MetricsBreakdown {
+        dim: MetricDimension,
+        range: TimeRange,
+        origin: Option<String>,
+        limit: Option<usize>,
+        sort: BreakdownSort,
+    },
+    /// 历史分桶趋势（1h / 24h / today / 7d / 30d）。
+    MetricsHistory {
+        scope_type: String,
+        scope_key: Option<String>,
+        range: TimeRange,
+    },
+    /// 重置监控统计。
+    MetricsReset {
+        target: ResetTarget,
+        key: Option<String>,
+    },
+    /// 终端实时刷新监控看板（适合 SSH 无 GUI 服务器）。
+    MetricsTop {
+        interval_secs: u64,
+        dim: MetricDimension,
+        limit: usize,
+    },
     /// 帮助。
     Help,
 }
@@ -212,6 +242,19 @@ znet-cli - z-net 控制与压测工具
                      [--peer <IP/CIDR>]... [--username <用户名> --password <密码>]
                                         替换全局 ACL（默认仅允许本机回环）
   znet-cli share discover --peer <VIP>   探测对端共享出口
+  znet-cli metrics [overview] [--secs <秒>]
+                                        查看实时流量监控总览与波形
+  znet-cli metrics breakdown [--dim peer|outbound|scene|domain|root_domain|ip|process]
+                             [--range session|today|7d|30d] [--origin local|shared]
+                             [--sort total|speed|up|down|conns] [--limit <N>]
+                                        查看多维流量排行榜
+  znet-cli metrics history [--scope total|outbound|scene|peer] [--key <键>]
+                           [--range 1h|24h|today|7d|30d]
+                                        查看历史分桶流量趋势
+  znet-cli metrics top [--interval <秒>] [--dim peer|outbound|domain|root_domain|ip] [--limit <N>]
+                                        终端实时刷新监控看板（按 Ctrl-C 退出）
+  znet-cli metrics reset <all|history|closed_conns|outbound_counter> [--key <名称>]
+                                        重置监控统计数据
   znet-cli bench [--rounds <次数>]       控制面往返压测（默认 10 次）
   znet-cli validate --config <路径>      本地校验 znet.toml（不需要 daemon）
   znet-cli urltest [--name <组名>]       触发并查看 URLTest 测速结果
@@ -351,6 +394,7 @@ fn parse_command(positional: &[String]) -> Result<Command, UsageError> {
             ))),
         },
         "share" => parse_share(&positional[1..]),
+        "metrics" => parse_metrics(&positional[1..]),
         "exit" => parse_exit(&positional[1..]),
         "bench" => parse_bench(&positional[1..]),
         "validate" => {
@@ -660,6 +704,167 @@ fn parse_outbound(rest: &[String]) -> Result<Command, UsageError> {
             })
         }
         _ => Err(UsageError::new("outbound requires list, upsert or delete")),
+    }
+}
+
+fn parse_metrics_dim(raw: &str) -> Result<MetricDimension, UsageError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "outbound" => Ok(MetricDimension::Outbound),
+        "scene" => Ok(MetricDimension::Scene),
+        "domain" => Ok(MetricDimension::Domain),
+        "root_domain" | "root-domain" => Ok(MetricDimension::RootDomain),
+        "ip" => Ok(MetricDimension::Ip),
+        "process" => Ok(MetricDimension::Process),
+        "peer" => Ok(MetricDimension::Peer),
+        other => Err(UsageError::new(format!(
+            "invalid --dim {other:?} (use peer|outbound|scene|domain|root_domain|ip|process)"
+        ))),
+    }
+}
+
+fn parse_metrics_range(raw: &str) -> Result<TimeRange, UsageError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "session" => Ok(TimeRange::Session),
+        "today" => Ok(TimeRange::Today),
+        "7d" => Ok(TimeRange::Days7),
+        "30d" => Ok(TimeRange::Days30),
+        "1h" => Ok(TimeRange::Hour1),
+        "24h" => Ok(TimeRange::Hours24),
+        other => Err(UsageError::new(format!(
+            "invalid --range {other:?} (use session|1h|24h|today|7d|30d)"
+        ))),
+    }
+}
+
+fn parse_metrics_sort(raw: &str) -> Result<BreakdownSort, UsageError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "total" => Ok(BreakdownSort::Total),
+        "speed" => Ok(BreakdownSort::Speed),
+        "up" => Ok(BreakdownSort::Up),
+        "down" => Ok(BreakdownSort::Down),
+        "conns" => Ok(BreakdownSort::Conns),
+        other => Err(UsageError::new(format!(
+            "invalid --sort {other:?} (use total|speed|up|down|conns)"
+        ))),
+    }
+}
+
+fn parse_metrics(rest: &[String]) -> Result<Command, UsageError> {
+    match rest.first().map(String::as_str) {
+        None => Ok(Command::MetricsOverview { series_secs: None }),
+        Some("overview") => {
+            let flags = Flags::parse(&rest[1..], &["--secs"])?;
+            let series_secs = match flags.single("--secs")? {
+                Some(raw) => Some(raw.parse::<usize>().map_err(|_| {
+                    UsageError::new(format!("invalid --secs value: {raw}"))
+                })?),
+                None => None,
+            };
+            Ok(Command::MetricsOverview { series_secs })
+        }
+        Some("breakdown") => {
+            let flags = Flags::parse(
+                &rest[1..],
+                &["--dim", "--range", "--origin", "--sort", "--limit"],
+            )?;
+            let dim = match flags.single("--dim")? {
+                Some(raw) => parse_metrics_dim(&raw)?,
+                None => MetricDimension::Peer,
+            };
+            let range = match flags.single("--range")? {
+                Some(raw) => parse_metrics_range(&raw)?,
+                None => TimeRange::Session,
+            };
+            let origin = flags.single("--origin")?;
+            let sort = match flags.single("--sort")? {
+                Some(raw) => parse_metrics_sort(&raw)?,
+                None => BreakdownSort::Total,
+            };
+            let limit = match flags.single("--limit")? {
+                Some(raw) => Some(raw.parse::<usize>().map_err(|_| {
+                    UsageError::new(format!("invalid --limit value: {raw}"))
+                })?),
+                None => None,
+            };
+            Ok(Command::MetricsBreakdown {
+                dim,
+                range,
+                origin,
+                limit,
+                sort,
+            })
+        }
+        Some("history") => {
+            let flags = Flags::parse(&rest[1..], &["--scope", "--key", "--range"])?;
+            let scope_type = flags
+                .single("--scope")?
+                .unwrap_or_else(|| "total".to_owned());
+            let scope_key = flags.single("--key")?;
+            let range = match flags.single("--range")? {
+                Some(raw) => parse_metrics_range(&raw)?,
+                None => TimeRange::Hours24,
+            };
+            Ok(Command::MetricsHistory {
+                scope_type,
+                scope_key,
+                range,
+            })
+        }
+        Some("top") => {
+            let flags = Flags::parse(&rest[1..], &["--interval", "--dim", "--limit"])?;
+            let interval_secs = match flags.single("--interval")? {
+                Some(raw) => raw
+                    .parse::<u64>()
+                    .map_err(|_| UsageError::new(format!("invalid --interval value: {raw}")))?
+                    .max(1),
+                None => 1,
+            };
+            let dim = match flags.single("--dim")? {
+                Some(raw) => parse_metrics_dim(&raw)?,
+                None => MetricDimension::Peer,
+            };
+            let limit = match flags.single("--limit")? {
+                Some(raw) => raw
+                    .parse::<usize>()
+                    .map_err(|_| UsageError::new(format!("invalid --limit value: {raw}")))?
+                    .clamp(1, 50),
+                None => 10,
+            };
+            Ok(Command::MetricsTop {
+                interval_secs,
+                dim,
+                limit,
+            })
+        }
+        Some("reset") => {
+            let target_raw = rest.get(1).ok_or_else(|| {
+                UsageError::new(
+                    "metrics reset requires <all|history|closed_conns|outbound_counter>",
+                )
+            })?;
+            let target = match target_raw.trim().to_ascii_lowercase().as_str() {
+                "all" => ResetTarget::All,
+                "history" => ResetTarget::History,
+                "closed_conns" | "closed-conns" => ResetTarget::ClosedConns,
+                "outbound_counter" | "outbound-counter" => ResetTarget::OutboundCounter,
+                other => {
+                    return Err(UsageError::new(format!(
+                        "invalid reset target {other:?} (use all|history|closed_conns|outbound_counter)"
+                    )))
+                }
+            };
+            let flags = Flags::parse(&rest[2..], &["--key"])?;
+            let key = flags.single("--key")?;
+            if target == ResetTarget::OutboundCounter && key.is_none() {
+                return Err(UsageError::new(
+                    "metrics reset outbound_counter requires --key <线路名>",
+                ));
+            }
+            Ok(Command::MetricsReset { target, key })
+        }
+        Some(other) => Err(UsageError::new(format!(
+            "unknown metrics subcommand {other:?} (use overview|breakdown|history|top|reset)"
+        ))),
     }
 }
 

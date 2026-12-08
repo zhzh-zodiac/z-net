@@ -1,0 +1,75 @@
+# ============================================================================
+# z-net Linux 无 GUI 服务器（组网 + 出口节点 + 监控）配置示例
+# ----------------------------------------------------------------------------
+# 适用场景：
+#   一台无 GUI 的 Linux 云服务器/家里小主机，通过 EasyTier 加入虚拟网，
+#   并将本机网络（或本机挂载的代理线路）作为出口提供给 Mac / Windows / 其他 PC 使用。
+#
+# 校验配置：znet-cli validate --config /etc/znet/znet.toml
+# 查看状态：znet-cli status
+# 终端看板：znet-cli metrics top
+# Web 面板：打开 http://10.144.0.10:17780（仅组网内可访问，不暴露公网）
+# ============================================================================
+
+[network]
+instance_name = "linux-exit-server"
+network_name = "rea-home"
+network_secret = "REPLACE-WITH-YOUR-NETWORK-SECRET"
+virtual_ipv4 = "10.144.0.10/24"
+# EasyTier 公共/自建中继或静态对端地址：
+peers = ["tcp://public.easytier.top:11010"]
+# 开启后，自动在 EasyTier 虚拟 IP 的默认出口端口发布本机直连出口，
+# 其他接入同一组网的 z-net 客户端可直接发现并选用此服务器作为出口。
+enable_exit_node = true
+proxy_network = false
+mtu = 1380
+
+# ---------------------------------------------------------------------------
+# 命名线路：直连出口（Linux 无头模式不接管本机路由，无需 bind_interface）
+# ---------------------------------------------------------------------------
+[[outbounds]]
+name = "direct"
+type = "direct"
+
+# ---------------------------------------------------------------------------
+# 守护进程参数
+# ---------------------------------------------------------------------------
+[daemon]
+default_exit = "direct"
+# Linux 无头模式仅提供组网与共享出口，不接管服务器自身流量。
+auto_takeover = false
+capture_internet = false
+process_matching = false
+socket = "/var/run/znetd.sock"
+# 如 easytier-core 不在 PATH 或 znetd 同目录，可显式指定：
+# easytier_bin = "/usr/local/bin/easytier-core"
+
+# 可选：自定义共享出口（除 enable_exit_node 默认直连外，还可共享更多线路/端口）
+# [[daemon.shared_exits]]
+# id = "server-direct"
+# name = "Linux 服务器出口"
+# outbound = "direct"
+# port = 10802
+# enabled = true
+
+[sharing.acl]
+# 仅允许组网内 10.144.0.0/24 网段使用本机出口，拒绝公网访问。
+allow_any = false
+allow_loopback = true
+peers = ["10.144.0.0/24"]
+
+# ---------------------------------------------------------------------------
+# 实时监控与持久化（SQLite WAL + 可选内嵌只读 Web 仪表盘）
+# ---------------------------------------------------------------------------
+[metrics]
+enabled = true
+db_path = "/var/lib/znet/traffic.db"
+minutely_retention_hours = 24
+hourly_retention_days = 30
+daily_retention_days = 365
+max_db_size_mb = 50
+# 内嵌只读 Web 监控面板：
+# - 推荐绑定在 EasyTier 虚拟 IP（如 "10.144.0.10:17780"），组网内设备浏览器直连，零公网暴露；
+# - 或绑定 "127.0.0.1:17780" 配合 ssh -L 17780:127.0.0.1:17780 转发访问；
+# - 注释掉本行即可完全关闭 Web 面板，仅保留 znet-cli metrics / metrics top。
+web_listen = "10.144.0.10:17780"

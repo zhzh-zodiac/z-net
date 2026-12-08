@@ -17,7 +17,9 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
+mod linux_mode;
+#[cfg(target_os = "macos")]
 mod macos_mode;
 mod tun_common;
 mod tun_runner;
@@ -60,14 +62,15 @@ const USAGE: &str = "\
 znetd - z-net 常驻守护进程
 
 用法:
-  znetd --config <path> [--dry-run] [--service] [--socket <path>]
+  znetd --config <path> [--dry-run] [--service] [--socket <path>] [--web-listen <addr>]
 
 选项:
-  --config <path>   配置文件名（TOML）
-  --dry-run         只做配置校验与运行期装配，不需要 root，不改系统路由 / DNS
-  --service         作为系统服务运行
-  --socket <path>   覆盖本地控制地址（Unix socket 或 tcp://127.0.0.1:port）
-  -h, --help        显示本帮助
+  --config <path>      配置文件名（TOML）
+  --dry-run            只做配置校验与运行期装配，不需要 root，不改系统路由 / DNS
+  --service            作为系统服务运行
+  --socket <path>      覆盖本地控制地址（Unix socket 或 tcp://127.0.0.1:port）
+  --web-listen <addr>  开启内嵌只读 Web 监控面板（例如 127.0.0.1:17780 或 EasyTier 虚拟 IP）
+  -h, --help           显示本帮助
 ";
 
 /// 解析后的命令行参数。
@@ -77,6 +80,7 @@ struct Args {
     dry_run: bool,
     service: bool,
     socket: Option<PathBuf>,
+    web_listen: Option<String>,
 }
 
 fn main() {
@@ -125,6 +129,7 @@ where
     let mut dry_run = false;
     let mut service = false;
     let mut socket = None;
+    let mut web_listen = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -140,6 +145,13 @@ where
                     .get(index + 1)
                     .ok_or_else(|| "--socket requires a path".to_owned())?;
                 socket = Some(PathBuf::from(value));
+                index += 2;
+            }
+            "--web-listen" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "--web-listen requires an address like 127.0.0.1:17780".to_owned())?;
+                web_listen = Some(value.clone());
                 index += 2;
             }
             "--dry-run" => {
@@ -160,6 +172,7 @@ where
         dry_run,
         service,
         socket,
+        web_listen,
     }))
 }
 
@@ -265,7 +278,7 @@ async fn run(args: Args) -> Result<(), String> {
             }
         }
     };
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     let (os_transport, transport, physical_dns, physical_device): (
         Arc<OsTransport>,
         Arc<dyn Transport>,
@@ -299,6 +312,43 @@ async fn run(args: Args) -> Result<(), String> {
                 .collect::<Vec<_>>()
                 .join(" -> ")
         );
+        let t: Arc<dyn Transport> = os.clone();
+        (os, t, dns, dev_name)
+    };
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let (os_transport, transport, physical_dns, physical_device): (
+        Arc<OsTransport>,
+        Arc<dyn Transport>,
+        Vec<std::net::SocketAddr>,
+        Option<String>,
+    ) = if args.dry_run {
+        let os = Arc::new(OsTransport::new());
+        let t: Arc<dyn Transport> = os.clone();
+        (os, t, Vec::new(), None)
+    } else {
+        let endpoint = linux_mode::probe_physical_endpoint();
+        let dev_name = endpoint.as_ref().map(|ep| {
+            println!(
+                "physical     {} (index {})",
+                ep.name,
+                ep.index.map(|i| i.get()).unwrap_or(0)
+            );
+            ep.name.clone()
+        });
+        let dns = endpoint
+            .map(|ep| ep.dns_upstreams)
+            .unwrap_or_else(linux_mode::physical_dns_upstreams);
+        if !dns.is_empty() {
+            println!(
+                "physical dns {}",
+                dns.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" -> ")
+            );
+        }
+        // Linux 无头模式不接管本机默认路由，OsTransport 不强绑物理接口以兼容多网卡/策略路由。
+        let os = Arc::new(OsTransport::new());
         let t: Arc<dyn Transport> = os.clone();
         (os, t, dns, dev_name)
     };
@@ -452,6 +502,25 @@ async fn run(args: Args) -> Result<(), String> {
         Arc::clone(&state),
         physical_device.clone(),
     ));
+    let web_listen_raw = args
+        .web_listen
+        .as_deref()
+        .or(config.metrics.web_listen.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let _web_metrics_task = if let Some(raw) = web_listen_raw {
+        match raw.parse::<SocketAddr>() {
+            Ok(addr) => Some(ExitServerTask(znet_daemon::web_metrics::spawn(
+                Arc::clone(&state),
+                addr,
+            ))),
+            Err(err) => {
+                return Err(format!("invalid web_listen address {raw:?}: {err}"));
+            }
+        }
+    } else {
+        None
+    };
 
     for group in runtime.urltest_names() {
         if let Some(view) = runtime.urltest_view(&group) {
@@ -481,9 +550,12 @@ async fn run(args: Args) -> Result<(), String> {
     #[cfg(windows)]
     let backend: Arc<dyn tun_runner::PlatformBackend> =
         Arc::new(windows_mode::WindowsBackend::new());
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     let backend: Arc<dyn tun_runner::PlatformBackend> =
         Arc::new(macos_mode::MacosBackend::new(physical_device));
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let backend: Arc<dyn tun_runner::PlatformBackend> =
+        Arc::new(linux_mode::LinuxHeadlessBackend::new());
 
     let shutdown_state = Arc::clone(&state);
     let outcome = tun_runner::real_mode(
