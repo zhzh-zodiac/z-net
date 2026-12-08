@@ -274,7 +274,7 @@ fn native_tun_mode_spawns_config_file_and_waits_for_rpc_portal() {
         dir.path(),
         "easytier-core",
         &format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{argv}'\ntrap 'exit 0' TERM\nwhile true; do sleep 0.1; done\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{argv}.tmp' && mv '{argv}.tmp' '{argv}'\ntrap 'exit 0' TERM\nwhile true; do sleep 0.1; done\n",
             argv = argv_file.display()
         ),
     );
@@ -319,7 +319,7 @@ fn start_spawns_child_with_expected_argv_and_stops_cleanly() {
         dir.path(),
         "easytier-core",
         &format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{argv}'\ntrap 'echo bye > \"{stop}\"; exit 0' TERM\nwhile true; do sleep 0.1; done\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{argv}.tmp' && mv '{argv}.tmp' '{argv}'\ntrap 'echo bye > \"{stop}.tmp\" && mv \"{stop}.tmp\" \"{stop}\"; exit 0' TERM\nwhile true; do sleep 0.1; done\n",
             argv = argv_file.display(),
             stop = stop_file.display()
         ),
