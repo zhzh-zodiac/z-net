@@ -389,6 +389,16 @@ impl EasyTierProvider for SubprocessEasyTierProvider {
             return Err(err);
         }
 
+        // 启动成功后持续排空 stderr 管道，防止 easytier-core 持续写日志塞满
+        // OS 管道缓冲区（Linux 64KB）导致子进程阻塞在 write(stderr) 上假死。
+        if let Some(mut stderr) = child.stderr.take() {
+            let _ = std::thread::Builder::new()
+                .name("easytier-stderr-drain".into())
+                .spawn(move || {
+                    let _ = io::copy(&mut stderr, &mut io::sink());
+                });
+        }
+
         let virtual_ipv4 = if config.dhcp {
             None
         } else {
