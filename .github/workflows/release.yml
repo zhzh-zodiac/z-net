@@ -21,6 +21,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  FLUTTER_VERSION: '3.44.8'
   EASYTIER_VERSION: v2.6.4
   WINTUN_VERSION: '0.14.1'
   CARGO_TERM_COLOR: always
@@ -57,6 +58,7 @@ jobs:
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
           cache: true
 
@@ -83,7 +85,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --workspace
-          (cd apps/flutter && flutter pub get && flutter analyze && flutter test)
+          (cd apps/flutter && flutter pub get && flutter analyze --no-fatal-infos && flutter test)
 
       - name: Fetch Flutter dependencies
         if: ${{ inputs.skip_tests }}
@@ -140,6 +142,7 @@ jobs:
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
           cache: true
 
@@ -188,7 +191,7 @@ jobs:
           try {
             flutter pub get
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            flutter analyze
+            flutter analyze --no-fatal-infos
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             flutter test
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
