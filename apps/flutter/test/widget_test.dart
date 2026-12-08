@@ -120,7 +120,7 @@ void main() {
     },
   );
 
-  testWidgets('master switch pauses and resumes single-TUN takeover', (
+  testWidgets('master switch confirms pause and resumes immediately', (
     tester,
   ) async {
     size(tester, 920, 620);
@@ -135,7 +135,24 @@ void main() {
       tester.widget<ZnetSwitch>(find.byKey(const Key('takeover-switch'))).value,
       true,
     );
-    await tester.tap(find.byKey(const Key('takeover-switch')));
+    final control = find.byKey(const Key('takeover-switch'));
+    final dialog = find.byKey(const Key('takeover-disable-dialog'));
+    await tester.tap(control);
+    await tester.pumpAndSettle();
+    expect(dialog, findsOneWidget);
+    expect(find.text('暂停系统接管？'), findsOneWidget);
+    expect(find.text('关闭后将断开当前代理连接，并还原系统路由与 DNS。'), findsOneWidget);
+    expect((await client.status())['phase'], 'running');
+    expect(tester.widget<ZnetSwitch>(control).value, true);
+
+    await tester.tap(find.byKey(const Key('takeover-disable-cancel')));
+    await tester.pumpAndSettle();
+    expect(dialog, findsNothing);
+    expect((await client.status())['phase'], 'running');
+
+    await tester.tap(control);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('takeover-disable-confirm')));
     await tester.pumpAndSettle();
     expect((await client.status())['phase'], 'paused');
     expect(find.textContaining('已暂停接管'), findsWidgets);
@@ -145,6 +162,7 @@ void main() {
     );
     await tester.tap(find.byKey(const Key('takeover-switch')));
     await tester.pumpAndSettle();
+    expect(dialog, findsNothing);
     expect((await client.status())['phase'], 'running');
     expect(find.text('已恢复单 TUN 接管'), findsOneWidget);
     expect(
@@ -152,6 +170,26 @@ void main() {
       true,
     );
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('dismissing the pause dialog keeps system takeover active', (
+    tester,
+  ) async {
+    size(tester, 920, 620);
+    final client = MockDaemonClient();
+    await tester.pumpWidget(ZnetApp(client: client));
+    await tester.pumpAndSettle();
+    final control = find.byKey(const Key('takeover-switch'));
+    final dialog = find.byKey(const Key('takeover-disable-dialog'));
+    await tester.tap(control);
+    await tester.pumpAndSettle();
+    expect(dialog, findsOneWidget);
+
+    await tester.tapAt(const Offset(4, 4));
+    await tester.pumpAndSettle();
+    expect(dialog, findsNothing);
+    expect(tester.widget<ZnetSwitch>(control).value, true);
+    expect((await client.status())['phase'], 'running');
   });
 
   testWidgets('master switch shows both pending phases until daemon settles', (
@@ -170,6 +208,10 @@ void main() {
     ) async {
       final control = find.byKey(const Key('takeover-switch'));
       await tester.tap(control);
+      if (!target) {
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('takeover-disable-confirm')));
+      }
       await tester.pump();
       expect(find.text(title), findsOneWidget);
       expect(find.text(hint), findsOneWidget);
@@ -254,6 +296,8 @@ void main() {
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('takeover-switch')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('takeover-disable-confirm')));
     await tester.pumpAndSettle();
     expect((await client.status())['phase'], 'paused');
 
@@ -459,25 +503,36 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('default exit list selects rows without reordering', (
+  testWidgets('ordinary exit changes only through the default button', (
     tester,
   ) async {
     size(tester, 920, 900);
     final client = MockDaemonClient();
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
-    final before = tester
-        .widgetList<Text>(find.byType(Text))
-        .map((text) => text.data)
-        .whereType<String>()
-        .where((value) => value == 'docker-atrust' || value == 'Direct')
-        .toList();
-    expect(before, isNotEmpty);
-    await tester.ensureVisible(find.byKey(const Key('exit-docker-atrust')));
-    await tester.tap(find.byKey(const Key('exit-docker-atrust')));
+    final initialExit = (await client.status())['exit'];
+    final row = find.byKey(const Key('exit-row-docker-atrust'));
+    final name = find.descendant(of: row, matching: find.text('docker-atrust'));
+    final action = find.byKey(const Key('exit-docker-atrust'));
+    await tester.ensureVisible(row);
+    await tester.pumpAndSettle();
+    await tester.tap(name);
+    await tester.tapAt(tester.getTopLeft(row) + const Offset(4, 4));
+    await tester.pumpAndSettle();
+    expect((await client.status())['exit'], initialExit);
+
+    expect(
+      find.descendant(of: action, matching: find.text('设为默认')),
+      findsOneWidget,
+    );
+    await tester.tap(action);
     await tester.pumpAndSettle();
     expect((await client.status())['exit'], 'docker-atrust');
-    expect(find.text('当前默认'), findsOneWidget);
+    expect(action, findsNothing);
+    expect(
+      find.descendant(of: row, matching: find.text('当前默认')),
+      findsOneWidget,
+    );
     expect(tester.takeException(), isNull);
   });
 

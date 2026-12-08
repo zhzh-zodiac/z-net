@@ -34,7 +34,10 @@ void main() {
   testWidgets('dashboard aggregates subscription and binds main group', (
     tester,
   ) async {
-    desktop(tester);
+    tester.view.physicalSize = const Size(320, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
     final client = MockDaemonClient();
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
@@ -44,8 +47,22 @@ void main() {
       findsNothing,
     );
     expect(find.byKey(const Key('exit-sub:demo:hk')), findsNothing);
-    await tap(tester, find.byKey(const Key('exit-sub:demo')));
+    final initialExit = (await client.status())['exit'];
+    final row = find.byKey(const Key('exit-row-sub:demo'));
+    final action = find.byKey(const Key('exit-sub:demo'));
+    await tap(tester, find.textContaining('SUB · 3 节点'));
+    await tester.tapAt(tester.getTopLeft(row) + const Offset(4, 4));
+    await tester.pumpAndSettle();
+    expect((await client.status())['exit'], initialExit);
+
+    await tap(tester, action);
     expect((await client.status())['exit'], 'sub:demo');
+    expect(action, findsNothing);
+    expect(
+      find.descendant(of: row, matching: find.text('当前默认')),
+      findsOneWidget,
+    );
+    expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
   });
   testWidgets(
@@ -162,7 +179,7 @@ void main() {
     await tap(tester, find.byKey(const Key('pick-subscription-demo')));
     await tap(tester, find.byKey(const Key('target-option-sub:demo/hk-01')));
     expect((await client.status())['exit'], 'sub:demo/hk-01');
-    final row = find.byKey(const Key('exit-sub:demo'));
+    final row = find.byKey(const Key('exit-row-sub:demo'));
     expect(
       find.descendant(of: row, matching: find.text('已锁定 · 香港 01')),
       findsOneWidget,

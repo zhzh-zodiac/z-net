@@ -307,17 +307,19 @@ pub fn parse_route_has_ifscope(output: &str, dev: &str) -> bool {
 
 /// Run a network command with a bounded wait, including child cleanup on timeout.
 pub fn run_network_command(program: &str, args: &[&str]) -> Result<String, crate::PlatformError> {
+    run_network_command_with_timeout(program, args, std::time::Duration::from_secs(3))
+}
+
+pub fn run_network_command_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Result<String, crate::PlatformError> {
     use crate::process::{CommandExecutor, SystemExecutor};
     use std::sync::atomic::AtomicBool;
-    use std::time::Duration;
 
     let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
-    SystemExecutor.run_cancellable(
-        program,
-        &args,
-        Duration::from_secs(3),
-        &AtomicBool::new(false),
-    )
+    SystemExecutor.run_cancellable(program, &args, timeout, &AtomicBool::new(false))
 }
 
 /// 探测当前默认 IPv4 路由对应的网关（优先匹配指定物理网卡）。

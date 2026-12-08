@@ -17,7 +17,9 @@ mod wintun;
 pub use device::{decode_packet, MemoryWintun, PacketIo, WintunDevice};
 pub use dns::{cleanup_managed_nrpt, AdapterDnsSnapshot, WindowsDnsPlan};
 pub use network::{
-    select_best_physical_interface, InterfaceRoute, AdapterInfo, parse_default_route_table, unicast_if_value, InterfaceSource, WindowsNetworkMonitor,
+    ipv4_mask_from_prefix, parse_default_route_table, select_best_physical_interface,
+    unicast_if_value, AdapterInfo, InterfaceRoute, InterfaceSource, WindowsAdapterSnapshot,
+    WindowsNetworkMonitor,
 };
 pub use plan::WindowsTakeoverPlan;
 pub use process::{
@@ -30,7 +32,10 @@ pub use route::WindowsRoutePlan;
 #[cfg(target_os = "windows")]
 pub use network::bind_unicast_if;
 #[cfg(target_os = "windows")]
-pub use network::{find_interface_index_by_ipv4, SystemInterfaceSource};
+pub use network::{
+    find_interface_index_by_ipv4, probe_adapter_ipv4_dns, probe_adapter_snapshot,
+    SystemInterfaceSource,
+};
 #[cfg(target_os = "windows")]
 pub use process::SystemIpHelper;
 #[cfg(target_os = "windows")]

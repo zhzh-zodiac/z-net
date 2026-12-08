@@ -294,9 +294,10 @@ fn check_missing_windows_routes(
     let script = format!(
         "@({ips}) | ForEach-Object {{ $r = Find-NetRoute -RemoteIPAddress $_ -ErrorAction SilentlyContinue | Select-Object -First 1; if ($r) {{ $r.InterfaceIndex }} else {{ -1 }} }}"
     );
-    let Ok(output) = znet_platform::macos::route::run_network_command(
+    let Ok(output) = znet_platform::macos::route::run_network_command_with_timeout(
         "powershell.exe",
         &["-NoProfile", "-NonInteractive", "-Command", &script],
+        std::time::Duration::from_secs(15),
     ) else {
         return Vec::new();
     };
@@ -314,79 +315,39 @@ fn check_missing_windows_routes(
         .collect()
 }
 
-/// Capture the values that the platform command pairs must restore.
+/// Capture the values that the platform command pairs must restore via native Win32 IP Helper API.
 fn adapter_snapshot(
     index: u32,
 ) -> Result<(Option<(Ipv4Addr, Ipv4Addr)>, u32, AdapterDnsSnapshot), String> {
-    let script = format!(
-        r#"$ErrorActionPreference = 'Stop'; $i={index}; $a=Get-NetIPAddress -InterfaceIndex $i -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1; $m=Get-NetIPInterface -InterfaceIndex $i -AddressFamily IPv4 -ErrorAction Stop; $d=Get-DnsClientServerAddress -InterfaceIndex $i -AddressFamily IPv4 -ErrorAction Stop; [pscustomobject]@{{Address=$a.IPAddress;Prefix=$a.PrefixLength;Mtu=$m.NlMtu;Dns=@($d.ServerAddresses)}} | ConvertTo-Json -Compress"#
-    );
-    let output = znet_platform::macos::route::run_network_command(
-        "powershell.exe",
-        &["-NoProfile", "-NonInteractive", "-Command", &script],
-    )
-    .map_err(|e| format!("read Wintun settings: {e}"))?;
-    let value: serde_json::Value =
-        serde_json::from_str(&output).map_err(|e| format!("parse Wintun settings: {e}"))?;
-    let previous = match (value["Address"].as_str(), value["Prefix"].as_u64()) {
-        (Some(addr), Some(prefix)) if prefix <= 32 => {
-            let address = addr
-                .parse()
-                .map_err(|e| format!("previous Wintun address: {e}"))?;
-            let mask = Ipv4Addr::from(if prefix == 0 {
-                0
-            } else {
-                u32::MAX << (32 - prefix)
-            });
-            Some((address, mask))
-        }
-        _ => None,
-    };
-    let mtu = value["Mtu"].as_u64().ok_or("Wintun MTU missing")? as u32;
-    let dns = match &value["Dns"] {
-        serde_json::Value::Array(items) => items
-            .iter()
-            .filter_map(|x| x.as_str())
-            .map(|x| x.parse().map_err(|e| format!("Dns: {e}")))
-            .collect::<Result<Vec<IpAddr>, String>>()?,
-        serde_json::Value::String(s) => vec![s.parse().map_err(|e| format!("Dns: {e}"))?],
-        _ => Vec::new(),
-    };
+    let snapshot = znet_platform::windows::probe_adapter_snapshot(index)
+        .map_err(|e| format!("read Wintun settings: {e}"))?;
     Ok((
-        previous,
-        mtu,
+        snapshot.address,
+        snapshot.mtu,
         AdapterDnsSnapshot {
             interface_index: index,
-            servers: if dns.is_empty() { None } else { Some(dns) },
+            servers: if snapshot.dns_servers.is_empty() {
+                None
+            } else {
+                Some(snapshot.dns_servers)
+            },
         },
     ))
 }
 
-/// 读取物理网卡自己的 IPv4 DNS 服务器（接管前调用）。
+/// 读取物理网卡自己的 IPv4 DNS 服务器（接管前调用，走原生 Win32 IP Helper API，避免 PowerShell 冷启动超时）。
 pub(super) fn physical_dns_upstreams(index: u32) -> Vec<SocketAddr> {
-    let script = format!(
-        "$i={index}; @(Get-DnsClientServerAddress -InterfaceIndex $i -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses"
-    );
     let mut servers: Vec<SocketAddr> = Vec::new();
-    if let Ok(output) = znet_platform::macos::route::run_network_command(
-        "powershell.exe",
-        &["-NoProfile", "-NonInteractive", "-Command", &script],
-    ) {
-        for line in output.lines() {
-            let Ok(ip) = line.trim().parse::<IpAddr>() else {
-                continue;
-            };
-            let IpAddr::V4(v4) = ip else { continue };
-            if v4.is_loopback()
-                || v4.is_unspecified()
-                || (v4.octets()[0] == 198 && (v4.octets()[1] & 0xfe) == 18)
-            {
-                continue;
-            }
-            let addr = SocketAddr::new(ip, 53);
-            if !servers.contains(&addr) {
-                servers.push(addr);
-            }
+    for v4 in znet_platform::windows::probe_adapter_ipv4_dns(index) {
+        if v4.is_loopback()
+            || v4.is_unspecified()
+            || (v4.octets()[0] == 198 && (v4.octets()[1] & 0xfe) == 18)
+        {
+            continue;
+        }
+        let addr = SocketAddr::new(IpAddr::V4(v4), 53);
+        if !servers.contains(&addr) {
+            servers.push(addr);
         }
     }
     servers

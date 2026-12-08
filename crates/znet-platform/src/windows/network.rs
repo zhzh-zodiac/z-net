@@ -242,6 +242,199 @@ mod tests {
             matches!(&sink.0.lock().unwrap()[0], NetworkEvent::InterfaceChanged { current: Some(iface), .. } if iface == &b)
         );
     }
+
+    #[test]
+    fn ipv4_mask_from_prefix_handles_edge_cases() {
+        assert_eq!(ipv4_mask_from_prefix(0), std::net::Ipv4Addr::new(0, 0, 0, 0));
+        assert_eq!(
+            ipv4_mask_from_prefix(24),
+            std::net::Ipv4Addr::new(255, 255, 255, 0)
+        );
+        assert_eq!(
+            ipv4_mask_from_prefix(30),
+            std::net::Ipv4Addr::new(255, 255, 255, 252)
+        );
+        assert_eq!(
+            ipv4_mask_from_prefix(32),
+            std::net::Ipv4Addr::new(255, 255, 255, 255)
+        );
+        assert_eq!(
+            ipv4_mask_from_prefix(64),
+            std::net::Ipv4Addr::new(255, 255, 255, 255)
+        );
+    }
+}
+
+/// Windows 网卡接管前的快照（IPv4 地址/掩码、MTU、IPv4 DNS 服务器）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowsAdapterSnapshot {
+    pub address: Option<(std::net::Ipv4Addr, std::net::Ipv4Addr)>,
+    pub mtu: u32,
+    pub dns_servers: Vec<std::net::IpAddr>,
+}
+
+impl Default for WindowsAdapterSnapshot {
+    fn default() -> Self {
+        Self {
+            address: None,
+            mtu: 1500,
+            dns_servers: Vec::new(),
+        }
+    }
+}
+
+/// 将 IPv4 前缀长度（0..=32）转换为子网掩码。
+pub fn ipv4_mask_from_prefix(prefix: u8) -> std::net::Ipv4Addr {
+    let bits = if prefix == 0 {
+        0u32
+    } else if prefix >= 32 {
+        u32::MAX
+    } else {
+        u32::MAX << (32 - u32::from(prefix))
+    };
+    std::net::Ipv4Addr::from(bits)
+}
+
+#[cfg(target_os = "windows")]
+pub fn probe_adapter_snapshot(index: u32) -> Result<WindowsAdapterSnapshot, PlatformError> {
+    use std::net::{IpAddr, Ipv4Addr};
+    use windows_sys::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GetIfEntry2, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_FRIENDLY_NAME,
+        GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH, MIB_IF_ROW2,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_FRIENDLY_NAME;
+    let mut size: u32 = 16 * 1024;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut succeeded = false;
+    for _ in 0..3 {
+        buf.resize(size as usize, 0);
+        // SAFETY: `buf` has length `size` and stays live across the Win32 call.
+        let rc = unsafe {
+            GetAdaptersAddresses(
+                u32::from(AF_INET),
+                flags,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
+                &mut size,
+            )
+        };
+        if rc == 0 {
+            succeeded = true;
+            break;
+        }
+        if rc != ERROR_BUFFER_OVERFLOW {
+            break;
+        }
+    }
+
+    if succeeded && size > 0 {
+        let mut ptr = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        while !ptr.is_null() {
+            // SAFETY: `ptr` walks the null-terminated linked list returned inside `buf`.
+            let adapter = unsafe { &*ptr };
+            // SAFETY: `Anonymous1.Anonymous` is the standard `Length` + `IfIndex` view.
+            let if_index = unsafe { adapter.Anonymous1.Anonymous.IfIndex };
+            if if_index == index {
+                let mut address = None;
+                let mut unicast_ptr = adapter.FirstUnicastAddress;
+                while !unicast_ptr.is_null() {
+                    // SAFETY: valid linked-list node inside `buf`.
+                    let unicast = unsafe { &*unicast_ptr };
+                    let sa = unicast.Address.lpSockaddr;
+                    if !sa.is_null() {
+                        // SAFETY: `sa` points to a valid `SOCKADDR` of length `iSockaddrLength`.
+                        let family = unsafe { (*sa).sa_family };
+                        if family == AF_INET
+                            && (unicast.Address.iSockaddrLength as usize)
+                                >= std::mem::size_of::<SOCKADDR_IN>()
+                        {
+                            // SAFETY: `sa_family == AF_INET` and length verified above.
+                            let sin = unsafe { &*(sa.cast::<SOCKADDR_IN>()) };
+                            // SAFETY: `S_un.S_addr` holds network-byte-order IPv4 octets.
+                            let ip = Ipv4Addr::from(unsafe { sin.sin_addr.S_un.S_addr }.to_ne_bytes());
+                            let mask = ipv4_mask_from_prefix(unicast.OnLinkPrefixLength);
+                            address = Some((ip, mask));
+                            break;
+                        }
+                    }
+                    unicast_ptr = unicast.Next;
+                }
+
+                let mut dns_servers = Vec::new();
+                let mut dns_ptr = adapter.FirstDnsServerAddress;
+                while !dns_ptr.is_null() {
+                    // SAFETY: valid linked-list node inside `buf`.
+                    let dns = unsafe { &*dns_ptr };
+                    let sa = dns.Address.lpSockaddr;
+                    if !sa.is_null() {
+                        // SAFETY: `sa` points to a valid `SOCKADDR` of length `iSockaddrLength`.
+                        let family = unsafe { (*sa).sa_family };
+                        if family == AF_INET
+                            && (dns.Address.iSockaddrLength as usize)
+                                >= std::mem::size_of::<SOCKADDR_IN>()
+                        {
+                            // SAFETY: `sa_family == AF_INET` and length verified above.
+                            let sin = unsafe { &*(sa.cast::<SOCKADDR_IN>()) };
+                            // SAFETY: `S_un.S_addr` holds network-byte-order IPv4 octets.
+                            let ip = Ipv4Addr::from(unsafe { sin.sin_addr.S_un.S_addr }.to_ne_bytes());
+                            if !ip.is_unspecified() {
+                                dns_servers.push(IpAddr::V4(ip));
+                            }
+                        }
+                    }
+                    dns_ptr = dns.Next;
+                }
+
+                let mtu = if adapter.Mtu == 0 || adapter.Mtu == u32::MAX {
+                    1500
+                } else {
+                    adapter.Mtu
+                };
+                return Ok(WindowsAdapterSnapshot {
+                    address,
+                    mtu,
+                    dns_servers,
+                });
+            }
+            ptr = adapter.Next;
+        }
+    }
+
+    // 新建 Wintun 适配器刚打开时可能尚未出现在 GetAdaptersAddresses 中，
+    // 退回 GetIfEntry2 读 MTU，若仍未就绪则使用安全默认值（1500 / 无旧 IP / 无旧 DNS）。
+    let mut row = MIB_IF_ROW2 {
+        InterfaceIndex: index,
+        ..Default::default()
+    };
+    // SAFETY: `row` is a properly zero-initialized Win32 MIB_IF_ROW2 struct.
+    let mtu = if unsafe { GetIfEntry2(&mut row) } == 0 && row.Mtu > 0 && row.Mtu != u32::MAX {
+        row.Mtu
+    } else {
+        1500
+    };
+    Ok(WindowsAdapterSnapshot {
+        address: None,
+        mtu,
+        dns_servers: Vec::new(),
+    })
+}
+
+#[cfg(target_os = "windows")]
+pub fn probe_adapter_ipv4_dns(index: u32) -> Vec<std::net::Ipv4Addr> {
+    let Ok(snapshot) = probe_adapter_snapshot(index) else {
+        return Vec::new();
+    };
+    snapshot
+        .dns_servers
+        .into_iter()
+        .filter_map(|ip| match ip {
+            std::net::IpAddr::V4(v4) => Some(v4),
+            std::net::IpAddr::V6(_) => None,
+        })
+        .collect()
 }
 
 #[cfg(target_os = "windows")]

@@ -270,14 +270,15 @@ extension _ConsolePageExt on _DashboardState {
       runSpacing: 6,
       crossAxisAlignment: WrapCrossAlignment.center,
       children: [
-        Row(
-          mainAxisSize: MainAxisSize.min,
+        Wrap(
+          spacing: 6,
+          runSpacing: 4,
+          crossAxisAlignment: WrapCrossAlignment.center,
           children: [
             Text(
               '代理',
               style: TextStyle(fontSize: 10, color: palette.textMuted),
             ),
-            const SizedBox(width: 6),
             Text(
               '↑ ${formatSpeed(proxy['up_bps'] as num?)}',
               style: monoStyle(
@@ -286,7 +287,6 @@ extension _ConsolePageExt on _DashboardState {
                 color: palette.amber,
               ),
             ),
-            const SizedBox(width: 8),
             Text(
               '↓ ${formatSpeed(proxy['down_bps'] as num?)}',
               style: monoStyle(
@@ -297,16 +297,21 @@ extension _ConsolePageExt on _DashboardState {
             ),
           ],
         ),
-        Row(
-          mainAxisSize: MainAxisSize.min,
+        Wrap(
+          spacing: 6,
+          runSpacing: 4,
+          crossAxisAlignment: WrapCrossAlignment.center,
           children: [
             Text(
               '整机',
               style: TextStyle(fontSize: 10, color: palette.textMuted),
             ),
-            const SizedBox(width: 6),
             Text(
-              '↑ ${formatSpeed(host['up_bps'] as num?)}  ↓ ${formatSpeed(host['down_bps'] as num?)}',
+              '↑ ${formatSpeed(host['up_bps'] as num?)}',
+              style: monoStyle(fontSize: 10.5, color: palette.textSecondary),
+            ),
+            Text(
+              '↓ ${formatSpeed(host['down_bps'] as num?)}',
               style: monoStyle(fontSize: 10.5, color: palette.textSecondary),
             ),
           ],
@@ -1133,6 +1138,22 @@ extension _ConsolePageExt on _DashboardState {
 
   // ------------------------------------------------- 一体化默认出口与线路面板
 
+  Widget _defaultExitAction(String target, bool selected, ZnetPalette palette) {
+    if (selected) {
+      return _microTag(
+        '当前默认',
+        palette.accent,
+        border: palette.accentBorder,
+        fill: palette.accentSoft,
+      );
+    }
+    return TextButton(
+      key: Key('exit-$target'),
+      onPressed: _busy ? null : () => _setDefaultTarget(target),
+      child: const Text('设为默认'),
+    );
+  }
+
   Widget _subscriptionRow(Map<String, dynamic> sub) {
     final palette = ZnetColors.of(context);
     final group = 'sub:${sub['id']}';
@@ -1168,77 +1189,99 @@ extension _ConsolePageExt on _DashboardState {
       ],
     ].join(' · ');
     final ms = current?['latency_ms'] as num?;
-    return InkWell(
-      key: Key('exit-$group'),
-      onTap: _busy ? null : () => _setDefaultTarget(group),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-        decoration: BoxDecoration(
-          color: selected ? palette.accentSoft : null,
-          border: Border(top: BorderSide(color: palette.border)),
+    final actions = Wrap(
+      alignment: WrapAlignment.end,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        _defaultExitAction(group, selected, palette),
+        TextButton(
+          key: Key('pick-subscription-${sub['id']}'),
+          onPressed: _busy
+              ? null
+              : () async {
+                  final target = await _pickTarget(
+                    currentExit,
+                    subscriptionId: '${sub['id']}',
+                  );
+                  if (mounted && target != null) {
+                    await _setDefaultTarget(target);
+                  }
+                },
+          child: const Text('选节点'),
         ),
-        child: Row(
-          children: [
-            _radioCircle(selected, palette),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+        IconButton(
+          tooltip: '刷新 ${sub['name']}',
+          onPressed: _busy
+              ? null
+              : () => _action(
+                  () => _client.subscriptionRefresh(id: '${sub['id']}'),
+                  (_) => '订阅已刷新',
+                ),
+          icon: const Icon(Icons.refresh, size: 16),
+        ),
+        IconButton(
+          key: Key('manage-subscription-${sub['id']}'),
+          tooltip: '管理订阅',
+          onPressed: () => showSubscriptionDetail(context, _client, sub, () {
+            _refresh(silent: true);
+          }, currentExit: currentExit),
+          icon: const Icon(Icons.tune, size: 16),
+        ),
+      ],
+    );
+    return Container(
+      key: Key('exit-row-$group'),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+      decoration: BoxDecoration(
+        color: selected ? palette.accentSoft : null,
+        border: Border(top: BorderSide(color: palette.border)),
+      ),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final wide = constraints.maxWidth >= 420;
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              Row(
                 children: [
-                  Text(
-                    '${sub['name']}  ·  SUB · ${sub['node_count']} 节点',
-                    style: const TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w600,
+                  _radioCircle(selected, palette),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '${sub['name']}  ·  SUB · ${sub['node_count']} 节点',
+                          style: const TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        Text(
+                          subtitle,
+                          style: monoStyle(
+                            fontSize: 10,
+                            color: palette.textMuted,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
+                  const SizedBox(width: 8),
                   Text(
-                    subtitle,
-                    style: monoStyle(fontSize: 10, color: palette.textMuted),
+                    ms == null ? '—' : '$ms ms',
+                    style: monoStyle(
+                      fontSize: 11,
+                      color: latencyColor(context, ms),
+                    ),
                   ),
+                  if (wide) actions,
                 ],
               ),
-            ),
-            Text(
-              ms == null ? '—' : '$ms ms',
-              style: monoStyle(fontSize: 11, color: latencyColor(context, ms)),
-            ),
-            TextButton(
-              key: Key('pick-subscription-${sub['id']}'),
-              onPressed: _busy
-                  ? null
-                  : () async {
-                      final target = await _pickTarget(
-                        currentExit,
-                        subscriptionId: '${sub['id']}',
-                      );
-                      if (mounted && target != null) {
-                        await _setDefaultTarget(target);
-                      }
-                    },
-              child: const Text('选节点'),
-            ),
-            IconButton(
-              tooltip: '刷新 ${sub['name']}',
-              onPressed: _busy
-                  ? null
-                  : () => _action(
-                      () => _client.subscriptionRefresh(id: '${sub['id']}'),
-                      (_) => '订阅已刷新',
-                    ),
-              icon: const Icon(Icons.refresh, size: 16),
-            ),
-            IconButton(
-              key: Key('manage-subscription-${sub['id']}'),
-              tooltip: '管理订阅',
-              onPressed: () =>
-                  showSubscriptionDetail(context, _client, sub, () {
-                    _refresh(silent: true);
-                  }, currentExit: currentExit),
-              icon: const Icon(Icons.tune, size: 16),
-            ),
-          ],
-        ),
+              if (!wide) actions,
+            ],
+          );
+        },
       ),
     );
   }
@@ -1306,6 +1349,7 @@ extension _ConsolePageExt on _DashboardState {
                 ? '${formatSpeed(obSpeed)} · ${formatBytes(obTotal)}'
                 : formatBytes(obTotal);
             return Container(
+              key: Key('exit-row-$name'),
               decoration: BoxDecoration(
                 color: selected ? palette.accentSoft : Colors.transparent,
                 border: entry.key == 0
@@ -1317,26 +1361,64 @@ extension _ConsolePageExt on _DashboardState {
                     ? const BorderRadius.vertical(bottom: Radius.circular(16))
                     : null,
               ),
-              child: Material(
-                color: Colors.transparent,
-                child: InkWell(
-                  key: Key('exit-$name'),
-                  borderRadius: BorderRadius.circular(10),
-                  onTap: _busy
-                      ? null
-                      : () => _action(
-                          () => _client.exitSet(name),
-                          (_) => '默认出口已切换为 $name',
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(14, 10, 8, 10),
+                child: LayoutBuilder(
+                  builder: (context, rowConstraints) {
+                    final wideRow = rowConstraints.maxWidth >= 460;
+                    final addrText = !wideRow && obHint != null
+                        ? '${_lineAddress(line)} · $obHint'
+                        : _lineAddress(line);
+                    final compactRow = rowConstraints.maxWidth < 350;
+                    final actions = Wrap(
+                      alignment: WrapAlignment.end,
+                      spacing: 8,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        SizedBox(
+                          width: 62,
+                          child: Text(
+                            latencyText,
+                            textAlign: TextAlign.right,
+                            style: monoStyle(
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w600,
+                              color: latencyTint,
+                            ),
+                          ),
                         ),
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(14, 10, 8, 10),
-                    child: LayoutBuilder(
-                      builder: (context, rowConstraints) {
-                        final wideRow = rowConstraints.maxWidth >= 460;
-                        final addrText = !wideRow && obHint != null
-                            ? '${_lineAddress(line)} · $obHint'
-                            : _lineAddress(line);
-                        return Row(
+                        _defaultExitAction(name, selected, palette),
+                        SizedBox(
+                          width: 30,
+                          child: deletable
+                              ? IconButton(
+                                  key: Key('delete-outbound-$name'),
+                                  tooltip: '删除线路',
+                                  padding: EdgeInsets.zero,
+                                  constraints: const BoxConstraints(
+                                    minWidth: 28,
+                                    minHeight: 28,
+                                  ),
+                                  iconSize: 15,
+                                  onPressed: _busy
+                                      ? null
+                                      : () => _action(
+                                          () => _client.deleteOutbound(name),
+                                          (_) => '已删除线路「$name」',
+                                        ),
+                                  icon: Icon(
+                                    Icons.delete_outline_rounded,
+                                    color: palette.textMuted,
+                                  ),
+                                )
+                              : null,
+                        ),
+                      ],
+                    );
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        Row(
                           children: [
                             _radioCircle(selected, palette),
                             const SizedBox(width: 10),
@@ -1372,15 +1454,6 @@ extension _ConsolePageExt on _DashboardState {
                                             ? palette.accentSoft
                                             : palette.surfaceHover,
                                       ),
-                                      if (selected) ...[
-                                        const SizedBox(width: 6),
-                                        _microTag(
-                                          '当前默认',
-                                          palette.accent,
-                                          border: palette.accentBorder,
-                                          fill: palette.accentSoft,
-                                        ),
-                                      ],
                                     ],
                                   ),
                                   const SizedBox(height: 3),
@@ -1410,49 +1483,13 @@ extension _ConsolePageExt on _DashboardState {
                               ),
                               const SizedBox(width: 8),
                             ],
-                            SizedBox(
-                              width: 62,
-                              child: Text(
-                                latencyText,
-                                textAlign: TextAlign.right,
-                                style: monoStyle(
-                                  fontSize: 10.5,
-                                  fontWeight: FontWeight.w600,
-                                  color: latencyTint,
-                                ),
-                              ),
-                            ),
-                            SizedBox(
-                              width: 30,
-                              child: deletable
-                                  ? IconButton(
-                                      key: Key('delete-outbound-$name'),
-                                      tooltip: '删除线路',
-                                      padding: EdgeInsets.zero,
-                                      constraints: const BoxConstraints(
-                                        minWidth: 28,
-                                        minHeight: 28,
-                                      ),
-                                      iconSize: 15,
-                                      onPressed: _busy
-                                          ? null
-                                          : () => _action(
-                                              () =>
-                                                  _client.deleteOutbound(name),
-                                              (_) => '已删除线路「$name」',
-                                            ),
-                                      icon: Icon(
-                                        Icons.delete_outline_rounded,
-                                        color: palette.textMuted,
-                                      ),
-                                    )
-                                  : null,
-                            ),
+                            if (!compactRow) actions,
                           ],
-                        );
-                      },
-                    ),
-                  ),
+                        ),
+                        if (compactRow) actions,
+                      ],
+                    );
+                  },
                 ),
               ),
             );

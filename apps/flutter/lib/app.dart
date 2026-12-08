@@ -391,6 +391,30 @@ class _DashboardState extends State<Dashboard> {
   /// 异步完成，所以这里轮询到阶段落定为止；演示 / 空跑模式一次刷新即可。
   Future<void> _toggleTakeover(bool enabled) async {
     if (_busy) return;
+    if (!enabled) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          key: const Key('takeover-disable-dialog'),
+          title: const Text('暂停系统接管？'),
+          content: const Text('关闭后将断开当前代理连接，并还原系统路由与 DNS。'),
+          actions: [
+            TextButton(
+              key: const Key('takeover-disable-cancel'),
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('取消'),
+            ),
+            TextButton(
+              key: const Key('takeover-disable-confirm'),
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('确认暂停'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || confirmed != true || _busy) return;
+    }
+
     // Invalidate any in-flight background poll started before this toggle so
     // an older `running` snapshot can never overwrite the new state.
     _version++;
