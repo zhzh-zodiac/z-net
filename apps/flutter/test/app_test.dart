@@ -760,6 +760,29 @@ void main() {
     expect(find.text('对端 10.144.0.2'), findsOneWidget);
   });
 
+  testWidgets('connections sort newest first and display request time', (
+    tester,
+  ) async {
+    size(tester);
+    await tester.pumpWidget(ZnetApp(client: MockDaemonClient()));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('实时连接'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('请求时间'), findsOneWidget);
+    final newestY = tester.getTopLeft(find.text('example.org:443')).dy;
+    final middleY = tester.getTopLeft(find.text('api.openai.com:443')).dy;
+    final oldestY = tester.getTopLeft(find.text('git.corp.example:443')).dy;
+    expect(newestY, lessThan(middleY));
+    expect(middleY, lessThan(oldestY));
+
+    final dt = DateTime.fromMillisecondsSinceEpoch(1764400002000).toLocal();
+    String two(int n) => n.toString().padLeft(2, '0');
+    final expected =
+        '${two(dt.month)}-${two(dt.day)} ${two(dt.hour)}:${two(dt.minute)}:${two(dt.second)}';
+    expect(find.text(expected), findsOneWidget);
+  });
+
   testWidgets('authenticated peer exit opens credentials and syncs its port', (
     tester,
   ) async {

@@ -10,17 +10,18 @@
 //! 请求头之后就是裸的应用数据，因此 Trojan 的"握手"等价于
 //! "TLS 建连（+ 可选 WebSocket 升级）+ 写一次请求头"。
 
-use std::sync::Arc;
+use std::{io, net::SocketAddr, sync::Arc};
 
 use sha2::{Digest, Sha224};
-use znet_core::{NetError, NetResult, ServerAddr, Target, TrojanOutbound};
-use znet_transport::{BoxFuture, BoxStreamConn, HostResolver, StreamConn, Transport};
+use znet_core::{Endpoint, NetError, NetResult, ServerAddr, Target, TrojanOutbound};
+use znet_transport::{BoxFuture, BoxStreamConn, Datagram, HostResolver, StreamConn, Transport};
 
-use crate::tls;
 use crate::ws::{upgrade, WsConfig};
+use crate::{socks5, tls, PendingDatagram};
 
 /// 命令字节：CONNECT。
 pub const CMD_CONNECT: u8 = 0x01;
+pub const CMD_UDP_ASSOCIATE: u8 = 0x03;
 
 /// `hex(SHA224(password))`，56 个 ASCII 字符。
 pub fn password_hash_hex(password: &str) -> String {
@@ -38,37 +39,16 @@ pub fn password_hash_hex(password: &str) -> String {
 /// hex(SHA224(pw)) CRLF 0x01 ATYP ADDR PORT(2B) CRLF
 /// ```
 pub fn encode_request(target: &Target, password: &str) -> NetResult<Vec<u8>> {
+    encode_command(target, password, CMD_CONNECT)
+}
+
+fn encode_command(target: &Target, password: &str, command: u8) -> NetResult<Vec<u8>> {
     let hex = password_hash_hex(password);
     let mut out = Vec::with_capacity(hex.len() + 32);
     out.extend_from_slice(hex.as_bytes());
     out.extend_from_slice(b"\r\n");
-    out.push(CMD_CONNECT);
-
-    match target {
-        Target::Ip(std::net::SocketAddr::V4(addr)) => {
-            out.push(0x01);
-            out.extend_from_slice(&addr.ip().octets());
-            out.extend_from_slice(&addr.port().to_be_bytes());
-        }
-        Target::Ip(std::net::SocketAddr::V6(addr)) => {
-            out.push(0x04);
-            out.extend_from_slice(&addr.ip().octets());
-            out.extend_from_slice(&addr.port().to_be_bytes());
-        }
-        Target::Domain { host, port } => {
-            let bytes = host.as_bytes();
-            if bytes.is_empty() || bytes.len() > 255 {
-                return Err(NetError::InvalidTarget(format!(
-                    "trojan domain length {} is out of range",
-                    bytes.len()
-                )));
-            }
-            out.push(0x03);
-            out.push(bytes.len() as u8);
-            out.extend_from_slice(bytes);
-            out.extend_from_slice(&port.to_be_bytes());
-        }
-    }
+    out.push(command);
+    socks5::encode_address(&mut out, target)?;
     out.extend_from_slice(b"\r\n");
     Ok(out)
 }
@@ -152,6 +132,10 @@ impl TrojanClient {
 
     /// 建立一条 Trojan 流并写入请求头。
     pub async fn connect(&self, target: &Target) -> NetResult<BoxStreamConn> {
+        self.connect_command(target, CMD_CONNECT).await
+    }
+
+    async fn connect_command(&self, target: &Target, command: u8) -> NetResult<BoxStreamConn> {
         if self.password.is_empty() {
             return Err(NetError::Config("trojan password must not be empty".into()));
         }
@@ -178,9 +162,114 @@ impl TrojanClient {
             conn = upgrade(conn, &WsConfig::new(host, path.clone())).await?;
         }
 
-        let request = encode_request(target, &self.password)?;
+        let request = encode_command(target, &self.password, command)?;
         conn.write_all(&request).await.map_err(NetError::Io)?;
         Ok(conn)
+    }
+    pub async fn connect_udp(
+        &self,
+        target: &Target,
+        logical_dest: SocketAddr,
+    ) -> NetResult<TrojanUdpSocket> {
+        let conn = self.connect_command(target, CMD_UDP_ASSOCIATE).await?;
+        let (read, write) = conn.split_conn().ok_or_else(|| {
+            NetError::Unsupported("Trojan UDP requires a splittable stream".into())
+        })?;
+        Ok(TrojanUdpSocket {
+            read: Some(read),
+            pending: None,
+            write: Some(write),
+            target: target.clone(),
+            logical_dest,
+        })
+    }
+}
+
+fn encode_udp_packet(target: &Target, payload: &[u8]) -> io::Result<Vec<u8>> {
+    let len = u16::try_from(payload.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Trojan UDP payload too large"))?;
+    let mut wire = Vec::new();
+    socks5::encode_address(&mut wire, target).map_err(io::Error::other)?;
+    wire.extend_from_slice(&len.to_be_bytes());
+    wire.extend_from_slice(b"\r\n");
+    wire.extend_from_slice(payload);
+    Ok(wire)
+}
+
+fn udp_read_error(error: NetError) -> io::Error {
+    match error {
+        NetError::Io(error) => error,
+        other => io::Error::new(io::ErrorKind::InvalidData, other),
+    }
+}
+
+async fn read_udp_packet(read: &mut BoxStreamConn) -> io::Result<Vec<u8>> {
+    let mut atyp = [0];
+    crate::util::read_exact(read, &mut atyp)
+        .await
+        .map_err(udp_read_error)?;
+    socks5::read_address(read, atyp[0])
+        .await
+        .map_err(udp_read_error)?;
+    let mut header = [0; 4];
+    crate::util::read_exact(read, &mut header)
+        .await
+        .map_err(udp_read_error)?;
+    if &header[2..] != b"\r\n" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid Trojan UDP delimiter",
+        ));
+    }
+    let mut payload = vec![0; usize::from(u16::from_be_bytes([header[0], header[1]]))];
+    crate::util::read_exact(read, &mut payload)
+        .await
+        .map_err(udp_read_error)?;
+    Ok(payload)
+}
+
+/// A Trojan UDP association for one target.
+pub struct TrojanUdpSocket {
+    read: Option<BoxStreamConn>,
+    pending: Option<PendingDatagram<BoxStreamConn>>,
+    write: Option<BoxStreamConn>,
+    target: Target,
+    logical_dest: SocketAddr,
+}
+
+impl Datagram for TrojanUdpSocket {
+    fn send_to<'a>(&'a mut self, buf: &'a [u8], dst: Endpoint) -> BoxFuture<'a, io::Result<usize>> {
+        Box::pin(async move {
+            crate::check_udp_destination(dst, self.logical_dest)?;
+            let wire = encode_udp_packet(&self.target, buf)?;
+            let mut write = self.write.take().ok_or_else(crate::udp_stream_closed)?;
+            write.write_all(&wire).await?;
+            self.write = Some(write);
+            Ok(buf.len())
+        })
+    }
+
+    fn recv_from<'a>(
+        &'a mut self,
+        buf: &'a mut [u8],
+    ) -> BoxFuture<'a, io::Result<(usize, Endpoint)>> {
+        Box::pin(async move {
+            if self.pending.is_none() {
+                let mut read = self.read.take().ok_or_else(crate::udp_stream_closed)?;
+                self.pending = Some(Box::pin(async move {
+                    let result = read_udp_packet(&mut read).await;
+                    (read, result)
+                }));
+            }
+            let (read, result) = self.pending.as_mut().expect("pending read").await;
+            self.pending = None;
+            let payload = result?;
+            self.read = Some(read);
+            Ok((
+                crate::copy_udp_payload(&payload, buf)?,
+                Endpoint::direct(self.logical_dest),
+            ))
+        })
     }
 }
 
@@ -220,7 +309,7 @@ impl StreamConn for TrojanStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{Ipv4Addr, SocketAddr};
+    use std::net::Ipv4Addr;
 
     #[test]
     fn password_hash_is_hex_sha224() {
@@ -286,5 +375,38 @@ mod tests {
         assert_eq!(client.sni.as_deref(), Some("node.example"));
         assert!(client.skip_cert_verify);
         assert_eq!(client.alpn, vec!["h2".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod udp_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn udp_frames_encode_and_validate_delimiters() {
+        let target = Target::domain("dns.example", 53).unwrap();
+        let payload = b"hello";
+        let packet = encode_udp_packet(&target, payload).unwrap();
+        assert_eq!(&packet, b"\x03\x0bdns.example\x00\x35\x00\x05\r\nhello");
+        assert!(encode_udp_packet(&target, &vec![0; 65536]).is_err());
+
+        let transport = znet_transport::MockTransport::new();
+        let addr = "127.0.0.1:0".parse().unwrap();
+        let mut listener = transport.listen_addr(addr).await.unwrap();
+        let mut writer = transport
+            .dial(listener.local_endpoint().unwrap())
+            .await
+            .unwrap();
+        let (mut reader, _) = listener.accept().await.unwrap();
+        writer.write_all(&packet).await.unwrap();
+        assert_eq!(read_udp_packet(&mut reader).await.unwrap(), payload);
+
+        let mut corrupt = packet;
+        corrupt[18] = b'!';
+        writer.write_all(&corrupt).await.unwrap();
+        assert_eq!(
+            read_udp_packet(&mut reader).await.unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 }

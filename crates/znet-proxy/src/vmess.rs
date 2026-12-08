@@ -18,7 +18,7 @@
 //! 请求体是「AEAD 封装 → 2 字节大端密文长度」两层组合；响应方向密钥由请求密钥
 //! 的 SHA256 派生。
 
-use std::sync::Arc;
+use std::{io, net::SocketAddr, sync::Arc};
 
 use aes::cipher::{BlockEncrypt, KeyInit as AesKeyInit};
 use aes::Aes128;
@@ -30,13 +30,13 @@ use md5::{Digest, Md5};
 use sha2::Sha256;
 use sha3::digest::{ExtendableOutput, Update as ShakeUpdate, XofReader};
 use sha3::{Shake128, Shake128Reader};
-use znet_core::{NetError, NetResult, ServerAddr, Target, VmessOutbound};
+use znet_core::{Endpoint, NetError, NetResult, ServerAddr, Target, VmessOutbound};
 use znet_transport::{
-    resolve_server, BoxFuture, BoxStreamConn, HostResolver, StreamConn, Transport,
+    resolve_server, BoxFuture, BoxStreamConn, Datagram, HostResolver, StreamConn, Transport,
 };
 
-use crate::tls;
 use crate::ws::{upgrade, WsConfig};
+use crate::{tls, PendingDatagram};
 
 /// v2ray 的历史常量，cmdKey 派生的一部分。
 const VMESS_MAGIC: &[u8] = b"c48619fe-8f02-49e0-b9e9-edf763e17e21";
@@ -674,6 +674,38 @@ impl VmessReadState {
         Ok(())
     }
 
+    async fn read_chunk(
+        &mut self,
+        inner: &mut dyn StreamConn,
+        max_wire_len: usize,
+    ) -> io::Result<Option<Vec<u8>>> {
+        if !self.header_done {
+            self.read_response_header(inner).await?;
+            self.header_done = true;
+        }
+        let mut len_buf = [0; 2];
+        match read_exact_conn(inner, &mut len_buf).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(error) => return Err(error),
+        }
+        let mut len = u16::from_be_bytes(len_buf) as usize;
+        if let Some(masker) = &mut self.masker {
+            len ^= masker.next_mask() as usize;
+        }
+        if !(TAG_LEN..=max_wire_len).contains(&len) {
+            return Err(err(format!("vmess response chunk length invalid: {len}")));
+        }
+        let mut ciphertext = vec![0; len];
+        read_exact_conn(inner, &mut ciphertext).await?;
+        let nonce = make_nonce(&self.resp_iv, self.counter);
+        self.counter = self.counter.wrapping_add(1);
+        self.read_cipher
+            .open(&nonce, &ciphertext)
+            .map(Some)
+            .map_err(|e| err(e.to_string()))
+    }
+
     /// 读一段明文；`pub` 仅在 crate 内使用，半部与整条流共用同一实现。
     async fn read_from(
         &mut self,
@@ -694,41 +726,17 @@ impl VmessReadState {
             if self.eof {
                 return Ok(0);
             }
-            if !self.header_done {
-                self.read_response_header(inner).await?;
-                self.header_done = true;
-                continue;
-            }
-
-            let mut len_buf = [0u8; 2];
-            match read_exact_conn(inner, &mut len_buf).await {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            match self.read_chunk(inner, u16::MAX as usize).await {
+                Ok(Some(chunk)) => self.plain = chunk,
+                Ok(None) => {
                     self.eof = true;
                     return Ok(0);
                 }
-                Err(e) => {
+                Err(error) => {
                     self.eof = true;
-                    return Err(e);
+                    return Err(error);
                 }
             }
-            let mut len = u16::from_be_bytes(len_buf) as usize;
-            if let Some(m) = &mut self.masker {
-                len ^= m.next_mask() as usize;
-            }
-            if len < TAG_LEN {
-                self.eof = true;
-                return Err(err(format!("vmess response chunk length invalid: {len}")));
-            }
-            let mut ciphertext = vec![0u8; len];
-            read_exact_conn(inner, &mut ciphertext).await?;
-
-            let nonce = make_nonce(&self.resp_iv, self.counter);
-            self.counter = self.counter.wrapping_add(1);
-            self.plain = self
-                .read_cipher
-                .open(&nonce, &ciphertext)
-                .map_err(|e| err(e.to_string()))?;
             self.pos = 0;
             if self.plain.is_empty() {
                 self.eof = true;
@@ -840,6 +848,90 @@ async fn read_exact_conn(inner: &mut dyn StreamConn, buf: &mut [u8]) -> std::io:
     Ok(())
 }
 
+/// A VMess UDP association. Each authenticated chunk carries one datagram.
+pub struct VmessUdpSocket {
+    read: Option<VmessReadHalf>,
+    pending: Option<PendingDatagram<VmessReadHalf>>,
+    write: Option<VmessWriteHalf>,
+    logical_dest: SocketAddr,
+    sent_chunks: u32,
+    received_chunks: u32,
+}
+
+// VMess uses a 16-bit nonce counter. End the association before reusing a nonce.
+const UDP_CHUNK_LIMIT: u32 = 1 << 16;
+const MAX_UDP_CHUNK_WIRE: usize = 1 << 14;
+
+impl Datagram for VmessUdpSocket {
+    fn send_to<'a>(&'a mut self, buf: &'a [u8], dst: Endpoint) -> BoxFuture<'a, io::Result<usize>> {
+        Box::pin(async move {
+            crate::check_udp_destination(dst, self.logical_dest)?;
+            // VMess reserves an empty encrypted chunk to indicate EOF; drop zero-length
+            // UDP probes without tearing down the association.
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            if buf.len() > MAX_UDP_CHUNK_WIRE - TAG_LEN {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "VMess UDP payload length out of range",
+                ));
+            }
+            if self.sent_chunks == UDP_CHUNK_LIMIT {
+                return Err(crate::udp_stream_closed());
+            }
+            let mut write = self.write.take().ok_or_else(crate::udp_stream_closed)?;
+            let wire = write
+                .write
+                .writer
+                .encode_chunk(buf)
+                .map_err(io::Error::other)?;
+            write.inner.write_all(&wire).await?;
+            self.sent_chunks += 1;
+            self.write = Some(write);
+            Ok(buf.len())
+        })
+    }
+
+    fn recv_from<'a>(
+        &'a mut self,
+        buf: &'a mut [u8],
+    ) -> BoxFuture<'a, io::Result<(usize, Endpoint)>> {
+        Box::pin(async move {
+            if self.received_chunks == UDP_CHUNK_LIMIT {
+                return Err(crate::udp_stream_closed());
+            }
+            if self.pending.is_none() {
+                let mut half = self.read.take().ok_or_else(crate::udp_stream_closed)?;
+                self.pending = Some(Box::pin(async move {
+                    let result = half
+                        .read
+                        .read_chunk(&mut *half.inner, MAX_UDP_CHUNK_WIRE)
+                        .await
+                        .and_then(|chunk| {
+                            chunk.filter(|payload| !payload.is_empty()).ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "VMess UDP stream ended",
+                                )
+                            })
+                        });
+                    (half, result)
+                }));
+            }
+            let (read, result) = self.pending.as_mut().expect("pending read").await;
+            self.pending = None;
+            let payload = result?;
+            self.received_chunks += 1;
+            self.read = Some(read);
+            Ok((
+                crate::copy_udp_payload(&payload, buf)?,
+                Endpoint::direct(self.logical_dest),
+            ))
+        })
+    }
+}
+
 // ------------------------------------------------------------------ 连接入口
 
 /// VMess 客户端（AEAD 头，`alterId = 0`）。
@@ -927,6 +1019,40 @@ impl VmessClient {
 
     /// 建立一条 VMess 流（请求头随首帧延迟发出）。
     pub async fn connect(&self, target: &Target) -> NetResult<BoxStreamConn> {
+        Ok(Box::new(self.connect_command(target, CMD_TCP).await?))
+    }
+
+    pub async fn connect_udp(
+        &self,
+        target: &Target,
+        logical_dest: SocketAddr,
+    ) -> NetResult<VmessUdpSocket> {
+        let VmessStream {
+            inner,
+            read,
+            mut write,
+        } = self.connect_command(target, CMD_UDP).await?;
+        let (read_inner, mut write_inner) = inner.split_conn().ok_or_else(|| {
+            NetError::Unsupported("VMess UDP requires a splittable stream".into())
+        })?;
+        write.write_to(&mut *write_inner, &[]).await?;
+        Ok(VmessUdpSocket {
+            read: Some(VmessReadHalf {
+                inner: read_inner,
+                read,
+            }),
+            pending: None,
+            write: Some(VmessWriteHalf {
+                inner: write_inner,
+                write,
+            }),
+            logical_dest,
+            sent_chunks: 0,
+            received_chunks: 0,
+        })
+    }
+
+    async fn connect_command(&self, target: &Target, command: u8) -> NetResult<VmessStream> {
         let sni = self
             .sni
             .clone()
@@ -961,12 +1087,12 @@ impl VmessClient {
         let sealed = seal_header(
             &self.uuid,
             self.cipher,
-            CMD_TCP,
+            command,
             target,
             now_unix,
             &mut seed,
         )?;
-        Ok(Box::new(VmessStream::new(conn, &sealed, self.cipher, OPTION)))
+        Ok(VmessStream::new(conn, &sealed, self.cipher, OPTION))
     }
 
     /// 默认不声明 ALPN（VMess TLS 承载通常不限制）。
@@ -1283,5 +1409,28 @@ mod tests {
         assert!(read.write_all(b"nope").await.is_err());
         let mut buf = [0u8; 4];
         assert_eq!(write.read(&mut buf).await.unwrap(), 0);
+    }
+}
+
+#[cfg(test)]
+mod udp_tests {
+    use super::*;
+
+    #[test]
+    fn udp_chunk_has_one_length_and_nonce_per_payload() {
+        let key = [4; 16];
+        let iv = [7; 16];
+        for cipher in [VmessCipher::Aes128Gcm, VmessCipher::ChaCha20Poly1305] {
+            let mut writer = BodyWriter::new(cipher, key, iv, OPTION);
+            let decoder = BodyCipher::new(cipher, &key);
+            for (counter, payload) in [b"hello".as_slice(), b"next"].into_iter().enumerate() {
+                let wire = writer.encode_chunk(payload).unwrap();
+                let len = u16::from_be_bytes([wire[0], wire[1]]) as usize;
+                assert_eq!(len, payload.len() + TAG_LEN);
+                assert_eq!(wire.len(), 2 + len);
+                let nonce = make_nonce(&iv, counter as u16);
+                assert_eq!(decoder.open(&nonce, &wire[2..]).unwrap(), payload);
+            }
+        }
     }
 }

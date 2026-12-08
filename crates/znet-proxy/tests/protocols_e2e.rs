@@ -8,8 +8,7 @@
 //! - `vmess`：AEAD 首包（EAuID / ALength / Nonce / AHeader）+ 响应头校验 + 分块；
 //! - `hysteria2`：配置面（ALPN、obfs 显式拒绝、空密码校验）。
 //!
-//! Hysteria 2 需要完整的 QUIC/HTTP3 服务端才能做数据面回显，成本远高于
-//! 其余协议，因此这里覆盖配置与握手前置条件；QUIC 栈本身另有单元测试。
+//! UDP tests exercise local peers and validate datagram framing.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -25,7 +24,7 @@ use znet_proxy::hysteria2::Hysteria2Client;
 use znet_proxy::ss::{ChunkOpener, ChunkSealer, CipherMethod, SsClient};
 use znet_proxy::trojan::{password_hash_hex, TrojanClient};
 use znet_proxy::vmess::{cmd_key, kdf, make_nonce, parse_uuid, BodyCipher, VmessCipher, VmessClient};
-use znet_transport::{OsTransport, StreamConn, Transport};
+use znet_transport::{Datagram, OsTransport, StreamConn, Transport};
 
 fn transport() -> Arc<dyn Transport> {
     Arc::new(OsTransport::new())
@@ -279,13 +278,13 @@ async fn trojan_rejects_empty_password() {
 const VMESS_UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
 
 /// 起一个 VMess 服务端：解 AEAD 首包，回一段合法响应，再回显请求体。
-async fn start_vmess_server() -> SocketAddr {
+async fn start_vmess_server(udp_target: Option<Vec<u8>>) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local addr");
     let uuid = parse_uuid(VMESS_UUID).expect("uuid");
     tokio::spawn(async move {
         while let Ok((stream, _peer)) = listener.accept().await {
-            let uuid = uuid;
+            let udp_target = udp_target.clone();
             tokio::spawn(async move {
                 let mut tcp = stream;
                 // EAuID(16) + ALength(18) + Nonce(8)
@@ -320,6 +319,13 @@ async fn start_vmess_server() -> SocketAddr {
                 assert_eq!(header[0], 0x01, "vmess version");
                 assert_eq!(header[34], 0x01, "option = chunked stream");
 
+                if let Some(expected_target) = &udp_target {
+                    assert_eq!(header[37], 2);
+                    assert_eq!(&header[38..38 + expected_target.len()], expected_target);
+                } else {
+                    assert_eq!(header[37], 1);
+                }
+
                 // 响应方向密钥由请求密钥 SHA256 派生。
                 let body_key = &header[17..33];
                 let body_iv = &header[1..17];
@@ -343,10 +349,29 @@ async fn start_vmess_server() -> SocketAddr {
                 response.extend_from_slice(&enc_hdr);
 
                 let cipher = BodyCipher::new(VmessCipher::Aes128Gcm, &resp_key);
-                let nonce0 = make_nonce(&resp_iv, 0);
-                let sealed = cipher.seal(&nonce0, b"vmess-ok").expect("seal body");
-                response.extend_from_slice(&(sealed.len() as u16).to_be_bytes());
-                response.extend_from_slice(&sealed);
+                if udp_target.is_some() {
+                    let request_cipher = BodyCipher::Aes128Gcm(take16(body_key));
+                    let request_iv = take16(body_iv);
+                    for (counter, expected) in VMESS_UDP_PAYLOADS.iter().enumerate() {
+                        let len = tcp.read_u16().await.unwrap() as usize;
+                        let request = read_dyn(&mut tcp, len).await;
+                        let nonce = make_nonce(&request_iv, counter as u16);
+                        let payload = request_cipher.open(&nonce, &request).unwrap();
+                        assert_eq!(&payload, expected);
+                        let nonce = make_nonce(&resp_iv, counter as u16);
+                        let sealed = cipher.seal(&nonce, &payload).unwrap();
+                        response.extend_from_slice(&(sealed.len() as u16).to_be_bytes());
+                        response.extend_from_slice(&sealed);
+                    }
+                    let nonce = make_nonce(&resp_iv, VMESS_UDP_PAYLOADS.len() as u16);
+                    let eof = cipher.seal(&nonce, b"").unwrap();
+                    response.extend_from_slice(&(eof.len() as u16).to_be_bytes());
+                    response.extend_from_slice(&eof);
+                } else {
+                    let sealed = cipher.seal(&make_nonce(&resp_iv, 0), b"vmess-ok").unwrap();
+                    response.extend_from_slice(&(sealed.len() as u16).to_be_bytes());
+                    response.extend_from_slice(&sealed);
+                }
                 if tcp.write_all(&response).await.is_err() {
                     return;
                 }
@@ -396,7 +421,7 @@ fn sha16(input: &[u8]) -> [u8; 16] {
 
 #[tokio::test]
 async fn vmess_aead_handshake_and_response_framing() {
-    let addr = start_vmess_server().await;
+    let addr = start_vmess_server(None).await;
     let client = VmessClient::new(
         transport(),
         Endpoint::direct(addr),
@@ -459,4 +484,118 @@ async fn hysteria2_config_and_preconditions() {
         Err(err) => err,
     };
     assert!(matches!(err, znet_core::NetError::Unsupported(_)));
+}const VMESS_UDP_PAYLOADS: &[&[u8]] = &[b"first packet", b"second", b"x", b"last"];
+const UDP_PAYLOADS: &[&[u8]] = &[b"first packet", b"", b"last"];
+
+#[tokio::test]
+async fn vmess_udp_preserves_chunk_boundaries() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let logical = "192.0.2.7:53".parse().unwrap();
+        let dst = Endpoint::direct(logical);
+        let mut domain_wire = vec![0, 53, 2, 11];
+        domain_wire.extend_from_slice(b"example.org");
+        for (target, wire) in [
+            (Target::domain("example.org", 53).unwrap(), domain_wire),
+            (Target::Ip(logical), vec![0, 53, 1, 192, 0, 2, 7]),
+        ] {
+            let addr = start_vmess_server(Some(wire)).await;
+            let client = VmessClient::new(
+                transport(),
+                Endpoint::direct(addr),
+                VMESS_UUID,
+                "aes-128-gcm",
+            )
+            .unwrap();
+            let mut udp = client.connect_udp(&target, logical).await.unwrap();
+            assert_eq!(udp.send_to(b"", dst).await.unwrap(), 0);
+            assert!(udp.send_to(&vec![0; 1 << 14], dst).await.is_err());
+            for payload in VMESS_UDP_PAYLOADS {
+                assert_eq!(udp.send_to(payload, dst).await.unwrap(), payload.len());
+            }
+            // A short receive buffer consumes exactly one chunk.
+            assert!(udp.recv_from(&mut [0; 2]).await.is_err());
+            let mut buf = [0; 128];
+            for &payload in &VMESS_UDP_PAYLOADS[1..] {
+                let (len, source) = udp.recv_from(&mut buf).await.unwrap();
+                assert_eq!(source, dst);
+                assert_eq!(&buf[..len], payload);
+            }
+            assert_eq!(
+                udp.recv_from(&mut buf).await.unwrap_err().kind(),
+                std::io::ErrorKind::UnexpectedEof,
+            );
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn trojan_udp_tls_loopback() {
+    const PASSWORD: &str = "trojan-udp-password";
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let logical = "192.0.2.7:53".parse().unwrap();
+        let dst = Endpoint::direct(logical);
+        let mut domain_wire = vec![3, 11];
+        domain_wire.extend_from_slice(b"example.org");
+        domain_wire.extend_from_slice(&[0, 53]);
+        for (target, address) in [
+            (Target::domain("example.org", 53).unwrap(), domain_wire),
+            (Target::Ip(logical), vec![1, 192, 0, 2, 7, 0, 53]),
+        ] {
+            let acceptor = self_signed_acceptor().await;
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (partial_sent, partial_ready) = tokio::sync::oneshot::channel();
+            let (resume_send, resume_ready) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = acceptor.accept(stream).await.unwrap();
+                let mut expected = password_hash_hex(PASSWORD).into_bytes();
+                expected.extend_from_slice(b"\r\n\x03");
+                expected.extend_from_slice(&address);
+                expected.extend_from_slice(b"\r\n");
+                let mut actual = vec![0; expected.len()];
+                stream.read_exact(&mut actual).await.unwrap();
+                assert_eq!(actual, expected);
+                let mut response = Vec::new();
+                for payload in UDP_PAYLOADS {
+                    let mut frame = address.clone();
+                    frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+                    frame.extend_from_slice(b"\r\n");
+                    frame.extend_from_slice(payload);
+                    let mut actual = vec![0; frame.len()];
+                    stream.read_exact(&mut actual).await.unwrap();
+                    assert_eq!(actual, frame);
+                    response.extend_from_slice(&frame);
+                }
+                stream.write_all(&response[..2]).await.unwrap();
+                partial_sent.send(()).unwrap();
+                resume_ready.await.unwrap();
+                stream.write_all(&response[2..]).await.unwrap();
+            });
+            let client = TrojanClient::new(transport(), Endpoint::direct(addr), PASSWORD)
+                .with_skip_cert_verify(true);
+            let mut udp = client.connect_udp(&target, logical).await.unwrap();
+            for payload in UDP_PAYLOADS {
+                assert_eq!(udp.send_to(payload, dst).await.unwrap(), payload.len());
+            }
+            partial_ready.await.unwrap();
+            let mut buf = [0; 128];
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), udp.recv_from(&mut buf))
+                    .await
+                    .is_err()
+            );
+            resume_send.send(()).unwrap();
+            for &payload in UDP_PAYLOADS {
+                let (len, source) = udp.recv_from(&mut buf).await.unwrap();
+                assert_eq!(source, dst);
+                assert_eq!(&buf[..len], payload);
+            }
+            server.await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
 }

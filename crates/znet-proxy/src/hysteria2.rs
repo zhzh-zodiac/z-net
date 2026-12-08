@@ -20,14 +20,15 @@
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::Method;
 use quinn::crypto::rustls::QuicClientConfig;
 use rustls::pki_types::ServerName;
-use znet_core::{Hysteria2Outbound, NetError, NetResult, ServerAddr, Target};
+use znet_core::{Endpoint, Hysteria2Outbound, NetError, NetResult, ServerAddr, Target};
 use znet_transport::{
-    resolve_server, BoxFuture, BoxStreamConn, HostResolver, StreamConn, Transport,
+    resolve_server, BoxFuture, BoxStreamConn, Datagram, HostResolver, StreamConn, Transport,
 };
 
 /// 服务端约定的认证 authority 与路径。
@@ -458,6 +459,7 @@ impl StreamConn for Hysteria2WriteHalf {
 
 /// 建好并完成认证的一条 Hysteria 2 会话。
 struct Established {
+    udp_enabled: bool,
     endpoint: quinn::Endpoint,
     conn: quinn::Connection,
     h3_driver: Arc<AbortOnDrop>,
@@ -547,8 +549,8 @@ impl Hysteria2Client {
             .unwrap_or_else(|| self.server.host_string())
     }
 
-    /// 建立 QUIC + HTTP/3 认证 + 打开数据流。
-    pub async fn connect(&self, target: &Target) -> NetResult<BoxStreamConn> {
+    /// 建立 QUIC 会话并完成 HTTP/3 认证。
+    async fn open_session(&self) -> NetResult<Established> {
         if self.password.is_empty() {
             return Err(NetError::Config(
                 "hysteria2 password must not be empty".into(),
@@ -562,14 +564,18 @@ impl Hysteria2Client {
         }
         let endpoint = resolve_server(&self.server, self.resolver.as_deref()).await?;
         let server = socket_addr(endpoint)?;
-        let sni = self.effective_sni();
+        self.establish(server, &self.effective_sni()).await
+    }
 
+    /// 建立 QUIC 会话并打开 TCP 代理流。
+    pub async fn connect(&self, target: &Target) -> NetResult<BoxStreamConn> {
         let Established {
             endpoint,
             conn,
             h3_driver,
             h3_send_request,
-        } = self.establish(server, &sni).await?;
+            ..
+        } = self.open_session().await?;
 
         let (mut send, recv) = conn.open_bi().await.map_err(|e| {
             NetError::Protocol(format!("hysteria2 open stream failed: {e}"))
@@ -589,6 +595,34 @@ impl Hysteria2Client {
         }))
     }
 
+    pub async fn connect_udp(
+        &self,
+        target: &Target,
+        logical_dest: SocketAddr,
+    ) -> NetResult<Hysteria2UdpSocket> {
+        let address = authority_of(target);
+        if !valid_udp_authority(&address) {
+            return Err(NetError::InvalidTarget(address));
+        }
+        let session = self.open_session().await?;
+        if !session.udp_enabled {
+            return Err(NetError::Unsupported(
+                "hysteria2 server does not support UDP".into(),
+            ));
+        }
+        let session_id = std::iter::repeat_with(rand::random::<u32>)
+            .find(|&id| id != 0)
+            .expect("non-zero session id");
+        Ok(Hysteria2UdpSocket {
+            session,
+            session_id,
+            next_packet_id: 1,
+            address,
+            logical_dest,
+            reassembly: Reassembly::default(),
+        })
+    }
+
     async fn establish(&self, server: SocketAddr, sni: &str) -> NetResult<Established> {
         let tls = hysteria2_tls_config(self.skip_cert_verify)?;
         let quic_cfg = QuicClientConfig::try_from(tls)
@@ -596,6 +630,8 @@ impl Hysteria2Client {
         let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_cfg));
         client_cfg.transport_config(Arc::new({
             let mut transport = quinn::TransportConfig::default();
+            transport.datagram_receive_buffer_size(Some(65535));
+            transport.datagram_send_buffer_size(65535);
             transport.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
             transport
         }));
@@ -679,11 +715,262 @@ impl Hysteria2Client {
             }
         }
 
+        let udp_enabled = response
+            .headers()
+            .get("Hysteria-UDP")
+            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"true"));
         Ok(Established {
+            udp_enabled,
             endpoint,
             conn,
             h3_driver: driver,
             h3_send_request: Arc::new(send_request),
+        })
+    }
+}
+
+const MAX_UDP_PAYLOAD: usize = u16::MAX as usize;
+const MAX_UDP_ADDRESS: usize = 2048;
+const MAX_IN_FLIGHT: usize = 16;
+const REASSEMBLY_TTL: Duration = Duration::from_secs(10);
+
+fn valid_udp_authority(address: &str) -> bool {
+    address.len() <= MAX_UDP_ADDRESS
+        && address.rsplit_once(':').is_some_and(|(host, port)| {
+            !host.is_empty()
+                && !host
+                    .bytes()
+                    .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+                && port.parse::<u16>().is_ok()
+        })
+}
+
+struct UdpMessage<'a> {
+    session_id: u32,
+    packet_id: u16,
+    frag_id: u8,
+    frag_count: u8,
+    address: &'a str,
+    data: &'a [u8],
+}
+
+impl<'a> UdpMessage<'a> {
+    fn encode(&self) -> Bytes {
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&self.session_id.to_be_bytes());
+        wire.extend_from_slice(&self.packet_id.to_be_bytes());
+        wire.extend_from_slice(&[self.frag_id, self.frag_count]);
+        put_varint(&mut wire, self.address.len() as u64);
+        wire.extend_from_slice(self.address.as_bytes());
+        wire.extend_from_slice(self.data);
+        wire.into()
+    }
+
+    fn decode(wire: &'a [u8]) -> Option<Self> {
+        let (&first, _) = wire.get(8..)?.split_first()?;
+        let width = 1 << (first >> 6);
+        let varint = wire.get(8..8 + width)?;
+        let address_len = varint[1..]
+            .iter()
+            .fold(u64::from(first & 0x3f), |n, &b| (n << 8) | u64::from(b));
+        if address_len > MAX_UDP_ADDRESS as u64 || wire[6] >= wire[7] {
+            return None;
+        }
+        let (address, data) = wire
+            .get(8 + width..)?
+            .split_at_checked(address_len as usize)?;
+        let address = std::str::from_utf8(address).ok()?;
+        if !valid_udp_authority(address) || data.len() > MAX_UDP_PAYLOAD {
+            return None;
+        }
+        Some(Self {
+            session_id: u32::from_be_bytes(wire[..4].try_into().ok()?),
+            packet_id: u16::from_be_bytes(wire[4..6].try_into().ok()?),
+            frag_id: wire[6],
+            frag_count: wire[7],
+            address,
+            data,
+        })
+    }
+}
+
+struct PartialPacket {
+    id: u16,
+    address: String,
+    fragments: Vec<Option<Vec<u8>>>,
+    received: usize,
+    bytes: usize,
+    created_at: Instant,
+}
+
+#[derive(Default)]
+struct Reassembly(std::collections::VecDeque<PartialPacket>);
+
+impl Reassembly {
+    fn receive(
+        &mut self,
+        message: UdpMessage<'_>,
+        session_id: u32,
+        buf: &mut [u8],
+    ) -> Option<io::Result<usize>> {
+        self.receive_at(message, session_id, buf, Instant::now())
+    }
+
+    fn receive_at(
+        &mut self,
+        message: UdpMessage<'_>,
+        session_id: u32,
+        buf: &mut [u8],
+        now: Instant,
+    ) -> Option<io::Result<usize>> {
+        self.0
+            .retain(|packet| now.saturating_duration_since(packet.created_at) < REASSEMBLY_TTL);
+        if message.session_id != session_id {
+            return None;
+        }
+        if message.frag_count == 1 {
+            return Some(crate::copy_udp_payload(message.data, buf));
+        }
+        if message.data.is_empty() {
+            return None;
+        }
+        let index = match self
+            .0
+            .iter()
+            .position(|packet| packet.id == message.packet_id)
+        {
+            Some(index) => index,
+            None => {
+                if self.0.len() == MAX_IN_FLIGHT {
+                    self.0.pop_front();
+                }
+                self.0.push_back(PartialPacket {
+                    id: message.packet_id,
+                    address: message.address.to_owned(),
+                    fragments: vec![None; usize::from(message.frag_count)],
+                    received: 0,
+                    bytes: 0,
+                    created_at: now,
+                });
+                self.0.len() - 1
+            }
+        };
+        let packet = &mut self.0[index];
+        if packet.fragments.len() != usize::from(message.frag_count)
+            || packet.address != message.address
+        {
+            return None;
+        }
+        let slot = &mut packet.fragments[usize::from(message.frag_id)];
+        if slot.is_some() {
+            return None;
+        }
+        if packet.bytes + message.data.len() > MAX_UDP_PAYLOAD {
+            self.0.remove(index);
+            return None;
+        }
+        *slot = Some(message.data.to_vec());
+        packet.received += 1;
+        packet.bytes += message.data.len();
+        if packet.received != packet.fragments.len() {
+            return None;
+        }
+        let packet = self.0.remove(index).expect("completed packet exists");
+        if packet.bytes > buf.len() {
+            return Some(Err(crate::udp_buffer_too_small()));
+        }
+        let mut offset = 0;
+        for fragment in packet.fragments.into_iter().flatten() {
+            buf[offset..offset + fragment.len()].copy_from_slice(&fragment);
+            offset += fragment.len();
+        }
+        Some(Ok(offset))
+    }
+}
+
+/// A Hysteria 2 UDP session for one target.
+pub struct Hysteria2UdpSocket {
+    session: Established,
+    session_id: u32,
+    next_packet_id: u16,
+    address: String,
+    logical_dest: SocketAddr,
+    reassembly: Reassembly,
+}
+
+impl Drop for Hysteria2UdpSocket {
+    fn drop(&mut self) {
+        self.session.conn.close(0u32.into(), b"");
+    }
+}
+
+impl Datagram for Hysteria2UdpSocket {
+    fn send_to<'a>(&'a mut self, buf: &'a [u8], dst: Endpoint) -> BoxFuture<'a, io::Result<usize>> {
+        Box::pin(async move {
+            crate::check_udp_destination(dst, self.logical_dest)?;
+            let conn = &self.session.conn;
+            let mtu = conn.max_datagram_size().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::Unsupported, "QUIC datagrams unavailable")
+            })?;
+            let mut message = UdpMessage {
+                session_id: self.session_id,
+                packet_id: 0,
+                frag_id: 0,
+                frag_count: 1,
+                address: &self.address,
+                data: &[],
+            };
+            let capacity = mtu
+                .checked_sub(message.encode().len())
+                .filter(|&n| n > 0)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Hysteria 2 UDP header exceeds MTU",
+                    )
+                })?;
+            let count = buf.len().div_ceil(capacity).max(1);
+            if buf.len() > MAX_UDP_PAYLOAD || count > u8::MAX as usize {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Hysteria 2 UDP payload too large",
+                ));
+            }
+            message.frag_count = count as u8;
+            if count > 1 {
+                message.packet_id = self.next_packet_id;
+                self.next_packet_id = (self.next_packet_id % u16::MAX) + 1;
+            }
+            for id in 0..count {
+                let offset = id * capacity;
+                message.frag_id = id as u8;
+                message.data = &buf[offset..(offset + capacity).min(buf.len())];
+                conn.send_datagram_wait(message.encode())
+                    .await
+                    .map_err(io::Error::other)?;
+            }
+            Ok(buf.len())
+        })
+    }
+
+    fn recv_from<'a>(
+        &'a mut self,
+        buf: &'a mut [u8],
+    ) -> BoxFuture<'a, io::Result<(usize, Endpoint)>> {
+        Box::pin(async move {
+            loop {
+                let wire = self
+                    .session
+                    .conn
+                    .read_datagram()
+                    .await
+                    .map_err(io::Error::other)?;
+                if let Some(message) = UdpMessage::decode(&wire) {
+                    if let Some(result) = self.reassembly.receive(message, self.session_id, buf) {
+                        return Ok((result?, Endpoint::direct(self.logical_dest)));
+                    }
+                }
+            }
         })
     }
 }
@@ -836,5 +1123,230 @@ mod tests {
             !progressed.load(std::sync::atomic::Ordering::SeqCst),
             "drop 之后任务必须被 abort，不能再推进"
         );
+    }
+}#[cfg(test)]
+mod udp_tests {
+    use super::*;
+
+    #[test]
+    fn udp_message_wire_format_and_validation() {
+        let wire = b"\x01\x02\x03\x04\x05\x06\x00\x01\x0eexample.org:53abc";
+        let message = UdpMessage::decode(wire).unwrap();
+        assert_eq!(message.session_id, 0x01020304);
+        assert_eq!(message.packet_id, 0x0506);
+        assert_eq!(message.address, "example.org:53");
+        assert_eq!(message.data, b"abc");
+        assert_eq!(&message.encode()[..], wire);
+        assert!(UdpMessage::decode(&wire[..15]).is_none());
+        let mut malformed = wire.to_vec();
+        malformed[6] = 1;
+        assert!(UdpMessage::decode(&malformed).is_none());
+
+        let address = format!("{}:53", "a".repeat(64));
+        let message = UdpMessage {
+            address: &address,
+            ..message
+        };
+        let encoded = message.encode();
+        assert_eq!(&encoded[8..10], &[0x40, 67]);
+        assert_eq!(UdpMessage::decode(&encoded).unwrap().address, address);
+    }
+
+    #[test]
+    fn udp_reassembly_is_bounded() {
+        let mut reassembly = Reassembly::default();
+        let mut buf = [0; 8];
+        let mut message = UdpMessage {
+            session_id: 3,
+            packet_id: 0,
+            frag_id: 1,
+            frag_count: 2,
+            address: "example.org:53",
+            data: b"bb",
+        };
+        for id in 0..=MAX_IN_FLIGHT {
+            message.packet_id = id as u16;
+            let wire = message.encode();
+            assert!(reassembly
+                .receive(UdpMessage::decode(&wire).unwrap(), 3, &mut buf)
+                .is_none());
+        }
+        assert_eq!(reassembly.0.len(), MAX_IN_FLIGHT);
+        assert_eq!(reassembly.0.front().unwrap().id, 1);
+        message.frag_id = 0;
+        message.data = b"a";
+        let len = reassembly.receive(message, 3, &mut buf).unwrap().unwrap();
+        assert_eq!(&buf[..len], b"abb");
+    }
+
+    #[test]
+    fn reassembly_expires_stale_fragments_before_packet_id_reuse() {
+        let mut reassembly = Reassembly::default();
+        let mut buf = [0u8; 32];
+        let t0 = Instant::now();
+        let stale = UdpMessage {
+            session_id: 7,
+            packet_id: 42,
+            frag_id: 0,
+            frag_count: 2,
+            address: "example.com:53",
+            data: b"OLD",
+        };
+        assert!(reassembly.receive_at(stale, 7, &mut buf, t0).is_none());
+
+        // 超过 REASSEMBLY_TTL 后同 packet_id 复用，旧分片必须已过期被丢弃，不能拼接出 "OLDNEW"。
+        let t1 = t0 + REASSEMBLY_TTL + Duration::from_secs(1);
+        let fresh_second = UdpMessage {
+            session_id: 7,
+            packet_id: 42,
+            frag_id: 1,
+            frag_count: 2,
+            address: "example.com:53",
+            data: b"NEW",
+        };
+        assert!(reassembly
+            .receive_at(fresh_second, 7, &mut buf, t1)
+            .is_none());
+
+        let fresh_first = UdpMessage {
+            session_id: 7,
+            packet_id: 42,
+            frag_id: 0,
+            frag_count: 2,
+            address: "example.com:53",
+            data: b"FR1-",
+        };
+        let len = reassembly
+            .receive_at(fresh_first, 7, &mut buf, t1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..len], b"FR1-NEW");
+    }
+
+    #[tokio::test]
+    async fn udp_quic_loopback_and_auth_capability() {
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            for (target, address, udp_flag) in [
+                (
+                    Target::domain("example.org", 53).unwrap(),
+                    "example.org:53",
+                    "TrUe",
+                ),
+                (
+                    Target::Ip("[2001:db8::1]:53".parse().unwrap()),
+                    "[2001:db8::1]:53",
+                    "true",
+                ),
+                (
+                    Target::Ip("192.0.2.7:53".parse().unwrap()),
+                    "192.0.2.7:53",
+                    "false",
+                ),
+            ] {
+                let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+                let key =
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+                let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+                    rustls::crypto::ring::default_provider(),
+                ))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.cert.der().clone()], key.into())
+                .unwrap();
+                tls.alpn_protocols = vec![b"h3".to_vec()];
+                let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+                let server = quinn::Endpoint::server(
+                    quinn::ServerConfig::with_crypto(Arc::new(crypto)),
+                    "127.0.0.1:0".parse().unwrap(),
+                )
+                .unwrap();
+                let addr = server.local_addr().unwrap();
+
+                let task = tokio::spawn(async move {
+                    let conn = server.accept().await.unwrap().await.unwrap();
+                    let mut h3 = h3::server::Connection::<_, Bytes>::new(
+                        h3_quinn::Connection::new(conn.clone()),
+                    )
+                    .await
+                    .unwrap();
+                    let (request, mut stream) = h3
+                        .accept()
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .resolve_request()
+                        .await
+                        .unwrap();
+                    assert_eq!(request.uri().path(), "/auth");
+                    assert_eq!(request.headers()["hysteria-auth"], "test-password");
+                    stream
+                        .send_response(
+                            http::Response::builder()
+                                .status(233)
+                                .header("Hysteria-UDP", udp_flag)
+                                .body(())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    stream.finish().await.unwrap();
+                    if udp_flag != "false" {
+                        let first = conn.read_datagram().await.unwrap();
+                        let msg = UdpMessage::decode(&first).unwrap();
+                        assert!(msg.frag_count > 1);
+                        let mut packets = vec![first.clone()];
+                        for _ in 1..msg.frag_count {
+                            packets.push(conn.read_datagram().await.unwrap());
+                        }
+                        let foreign = UdpMessage {
+                            session_id: msg.session_id.wrapping_add(1),
+                            packet_id: 0,
+                            frag_id: 0,
+                            frag_count: 1,
+                            address,
+                            data: b"ignore",
+                        };
+                        conn.send_datagram_wait(foreign.encode()).await.unwrap();
+                        for (index, packet) in packets.iter().enumerate().rev() {
+                            let part = UdpMessage::decode(packet).unwrap();
+                            assert_eq!(part.address, address);
+                            assert_eq!(part.packet_id, msg.packet_id);
+                            assert_eq!(part.session_id, msg.session_id);
+                            assert_eq!(usize::from(part.frag_id), index);
+                            conn.send_datagram_wait(packet.clone()).await.unwrap();
+                        }
+                    }
+                    conn.closed().await;
+                });
+                let mut client = Hysteria2Client::new(
+                    Arc::new(znet_transport::OsTransport::new()),
+                    Endpoint::direct(addr),
+                    "test-password",
+                );
+                client.skip_cert_verify = true;
+                let logical = "192.0.2.7:53".parse().unwrap();
+                let result = client.connect_udp(&target, logical).await;
+                if udp_flag == "false" {
+                    assert!(matches!(result, Err(NetError::Unsupported(message))
+                        if message == "hysteria2 server does not support UDP"));
+                } else {
+                    let mut udp = result.unwrap();
+                    let payload: Vec<_> = (0..4500).map(|i| (i % 251) as u8).collect();
+                    let dest = Endpoint::direct(logical);
+                    assert_eq!(udp.send_to(&payload, dest).await.unwrap(), payload.len());
+                    let mut buf = vec![0; payload.len()];
+                    assert_eq!(
+                        udp.recv_from(&mut buf).await.unwrap(),
+                        (payload.len(), dest)
+                    );
+                    assert_eq!(buf, payload);
+                    udp.session.conn.close(0u32.into(), b"test done");
+                }
+                task.await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
     }
 }

@@ -44,7 +44,14 @@ extension _ConnectionsPageExt on _DashboardState {
                   .toLowerCase()
                   .contains(query),
         )
-        .toList();
+        .toList()
+      ..sort((a, b) {
+        final timeCmp = _connInt(b['opened_millis']).compareTo(
+          _connInt(a['opened_millis']),
+        );
+        if (timeCmp != 0) return timeCmp;
+        return _connInt(b['id']).compareTo(_connInt(a['id']));
+      });
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -113,6 +120,13 @@ extension _ConnectionsPageExt on _DashboardState {
                       Expanded(flex: 4, child: _columnLabel('目标', palette)),
                       Expanded(flex: 2, child: _columnLabel('场景', palette)),
                       Expanded(flex: 2, child: _columnLabel('实际线路', palette)),
+                      Expanded(
+                        flex: 2,
+                        child: Align(
+                          alignment: Alignment.centerRight,
+                          child: _columnLabel('请求时间', palette),
+                        ),
+                      ),
                     ],
                   ),
                 ),
@@ -156,6 +170,19 @@ extension _ConnectionsPageExt on _DashboardState {
                             ),
                           ),
                         ),
+                        Expanded(
+                          flex: 2,
+                          child: Text(
+                            _formatOpenedTime(conn['opened_millis']),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            textAlign: TextAlign.right,
+                            style: monoStyle(
+                              fontSize: 10.5,
+                              color: palette.textMuted,
+                            ),
+                          ),
+                        ),
                       ],
                     ),
                   );
@@ -172,7 +199,26 @@ extension _ConnectionsPageExt on _DashboardState {
                 Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    _connectionTarget(conn, palette, desktop: false),
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Expanded(
+                          child: _connectionTarget(
+                            conn,
+                            palette,
+                            desktop: false,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Text(
+                          _formatOpenedTime(conn['opened_millis']),
+                          style: monoStyle(
+                            fontSize: 10,
+                            color: palette.textMuted,
+                          ),
+                        ),
+                      ],
+                    ),
                     const SizedBox(height: 7),
                     Row(
                       children: [
@@ -252,5 +298,24 @@ extension _ConnectionsPageExt on _DashboardState {
       if (scene['id'] == id) return '${scene['name']}';
     }
     return id?.toString() ?? '默认';
+  }
+
+  int _connInt(Object? value) {
+    if (value is int) return value;
+    if (value is num) return value.toInt();
+    return int.tryParse('$value') ?? 0;
+  }
+
+  String _formatOpenedTime(Object? raw) {
+    final millis = _connInt(raw);
+    if (millis <= 0) return '-';
+    final dt = DateTime.fromMillisecondsSinceEpoch(millis).toLocal();
+    final now = DateTime.now();
+    String two(int n) => n.toString().padLeft(2, '0');
+    final time = '${two(dt.hour)}:${two(dt.minute)}:${two(dt.second)}';
+    if (dt.year == now.year && dt.month == now.month && dt.day == now.day) {
+      return time;
+    }
+    return '${two(dt.month)}-${two(dt.day)} $time';
   }
 }

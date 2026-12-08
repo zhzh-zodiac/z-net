@@ -420,7 +420,14 @@ impl DaemonState {
                     .map(|name| self.registry.converge_outbound(name))
                     .sum()
             }
-            Some(id) => self.registry.converge_scene(id),
+            Some(id) => {
+                let changed = std::collections::HashSet::from([id.to_owned()]);
+                self.converge_scene_changes(
+                    &changed,
+                    rebuilt.as_deref(),
+                    &format!("scene-toggle:{id}"),
+                )
+            }
             None => {
                 let scene_changes =
                     current
@@ -471,7 +478,14 @@ impl DaemonState {
                             Some(changed)
                         });
                 match scene_changes {
-                    Some(ids) => ids.iter().map(|id| self.registry.converge_scene(id)).sum(),
+                    Some(ids) => {
+                        let reason = if ids.len() == 1 {
+                            format!("scene-toggle:{}", ids.iter().next().unwrap())
+                        } else {
+                            "scene-change".to_owned()
+                        };
+                        self.converge_scene_changes(&ids, rebuilt.as_deref(), &reason)
+                    }
                     None => self.registry.converge_all(),
                 }
             }
@@ -510,6 +524,96 @@ impl DaemonState {
             connections_cancelled: cancelled,
             dns_cleared: current.is_some(),
             runtime_rebuilt: current.is_some(),
+        })
+    }
+
+    /// 场景/规则变更后的连接收敛：
+    /// 1. 保留 `shared-exit:*` 共享出口连接（由共享出口策略独立管理）；
+    /// 2. 断开旧连接归属在 `changed` 场景里的连接（处理禁用场景 / 删规则 / 换线路）；
+    /// 3. 用新规则表重算存量连接路由，凡是命中场景或目标线路发生变化的连接一并断开
+    ///    （处理新增规则 / 开启场景时，原本落在「默认」或低优先级场景的存量连接）。
+    fn converge_scene_changes(
+        &self,
+        changed: &std::collections::HashSet<String>,
+        rebuilt: Option<&crate::runtime::Runtime>,
+        reason: &str,
+    ) -> usize {
+        use znet_proxy::rules::{FastEval, RuleKind};
+
+        let new_table = rebuilt.map(|runtime| runtime.rules().snapshot());
+        let first_changed_process_pos = new_table.as_ref().and_then(|table| {
+            table.groups().iter().position(|group| {
+                group.enabled
+                    && changed.contains(&group.id)
+                    && group.rules.iter().any(|rule| {
+                        matches!(
+                            rule.kind(),
+                            RuleKind::ProcessName | RuleKind::ProcessPathRegex
+                        )
+                    })
+            })
+        });
+
+        self.registry.converge_where(reason, |record| {
+            if record
+                .scene
+                .as_deref()
+                .is_some_and(|scene| scene.starts_with("shared-exit:"))
+            {
+                return false;
+            }
+            if record
+                .scene
+                .as_deref()
+                .is_some_and(|scene| changed.contains(scene))
+            {
+                return true;
+            }
+            let Some(table) = &new_table else {
+                return false;
+            };
+            let ctx = match_context_from_target(&record.target);
+            match table.evaluate_without_process(&ctx) {
+                FastEval::Resolved(decision) => decision
+                    .and_then(|d| d.group_id)
+                    .is_some_and(|id| changed.contains(&id)),
+                FastEval::NeedsProcess => {
+                    let prev_pos = record.scene.as_deref().and_then(|prev_id| {
+                        table
+                            .groups()
+                            .iter()
+                            .position(|group| group.enabled && group.id == prev_id)
+                    });
+                    if let Some(changed_proc_pos) = first_changed_process_pos {
+                        // 只有当变更的进程规则组优先级高于原连接所属组（或原连接走默认出口）
+                        // 时，才可能抢占原连接；低优先级变更组无法影响高优先级未变更组的连接。
+                        if prev_pos.is_none_or(|p| changed_proc_pos < p) {
+                            return true;
+                        }
+                    }
+                    let Some(decision) = table.evaluate(&ctx) else {
+                        return false;
+                    };
+                    let Some(new_id) = decision.group_id.as_deref() else {
+                        return false;
+                    };
+                    if !changed.contains(new_id) {
+                        return false;
+                    }
+                    // 若原连接命中的是未变更场景，且该场景在规则表中优先级高于新命中的
+                    // 变更场景（例如高优进程规则先于低优域名规则），则实际路由未变，不应误断。
+                    if let Some(prev_pos) = prev_pos {
+                        let new_pos = table
+                            .groups()
+                            .iter()
+                            .position(|group| group.enabled && group.id == new_id);
+                        if new_pos.is_some_and(|new_pos| prev_pos < new_pos) {
+                            return false;
+                        }
+                    }
+                    true
+                }
+            }
         })
     }
 
@@ -1150,6 +1254,24 @@ fn hash_id(id: &str) -> u64 {
     hasher.finish()
 }
 
+/// 从连接记录的 `target`（`host:port` / `ip:port` / `[v6]:port` / `udp:...`）构造规则匹配上下文。
+fn match_context_from_target(target: &str) -> znet_proxy::rules::MatchContext {
+    let target = target.strip_prefix("udp:").unwrap_or(target);
+    if let Ok(addr) = target.parse::<std::net::SocketAddr>() {
+        return znet_proxy::rules::MatchContext::ip(addr.ip());
+    }
+    let host = match target.rsplit_once(':') {
+        Some((host, port)) if port.parse::<u16>().is_ok() => host,
+        _ => target,
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        znet_proxy::rules::MatchContext::ip(ip)
+    } else {
+        znet_proxy::rules::MatchContext::domain(host)
+    }
+}
+
 /// 便于测试与日志：把虚拟网 CIDR 归一（`10.144.0.3/24` -> `10.144.0.0/24`）。
 pub fn normalize_virtual_cidr(cidr: IpNet) -> IpNet {
     cidr.trunc()
@@ -1569,5 +1691,205 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
             state.runtime().unwrap().dns().lookup_domain(fake_ip).as_deref(),
             Some("app.example.com")
         );
+    }
+
+    #[test]
+    fn adding_rule_to_scene_group_converges_existing_default_connections() {
+        use crate::config::ZnetConfig;
+        use crate::conns::ConnectionRecord;
+        use crate::runtime::Runtime;
+
+        let mut config = ZnetConfig::parse(
+            r#"
+[network]
+instance_name = "test"
+network_name = "net"
+virtual_ipv4 = "10.144.0.3/24"
+[daemon]
+default_exit = "direct"
+[[outbounds]]
+name = "direct"
+type = "direct"
+[[outbounds]]
+name = "sg"
+type = "socks5"
+server = "127.0.0.1:1080"
+"#,
+        )
+        .unwrap();
+        config.scene_groups.push(znet_core::SceneGroup {
+            id: "efan".into(),
+            name: "efan 分流规则".into(),
+            enabled: true,
+            source: znet_core::SceneGroupSource::Manual,
+            scenes: vec![
+                znet_core::SceneRuleGroup::enabled("proxy", "代理规则", "sg")
+                    .with_rules(["DOMAIN-SUFFIX,google.com"]),
+            ],
+            skipped_rule_count: 0,
+        });
+
+        let transport: Arc<dyn znet_transport::Transport> =
+            Arc::new(znet_transport::MockTransport::new());
+        let runtime = Arc::new(Runtime::build(config.clone(), transport).unwrap());
+        let state = DaemonState::new().with_runtime(runtime);
+
+        // 加规则前：iplark.com 和 ipv4.iplark.com 走默认出口（direct），baidu.com 也走默认出口。
+        let (_, iplark) = state.registry().register(
+            ConnectionRecord::new("iplark.com:443").with_outbound("direct"),
+        );
+        let (_, ipv4_iplark) = state.registry().register(
+            ConnectionRecord::new("ipv4.iplark.com:443").with_outbound("direct"),
+        );
+        let (_, baidu) = state.registry().register(
+            ConnectionRecord::new("baidu.com:443").with_outbound("direct"),
+        );
+        let (_, shared) = state.registry().register(
+            ConnectionRecord::new("udp:10.144.0.3")
+                .with_scene("shared-exit:direct")
+                .with_outbound("direct"),
+        );
+
+        // 给代理子场景新增 DOMAIN-SUFFIX,iplark.com 后热生效。
+        let outcome = state
+            .update_config(None, |cfg| {
+                cfg.scene_groups[0].scenes[0]
+                    .rules
+                    .push("DOMAIN-SUFFIX,iplark.com".into());
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(outcome.connections_cancelled, 2);
+        assert!(iplark.is_cancelled(), "existing default connection to iplark.com must converge");
+        assert!(
+            ipv4_iplark.is_cancelled(),
+            "existing default connection to ipv4.iplark.com must converge"
+        );
+        assert!(!baidu.is_cancelled(), "unrelated default connection must survive");
+        assert!(!shared.is_cancelled(), "shared-exit connection must survive");
+    }
+
+    #[test]
+    fn enabling_scene_converges_existing_default_connections_matching_it() {
+        use crate::config::ZnetConfig;
+        use crate::conns::ConnectionRecord;
+        use crate::runtime::Runtime;
+
+        let config = ZnetConfig::parse(
+            r#"
+[network]
+instance_name = "test"
+network_name = "net"
+virtual_ipv4 = "10.144.0.3/24"
+[daemon]
+default_exit = "direct"
+[[outbounds]]
+name = "direct"
+type = "direct"
+[[outbounds]]
+name = "atrust"
+type = "socks5"
+server = "127.0.0.1:1080"
+[[scenes]]
+id = "company"
+name = "公司内网"
+outbound = "atrust"
+enabled = false
+rules = ["DOMAIN-SUFFIX,corp.example"]
+"#,
+        )
+        .unwrap();
+
+        let transport: Arc<dyn znet_transport::Transport> =
+            Arc::new(znet_transport::MockTransport::new());
+        let runtime = Arc::new(Runtime::build(config.clone(), transport).unwrap());
+        let state = DaemonState::new()
+            .with_runtime(runtime)
+            .with_scenes(config.scenes());
+
+        let (_, corp) = state.registry().register(
+            ConnectionRecord::new("git.corp.example:443").with_outbound("direct"),
+        );
+        let (_, corp_udp) = state.registry().register(
+            ConnectionRecord::new("udp:git.corp.example:443").with_outbound("direct"),
+        );
+        let (_, other) = state.registry().register(
+            ConnectionRecord::new("example.org:443").with_outbound("direct"),
+        );
+
+        let toggle = state.toggle_scene_persisted("company", Some(true)).unwrap();
+        assert!(toggle.changed);
+        assert_eq!(toggle.connections_cancelled, 2);
+        assert!(corp.is_cancelled());
+        assert!(corp_udp.is_cancelled());
+        assert!(!other.is_cancelled());
+    }
+
+    #[test]
+    fn editing_lower_priority_domain_scene_preserves_higher_priority_process_connection() {
+        use crate::config::ZnetConfig;
+        use crate::conns::ConnectionRecord;
+        use crate::runtime::Runtime;
+
+        let config = ZnetConfig::parse(
+            r#"
+[network]
+instance_name = "test"
+network_name = "net"
+virtual_ipv4 = "10.144.0.3/24"
+[daemon]
+default_exit = "direct"
+[[outbounds]]
+name = "direct"
+type = "direct"
+[[outbounds]]
+name = "proxy"
+type = "socks5"
+server = "127.0.0.1:1080"
+[[scenes]]
+id = "ai-app"
+name = "AI 应用"
+outbound = "proxy"
+enabled = true
+rules = ["PROCESS-NAME,ChatGPT"]
+[[scenes]]
+id = "web-domains"
+name = "网页域名"
+outbound = "proxy"
+enabled = false
+rules = ["DOMAIN-SUFFIX,openai.com"]
+"#,
+        )
+        .unwrap();
+
+        let transport: Arc<dyn znet_transport::Transport> =
+            Arc::new(znet_transport::MockTransport::new());
+        let runtime = Arc::new(Runtime::build(config.clone(), transport).unwrap());
+        let state = DaemonState::new()
+            .with_runtime(runtime)
+            .with_scenes(config.scenes());
+
+        // 该连接命中了更高优先级、未变更的进程规则组 `ai-app`。
+        let (_, proc_conn) = state.registry().register(
+            ConnectionRecord::new("api.openai.com:443")
+                .with_scene("ai-app")
+                .with_outbound("proxy"),
+        );
+        // 该连接走默认出口，开启低优先级 `web-domains` 后会被其接管，应当收敛。
+        let (_, default_conn) = state.registry().register(
+            ConnectionRecord::new("chat.openai.com:443").with_outbound("direct"),
+        );
+
+        let toggle = state
+            .toggle_scene_persisted("web-domains", Some(true))
+            .unwrap();
+        assert!(toggle.changed);
+        assert_eq!(toggle.connections_cancelled, 1);
+        assert!(
+            !proc_conn.is_cancelled(),
+            "higher-priority unchanged process-routed connection must not be cancelled"
+        );
+        assert!(default_conn.is_cancelled());
     }
 }

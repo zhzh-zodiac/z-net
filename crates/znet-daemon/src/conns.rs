@@ -455,13 +455,21 @@ impl ConnectionRegistry {
     /// 只要有连接被取消就触发一次 DNS 清理（即使 0 条也清也没意义，
     /// 反而会在频繁开关时刷爆 mDNSResponder）。
     pub fn converge(&self, filter: &Converge) -> usize {
+        self.converge_where(&filter.reason(), |record| filter.matches(record))
+    }
+
+    /// 按自定义条件收敛连接：取消并移除满足谓词（或仍在路由判定中）的连接。
+    pub fn converge_where<F>(&self, reason: &str, mut predicate: F) -> usize
+    where
+        F: FnMut(&ConnectionRecord) -> bool,
+    {
         let cancelled = {
             let mut inner = self.inner.lock().unwrap();
             let ids: Vec<u64> = inner
                 .entries
                 .iter()
                 // A pending route may select the changed scene or outbound.
-                .filter(|(_, entry)| entry.routing_pending || filter.matches(&entry.record))
+                .filter(|(_, entry)| entry.routing_pending || predicate(&entry.record))
                 .map(|(id, _)| *id)
                 .collect();
             let cancelled = ids.len();
@@ -475,7 +483,7 @@ impl ConnectionRegistry {
 
         if cancelled != 0 {
             let purge = Arc::clone(&*self.purge.lock().unwrap());
-            purge.purge(&filter.reason());
+            purge.purge(reason);
         }
         cancelled
     }
