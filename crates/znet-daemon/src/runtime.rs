@@ -19,7 +19,10 @@ use znet_transport::{BoxDatagram, BoxFuture, BoxStreamAcceptor, BoxStreamConn};
 use znet_transport::{HostResolver, Transport};
 
 use crate::config::{SharedProtocol, ZnetConfig};
-use crate::dns_resolver::DirectDnsResolver;
+use crate::dns_resolver::{
+    build_direct_dns_upstreams, build_proxy_dns_upstreams, DirectDnsResolver, SplitDnsResolver,
+    DEFAULT_TIMEOUT,
+};
 use crate::forward::{Line, LineRouter};
 use crate::pipeline::{DnsInterceptor, SceneRouter, SharedDns};
 use crate::sharing::{SharedLine, SharingPlan};
@@ -49,9 +52,13 @@ pub struct UrlTestNodeView {
 pub struct Runtime {
     config: ZnetConfig,
     transport: Arc<dyn Transport>,
-    /// 直连线路使用的 DNS 上游（Windows 真实模式来自物理网卡）。
     dns: Arc<SharedDns>,
-    host_resolver: Arc<DirectDnsResolver>,
+    direct_resolver: Arc<DirectDnsResolver>,
+    proxy_resolver: Arc<DirectDnsResolver>,
+    split_proxy_resolver: Arc<SplitDnsResolver>,
+    physical_dns: Arc<RwLock<Vec<SocketAddr>>>,
+    configured_dns: Vec<SocketAddr>,
+    dns_filter_patterns: Vec<String>,
     latency_cache: Arc<NodeLatencyCache>,
     rules: Arc<RuleEngine>,
     scene_router: SceneRouter,
@@ -72,23 +79,33 @@ impl Runtime {
         Self::build_with_overlay_and_dns(config, physical, overlay, Vec::new())
     }
 
-    /// 同 [`Runtime::build_with_overlay`]，但显式指定直连线路的 DNS 上游。
+    /// 同 [`Runtime::build_with_overlay`]，但显式指定原始物理网卡 DNS。
     ///
-    /// `direct_dns` 为空时退回配置里的 `dns.upstreams`（再退回 223.5.5.5）。
+    /// `physical_dns` 为空时退回配置里的 `dns.upstreams`（再退回 223.5.5.5）。
     pub fn build_with_overlay_and_dns(
         config: ZnetConfig,
         physical: Arc<dyn Transport>,
         overlay: Option<Arc<dyn Transport>>,
-        direct_dns: Vec<SocketAddr>,
+        physical_dns: Vec<SocketAddr>,
     ) -> NetResult<Self> {
-        Self::build_with_overlay_slot(config,physical,Arc::new(RwLock::new(overlay)),direct_dns)
+        Self::build_with_overlay_slot(
+            config,
+            physical,
+            Arc::new(RwLock::new(overlay)),
+            physical_dns,
+        )
     }
 
-    pub fn build_with_overlay_slot(config: ZnetConfig, physical: Arc<dyn Transport>, overlay: OverlaySlot, direct_dns: Vec<SocketAddr>) -> NetResult<Self> {
+    pub fn build_with_overlay_slot(
+        config: ZnetConfig,
+        physical: Arc<dyn Transport>,
+        overlay: OverlaySlot,
+        physical_dns: Vec<SocketAddr>,
+    ) -> NetResult<Self> {
         Self::build_with_dns(
             config,
             Arc::new(RoutedTransport { physical, overlay }),
-            direct_dns,
+            physical_dns,
         )
     }
 
@@ -97,20 +114,22 @@ impl Runtime {
         Self::build_with_dns(config, transport, Vec::new())
     }
 
-    /// 同 [`Runtime::build`]，但显式指定直连线路的 DNS 上游列表。
+    /// 同 [`Runtime::build`]，但显式指定原始物理网卡 DNS。
     pub fn build_with_dns(
         config: ZnetConfig,
         transport: Arc<dyn Transport>,
-        direct_dns: Vec<SocketAddr>,
+        physical_dns: Vec<SocketAddr>,
     ) -> NetResult<Self> {
-        Self::build_inner(
+        let runtime = Self::build_inner(
             config,
             transport,
-            direct_dns,
+            Arc::new(RwLock::new(physical_dns)),
             Arc::new(NodeLatencyCache::new()),
             Arc::new(tokio::sync::Semaphore::new(DEFAULT_PROBE_CONCURRENCY)),
             None,
-        )
+        )?;
+        runtime.apply_dns_filter();
+        Ok(runtime)
     }
 
     /// `reuse_dns` 为 `Some` 时复用同一个 [`SharedDns`]（`reload` 路径），
@@ -119,10 +138,10 @@ impl Runtime {
     fn build_inner(
         config: ZnetConfig,
         transport: Arc<dyn Transport>,
-        direct_dns: Vec<SocketAddr>,
+        physical_dns: Arc<RwLock<Vec<SocketAddr>>>,
         latency_cache: Arc<NodeLatencyCache>,
         probe_limit: Arc<tokio::sync::Semaphore>,
-        reuse_dns: Option<(Arc<SharedDns>,Arc<DirectDnsResolver>)>,
+        reuse_dns: Option<Arc<SharedDns>>,
     ) -> NetResult<Self> {
         config.validate()?;
         let mut outbounds = config.outbounds()?;
@@ -153,14 +172,12 @@ impl Runtime {
                 subscriptions.insert(sub.id.clone(), cache);
             }
         }
-        let direct_dns = if direct_dns.is_empty() {
-            config
-                .dns
-                .upstream_addrs()
-                .unwrap_or_else(|_| vec![SocketAddr::from(([223, 5, 5, 5], 53))])
-        } else {
-            direct_dns
+        let configured_dns = config.dns.upstream_addrs().unwrap_or_default();
+        let timeout = match config.dns.upstream_timeout_millis {
+            0 => DEFAULT_TIMEOUT,
+            millis => std::time::Duration::from_millis(millis),
         };
+        let direct_dns = build_direct_dns_upstreams(&physical_dns.read().unwrap(), &configured_dns);
         let direct_key = if config.outbounds.iter().any(|outbound| {
             outbound.name() == "direct" && !matches!(outbound, crate::config::OutboundConfig::Direct { .. })
         }) || config.urltest.iter().any(|group| group.name == "direct") {
@@ -197,19 +214,30 @@ impl Runtime {
         }
         let default_exit = config.default_exit();
 
-        let host_resolver = reuse_dns.as_ref().map(|(_,r)| r.clone()).unwrap_or_else(|| Arc::new(DirectDnsResolver::new(
+        let direct_resolver = Arc::new(DirectDnsResolver::new(
             Arc::clone(&transport),
-            direct_dns.clone(),
-        )));
-        let resolver: Arc<dyn HostResolver> = host_resolver.clone();
+            direct_dns,
+            timeout,
+        ));
+        let proxy_resolver = Arc::new(DirectDnsResolver::new(
+            Arc::clone(&transport),
+            build_proxy_dns_upstreams(&configured_dns),
+            timeout,
+        ));
+        let split_proxy_resolver = Arc::new(SplitDnsResolver::new(
+            Arc::clone(&direct_resolver),
+            Arc::clone(&proxy_resolver),
+            &config.dns.fake_ip_filter,
+        ));
+        let resolver: Arc<dyn HostResolver> = split_proxy_resolver.clone();
         let mut router = LineRouter::new();
         for outbound in &outbounds {
             router.insert(
                 outbound.name().to_owned(),
-                Line::from_outbound_with_dns_and_resolver(
+                Line::from_outbound_with_resolvers(
                     Arc::clone(&transport),
                     outbound,
-                    direct_dns.clone(),
+                    Some(direct_resolver.clone()),
                     Arc::clone(&resolver),
                 )?,
             );
@@ -217,10 +245,10 @@ impl Runtime {
         if !outbounds.iter().any(|outbound| outbound.name() == direct_key) {
             router.insert(
                 direct_key.to_owned(),
-                Line::from_outbound_with_dns_and_resolver(
+                Line::from_outbound_with_resolvers(
                     Arc::clone(&transport),
                     &Outbound::Direct(znet_core::DirectOutbound::new(direct_key)),
-                    direct_dns.clone(),
+                    Some(direct_resolver.clone()),
                     Arc::clone(&resolver),
                 )?,
             );
@@ -313,24 +341,13 @@ impl Runtime {
             &scenes,
             default_exit.clone(),
         )?));
-        // `reload` 复用同一个 `SharedDns`：地址池与反查表必须留着，否则重建后
-        // 存量连接「假 IP -> 域名」全部失效。新配置只追加白名单。
-        let dns = match reuse_dns {
-            Some((dns,_)) => {
-                // `from_config` 会把 `dns.fake_ip_filter` 内联进池子，复用路径
-                // 必须显式补上，否则 reload 新增的白名单不会生效。
-                dns.extend_filter(&config.dns.fake_ip_filter);
-                dns
-            }
-            None => Arc::new(SharedDns::from_config(&config.dns)),
-        };
-        // 场景组自带的 `fake_ip_filter` 只有启用时才生效；启动时并入 DNS 白名单。
-        dns.extend_filter(&rules.snapshot().active_fake_ip_filter());
-        dns.extend_filter(
-            &outbounds
+        let dns = reuse_dns.unwrap_or_else(|| Arc::new(SharedDns::from_config(&config.dns)));
+        let mut dns_filter_patterns = config.dns.fake_ip_filter.clone();
+        dns_filter_patterns.extend(rules.snapshot().active_fake_ip_filter());
+        dns_filter_patterns.extend(
+            outbounds
                 .iter()
-                .filter_map(|outbound| outbound.domain_host().map(str::to_owned))
-                .collect::<Vec<_>>(),
+                .filter_map(|outbound| outbound.domain_host().map(str::to_owned)),
         );
         let process = if config.daemon.process_matching {
             #[cfg(target_os = "windows")]
@@ -352,7 +369,12 @@ impl Runtime {
             config,
             transport,
             dns,
-            host_resolver,
+            direct_resolver,
+            proxy_resolver,
+            split_proxy_resolver,
+            physical_dns,
+            configured_dns,
+            dns_filter_patterns,
             latency_cache,
             rules,
             scene_router,
@@ -365,18 +387,23 @@ impl Runtime {
     }
 
     /// 用新配置重建（`reload` 用）；任何校验失败都保留旧运行期。
-    pub fn rebuild(&self, mut config: ZnetConfig) -> NetResult<Self> {
+    pub fn rebuild(&self, config: ZnetConfig) -> NetResult<Self> {
+        let runtime = self.prepare_rebuild(config)?;
+        runtime.apply_dns_filter();
+        Ok(runtime)
+    }
+
+    pub(crate) fn prepare_rebuild(&self, mut config: ZnetConfig) -> NetResult<Self> {
         if config.source_path.is_none() {
             config.source_path = self.config.source_path.clone();
         }
-        // 直连 DNS 来自物理网卡（或启动配置），重建时必须延续而不是退回公共 DNS。
         Self::build_inner(
             config,
             Arc::clone(&self.transport),
-            self.host_resolver.upstreams(),
+            Arc::clone(&self.physical_dns),
             Arc::clone(&self.latency_cache),
             Arc::clone(&self.probe_limit),
-            Some((Arc::clone(&self.dns),self.host_resolver.clone())),
+            Some(Arc::clone(&self.dns)),
         )
     }
 
@@ -399,11 +426,14 @@ impl Runtime {
         Ok(out)
     }
     pub fn subscription_fetcher(&self) -> znet_sub::SubscriptionFetcher {
-        znet_sub::SubscriptionFetcher::new(Arc::clone(&self.transport), self.host_resolver.clone())
-            .with_proxy(
-                Arc::new(RouterDialer(Arc::clone(&self.router))),
-                self.config.default_exit(),
-            )
+        znet_sub::SubscriptionFetcher::new(
+            Arc::clone(&self.transport),
+            self.split_proxy_resolver.clone(),
+        )
+        .with_proxy(
+            Arc::new(RouterDialer(Arc::clone(&self.router))),
+            self.config.default_exit(),
+        )
     }
     /// 原始配置。
     pub fn config(&self) -> &ZnetConfig {
@@ -413,8 +443,30 @@ impl Runtime {
     /// 绕过 TUN 的服务端域名解析器。
     pub fn transport(&self) -> &Arc<dyn Transport> { &self.transport }
 
-    pub fn host_resolver(&self) -> &Arc<DirectDnsResolver> {
-        &self.host_resolver
+    pub(crate) fn apply_dns_filter(&self) {
+        self.dns.extend_filter(&self.dns_filter_patterns);
+    }
+
+    pub fn direct_dns(&self) -> Vec<SocketAddr> {
+        self.direct_resolver.upstreams()
+    }
+
+    pub fn update_physical_dns(&self, servers: Vec<SocketAddr>) {
+        let mut physical_dns = self.physical_dns.write().unwrap();
+        *physical_dns = servers;
+        self.direct_resolver
+            .update_upstreams(build_direct_dns_upstreams(
+                &physical_dns,
+                &self.configured_dns,
+            ));
+        self.proxy_resolver.invalidate_all();
+    }
+
+    pub fn direct_line(&self) -> Line {
+        Line::Direct {
+            transport: Arc::clone(&self.transport),
+            resolver: Some(self.direct_resolver.clone()),
+        }
     }
 
     pub fn latency_cache(&self) -> &Arc<NodeLatencyCache> {
@@ -504,7 +556,7 @@ impl Runtime {
                 let prober = Arc::new(ProxyHttpProber::new(
                     Arc::clone(&self.transport),
                     self.all_outbounds()?,
-                    self.host_resolver.clone(),
+                    self.split_proxy_resolver.clone(),
                     "http://www.gstatic.com/generate_204",
                     Arc::clone(&self.probe_limit),
                 )?);
@@ -574,10 +626,10 @@ impl ProxyHttpProber {
         for outbound in outbounds {
             lines.insert(
                 outbound.name().to_owned(),
-                Line::from_outbound_with_dns_and_resolver(
+                Line::from_outbound_with_resolvers(
                     Arc::clone(&transport),
                     &outbound,
-                    vec!["223.5.5.5:53".parse().unwrap()],
+                    Some(Arc::clone(&resolver)),
                     Arc::clone(&resolver),
                 )?,
             );
@@ -977,6 +1029,91 @@ nodes = ["proxy"]
             .is_none());
         let network = config().network.virtual_ipv4;
         assert_eq!(network, "10.144.0.3/24".parse::<IpNet>().unwrap());
+    }
+
+    #[tokio::test]
+    async fn reload_updates_dns_used_by_urltest_and_preserves_raw_physical_dns() {
+        let transport: Arc<dyn Transport> = Arc::new(MockTransport::new());
+        let physical: SocketAddr = "192.168.0.1:53".parse().unwrap();
+        let first: SocketAddr = "192.0.2.53:53".parse().unwrap();
+        let second: SocketAddr = "192.0.2.54:53".parse().unwrap();
+        let mut physical_socket = transport
+            .bind_udp(Endpoint::direct(physical))
+            .await
+            .unwrap();
+
+        let mut dns_tasks = Vec::new();
+        for (server, last_octet) in [(first, 5), (second, 6)] {
+            let mut dns_socket = transport.bind_udp(Endpoint::direct(server)).await.unwrap();
+            let mut http = transport
+                .listen(Endpoint::direct(SocketAddr::from((
+                    [192, 0, 2, last_octet],
+                    80,
+                ))))
+                .await
+                .unwrap();
+            dns_tasks.push(tokio::spawn(async move {
+                let mut buf = [0; 512];
+                let (len, client) = dns_socket.recv_from(&mut buf).await.unwrap();
+                let mut reply = buf[..len].to_vec();
+                reply[2] = 0x81;
+                reply[7] = 1;
+                reply.extend_from_slice(&[
+                    0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, last_octet,
+                ]);
+                dns_socket.send_to(&reply, client).await.unwrap();
+                let (conn, _) = http.accept().await.unwrap();
+                reply_204(conn).await;
+            }));
+        }
+
+        let mut initial = config();
+        initial.urltest[0].url = "http://public.example/generate_204".into();
+        initial.urltest[0].nodes = vec!["direct".into()];
+        initial.dns.upstream_timeout_millis = 800;
+        initial.dns.upstreams = vec![first.to_string()];
+        let runtime =
+            Arc::new(Runtime::build_with_dns(initial.clone(), transport, vec![physical]).unwrap());
+        let state = crate::state::DaemonState::new().with_runtime(Arc::clone(&runtime));
+        assert!(runtime.run_urltest(Some("auto")).await.unwrap()[0].nodes[0].available);
+
+        let mut next = initial;
+        next.dns.upstreams = vec![second.to_string()];
+        state.reload_config(&next).unwrap();
+        let rebuilt = state.runtime().unwrap();
+        assert_eq!(rebuilt.direct_dns(), [physical, second]);
+        assert_eq!(rebuilt.proxy_resolver.upstreams(), [second]);
+        assert_eq!(runtime.direct_dns(), [physical, first]);
+        // Force a probe through the new resolver despite the shared latency cache.
+        rebuilt.latency_cache().remove("direct");
+        assert!(rebuilt.run_urltest(Some("auto")).await.unwrap()[0].nodes[0].available);
+        assert!(Arc::ptr_eq(runtime.dns(), rebuilt.dns()));
+        for task in dns_tasks {
+            tokio::time::timeout(std::time::Duration::from_secs(2), task)
+                .await
+                .expect("expected a DNS query and HTTP probe on each configured upstream")
+                .unwrap();
+        }
+        let mut buf = [0; 512];
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(30),
+                physical_socket.recv_from(&mut buf),
+            )
+            .await
+            .is_err(),
+            "the public URLTest target reached physical DNS"
+        );
+
+        rebuilt.update_physical_dns(Vec::new());
+        assert_eq!(rebuilt.direct_dns(), [second]);
+        next.dns.upstreams.clear();
+        let fallback = rebuilt.rebuild(next).unwrap();
+        assert_eq!(
+            fallback.direct_dns(),
+            ["223.5.5.5:53".parse::<SocketAddr>().unwrap()]
+        );
+        assert_eq!(fallback.direct_dns(), fallback.proxy_resolver.upstreams());
     }
 
     /// `rebuild` 必须复用同一个 `SharedDns`：已分配的假 IP 反查不能丢。

@@ -364,7 +364,6 @@ fn adapter_snapshot(
 
 /// 读取物理网卡自己的 IPv4 DNS 服务器（接管前调用）。
 pub(super) fn physical_dns_upstreams(index: u32) -> Vec<SocketAddr> {
-    let fallback = SocketAddr::from(([223, 5, 5, 5], 53));
     let script = format!(
         "$i={index}; @(Get-DnsClientServerAddress -InterfaceIndex $i -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses"
     );
@@ -389,9 +388,6 @@ pub(super) fn physical_dns_upstreams(index: u32) -> Vec<SocketAddr> {
                 servers.push(addr);
             }
         }
-    }
-    if !servers.contains(&fallback) {
-        servers.push(fallback);
     }
     servers
 }

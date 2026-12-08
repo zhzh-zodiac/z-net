@@ -189,7 +189,6 @@ pub(super) async fn real_mode(
     state: Arc<DaemonState>,
     server: BoundControlServer,
     overlay: Option<OverlaySession>,
-    direct_dns: Arc<RwLock<Vec<SocketAddr>>>,
     overlay_reprobe_notify: Arc<Notify>,
 ) -> Result<(), String> {
     let mut persistent_rx = backend.prepare_startup(&state)?;
@@ -229,7 +228,6 @@ pub(super) async fn real_mode(
                 current_runtime,
                 Arc::clone(&state),
                 persistent_rx.as_mut(),
-                Arc::clone(&direct_dns),
                 &recovery,
             )
             .await
@@ -261,8 +259,7 @@ pub(super) async fn real_mode(
                         let backend = Arc::clone(&backend);
                         match tokio::task::spawn_blocking(move || backend.probe_physical()).await {
                             Ok(Some(ep)) => {
-                                let current_runtime = state.runtime().unwrap_or_else(|| Arc::clone(&runtime));
-                                apply_physical_endpoint(&ep, &os_transport, &direct_dns, &current_runtime);
+                                apply_physical_endpoint(&ep, &os_transport, &state, &runtime);
                                 recovery.overlay_reprobe_notify.notify_one();
                             }
                             Ok(None) => {}
@@ -286,16 +283,11 @@ pub(super) async fn real_mode(
 fn apply_physical_endpoint(
     ep: &PhysicalEndpoint,
     os_transport: &Arc<OsTransport>,
-    direct_dns: &Arc<RwLock<Vec<SocketAddr>>>,
+    state: &DaemonState,
     runtime: &Arc<Runtime>,
 ) {
     os_transport.update_interface(Some(ep.interface_binding()));
-    if !ep.dns_upstreams.is_empty() {
-        *direct_dns.write().unwrap_or_else(|e| e.into_inner()) = ep.dns_upstreams.clone();
-        runtime
-            .host_resolver()
-            .update_upstreams(ep.dns_upstreams.clone());
-    }
+    state.refresh_physical_dns(runtime, ep.dns_upstreams.clone());
     logging::info(
         "physical",
         format!(
@@ -321,7 +313,6 @@ async fn takeover_cycle(
     runtime: Arc<Runtime>,
     state: Arc<DaemonState>,
     persistent_rx: Option<&mut mpsc::Receiver<Result<Vec<u8>, String>>>,
-    direct_dns: Arc<RwLock<Vec<SocketAddr>>>,
     recovery: &NotifyRecovery,
 ) -> Result<(), String> {
     state.set_phase(Phase::Starting);
@@ -329,7 +320,7 @@ async fn takeover_cycle(
     // 每轮接管前现场探测物理出口，避免开机无网、休眠唤醒或切网后绑定失效网卡。
     let physical = backend.probe_physical();
     if let Some(ref ep) = physical {
-        apply_physical_endpoint(ep, &os_transport, &direct_dns, &runtime);
+        apply_physical_endpoint(ep, &os_transport, &state, &runtime);
         recovery.overlay_reprobe_notify.notify_one();
     }
 
@@ -376,7 +367,6 @@ async fn takeover_cycle(
         tun_name,
         writer,
         rx,
-        direct_dns,
         active_physical,
         &mut recovery_jobs,
         recovery,
@@ -419,7 +409,6 @@ async fn data_loop(
     tun_name: String,
     writer: Arc<dyn PacketWriter>,
     rx: &mut mpsc::Receiver<Result<Vec<u8>, String>>,
-    direct_dns: Arc<RwLock<Vec<SocketAddr>>>,
     initial_physical: Option<PhysicalEndpoint>,
     recovery_jobs: &mut JoinSet<(bool, bool, bool)>,
     recovery: &NotifyRecovery,
@@ -488,8 +477,8 @@ async fn data_loop(
                 let cfg = active_config.read().unwrap_or_else(|e| e.into_inner()).clone();
                 let tracked = Arc::clone(&tracked_physical);
                 let os_transport = Arc::clone(&os_transport);
-                let direct_dns = Arc::clone(&direct_dns);
-                let current_runtime = state.runtime().unwrap_or_else(|| Arc::clone(&runtime));
+                let state = Arc::clone(&state);
+                let runtime = Arc::clone(&runtime);
                 recovery_jobs.spawn_blocking(move || {
                     let current_phys = tracked.read().unwrap_or_else(|e| e.into_inner()).clone();
                     let health = backend.check_and_heal(&tun_name, &cfg, current_phys.as_ref());
@@ -513,7 +502,7 @@ async fn data_loop(
                     });
                     let physical_refreshed = explicitly_refreshed || endpoint.as_ref().is_some_and(|ep| Some(ep) != current_phys.as_ref());
                     if let Some(ep) = endpoint {
-                        apply_physical_endpoint(&ep, &os_transport, &direct_dns, &current_runtime);
+                        apply_physical_endpoint(&ep, &os_transport, &state, &runtime);
                         *tracked.write().unwrap_or_else(|e| e.into_inner()) = Some(ep);
                     }
                     (reapply, is_wake, physical_refreshed)
@@ -628,7 +617,7 @@ async fn data_loop(
                             "dns",
                             format!("bypass dns query {} -> {}", datagram.src, datagram.dst),
                         );
-                        let upstreams = direct_dns.read().unwrap_or_else(|e| e.into_inner()).clone();
+                        let upstreams = state.runtime().as_deref().unwrap_or(&runtime).direct_dns();
                         spawn_bypass_dns(
                             &dns_limit,
                             Arc::clone(&transport),
@@ -783,8 +772,7 @@ mod tests {
         let bridge = Arc::new(RecoveryBridge::new().with_hook(recovery.clone()));
         let supervisor = Arc::new(RecoverySupervisor::new(monitor.clone(), bridge));
         let handle = supervisor.start(NETWORK_MONITOR_INTERVAL).unwrap();
-        let direct_dns = Arc::new(RwLock::new(Vec::new()));
-        let cycle_direct_dns = Arc::clone(&direct_dns);
+        let cycle_runtime = Arc::clone(&runtime);
         let (_packet_tx, mut rx) = mpsc::channel(1);
         let cycle = tokio::spawn(async move {
             takeover_cycle(
@@ -792,10 +780,9 @@ mod tests {
                 &config,
                 os_transport,
                 transport,
-                runtime,
+                cycle_runtime,
                 cycle_state,
                 Some(&mut rx),
-                cycle_direct_dns,
                 &recovery,
             )
             .await
@@ -824,11 +811,11 @@ mod tests {
             );
             assert_eq!(started.recv().await, Some(()));
             overlay_notify.notified().await;
-            direct_dns.write().unwrap().clear();
+            runtime.update_physical_dns(Vec::new());
             assert!(!cancellation.is_cancelled());
             release.send(()).unwrap();
             overlay_notify.notified().await;
-            assert_eq!(*direct_dns.read().unwrap(), [dns_server]);
+            assert_eq!(runtime.direct_dns()[0], dns_server);
             assert!(cancellation.is_cancelled());
             assert!(registry.snapshot().is_empty());
             assert_eq!(purge.reasons(), ["exit-change"]);

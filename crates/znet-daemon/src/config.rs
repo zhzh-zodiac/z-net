@@ -1353,11 +1353,6 @@ impl DnsConfig {
                 .map_err(|_| NetError::Config(format!("bad dns.upstreams entry {upstream:?}")))?;
             out.push(addr);
         }
-        if out.is_empty() {
-            return Err(NetError::Config(
-                "dns.upstreams must not be empty when dns.enabled = true".into(),
-            ));
-        }
         Ok(out)
     }
 

@@ -45,7 +45,7 @@ use znet_transport::{
 
 use crate::conns::{Cancellation, ConnectionId, ConnectionRecord, ConnectionRegistry};
 
-use crate::dns_resolver::DirectDnsResolver;
+use crate::dns_resolver::{build_proxy_dns_upstreams, DirectDnsResolver, DEFAULT_TIMEOUT};
 #[cfg(test)]
 use crate::dns_resolver::{dns_a_answer, dns_a_query};
 
@@ -154,8 +154,11 @@ impl Line {
 
     pub fn direct_with_dns_list(transport: Arc<dyn Transport>, upstreams: Vec<SocketAddr>) -> Self {
         let resolver = (!upstreams.is_empty()).then(|| {
-            Arc::new(DirectDnsResolver::new(Arc::clone(&transport), upstreams))
-                as Arc<dyn HostResolver>
+            Arc::new(DirectDnsResolver::new(
+                Arc::clone(&transport),
+                upstreams,
+                DEFAULT_TIMEOUT,
+            )) as Arc<dyn HostResolver>
         });
         Line::Direct {
             transport,
@@ -233,23 +236,31 @@ impl Line {
         outbound: &Outbound,
         direct_dns: Vec<SocketAddr>,
     ) -> NetResult<Self> {
-        let resolver = Arc::new(DirectDnsResolver::new(
+        let direct_resolver = (!direct_dns.is_empty()).then(|| {
+            Arc::new(DirectDnsResolver::new(
+                Arc::clone(&transport),
+                direct_dns,
+                DEFAULT_TIMEOUT,
+            )) as Arc<dyn HostResolver>
+        });
+        let proxy_resolver = Arc::new(DirectDnsResolver::new(
             Arc::clone(&transport),
-            direct_dns.clone(),
+            build_proxy_dns_upstreams(&[]),
+            DEFAULT_TIMEOUT,
         ));
-        Self::from_outbound_with_dns_and_resolver(transport, outbound, direct_dns, resolver)
+        Self::from_outbound_with_resolvers(transport, outbound, direct_resolver, proxy_resolver)
     }
 
-    pub fn from_outbound_with_dns_and_resolver(
+    pub fn from_outbound_with_resolvers(
         transport: Arc<dyn Transport>,
         outbound: &Outbound,
-        direct_dns: Vec<SocketAddr>,
+        direct_resolver: Option<Arc<dyn HostResolver>>,
         resolver: Arc<dyn HostResolver>,
     ) -> NetResult<Self> {
         Ok(match outbound {
             Outbound::Direct(_) => Line::Direct {
                 transport,
-                resolver: (!direct_dns.is_empty()).then(|| Arc::clone(&resolver)),
+                resolver: direct_resolver,
             },
             Outbound::Socks5(o) => Line::Socks5 {
                 transport,
@@ -2112,7 +2123,7 @@ mod tests {
     #[test]
     fn builds_rfc1035_a_query() {
         let query = dns_a_query("www.baidu.com").unwrap();
-        assert_eq!(&query[..12], &[0x5a, 0x4e, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&query[2..12], &[1, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
         assert_eq!(&query[12..], b"\x03www\x05baidu\x03com\x00\x00\x01\x00\x01");
         assert!(dns_a_query("bad..name").is_err());
     }

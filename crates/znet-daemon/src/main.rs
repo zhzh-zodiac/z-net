@@ -34,7 +34,7 @@ use znet_daemon::conns::{ConnectionRegistry, DnsCachePurge, NoopDnsPurge, System
 use znet_daemon::exit_server::{
     shared_exit_acl, AdvertisedExit, DiscoveredPeerExit, ExitRouter, SharedRouter, UdpRelay,
 };
-use znet_daemon::forward::{Line, TcpRelay};
+use znet_daemon::forward::TcpRelay;
 use znet_daemon::pipeline::DnsAction;
 use znet_daemon::runtime::Runtime;
 use znet_daemon::server::BoundControlServer;
@@ -216,7 +216,7 @@ async fn run(args: Args) -> Result<(), String> {
         .map_err(|e| format!("bind control endpoint {}: {e}", socket.display()))?;
 
     #[cfg(windows)]
-    let (os_transport, transport, direct_dns): (
+    let (os_transport, transport, physical_dns): (
         Arc<OsTransport>,
         Arc<dyn Transport>,
         Vec<std::net::SocketAddr>,
@@ -235,7 +235,7 @@ async fn run(args: Args) -> Result<(), String> {
                     // 接管前先抓住物理网卡的 DNS：公司内网域名只有它能解析。
                     let dns = windows_mode::physical_dns_upstreams(index.get());
                     println!(
-                        "direct dns   {}",
+                        "physical dns {}",
                         dns.iter()
                             .map(ToString::to_string)
                             .collect::<Vec<_>>()
@@ -248,37 +248,25 @@ async fn run(args: Args) -> Result<(), String> {
                     eprintln!("znetd: warning: physical interface index is zero; starting unbound");
                     let os = Arc::new(OsTransport::new());
                     let t: Arc<dyn Transport> = os.clone();
-                    (
-                        os,
-                        t,
-                        vec![std::net::SocketAddr::from(([223, 5, 5, 5], 53))],
-                    )
+                    (os, t, Vec::new())
                 }
             }
             Ok(None) => {
                 eprintln!("znetd: warning: no physical default IPv4 interface found at startup; will re-probe on takeover");
                 let os = Arc::new(OsTransport::new());
                 let t: Arc<dyn Transport> = os.clone();
-                (
-                    os,
-                    t,
-                    vec![std::net::SocketAddr::from(([223, 5, 5, 5], 53))],
-                )
+                (os, t, Vec::new())
             }
             Err(err) => {
                 eprintln!("znetd: warning: physical interface probe failed at startup: {err}");
                 let os = Arc::new(OsTransport::new());
                 let t: Arc<dyn Transport> = os.clone();
-                (
-                    os,
-                    t,
-                    vec![std::net::SocketAddr::from(([223, 5, 5, 5], 53))],
-                )
+                (os, t, Vec::new())
             }
         }
     };
     #[cfg(not(windows))]
-    let (os_transport, transport, direct_dns, physical_device): (
+    let (os_transport, transport, physical_dns, physical_device): (
         Arc<OsTransport>,
         Arc<dyn Transport>,
         Vec<std::net::SocketAddr>,
@@ -305,7 +293,7 @@ async fn run(args: Args) -> Result<(), String> {
         };
         let dns = macos_mode::physical_dns_upstreams();
         println!(
-            "direct dns   {}",
+            "physical dns {}",
             dns.iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
@@ -373,7 +361,7 @@ async fn run(args: Args) -> Result<(), String> {
             config.clone(),
             Arc::clone(&transport),
             overlay_slot.clone(),
-            direct_dns.clone(),
+            physical_dns,
         )
         .map_err(|err| format!("runtime assembly failed: {err}"))?,
     );
@@ -458,6 +446,8 @@ async fn run(args: Args) -> Result<(), String> {
     let _subscription_refresh = ExitServerTask(tokio::spawn(
         znet_daemon::subscriptions::scheduled_refresh(Arc::clone(&state)),
     ));
+    #[cfg(windows)]
+    let physical_device = None;
     let _metrics_supervisor = ExitServerTask(spawn_metrics_supervisor(
         Arc::clone(&state),
         physical_device.clone(),
@@ -482,12 +472,9 @@ async fn run(args: Args) -> Result<(), String> {
     }));
     // 后台覆盖网监督：配置世代变化时热重启 EasyTier，并每 3 秒同步实时对端 / 子网。
     let overlay_reprobe_notify = Arc::new(Notify::new());
-    let direct_dns = Arc::new(std::sync::RwLock::new(direct_dns));
     let supervisor = spawn_overlay_supervisor(
         Arc::clone(&state),
         provider.clone(),
-        Arc::clone(&transport),
-        direct_dns.clone(),
         Arc::clone(&overlay_reprobe_notify),
     );
     let shutdown_provider = provider;
@@ -507,7 +494,6 @@ async fn run(args: Args) -> Result<(), String> {
         state,
         server,
         overlay,
-        direct_dns,
         overlay_reprobe_notify,
     )
     .await;
@@ -604,17 +590,13 @@ fn spawn_metrics_supervisor(
 fn spawn_overlay_supervisor(
     state: Arc<DaemonState>,
     provider: Option<Arc<dyn EasyTierProvider>>,
-    transport: Arc<dyn Transport>,
-    dns: Arc<std::sync::RwLock<Vec<SocketAddr>>>,
     overlay_reprobe_notify: Arc<Notify>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let Some(provider) = provider else {
             return;
         };
-        if let Err(err) =
-            supervise_overlay(state, provider, transport, dns, overlay_reprobe_notify).await
-        {
+        if let Err(err) = supervise_overlay(state, provider, overlay_reprobe_notify).await {
             eprintln!("znetd: warning: overlay supervisor stopped: {err}");
         }
     })
@@ -631,8 +613,6 @@ fn spawn_overlay_supervisor(
 async fn supervise_overlay(
     state: Arc<DaemonState>,
     provider: Arc<dyn EasyTierProvider>,
-    transport: Arc<dyn Transport>,
-    dns: Arc<std::sync::RwLock<Vec<SocketAddr>>>,
     overlay_reprobe_notify: Arc<Notify>,
 ) -> Result<(), String> {
     let overlay_os = Arc::new(OverlayOsTransport::new());
@@ -702,9 +682,7 @@ async fn supervise_overlay(
             }
             last_poll = std::time::Instant::now();
             if running && !force_reprobe {
-                exit_servers
-                    .reconcile(&state, &provider, &transport, &dns, live_vip)
-                    .await;
+                exit_servers.reconcile(&state, &provider, live_vip).await;
             }
             if !running || !force_reprobe {
                 continue;
@@ -753,9 +731,7 @@ async fn supervise_overlay(
             }
         }
         if running {
-            exit_servers
-                .reconcile(&state, &provider, &transport, &dns, live_vip)
-                .await;
+            exit_servers.reconcile(&state, &provider, live_vip).await;
         }
     }
 
@@ -883,8 +859,6 @@ impl ExitServerManager {
         &mut self,
         state: &DaemonState,
         provider: &Arc<dyn EasyTierProvider>,
-        transport: &Arc<dyn Transport>,
-        dns: &std::sync::RwLock<Vec<SocketAddr>>,
         live_vip: Option<ipnet::IpNet>,
     ) {
         let Some(runtime) = state.runtime() else {
@@ -892,7 +866,7 @@ impl ExitServerManager {
             return;
         };
         let network = &runtime.config().network;
-        let dns = dns.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let dns = runtime.direct_dns();
         if self
             .runtime
             .as_ref()
@@ -912,10 +886,7 @@ impl ExitServerManager {
                 while names.contains(&name) {
                     name.push('_');
                 }
-                Arc::make_mut(&mut router).insert(
-                    &name,
-                    Line::direct_with_dns_list(Arc::clone(transport), dns.clone()),
-                );
+                Arc::make_mut(&mut router).insert(&name, runtime.direct_line());
                 name
             });
             let outbounds = match runtime.all_outbounds() {
@@ -1374,16 +1345,15 @@ type = "direct"
         };
         let mut manager = ExitServerManager::default();
         let state = state_for(&config);
-        manager
-            .reconcile(&state, &provider, &transport, &Default::default(), None)
-            .await;
+        manager.reconcile(&state, &provider, None).await;
         let first_id = manager.tasks[&first].1 .0.id();
         let discovery_id = manager.tasks[&DEFAULT_EXIT_DISCOVERY_PORT].1 .0.id();
-        let direct_dns = std::sync::RwLock::new(vec![SocketAddr::from(([192, 0, 2, 53], 53))]);
+        state
+            .runtime()
+            .unwrap()
+            .update_physical_dns(vec![SocketAddr::from(([192, 0, 2, 53], 53))]);
         let previous_router = manager.router.read().unwrap().clone();
-        manager
-            .reconcile(&state, &provider, &transport, &direct_dns, None)
-            .await;
+        manager.reconcile(&state, &provider, None).await;
         assert!(!Arc::ptr_eq(
             &previous_router,
             &manager.router.read().unwrap()
@@ -1416,9 +1386,7 @@ type = "direct"
         let state = state_for(&config);
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                manager
-                    .reconcile(&state, &provider, &transport, &Default::default(), None)
-                    .await;
+                manager.reconcile(&state, &provider, None).await;
                 if manager.tasks.contains_key(&second) {
                     break;
                 }
@@ -1447,9 +1415,7 @@ type = "direct"
         let updated = state_for(&config);
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                manager
-                    .reconcile(&updated, &provider, &transport, &Default::default(), None)
-                    .await;
+                manager.reconcile(&updated, &provider, None).await;
                 if manager.tasks.contains_key(&first)
                     && manager.tasks.contains_key(&DEFAULT_EXIT_DISCOVERY_PORT)
                 {
@@ -1470,8 +1436,6 @@ type = "direct"
             .reconcile(
                 &state_for(&config),
                 &provider,
-                &transport,
-                &Default::default(),
                 None,
             )
             .await;
@@ -1485,8 +1449,6 @@ type = "direct"
                     .reconcile(
                         &state_for(&config),
                         &provider,
-                        &transport,
-                        &Default::default(),
                         None,
                     )
                     .await;

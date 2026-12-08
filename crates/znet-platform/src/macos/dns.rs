@@ -174,18 +174,13 @@ pub fn parse_scutil_dns_ipv4(output: &str) -> Vec<SocketAddr> {
 
 /// 读取当前 macOS 物理网卡的真实 IPv4 上游 DNS（自动过滤回环与 `198.18.0.0/15`）。
 pub fn physical_dns_upstreams() -> Vec<SocketAddr> {
-    let fallback = SocketAddr::from(([223, 5, 5, 5], 53));
-    let mut servers = std::process::Command::new("scutil")
+    std::process::Command::new("scutil")
         .arg("--dns")
         .output()
         .ok()
         .filter(|out| out.status.success())
         .map(|out| parse_scutil_dns_ipv4(&String::from_utf8_lossy(&out.stdout)))
-        .unwrap_or_default();
-    if !servers.contains(&fallback) {
-        servers.push(fallback);
-    }
-    servers
+        .unwrap_or_default()
 }
 
 /// 根据活跃物理设备名（如 `en8`）解析 macOS 网络服务名（如 `USB 10/100/1000 LAN`）。

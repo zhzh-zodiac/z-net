@@ -399,6 +399,20 @@ impl DaemonState {
         self.overlay_transport.read().unwrap().clone()
     }
 
+    /// Serialize physical DNS updates with config rebuild and publication.
+    pub fn refresh_physical_dns(
+        &self,
+        fallback: &crate::runtime::Runtime,
+        upstreams: Vec<std::net::SocketAddr>,
+    ) {
+        let _guard = self.mutation.lock().unwrap();
+        let runtime = self.runtime();
+        runtime
+            .as_deref()
+            .unwrap_or(fallback)
+            .update_physical_dns(upstreams);
+    }
+
     /// 热重载配置：校验 -> 重建运行期 -> 收敛存量连接 -> 清 DNS 缓存。
     ///
     /// 重建失败时**旧运行期保持不变**（与 `RuleEngine::reload` 同一语义）。
@@ -426,7 +440,7 @@ impl DaemonState {
         let current = self.runtime();
         // 先重建（可能失败），成功后才动任何共享状态。
         let rebuilt = match &current {
-            Some(runtime) => Some(Arc::new(runtime.rebuild(config.clone())?)),
+            Some(runtime) => Some(Arc::new(runtime.prepare_rebuild(config.clone())?)),
             None => None,
         };
 
@@ -540,7 +554,9 @@ impl DaemonState {
         // `state.runtime()` 还是旧运行期，于是拿旧 router / 旧 DNS 去服务新配置
         // 的连接（甚至在这一瞬间重建 relay）。顺序在这里是关键。
         if let Some(runtime) = rebuilt {
-            *self.runtime.lock().unwrap() = Some(runtime);
+            let mut current = self.runtime.lock().unwrap();
+            runtime.apply_dns_filter();
+            *current = Some(runtime);
         }
         {
             let mut inner = self.inner.lock().unwrap();
