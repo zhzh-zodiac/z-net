@@ -65,7 +65,9 @@ void main() {
     expect(find.text('10.144.0.8/24'), findsWidgets);
     expect(find.text('OpenWrt · 家庭旁路由'), findsOneWidget);
     expect(find.text('192.168.31.0/24'), findsOneWidget);
-    await page(tester, '实时连接');
+    await page(tester, '监控与连接');
+    await tester.tap(find.byKey(const Key('metrics-tab-connections')));
+    await tester.pumpAndSettle();
     expect(find.text('目标'), findsOneWidget);
     expect(find.text('git.corp.example:443'), findsOneWidget);
     await tester.tap(find.byKey(const Key('filter-ai-direct')));
@@ -96,7 +98,13 @@ void main() {
       await tester.pumpAndSettle();
       expect(client.testRuns, 1);
       expect(find.textContaining('AnyTLS · 新加坡'), findsWidgets);
-      await page(tester, '连接');
+      await page(tester, '监控');
+      await tester.ensureVisible(
+        find.byKey(const Key('metrics-tab-connections')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('metrics-tab-connections')));
+      await tester.pumpAndSettle();
       expect(find.text('api.openai.com:443'), findsOneWidget);
       await tester.enterText(
         find.byKey(const Key('connection-search')),
@@ -550,7 +558,7 @@ void main() {
     size(tester, 390, 844);
     await tester.pumpWidget(ZnetApp(client: MockDaemonClient()));
     await tester.pumpAndSettle();
-    for (final title in ['组网', '连接', '设置', '主控台']) {
+    for (final title in ['组网', '监控', '设置', '主控台']) {
       await page(tester, title);
       expect(tester.takeException(), isNull);
     }

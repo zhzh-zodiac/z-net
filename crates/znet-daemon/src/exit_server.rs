@@ -90,6 +90,7 @@ pub struct UdpRelay {
 struct Duplex {
     read: Box<dyn AsyncRead + Send + Unpin>,
     write: Box<dyn AsyncWrite + Send + Unpin>,
+    metrics: Option<crate::metrics::MetricHandle>,
 }
 
 impl AsyncRead for Duplex {
@@ -98,7 +99,17 @@ impl AsyncRead for Duplex {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.read).poll_read(cx, buf)
+        let before = buf.filled().len();
+        let res = Pin::new(&mut self.read).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &res {
+            let delta = buf.filled().len().saturating_sub(before) as u64;
+            if delta > 0 {
+                if let Some(m) = &self.metrics {
+                    m.add_up(delta);
+                }
+            }
+        }
+        res
     }
 }
 impl AsyncWrite for Duplex {
@@ -107,7 +118,15 @@ impl AsyncWrite for Duplex {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.write).poll_write(cx, buf)
+        let res = Pin::new(&mut self.write).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &res {
+            if *n > 0 {
+                if let Some(m) = &self.metrics {
+                    m.add_down(*n as u64);
+                }
+            }
+        }
+        res
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.write).poll_flush(cx)
@@ -233,17 +252,37 @@ async fn serve_routed_connection(
     if command == CMD_UDP_ASSOCIATE {
         return serve_udp(client, peer, target, router, exit, udp).await;
     }
+    let dial_started = std::time::Instant::now();
     let router = router.read().unwrap().clone();
     let upstream = match router.router.dial(Some(&exit.outbound), &target).await {
         Ok((_, conn)) => conn,
         Err(err) => {
+            if let Some(metrics) = exit.registry.metrics() {
+                metrics.record_dial_result(
+                    &exit.outbound,
+                    false,
+                    None,
+                    crate::metrics::engine::now_unix_secs(),
+                );
+            }
             reply(&mut client, 5).await?;
             return Err(io::Error::other(err.to_string()));
         }
     };
+    let dial_ms = dial_started.elapsed().as_millis().min(u32::MAX as u128) as u32;
     let (id, cancel) = exit
         .registry
         .register(exit.connection_record(target.to_string(), peer));
+    exit.registry.set_dial_latency(id, dial_ms);
+    if let Some(metrics) = exit.registry.metrics() {
+        metrics.record_dial_result(
+            &exit.outbound,
+            true,
+            Some(dial_ms),
+            crate::metrics::engine::now_unix_secs(),
+        );
+    }
+    let metric_handle = exit.registry.metric_handle(id);
     let _registration = RegisteredConnection {
         registry: &exit.registry,
         id,
@@ -259,10 +298,12 @@ async fn serve_routed_connection(
             let mut client = Duplex {
                 read: client_read,
                 write: client_write,
+                metrics: metric_handle,
             };
             let mut upstream = Duplex {
                 read: upstream_read,
                 write: upstream_write,
+                metrics: None,
             };
             tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
             Ok(())
@@ -314,9 +355,11 @@ async fn serve_udp(
         &Target::Ip(SocketAddr::new(ip, local.port())),
     )
     .map_err(io::Error::other)?;
-    let (id, cancel) = exit
-        .registry
-        .register(exit.connection_record(format!("udp:{peer}"), peer));
+    let (id, cancel) = exit.registry.register(
+        exit.connection_record(format!("udp:{peer}"), peer)
+            .with_protocol("udp"),
+    );
+    let metric_handle = exit.registry.metric_handle(id);
     let _registration = RegisteredConnection {
         registry: &exit.registry,
         id,
@@ -330,7 +373,7 @@ async fn serve_udp(
     tokio::select! {
         // The control stream has no further messages after UDP ASSOCIATE.
         result = client.read(&mut control) => result.map(|_| ()),
-        result = relay_udp(relay, peer, expected.port(), router, exit) => result,
+        result = relay_udp(relay, peer, expected.port(), router, exit, metric_handle) => result,
         _ = cancel.cancelled() => Ok(()),
     }
 }
@@ -341,6 +384,7 @@ async fn relay_udp(
     mut client_port: u16,
     router: SharedRouter,
     exit: &RoutedExit,
+    metric_handle: Option<crate::metrics::MetricHandle>,
 ) -> io::Result<()> {
     let outbound = exit.outbound.as_str();
     let mut targets: HashMap<Target, mpsc::Sender<Vec<u8>>> = HashMap::new();
@@ -393,8 +437,14 @@ async fn relay_udp(
             Event::Refresh => continue,
             Event::Reply(source, frame) => {
                 if !changed {
-                    let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, relay.send_to(&frame, source))
-                        .await;
+                    let frame_len = frame.len() as u64;
+                    if let Ok(Ok(_)) =
+                        tokio::time::timeout(HANDSHAKE_TIMEOUT, relay.send_to(&frame, source)).await
+                    {
+                        if let Some(m) = &metric_handle {
+                            m.add_down(frame_len);
+                        }
+                    }
                     idle.as_mut()
                         .reset(tokio::time::Instant::now() + UDP_IDLE_TIMEOUT);
                 }
@@ -414,6 +464,9 @@ async fn relay_udp(
         let Ok((target, payload)) = decode_datagram(&packet[..len]) else {
             continue;
         };
+        if let Some(m) = &metric_handle {
+            m.add_up(payload.len() as u64);
+        }
         client_port = source.port();
         let target_count = targets.len();
         let sender = match targets.entry(target) {

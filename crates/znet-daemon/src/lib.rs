@@ -37,6 +37,7 @@ pub mod dns_resolver;
 pub mod exit_server;
 pub mod forward;
 pub mod logging;
+pub mod metrics;
 pub mod packet;
 pub mod pipeline;
 pub mod runtime;

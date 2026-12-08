@@ -103,6 +103,9 @@ pub struct ZnetConfig {
     /// 运行时参数。
     #[serde(default)]
     pub daemon: DaemonConfig,
+    /// 实时网络监控与流量统计配置。
+    #[serde(default)]
+    pub metrics: crate::metrics::MetricsConfig,
 }
 
 /// 读取配置文件原始文本，优先按 UTF-8 解码，失败时回退到 GB18030（兼容 GBK / CP936）。

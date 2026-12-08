@@ -76,19 +76,48 @@ impl Cancellation {
     }
 }
 
+use crate::metrics::engine::{now_unix_secs, ActiveDimCounts, ConnDimMeta};
+use crate::metrics::{
+    extract_host_from_target, root_domain_of, ClosedConnectionRecord, ConnTraffic, MetricHandle,
+    MetricsEngine, TrafficOrigin,
+};
+
 /// 连接登记信息（写入时提供）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectionRecord {
     /// 目标（`example.com:443` / `1.2.3.4:80`）。
     pub target: String,
+    /// 协议（`tcp` / `udp`）。
+    #[serde(default = "default_protocol")]
+    pub protocol: String,
+    /// 还原出的域名（Fake-IP 反查 / SOCKS5 ATYP=3）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    /// 目标 IP（若可得）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dst_ip: Option<String>,
     /// 命中的场景规则组 ID；`None` 表示走默认出口。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene: Option<String>,
     /// 实际使用的线路名。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outbound: Option<String>,
+    /// 入站对端（共享出口代转时的对端 VIP）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer: Option<String>,
+    /// 归属进程名（桌面端）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_name: Option<String>,
+    /// 命中的具体规则文本。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    /// 来源：本机发起或共享出口代转。
+    #[serde(default)]
+    pub origin: TrafficOrigin,
+}
+
+fn default_protocol() -> String {
+    "tcp".to_owned()
 }
 
 impl ConnectionRecord {
@@ -96,10 +125,31 @@ impl ConnectionRecord {
     pub fn new(target: impl Into<String>) -> Self {
         Self {
             target: target.into(),
+            protocol: default_protocol(),
+            domain: None,
+            dst_ip: None,
             scene: None,
             outbound: None,
             peer: None,
+            process_name: None,
+            rule: None,
+            origin: TrafficOrigin::Local,
         }
+    }
+
+    pub fn with_protocol(mut self, protocol: impl Into<String>) -> Self {
+        self.protocol = protocol.into();
+        self
+    }
+
+    pub fn with_domain(mut self, domain: impl Into<String>) -> Self {
+        self.domain = Some(domain.into());
+        self
+    }
+
+    pub fn with_dst_ip(mut self, dst_ip: impl Into<String>) -> Self {
+        self.dst_ip = Some(dst_ip.into());
+        self
     }
 
     /// 命中场景。
@@ -117,7 +167,39 @@ impl ConnectionRecord {
     /// 入站对端。
     pub fn with_peer(mut self, peer: impl Into<String>) -> Self {
         self.peer = Some(peer.into());
+        self.origin = TrafficOrigin::Shared;
         self
+    }
+
+    pub fn with_process(mut self, process: impl Into<String>) -> Self {
+        self.process_name = Some(process.into());
+        self
+    }
+
+    pub fn with_rule(mut self, rule: impl Into<String>) -> Self {
+        self.rule = Some(rule.into());
+        self
+    }
+
+    pub fn with_origin(mut self, origin: TrafficOrigin) -> Self {
+        self.origin = origin;
+        self
+    }
+
+    pub(crate) fn to_dim_meta(&self) -> ConnDimMeta {
+        ConnDimMeta {
+            target: self.target.clone(),
+            domain: self.domain.clone(),
+            dst_ip: self
+                .dst_ip
+                .as_deref()
+                .and_then(|s| s.parse::<std::net::IpAddr>().ok()),
+            outbound: self.outbound.clone(),
+            scene: self.scene.clone(),
+            process_name: self.process_name.clone(),
+            peer: self.peer.clone(),
+            origin: self.origin,
+        }
     }
 }
 
@@ -126,14 +208,36 @@ impl ConnectionRecord {
 pub struct ConnectionSnapshot {
     pub id: u64,
     pub target: String,
+    #[serde(default = "default_protocol")]
+    pub protocol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dst_ip: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outbound: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    #[serde(default)]
+    pub origin: TrafficOrigin,
     /// 建立时刻（Unix 毫秒）。
     pub opened_millis: u64,
+    #[serde(default)]
+    pub bytes_up: u64,
+    #[serde(default)]
+    pub bytes_down: u64,
+    #[serde(default)]
+    pub speed_up_bps: u64,
+    #[serde(default)]
+    pub speed_down_bps: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dial_latency_ms: Option<u32>,
 }
 
 /// 收敛范围。
@@ -314,6 +418,9 @@ struct Entry {
     routing_pending: bool,
     opened_millis: u64,
     cancellation: Arc<Cancellation>,
+    traffic: Arc<ConnTraffic>,
+    dial_latency_ms: Option<u32>,
+    opened_recorded: bool,
 }
 
 struct Inner {
@@ -325,6 +432,7 @@ struct Inner {
 pub struct ConnectionRegistry {
     inner: Mutex<Inner>,
     purge: Mutex<Arc<dyn DnsCachePurge>>,
+    metrics: Mutex<Option<Arc<MetricsEngine>>>,
 }
 
 impl Default for ConnectionRegistry {
@@ -350,7 +458,18 @@ impl ConnectionRegistry {
                 entries: HashMap::new(),
             }),
             purge: Mutex::new(Arc::new(NoopDnsPurge)),
+            metrics: Mutex::new(None),
         }
+    }
+
+    /// 绑定监控引擎（使所有 TCP / UDP / 共享出口连接自动接入实时流量与历史统计）。
+    pub fn set_metrics(&self, metrics: Arc<MetricsEngine>) {
+        *self.metrics.lock().unwrap() = Some(metrics);
+    }
+
+    /// 获取已绑定的监控引擎。
+    pub fn metrics(&self) -> Option<Arc<MetricsEngine>> {
+        self.metrics.lock().unwrap().clone()
     }
 
     /// 带 DNS 清理钩子。
@@ -390,35 +509,213 @@ impl ConnectionRegistry {
         routing_pending: bool,
     ) -> (ConnectionId, Arc<Cancellation>) {
         let cancellation = Cancellation::new();
-        let mut inner = self.inner.lock().unwrap();
-        let id = inner.next;
-        inner.next += 1;
-        inner.entries.insert(
-            id,
-            Entry {
-                record,
-                routing_pending,
-                opened_millis,
-                cancellation: Arc::clone(&cancellation),
-            },
-        );
+        let traffic = ConnTraffic::new();
+        let dim_meta = if !routing_pending {
+            Some(record.to_dim_meta())
+        } else {
+            None
+        };
+        let id = {
+            let mut inner = self.inner.lock().unwrap();
+            let id = inner.next;
+            inner.next += 1;
+            inner.entries.insert(
+                id,
+                Entry {
+                    record,
+                    routing_pending,
+                    opened_millis,
+                    cancellation: Arc::clone(&cancellation),
+                    traffic,
+                    dial_latency_ms: None,
+                    opened_recorded: !routing_pending,
+                },
+            );
+            id
+        };
+        if let (Some(meta), Some(metrics)) = (dim_meta, self.metrics()) {
+            metrics.record_connection_opened(&meta, opened_millis / 1000);
+        }
         (ConnectionId(id), cancellation)
     }
 
     /// Publish the route only if teardown or convergence has not removed the entry.
     pub(crate) fn finish_routing(&self, id: ConnectionId, record: ConnectionRecord) -> bool {
-        let mut inner = self.inner.lock().unwrap();
-        let Some(entry) = inner.entries.get_mut(&id.0) else {
-            return false;
+        let (dim_meta, opened_secs) = {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(entry) = inner.entries.get_mut(&id.0) else {
+                return false;
+            };
+            entry.record = record;
+            entry.routing_pending = false;
+            let should_record = !entry.opened_recorded;
+            entry.opened_recorded = true;
+            let meta = if should_record {
+                Some(entry.record.to_dim_meta())
+            } else {
+                None
+            };
+            (meta, entry.opened_millis / 1000)
         };
-        entry.record = record;
-        entry.routing_pending = false;
+        if let (Some(meta), Some(metrics)) = (dim_meta, self.metrics()) {
+            metrics.record_connection_opened(&meta, opened_secs);
+        }
         true
+    }
+
+    /// 获取该连接的无锁热路径流量句柄（用于 TCP / UDP / 共享出口数据面）。
+    pub fn metric_handle(&self, id: ConnectionId) -> Option<MetricHandle> {
+        let metrics = self.metrics()?;
+        let inner = self.inner.lock().unwrap();
+        let entry = inner.entries.get(&id.0)?;
+        Some(metrics.handle_for(
+            Arc::clone(&entry.traffic),
+            entry.record.outbound.as_deref(),
+            entry.record.scene.as_deref(),
+            entry.record.origin,
+        ))
+    }
+
+    /// 记录该连接的建连耗时（ms）。
+    pub fn set_dial_latency(&self, id: ConnectionId, ms: u32) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(entry) = inner.entries.get_mut(&id.0) {
+            entry.dial_latency_ms = Some(ms);
+        }
     }
 
     /// 连接正常结束（任务自己退出时调用）。
     pub fn remove(&self, id: ConnectionId) -> bool {
-        self.inner.lock().unwrap().entries.remove(&id.0).is_some()
+        self.remove_with_reason(id, None)
+    }
+
+    /// 连接结束并附带可选关闭原因，自动刷入剩余流量并写入已关闭连接环形缓冲。
+    pub fn remove_with_reason(&self, id: ConnectionId, reason: Option<String>) -> bool {
+        let removed = self.inner.lock().unwrap().entries.remove(&id.0);
+        let Some(entry) = removed else {
+            return false;
+        };
+        self.finalize_closed_entry(id.0, entry, reason);
+        true
+    }
+
+    fn finalize_closed_entry(&self, id: u64, entry: Entry, reason: Option<String>) {
+        let Some(metrics) = self.metrics() else {
+            return;
+        };
+        let now_ms = now_millis();
+        let (pending_up, pending_down) = entry.traffic.take_pending_dim();
+        if pending_up > 0 || pending_down > 0 {
+            let meta = entry.record.to_dim_meta();
+            metrics.record_connection_bytes(&meta, pending_up, pending_down, now_ms / 1000);
+        }
+        let (bytes_up, bytes_down) = entry.traffic.totals();
+        metrics.record_closed_connection(ClosedConnectionRecord {
+            id,
+            protocol: entry.record.protocol,
+            target: entry.record.target,
+            domain: entry.record.domain,
+            dst_ip: entry.record.dst_ip,
+            scene: entry.record.scene,
+            outbound: entry.record.outbound,
+            peer: entry.record.peer,
+            process_name: entry.record.process_name,
+            rule: entry.record.rule,
+            origin: entry.record.origin,
+            opened_millis: entry.opened_millis,
+            closed_millis: now_ms,
+            bytes_up,
+            bytes_down,
+            dial_latency_ms: entry.dial_latency_ms,
+            close_reason: reason,
+        });
+    }
+
+    /// 1s 采样：刷新所有活跃连接的实时速率，并把未归档维度字节增量刷入 `MetricsEngine`。
+    pub fn sample_active_to_metrics(&self, now_ts: u64) {
+        let Some(metrics) = self.metrics() else {
+            return;
+        };
+        let pending_batch: Vec<(ConnDimMeta, u64, u64)> = {
+            let inner = self.inner.lock().unwrap();
+            inner
+                .entries
+                .values()
+                .filter_map(|entry| {
+                    let _ = entry.traffic.sample_speed();
+                    let (du, dd) = entry.traffic.take_pending_dim();
+                    if du > 0 || dd > 0 {
+                        Some((entry.record.to_dim_meta(), du, dd))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        let ts = if now_ts == 0 { now_unix_secs() } else { now_ts };
+        for (meta, du, dd) in pending_batch {
+            metrics.record_connection_bytes(&meta, du, dd, ts);
+        }
+    }
+
+    /// 统计当前各维度的活跃连接数（供 `metrics-breakdown` 使用）。
+    pub fn active_dim_counts(&self) -> ActiveDimCounts {
+        let inner = self.inner.lock().unwrap();
+        let mut counts = ActiveDimCounts {
+            total: inner.entries.len(),
+            ..Default::default()
+        };
+        for entry in inner.entries.values() {
+            if let Some(ob) = entry.record.outbound.as_deref().filter(|s| !s.is_empty()) {
+                *counts.outbound.entry(ob.to_owned()).or_default() += 1;
+            }
+            if let Some(sc) = entry.record.scene.as_deref().filter(|s| !s.is_empty()) {
+                *counts.scene.entry(sc.to_owned()).or_default() += 1;
+            }
+            if let Some(proc_name) = entry
+                .record
+                .process_name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
+                *counts.process.entry(proc_name.to_owned()).or_default() += 1;
+            }
+            if let Some(peer) = entry.record.peer.as_deref().filter(|s| !s.is_empty()) {
+                *counts.peer.entry(peer.to_owned()).or_default() += 1;
+            }
+            let domain = entry
+                .record
+                .domain
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .or_else(|| {
+                    let h = extract_host_from_target(&entry.record.target);
+                    if !h.is_empty() && h.parse::<std::net::IpAddr>().is_err() {
+                        Some(h)
+                    } else {
+                        None
+                    }
+                });
+            if let Some(dom) = domain {
+                let root = root_domain_of(&dom);
+                *counts.domain.entry(dom).or_default() += 1;
+                if !root.is_empty() {
+                    *counts.root_domain.entry(root).or_default() += 1;
+                }
+            }
+            let ip = entry.record.dst_ip.clone().or_else(|| {
+                let h = extract_host_from_target(&entry.record.target);
+                if h.parse::<std::net::IpAddr>().is_ok() {
+                    Some(h)
+                } else {
+                    None
+                }
+            });
+            if let Some(ip_str) = ip {
+                *counts.ip.entry(ip_str).or_default() += 1;
+            }
+        }
+        counts
     }
 
     /// 当前连接数。
@@ -437,13 +734,28 @@ impl ConnectionRegistry {
         let mut out: Vec<ConnectionSnapshot> = inner
             .entries
             .iter()
-            .map(|(id, entry)| ConnectionSnapshot {
-                id: *id,
-                target: entry.record.target.clone(),
-                scene: entry.record.scene.clone(),
-                outbound: entry.record.outbound.clone(),
-                peer: entry.record.peer.clone(),
-                opened_millis: entry.opened_millis,
+            .map(|(id, entry)| {
+                let (bytes_up, bytes_down) = entry.traffic.totals();
+                let (speed_up_bps, speed_down_bps) = entry.traffic.speeds();
+                ConnectionSnapshot {
+                    id: *id,
+                    target: entry.record.target.clone(),
+                    protocol: entry.record.protocol.clone(),
+                    domain: entry.record.domain.clone(),
+                    dst_ip: entry.record.dst_ip.clone(),
+                    scene: entry.record.scene.clone(),
+                    outbound: entry.record.outbound.clone(),
+                    peer: entry.record.peer.clone(),
+                    process_name: entry.record.process_name.clone(),
+                    rule: entry.record.rule.clone(),
+                    origin: entry.record.origin,
+                    opened_millis: entry.opened_millis,
+                    bytes_up,
+                    bytes_down,
+                    speed_up_bps,
+                    speed_down_bps,
+                    dial_latency_ms: entry.dial_latency_ms,
+                }
             })
             .collect();
         out.sort_by_key(|snapshot| snapshot.id);
@@ -463,7 +775,7 @@ impl ConnectionRegistry {
     where
         F: FnMut(&ConnectionRecord) -> bool,
     {
-        let cancelled = {
+        let removed_entries: Vec<(u64, Entry)> = {
             let mut inner = self.inner.lock().unwrap();
             let ids: Vec<u64> = inner
                 .entries
@@ -472,14 +784,20 @@ impl ConnectionRegistry {
                 .filter(|(_, entry)| entry.routing_pending || predicate(&entry.record))
                 .map(|(id, _)| *id)
                 .collect();
-            let cancelled = ids.len();
+            let mut removed = Vec::with_capacity(ids.len());
             for id in ids {
                 if let Some(entry) = inner.entries.remove(&id) {
                     entry.cancellation.cancel();
+                    removed.push((id, entry));
                 }
             }
-            cancelled
+            removed
         };
+
+        let cancelled = removed_entries.len();
+        for (id, entry) in removed_entries {
+            self.finalize_closed_entry(id, entry, Some(format!("converge:{reason}")));
+        }
 
         if cancelled != 0 {
             let purge = Arc::clone(&*self.purge.lock().unwrap());

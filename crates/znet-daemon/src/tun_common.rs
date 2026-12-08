@@ -628,6 +628,7 @@ impl RoutedUdpWorker {
         drop(pending);
         drop(permit);
 
+        let metric_handle = registration.metric_handle();
         // Allocate a full datagram so an oversized UoT reply can be discarded without losing framing.
         let mut buf = vec![0; usize::from(u16::MAX)];
         loop {
@@ -641,17 +642,24 @@ impl RoutedUdpWorker {
                 }
                 payload = uplink.recv() => {
                     let Some(payload) = payload else { return; };
+                    let up_len = payload.len() as u64;
                     if !matches!(
                         tokio::time::timeout_at(deadline, socket.send_to(&payload, remote)).await,
                         Ok(Ok(_))
                     ) {
                         return;
                     }
+                    if let Some(m) = &metric_handle {
+                        m.add_up(up_len);
+                    }
                 }
                 result = socket.recv_from(&mut buf) => {
                     let Ok((len, source)) = result else { return; };
                     if source != remote || len > UDP_MTU {
                         continue;
+                    }
+                    if let Some(m) = &metric_handle {
+                        m.add_down(len as u64);
                     }
                     if let Ok(packet) = build_udp(self.key.remote, self.key.client, &buf[..len]) {
                         let _ = self.replies.try_send(packet);

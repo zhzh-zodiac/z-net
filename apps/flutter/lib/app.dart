@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 
 import 'daemon_client.dart';
 import 'daemon_launcher.dart';
+import 'metrics_widgets.dart';
 import 'theme.dart';
 import 'mesh_topology.dart';
 import 'subscription_ui.dart';
@@ -139,6 +140,15 @@ class _DashboardState extends State<Dashboard> {
   List<Map<String, dynamic>> _conns = [];
   List<Map<String, dynamic>> _groups = [];
   List<Map<String, dynamic>> _subscriptions = [];
+  Map<String, dynamic>? _metricsOverview;
+  Map<String, dynamic>? _metricsBreakdown;
+  Map<String, Map<String, dynamic>> _outboundMetrics = {};
+  List<Map<String, dynamic>> _closedConns = [];
+  String _metricsTab = 'overview';
+  String _metricsRange = 'session';
+  String _metricsOrigin = 'all';
+  String _domainMode = 'domain';
+  bool _showClosedConns = false;
   Map<String, dynamic>? _snapshot;
   Map<String, dynamic>? _editing;
   String? _inspectedSceneGroup;
@@ -153,12 +163,12 @@ class _DashboardState extends State<Dashboard> {
   final _ruleInput = TextEditingController();
   Timer? _poll;
 
-  static const _titles = ['主控台', '组网与设备', '实时连接', '同步与设置'];
-  static const _shortTitles = ['主控台', '组网', '连接', '设置'];
+  static const _titles = ['主控台', '组网与设备', '监控与连接', '同步与设置'];
+  static const _shortTitles = ['主控台', '组网', '监控', '设置'];
   static const _icons = [
     Icons.dashboard_outlined,
     Icons.hub_outlined,
-    Icons.swap_vert_rounded,
+    Icons.speed_outlined,
     Icons.tune_rounded,
   ];
 
@@ -235,6 +245,7 @@ class _DashboardState extends State<Dashboard> {
       if (_page == 3 && (_status['debug_logging'] == true || _logLines.isNotEmpty)) {
         unawaited(_refreshLogs(silent: true));
       }
+      await _refreshMetrics(version: version);
     } catch (error) {
       if (!mounted || version != _version || silent) return;
       setState(() {
@@ -243,6 +254,75 @@ class _DashboardState extends State<Dashboard> {
       });
       if (_status.isNotEmpty) _toast('刷新失败：$error');
     }
+  }
+
+  Future<void> _refreshMetrics({int? version}) async {
+    final expectedVersion = version ?? _version;
+    final tab = _metricsTab;
+    final range = _metricsRange;
+    final origin = _metricsOrigin == 'all' ? null : _metricsOrigin;
+    final dim = tab == 'domain' ? _domainMode : tab;
+    final isBreakdownTab =
+        tab == 'outbound' ||
+        tab == 'domain' ||
+        tab == 'process' ||
+        tab == 'scene' ||
+        tab == 'peer';
+
+    Map<String, dynamic>? overview;
+    Map<String, dynamic>? breakdown;
+    Map<String, Map<String, dynamic>>? outboundMap;
+    List<Map<String, dynamic>>? closed;
+
+    try {
+      overview = await _client.metricsOverview(seriesSecs: 60);
+    } catch (_) {
+      // 老版 daemon 不支持监控命令时静默降级，不影响主控台与连接列表。
+    }
+
+    try {
+      final ob = await _client.metricsBreakdown(
+        dim: 'outbound',
+        range: 'session',
+        limit: 50,
+      );
+      final items = DaemonProtocol.objects(ob['items'] ?? const []);
+      outboundMap = {
+        for (final item in items)
+          if (item['key'] is String) item['key'] as String: item,
+      };
+      if (isBreakdownTab &&
+          dim == 'outbound' &&
+          range == 'session' &&
+          origin == null) {
+        breakdown = ob;
+      }
+    } catch (_) {}
+
+    if (isBreakdownTab && breakdown == null) {
+      try {
+        breakdown = await _client.metricsBreakdown(
+          dim: dim,
+          range: range,
+          origin: origin,
+          limit: 50,
+        );
+      } catch (_) {}
+    }
+
+    if (_showClosedConns || (_page == 2 && tab == 'connections')) {
+      try {
+        closed = await _client.closedConns(limit: 200);
+      } catch (_) {}
+    }
+
+    if (!mounted || expectedVersion != _version) return;
+    setState(() {
+      if (overview != null) _metricsOverview = overview;
+      if (outboundMap != null) _outboundMetrics = outboundMap;
+      if (breakdown != null) _metricsBreakdown = breakdown;
+      if (closed != null) _closedConns = closed;
+    });
   }
 
   Future<void> _action(
@@ -296,6 +376,10 @@ class _DashboardState extends State<Dashboard> {
       _status = {};
       _snapshot = null;
       _groups = [];
+      _metricsOverview = null;
+      _metricsBreakdown = null;
+      _outboundMetrics = {};
+      _closedConns = [];
     });
     await _refresh();
     _toast(value ? '已进入演示模式' : '已返回本机 daemon');
@@ -655,8 +739,10 @@ class _DashboardState extends State<Dashboard> {
                 ),
                 child: NavigationBar(
                   selectedIndex: _page,
-                  onDestinationSelected: (index) =>
-                      setState(() => _page = index),
+                  onDestinationSelected: (index) {
+                    setState(() => _page = index);
+                    if (index == 2 || index == 3) unawaited(_refreshMetrics());
+                  },
                   destinations: List.generate(
                     4,
                     (index) => NavigationDestination(
@@ -884,7 +970,10 @@ class _DashboardState extends State<Dashboard> {
         borderRadius: BorderRadius.circular(10),
         child: InkWell(
           borderRadius: BorderRadius.circular(10),
-          onTap: () => setState(() => _page = index),
+          onTap: () {
+            setState(() => _page = index);
+            if (index == 2 || index == 3) unawaited(_refreshMetrics());
+          },
           child: AnimatedContainer(
             duration: const Duration(milliseconds: 160),
             curve: Curves.easeOutCubic,

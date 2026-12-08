@@ -192,23 +192,37 @@ extension _ConsolePageExt on _DashboardState {
             padding: const EdgeInsets.all(16),
             child: LayoutBuilder(
               builder: (context, size) {
-                if (!_showTakeoverSwitch) return left;
-                final controls = _takeoverControls(palette);
-                if (size.maxWidth < 460) {
-                  return Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      left,
-                      const SizedBox(height: 12),
-                      Align(alignment: Alignment.centerRight, child: controls),
-                    ],
-                  );
-                }
-                return Row(
+                final top = !_showTakeoverSwitch
+                    ? left
+                    : size.maxWidth < 460
+                    ? Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          left,
+                          const SizedBox(height: 12),
+                          Align(
+                            alignment: Alignment.centerRight,
+                            child: _takeoverControls(palette),
+                          ),
+                        ],
+                      )
+                    : Row(
+                        children: [
+                          Expanded(child: left),
+                          const SizedBox(width: 14),
+                          _takeoverControls(palette),
+                        ],
+                      );
+                final overview = _metricsOverview;
+                if (overview == null) return top;
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    Expanded(child: left),
-                    const SizedBox(width: 14),
-                    controls,
+                    top,
+                    const SizedBox(height: 12),
+                    Container(height: 1, color: palette.border),
+                    const SizedBox(height: 10),
+                    _heroMetricsStrip(overview, palette, size.maxWidth),
                   ],
                 );
               },
@@ -229,6 +243,97 @@ extension _ConsolePageExt on _DashboardState {
             ),
         ],
       ),
+    );
+  }
+
+  Widget _heroMetricsStrip(
+    Map<String, dynamic> overview,
+    ZnetPalette palette,
+    double maxWidth,
+  ) {
+    final proxy = overview['proxy_total'] is Map
+        ? Map<String, dynamic>.from(overview['proxy_total'] as Map)
+        : const <String, dynamic>{};
+    final host = overview['host_physical'] is Map
+        ? Map<String, dynamic>.from(overview['host_physical'] as Map)
+        : const <String, dynamic>{};
+    final rawProxySeries = overview['series_proxy'];
+    final rawHostSeries = overview['series_host'];
+    final series = rawProxySeries is List && rawProxySeries.isNotEmpty
+        ? DaemonProtocol.objects(rawProxySeries)
+        : rawHostSeries is List
+        ? DaemonProtocol.objects(rawHostSeries)
+        : const <Map<String, dynamic>>[];
+
+    final readout = Wrap(
+      spacing: 14,
+      runSpacing: 6,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              '代理',
+              style: TextStyle(fontSize: 10, color: palette.textMuted),
+            ),
+            const SizedBox(width: 6),
+            Text(
+              '↑ ${formatSpeed(proxy['up_bps'] as num?)}',
+              style: monoStyle(
+                fontSize: 10.5,
+                fontWeight: FontWeight.w600,
+                color: palette.amber,
+              ),
+            ),
+            const SizedBox(width: 8),
+            Text(
+              '↓ ${formatSpeed(proxy['down_bps'] as num?)}',
+              style: monoStyle(
+                fontSize: 10.5,
+                fontWeight: FontWeight.w600,
+                color: palette.accent,
+              ),
+            ),
+          ],
+        ),
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              '整机',
+              style: TextStyle(fontSize: 10, color: palette.textMuted),
+            ),
+            const SizedBox(width: 6),
+            Text(
+              '↑ ${formatSpeed(host['up_bps'] as num?)}  ↓ ${formatSpeed(host['down_bps'] as num?)}',
+              style: monoStyle(fontSize: 10.5, color: palette.textSecondary),
+            ),
+          ],
+        ),
+      ],
+    );
+
+    final sparkline = SpeedSparkline(
+      key: const Key('hero-sparkline'),
+      series: series,
+      height: 28,
+      showGrid: false,
+      strokeWidth: 1.5,
+    );
+
+    if (maxWidth < 500) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [readout, const SizedBox(height: 8), sparkline],
+      );
+    }
+    return Row(
+      children: [
+        Expanded(child: readout),
+        const SizedBox(width: 14),
+        SizedBox(width: 150, child: sparkline),
+      ],
     );
   }
 
@@ -1189,6 +1294,17 @@ extension _ConsolePageExt on _DashboardState {
                 : ms is num
                 ? latencyColor(context, ms)
                 : palette.amber;
+            final obMetric = _outboundMetrics[name];
+            final obTotal = (obMetric?['total_bytes'] as num?) ?? 0;
+            final obSpeed =
+                ((obMetric?['up_bps'] as num?) ?? 0) +
+                ((obMetric?['down_bps'] as num?) ?? 0);
+            final hasObTraffic = obMetric != null && (obTotal > 0 || obSpeed > 0);
+            final obHint = !hasObTraffic
+                ? null
+                : obSpeed > 0
+                ? '${formatSpeed(obSpeed)} · ${formatBytes(obTotal)}'
+                : formatBytes(obTotal);
             return Container(
               decoration: BoxDecoration(
                 color: selected ? palette.accentSoft : Colors.transparent,
@@ -1214,105 +1330,127 @@ extension _ConsolePageExt on _DashboardState {
                         ),
                   child: Padding(
                     padding: const EdgeInsets.fromLTRB(14, 10, 8, 10),
-                    child: Row(
-                      children: [
-                        _radioCircle(selected, palette),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Row(
+                    child: LayoutBuilder(
+                      builder: (context, rowConstraints) {
+                        final wideRow = rowConstraints.maxWidth >= 460;
+                        final addrText = !wideRow && obHint != null
+                            ? '${_lineAddress(line)} · $obHint'
+                            : _lineAddress(line);
+                        return Row(
+                          children: [
+                            _radioCircle(selected, palette),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisSize: MainAxisSize.min,
                                 children: [
-                                  Flexible(
-                                    child: Text(
-                                      name,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        fontSize: 12.5,
-                                        fontWeight: FontWeight.w600,
-                                        color: palette.textPrimary,
+                                  Row(
+                                    children: [
+                                      Flexible(
+                                        child: Text(
+                                          name,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 12.5,
+                                            fontWeight: FontWeight.w600,
+                                            color: palette.textPrimary,
+                                          ),
+                                        ),
                                       ),
+                                      const SizedBox(width: 6),
+                                      _microTag(
+                                        _protocolTag(line),
+                                        selected
+                                            ? palette.accent
+                                            : palette.textSecondary,
+                                        border: selected
+                                            ? palette.accentBorder
+                                            : palette.border,
+                                        fill: selected
+                                            ? palette.accentSoft
+                                            : palette.surfaceHover,
+                                      ),
+                                      if (selected) ...[
+                                        const SizedBox(width: 6),
+                                        _microTag(
+                                          '当前默认',
+                                          palette.accent,
+                                          border: palette.accentBorder,
+                                          fill: palette.accentSoft,
+                                        ),
+                                      ],
+                                    ],
+                                  ),
+                                  const SizedBox(height: 3),
+                                  Text(
+                                    addrText,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: monoStyle(
+                                      fontSize: 10,
+                                      color: palette.textMuted,
                                     ),
                                   ),
-                                  const SizedBox(width: 6),
-                                  _microTag(
-                                    _protocolTag(line),
-                                    selected
-                                        ? palette.accent
-                                        : palette.textSecondary,
-                                    border: selected
-                                        ? palette.accentBorder
-                                        : palette.border,
-                                    fill: selected
-                                        ? palette.accentSoft
-                                        : palette.surfaceHover,
-                                  ),
-                                  if (selected) ...[
-                                    const SizedBox(width: 6),
-                                    _microTag(
-                                      '当前默认',
-                                      palette.accent,
-                                      border: palette.accentBorder,
-                                      fill: palette.accentSoft,
-                                    ),
-                                  ],
                                 ],
                               ),
-                              const SizedBox(height: 3),
+                            ),
+                            const SizedBox(width: 8),
+                            if (wideRow && obHint != null) ...[
                               Text(
-                                _lineAddress(line),
+                                obHint,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
+                                textAlign: TextAlign.right,
                                 style: monoStyle(
                                   fontSize: 10,
                                   color: palette.textMuted,
                                 ),
                               ),
+                              const SizedBox(width: 8),
                             ],
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        SizedBox(
-                          width: 62,
-                          child: Text(
-                            latencyText,
-                            textAlign: TextAlign.right,
-                            style: monoStyle(
-                              fontSize: 10.5,
-                              fontWeight: FontWeight.w600,
-                              color: latencyTint,
+                            SizedBox(
+                              width: 62,
+                              child: Text(
+                                latencyText,
+                                textAlign: TextAlign.right,
+                                style: monoStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: latencyTint,
+                                ),
+                              ),
                             ),
-                          ),
-                        ),
-                        SizedBox(
-                          width: 30,
-                          child: deletable
-                              ? IconButton(
-                                  key: Key('delete-outbound-$name'),
-                                  tooltip: '删除线路',
-                                  padding: EdgeInsets.zero,
-                                  constraints: const BoxConstraints(
-                                    minWidth: 28,
-                                    minHeight: 28,
-                                  ),
-                                  iconSize: 15,
-                                  onPressed: _busy
-                                      ? null
-                                      : () => _action(
-                                          () => _client.deleteOutbound(name),
-                                          (_) => '已删除线路「$name」',
-                                        ),
-                                  icon: Icon(
-                                    Icons.delete_outline_rounded,
-                                    color: palette.textMuted,
-                                  ),
-                                )
-                              : null,
-                        ),
-                      ],
+                            SizedBox(
+                              width: 30,
+                              child: deletable
+                                  ? IconButton(
+                                      key: Key('delete-outbound-$name'),
+                                      tooltip: '删除线路',
+                                      padding: EdgeInsets.zero,
+                                      constraints: const BoxConstraints(
+                                        minWidth: 28,
+                                        minHeight: 28,
+                                      ),
+                                      iconSize: 15,
+                                      onPressed: _busy
+                                          ? null
+                                          : () => _action(
+                                              () =>
+                                                  _client.deleteOutbound(name),
+                                              (_) => '已删除线路「$name」',
+                                            ),
+                                      icon: Icon(
+                                        Icons.delete_outline_rounded,
+                                        color: palette.textMuted,
+                                      ),
+                                    )
+                                  : null,
+                            ),
+                          ],
+                        );
+                      },
                     ),
                   ),
                 ),

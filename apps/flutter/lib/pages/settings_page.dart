@@ -243,6 +243,241 @@ extension _SettingsPageExt on _DashboardState {
     }
   }
 
+  Future<void> _setMetricsPrivacy({
+    bool? recordDomains,
+    bool? recordProcesses,
+  }) async {
+    await _action(
+      () => _client.metricsConfigSet(
+        recordDomains: recordDomains,
+        recordProcesses: recordProcesses,
+      ),
+      (_) => '监控隐私配置已更新',
+    );
+  }
+
+  Future<void> _confirmClearMetricsHistory() async {
+    if (_busy) return;
+    final palette = ZnetColors.of(context);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text(
+          '清空历史统计',
+          style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+        ),
+        content: SizedBox(
+          width: 420,
+          child: Text(
+            '将删除本地 traffic.db 中所有历史时间序列与维度排行榜统计数据，此操作不可恢复。',
+            style: TextStyle(
+              fontSize: 12.5,
+              height: 1.5,
+              color: palette.textSecondary,
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            key: const Key('confirm-clear-metrics-history'),
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('确认清空'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    await _action(
+      () => _client.metricsReset(target: 'history'),
+      (_) => '已清空历史统计数据',
+    );
+  }
+
+  Widget _metricsSettingsSection(ZnetPalette palette) {
+    final overview = _metricsOverview;
+    final retention = overview?['retention'] is Map
+        ? Map<String, dynamic>.from(overview!['retention'] as Map)
+        : const <String, dynamic>{};
+    final dbSize = (overview?['db_size_bytes'] as num?) ?? 0;
+    final dbMax = (overview?['db_max_bytes'] as num?) ?? 52428800;
+    final usageRatio = dbMax > 0 ? (dbSize / dbMax).clamp(0.0, 1.0) : 0.0;
+    final minutelyH = retention['minutely_retention_hours'] ?? 24;
+    final hourlyD = retention['hourly_retention_days'] ?? 30;
+    final dailyD = retention['daily_retention_days'] ?? 365;
+    final recordDomains = retention['record_domains'] != false;
+    final recordProcesses = retention['record_processes'] != false;
+
+    return _section(
+      '监控与数据管理',
+      _card(
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'traffic.db 存储占用',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                      color: palette.textPrimary,
+                    ),
+                  ),
+                ),
+                Text(
+                  '${formatBytes(dbSize)} / ${formatBytes(dbMax)}',
+                  style: monoStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: palette.accent,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(3),
+              child: SizedBox(
+                height: 4,
+                child: Stack(
+                  children: [
+                    Container(color: palette.surfaceHover),
+                    FractionallySizedBox(
+                      widthFactor: usageRatio,
+                      child: Container(
+                        color: usageRatio > 0.85
+                            ? palette.amber
+                            : palette.accent,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              '保留策略：分钟 ${minutelyH}h · 小时 ${hourlyD}d · 天 ${dailyD}d',
+              style: monoStyle(fontSize: 10.5, color: palette.textMuted),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 12),
+              child: Container(height: 1, color: palette.border),
+            ),
+            Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '记录域名与 IP 明细',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: palette.textPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        '关闭后不再按域名或目标 IP 聚合流量排行榜',
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          color: palette.textMuted,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 12),
+                ZnetSwitch(
+                  key: const Key('metrics-record-domains-switch'),
+                  value: recordDomains,
+                  onChanged: _busy
+                      ? null
+                      : (v) => _setMetricsPrivacy(recordDomains: v),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '记录应用进程明细',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: palette.textPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        '关闭后不再关联本机发起连接的进程名称',
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          color: palette.textMuted,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 12),
+                ZnetSwitch(
+                  key: const Key('metrics-record-processes-switch'),
+                  value: recordProcesses,
+                  onChanged: _busy
+                      ? null
+                      : (v) => _setMetricsPrivacy(recordProcesses: v),
+                ),
+              ],
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 12),
+              child: Container(height: 1, color: palette.border),
+            ),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                OutlinedButton.icon(
+                  key: const Key('metrics-clear-closed-conns'),
+                  onPressed: _busy
+                      ? null
+                      : () => _action(
+                          () => _client.metricsReset(target: 'closed_conns'),
+                          (_) => '已清空已关闭连接记录',
+                        ),
+                  icon: const Icon(Icons.cleaning_services_outlined, size: 15),
+                  label: const Text('清空已关闭记录'),
+                ),
+                OutlinedButton.icon(
+                  key: const Key('metrics-clear-history'),
+                  onPressed: _busy ? null : _confirmClearMetricsHistory,
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: palette.amber,
+                    side: BorderSide(
+                      color: palette.amber.withValues(alpha: 0.55),
+                    ),
+                  ),
+                  icon: const Icon(Icons.delete_outline_rounded, size: 15),
+                  label: const Text('清空历史统计'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _settings() {
     final palette = ZnetColors.of(context);
     final debugLogging = _status['debug_logging'] == true;
@@ -523,6 +758,7 @@ extension _SettingsPageExt on _DashboardState {
             ),
           ),
         ),
+        _metricsSettingsSection(palette),
         _section(
           '诊断信息',
           _card(

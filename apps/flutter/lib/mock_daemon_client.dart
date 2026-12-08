@@ -258,24 +258,57 @@ class MockDaemonClient implements DaemonClient {
   final List<Map<String, dynamic>> _connections = [
     {
       'id': 1,
+      'protocol': 'TCP',
       'target': 'git.corp.example:443',
+      'domain': 'git.corp.example',
+      'dst_ip': '10.20.1.15',
       'scene': 'company-vpn',
       'outbound': 'docker-atrust',
+      'process_name': 'git-remote-https',
+      'rule': 'DOMAIN-SUFFIX,corp.example',
+      'origin': 'local',
       'opened_millis': 1764400000000,
+      'bytes_up': 1843200,
+      'bytes_down': 12582912,
+      'speed_up_bps': 12400,
+      'speed_down_bps': 86400,
+      'dial_latency_ms': 18,
     },
     {
       'id': 2,
+      'protocol': 'TCP',
       'target': 'api.openai.com:443',
+      'domain': 'api.openai.com',
+      'dst_ip': '104.18.7.192',
       'scene': 'ai-direct',
       'outbound': 'OpenClash-ET',
+      'process_name': 'Cursor',
+      'rule': 'DOMAIN-SUFFIX,openai.com',
+      'origin': 'local',
       'opened_millis': 1764400001000,
+      'bytes_up': 524288,
+      'bytes_down': 4194304,
+      'speed_up_bps': 4800,
+      'speed_down_bps': 245760,
+      'dial_latency_ms': 38,
     },
     {
       'id': 3,
+      'protocol': 'UDP',
       'target': 'example.org:443',
+      'domain': 'example.org',
+      'dst_ip': '93.184.216.34',
       'scene': 'overseas',
       'outbound': 'AnyTLS-URLTest',
+      'process_name': 'Chrome',
+      'rule': 'GEOIP,!CN',
+      'origin': 'shared',
       'opened_millis': 1764400002000,
+      'bytes_up': 262144,
+      'bytes_down': 3145728,
+      'speed_up_bps': 2100,
+      'speed_down_bps': 153600,
+      'dial_latency_ms': 46,
     },
   ];
   final List<Map<String, dynamic>> _routes = [
@@ -980,4 +1013,590 @@ class MockDaemonClient implements DaemonClient {
       'lines': _logs.sublist(start),
     };
   }
+
+  // --------------------------------------------------------- 流量监控模拟状态
+
+  bool _metricsEnabled = true;
+  bool _recordDomains = true;
+  bool _recordProcesses = true;
+  int _minutelyRetentionHours = 24;
+  int _hourlyRetentionDays = 30;
+  int _dailyRetentionDays = 365;
+  int _maxDbSizeMb = 50;
+  int _dbSizeBytes = 2457600;
+  bool _historyCleared = false;
+  final Map<String, Map<String, int>> _outboundBilling = {
+    'OpenClash-ET': {
+      'up': 18874368,
+      'down': 157286400,
+      'reset_at': 1764300000,
+    },
+    'AnyTLS-URLTest': {
+      'up': 9437184,
+      'down': 83886080,
+      'reset_at': 1764300000,
+    },
+    'docker-atrust': {
+      'up': 6291456,
+      'down': 41943040,
+      'reset_at': 1764300000,
+    },
+    'Direct': {'up': 3145728, 'down': 20971520, 'reset_at': 1764300000},
+  };
+  final List<Map<String, dynamic>> _closedConns = [
+    {
+      'id': 101,
+      'protocol': 'TCP',
+      'target': 'cdn.jsdelivr.net:443',
+      'domain': 'cdn.jsdelivr.net',
+      'dst_ip': '104.16.86.20',
+      'scene': 'overseas',
+      'outbound': 'AnyTLS-URLTest',
+      'peer': null,
+      'process_name': 'Chrome',
+      'rule': 'GEOIP,!CN',
+      'origin': 'local',
+      'opened_millis': 1764399800000,
+      'closed_millis': 1764399860000,
+      'bytes_up': 45056,
+      'bytes_down': 2621440,
+      'dial_latency_ms': 44,
+      'close_reason': 'eof',
+    },
+    {
+      'id': 102,
+      'protocol': 'TCP',
+      'target': 'chat.openai.com:443',
+      'domain': 'chat.openai.com',
+      'dst_ip': '104.18.32.47',
+      'scene': 'ai-direct',
+      'outbound': 'OpenClash-ET',
+      'peer': '10.144.0.2',
+      'process_name': 'Safari',
+      'rule': 'DOMAIN-SUFFIX,openai.com',
+      'origin': 'shared',
+      'opened_millis': 1764399900000,
+      'closed_millis': 1764399955000,
+      'bytes_up': 131072,
+      'bytes_down': 1572864,
+      'dial_latency_ms': 36,
+      'close_reason': 'eof',
+    },
+  ];
+
+  List<Map<String, dynamic>> _demoSeries(
+    int count, {
+    required int baseUp,
+    required int baseDown,
+  }) {
+    final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    return List.generate(count, (i) {
+      final wave = (i % 7) * 0.14;
+      final spike = (i % 13 == 0) ? 1.45 : 1.0;
+      return {
+        'ts': now - (count - 1 - i),
+        'up_bps': _historyCleared ? 0 : (baseUp * (0.7 + wave) * spike).round(),
+        'down_bps': _historyCleared
+            ? 0
+            : (baseDown * (0.65 + wave * 1.1) * spike).round(),
+      };
+    });
+  }
+
+  @override
+  Future<Map<String, dynamic>> metricsOverview({int seriesSecs = 60}) async {
+    final pts = seriesSecs.clamp(10, 300);
+    final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final empty = _historyCleared;
+    return {
+      'ts': now,
+      'enabled': _metricsEnabled,
+      'host_physical': {
+        'up_bps': empty ? 0 : 98304,
+        'down_bps': empty ? 0 : 1258291,
+        'bytes_up': empty ? 0 : 52428800,
+        'bytes_down': empty ? 0 : 419430400,
+        'peak_up_bps': empty ? 0 : 327680,
+        'peak_down_bps': empty ? 0 : 4194304,
+      },
+      'proxy_total': {
+        'up_bps': empty ? 0 : 65536,
+        'down_bps': empty ? 0 : 838860,
+        'bytes_up': empty ? 0 : 37748736,
+        'bytes_down': empty ? 0 : 304087040,
+        'peak_up_bps': empty ? 0 : 212992,
+        'peak_down_bps': empty ? 0 : 2621440,
+      },
+      'proxy_local': {
+        'up_bps': empty ? 0 : 49152,
+        'down_bps': empty ? 0 : 629145,
+        'bytes_up': empty ? 0 : 29360128,
+        'bytes_down': empty ? 0 : 230686720,
+        'peak_up_bps': empty ? 0 : 180224,
+        'peak_down_bps': empty ? 0 : 2097152,
+      },
+      'proxy_shared': {
+        'up_bps': empty ? 0 : 16384,
+        'down_bps': empty ? 0 : 209715,
+        'bytes_up': empty ? 0 : 8388608,
+        'bytes_down': empty ? 0 : 73400320,
+        'peak_up_bps': empty ? 0 : 65536,
+        'peak_down_bps': empty ? 0 : 786432,
+      },
+      'easytier': {
+        'up_bps': empty ? 0 : 24576,
+        'down_bps': empty ? 0 : 262144,
+        'bytes_up': empty ? 0 : 12582912,
+        'bytes_down': empty ? 0 : 94371840,
+        'peak_up_bps': empty ? 0 : 131072,
+        'peak_down_bps': empty ? 0 : 1048576,
+      },
+      'active_connections': _connections.length,
+      'closed_connections_buffered': _closedConns.length,
+      'dns': {
+        'queries': empty ? 0 : 1428,
+        'fake_ip_hits': empty ? 0 : 612,
+        'cache_hits': empty ? 0 : 984,
+        'failures': empty ? 0 : 3,
+        'nxdomain': empty ? 0 : 14,
+        'qps': empty ? 0 : 6,
+        'avg_latency_ms': empty ? 0 : 12,
+      },
+      'series_host': _demoSeries(pts, baseUp: 82000, baseDown: 1050000),
+      'series_proxy': _demoSeries(pts, baseUp: 54000, baseDown: 720000),
+      'series_easytier': _demoSeries(pts, baseUp: 20000, baseDown: 220000),
+      'db_size_bytes': _dbSizeBytes,
+      'db_max_bytes': _maxDbSizeMb * 1024 * 1024,
+      'retention': {
+        'minutely_retention_hours': _minutelyRetentionHours,
+        'hourly_retention_days': _hourlyRetentionDays,
+        'daily_retention_days': _dailyRetentionDays,
+        'max_db_size_mb': _maxDbSizeMb,
+        'record_domains': _recordDomains,
+        'record_processes': _recordProcesses,
+      },
+    };
+  }
+
+  @override
+  Future<Map<String, dynamic>> metricsBreakdown({
+    required String dim,
+    String range = 'session',
+    String? origin,
+    int limit = 50,
+    String sort = 'total',
+  }) async {
+    if (_historyCleared && range != 'session') {
+      return {
+        'dim': dim,
+        'range': range,
+        'total_bytes_up': 0,
+        'total_bytes_down': 0,
+        'items': <Map<String, dynamic>>[],
+      };
+    }
+    final rangeScale = switch (range) {
+      'today' => 3,
+      '7d' => 14,
+      '30d' => 45,
+      _ => 1,
+    };
+    final originFactor = origin == 'shared'
+        ? 0.25
+        : origin == 'local'
+        ? 0.75
+        : 1.0;
+
+    List<Map<String, dynamic>> rawItems;
+    switch (dim) {
+      case 'outbound':
+        rawItems = [
+          _demoBreakdownItem(
+            key: 'OpenClash-ET',
+            up: (18874368 * rangeScale * originFactor).round(),
+            down: (157286400 * rangeScale * originFactor).round(),
+            upBps: 28672,
+            downBps: 421888,
+            active: 1,
+            total: 42 * rangeScale,
+            avgDial: 38,
+            rtt: 25,
+            billing: _outboundBilling['OpenClash-ET'],
+          ),
+          _demoBreakdownItem(
+            key: 'AnyTLS-URLTest',
+            up: (9437184 * rangeScale * originFactor).round(),
+            down: (83886080 * rangeScale * originFactor).round(),
+            upBps: 18432,
+            downBps: 262144,
+            active: 1,
+            total: 29 * rangeScale,
+            avgDial: 46,
+            rtt: 46,
+            billing: _outboundBilling['AnyTLS-URLTest'],
+          ),
+          _demoBreakdownItem(
+            key: 'docker-atrust',
+            up: (6291456 * rangeScale * originFactor).round(),
+            down: (41943040 * rangeScale * originFactor).round(),
+            upBps: 12288,
+            downBps: 114688,
+            active: 1,
+            total: 18 * rangeScale,
+            avgDial: 18,
+            rtt: 15,
+            billing: _outboundBilling['docker-atrust'],
+          ),
+          _demoBreakdownItem(
+            key: 'Direct',
+            up: (3145728 * rangeScale * originFactor).round(),
+            down: (20971520 * rangeScale * originFactor).round(),
+            upBps: 6144,
+            downBps: 40140,
+            active: 0,
+            total: 64 * rangeScale,
+            avgDial: 9,
+            rtt: 8,
+            billing: _outboundBilling['Direct'],
+          ),
+        ];
+      case 'domain':
+        rawItems = [
+          _demoBreakdownItem(
+            key: 'api.openai.com',
+            up: (10485760 * rangeScale * originFactor).round(),
+            down: (115343360 * rangeScale * originFactor).round(),
+            upBps: 18432,
+            downBps: 286720,
+            active: 1,
+            total: 35 * rangeScale,
+            avgDial: 38,
+            primaryOutbound: 'OpenClash-ET',
+          ),
+          _demoBreakdownItem(
+            key: 'git.corp.example',
+            up: (6291456 * rangeScale * originFactor).round(),
+            down: (41943040 * rangeScale * originFactor).round(),
+            upBps: 12400,
+            downBps: 86400,
+            active: 1,
+            total: 18 * rangeScale,
+            avgDial: 18,
+            primaryOutbound: 'docker-atrust',
+          ),
+          _demoBreakdownItem(
+            key: 'example.org',
+            up: (2097152 * rangeScale * originFactor).round(),
+            down: (25165824 * rangeScale * originFactor).round(),
+            upBps: 2100,
+            downBps: 153600,
+            active: 1,
+            total: 12 * rangeScale,
+            avgDial: 46,
+            primaryOutbound: 'AnyTLS-URLTest',
+          ),
+        ];
+      case 'root_domain':
+        rawItems = [
+          _demoBreakdownItem(
+            key: 'openai.com',
+            up: (14680064 * rangeScale * originFactor).round(),
+            down: (146800640 * rangeScale * originFactor).round(),
+            upBps: 24576,
+            downBps: 368640,
+            active: 1,
+            total: 52 * rangeScale,
+            avgDial: 37,
+            primaryOutbound: 'OpenClash-ET',
+          ),
+          _demoBreakdownItem(
+            key: 'corp.example',
+            up: (6291456 * rangeScale * originFactor).round(),
+            down: (41943040 * rangeScale * originFactor).round(),
+            upBps: 12400,
+            downBps: 86400,
+            active: 1,
+            total: 18 * rangeScale,
+            avgDial: 18,
+            primaryOutbound: 'docker-atrust',
+          ),
+          _demoBreakdownItem(
+            key: 'example.org',
+            up: (2097152 * rangeScale * originFactor).round(),
+            down: (25165824 * rangeScale * originFactor).round(),
+            upBps: 2100,
+            downBps: 153600,
+            active: 1,
+            total: 12 * rangeScale,
+            avgDial: 46,
+            primaryOutbound: 'AnyTLS-URLTest',
+          ),
+        ];
+      case 'ip':
+        rawItems = [
+          _demoBreakdownItem(
+            key: '104.18.7.192',
+            up: (10485760 * rangeScale * originFactor).round(),
+            down: (115343360 * rangeScale * originFactor).round(),
+            upBps: 18432,
+            downBps: 286720,
+            active: 1,
+            total: 35 * rangeScale,
+            avgDial: 38,
+            primaryOutbound: 'OpenClash-ET',
+          ),
+          _demoBreakdownItem(
+            key: '10.20.1.15',
+            up: (6291456 * rangeScale * originFactor).round(),
+            down: (41943040 * rangeScale * originFactor).round(),
+            upBps: 12400,
+            downBps: 86400,
+            active: 1,
+            total: 18 * rangeScale,
+            avgDial: 18,
+            primaryOutbound: 'docker-atrust',
+          ),
+          _demoBreakdownItem(
+            key: '93.184.216.34',
+            up: (2097152 * rangeScale * originFactor).round(),
+            down: (25165824 * rangeScale * originFactor).round(),
+            upBps: 2100,
+            downBps: 153600,
+            active: 1,
+            total: 12 * rangeScale,
+            avgDial: 46,
+            primaryOutbound: 'AnyTLS-URLTest',
+          ),
+        ];
+      case 'process':
+        rawItems = [
+          _demoBreakdownItem(
+            key: 'Cursor',
+            up: (12582912 * rangeScale * originFactor).round(),
+            down: (125829120 * rangeScale * originFactor).round(),
+            upBps: 20480,
+            downBps: 327680,
+            active: 1,
+            total: 40 * rangeScale,
+            avgDial: 36,
+            primaryOutbound: 'OpenClash-ET',
+          ),
+          _demoBreakdownItem(
+            key: 'Chrome',
+            up: (8388608 * rangeScale * originFactor).round(),
+            down: (88080384 * rangeScale * originFactor).round(),
+            upBps: 14336,
+            downBps: 221184,
+            active: 1,
+            total: 34 * rangeScale,
+            avgDial: 45,
+            primaryOutbound: 'AnyTLS-URLTest',
+          ),
+          _demoBreakdownItem(
+            key: 'git-remote-https',
+            up: (6291456 * rangeScale * originFactor).round(),
+            down: (41943040 * rangeScale * originFactor).round(),
+            upBps: 12400,
+            downBps: 86400,
+            active: 1,
+            total: 18 * rangeScale,
+            avgDial: 18,
+            primaryOutbound: 'docker-atrust',
+          ),
+        ];
+      case 'scene':
+        rawItems = [
+          _demoBreakdownItem(
+            key: 'ai-direct',
+            up: (14680064 * rangeScale * originFactor).round(),
+            down: (146800640 * rangeScale * originFactor).round(),
+            upBps: 24576,
+            downBps: 368640,
+            active: 1,
+            total: 44 * rangeScale,
+            avgDial: 38,
+            primaryOutbound: 'OpenClash-ET',
+          ),
+          _demoBreakdownItem(
+            key: 'company-vpn',
+            up: (6291456 * rangeScale * originFactor).round(),
+            down: (41943040 * rangeScale * originFactor).round(),
+            upBps: 12400,
+            downBps: 86400,
+            active: 1,
+            total: 18 * rangeScale,
+            avgDial: 18,
+            primaryOutbound: 'docker-atrust',
+          ),
+          _demoBreakdownItem(
+            key: 'overseas',
+            up: (4194304 * rangeScale * originFactor).round(),
+            down: (52428800 * rangeScale * originFactor).round(),
+            upBps: 8192,
+            downBps: 163840,
+            active: 1,
+            total: 26 * rangeScale,
+            avgDial: 46,
+            primaryOutbound: 'AnyTLS-URLTest',
+          ),
+        ];
+      case 'peer':
+      default:
+        rawItems = [
+          _demoBreakdownItem(
+            key: '10.144.0.2',
+            up: (8388608 * rangeScale * originFactor).round(),
+            down: (73400320 * rangeScale * originFactor).round(),
+            upBps: 16384,
+            downBps: 209715,
+            active: 1,
+            total: 22 * rangeScale,
+            avgDial: 11,
+            primaryOutbound: 'OpenClash-ET',
+          ),
+          _demoBreakdownItem(
+            key: '10.144.0.3',
+            up: (2097152 * rangeScale * originFactor).round(),
+            down: (16777216 * rangeScale * originFactor).round(),
+            upBps: 4096,
+            downBps: 32768,
+            active: 0,
+            total: 9 * rangeScale,
+            avgDial: 38,
+            primaryOutbound: 'Direct',
+          ),
+        ];
+    }
+
+    var totalUp = 0;
+    var totalDown = 0;
+    for (final item in rawItems) {
+      totalUp += (item['bytes_up'] as int);
+      totalDown += (item['bytes_down'] as int);
+    }
+    final grand = totalUp + totalDown;
+    for (final item in rawItems) {
+      final total = item['total_bytes'] as int;
+      item['share_pct'] = grand > 0 ? (total * 100.0 / grand) : 0.0;
+    }
+    return {
+      'dim': dim,
+      'range': range,
+      'total_bytes_up': totalUp,
+      'total_bytes_down': totalDown,
+      'items': rawItems.take(limit).toList(),
+    };
+  }
+
+  Map<String, dynamic> _demoBreakdownItem({
+    required String key,
+    required int up,
+    required int down,
+    required int upBps,
+    required int downBps,
+    required int active,
+    required int total,
+    required int avgDial,
+    int? rtt,
+    String? primaryOutbound,
+    Map<String, int>? billing,
+  }) => {
+    'key': key,
+    'bytes_up': up,
+    'bytes_down': down,
+    'total_bytes': up + down,
+    'up_bps': upBps,
+    'down_bps': downBps,
+    'peak_up_bps': upBps * 2,
+    'peak_down_bps': downBps * 2,
+    'share_pct': 0.0,
+    'active_conns': active,
+    'total_conns': total,
+    'fail_count': 0,
+    'avg_dial_ms': avgDial,
+    'last_rtt_ms': rtt,
+    'billing_bytes_up': billing?['up'] ?? 0,
+    'billing_bytes_down': billing?['down'] ?? 0,
+    'billing_reset_at': billing?['reset_at'] ?? 0,
+    'primary_outbound': primaryOutbound ?? key,
+  };
+
+  @override
+  Future<Map<String, dynamic>> metricsHistory({
+    required String scopeType,
+    String scopeKey = 'all',
+    String range = '1h',
+  }) async => {
+    'scope_type': scopeType,
+    'scope_key': scopeKey,
+    'range': range,
+    'points': _demoSeries(30, baseUp: 54000, baseDown: 720000),
+  };
+
+  @override
+  Future<Map<String, dynamic>> metricsReset({
+    required String target,
+    String? key,
+  }) async {
+    final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    switch (target) {
+      case 'closed_conns':
+        _closedConns.clear();
+      case 'history':
+        _historyCleared = true;
+        _dbSizeBytes = 16384;
+      case 'all':
+        _historyCleared = true;
+        _closedConns.clear();
+        _dbSizeBytes = 16384;
+        for (final entry in _outboundBilling.values) {
+          entry['up'] = 0;
+          entry['down'] = 0;
+          entry['reset_at'] = now;
+        }
+      case 'outbound_counter':
+        if (key != null && _outboundBilling.containsKey(key)) {
+          _outboundBilling[key] = {'up': 0, 'down': 0, 'reset_at': now};
+        }
+    }
+    return {'target': target, 'key': key, 'db_size_bytes': _dbSizeBytes};
+  }
+
+  @override
+  Future<Map<String, dynamic>> metricsConfigSet({
+    bool? enabled,
+    bool? recordDomains,
+    bool? recordProcesses,
+    int? minutelyRetentionHours,
+    int? hourlyRetentionDays,
+    int? dailyRetentionDays,
+    int? maxDbSizeMb,
+  }) async {
+    if (enabled != null) _metricsEnabled = enabled;
+    if (recordDomains != null) _recordDomains = recordDomains;
+    if (recordProcesses != null) _recordProcesses = recordProcesses;
+    if (minutelyRetentionHours != null) {
+      _minutelyRetentionHours = minutelyRetentionHours;
+    }
+    if (hourlyRetentionDays != null) {
+      _hourlyRetentionDays = hourlyRetentionDays;
+    }
+    if (dailyRetentionDays != null) _dailyRetentionDays = dailyRetentionDays;
+    if (maxDbSizeMb != null) _maxDbSizeMb = maxDbSizeMb;
+    return {
+      'enabled': _metricsEnabled,
+      'retention': {
+        'minutely_retention_hours': _minutelyRetentionHours,
+        'hourly_retention_days': _hourlyRetentionDays,
+        'daily_retention_days': _dailyRetentionDays,
+        'max_db_size_mb': _maxDbSizeMb,
+        'record_domains': _recordDomains,
+        'record_processes': _recordProcesses,
+      },
+    };
+  }
+
+  @override
+  Future<List<Map<String, dynamic>>> closedConns({int limit = 200}) async =>
+      _closedConns.take(limit).map((c) => Map<String, dynamic>.from(c)).toList();
 }

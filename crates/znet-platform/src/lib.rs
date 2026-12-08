@@ -25,6 +25,7 @@
 
 mod error;
 mod frame;
+mod ifstats;
 pub mod macos;
 mod netmon;
 mod process;
@@ -35,6 +36,10 @@ pub use error::PlatformError;
 pub use frame::{
     decode_frame, encode_frame, FrameError, IpFamily, FRAME_HEADER_LEN, HEADER_IPV4, HEADER_IPV6,
     MAX_PACKET_LEN,
+};
+pub use ifstats::{
+    aggregate_interface_bytes, classify_interface, sample_interface_bytes, sample_layered_bytes,
+    InterfaceBytes, InterfaceRole, LayeredInterfaceBytes,
 };
 pub use macos::{
     flush_cache_pairs, macos_ifscope_default_pair, parse_networksetup_dnsservers,

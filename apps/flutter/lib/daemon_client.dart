@@ -166,6 +166,33 @@ abstract class DaemonClient {
     List<String>? subnets,
     bool? enableExitNode,
   });
+  Future<Map<String, dynamic>> metricsOverview({int seriesSecs = 60});
+  Future<Map<String, dynamic>> metricsBreakdown({
+    required String dim,
+    String range = 'session',
+    String? origin,
+    int limit = 50,
+    String sort = 'total',
+  });
+  Future<Map<String, dynamic>> metricsHistory({
+    required String scopeType,
+    String scopeKey = 'all',
+    String range = '1h',
+  });
+  Future<Map<String, dynamic>> metricsReset({
+    required String target,
+    String? key,
+  });
+  Future<Map<String, dynamic>> metricsConfigSet({
+    bool? enabled,
+    bool? recordDomains,
+    bool? recordProcesses,
+    int? minutelyRetentionHours,
+    int? hourlyRetentionDays,
+    int? dailyRetentionDays,
+    int? maxDbSizeMb,
+  });
+  Future<List<Map<String, dynamic>>> closedConns({int limit = 200});
 }
 
 /// Base JSON-Lines socket client shared by UDS (macOS/Linux) and loopback TCP (Windows).
@@ -456,6 +483,75 @@ abstract class _SocketDaemonClient implements DaemonClient {
       'enable_exit_node': ?enableExitNode,
     }),
   );
+
+  @override
+  Future<Map<String, dynamic>> metricsOverview({int seriesSecs = 60}) async =>
+      DaemonProtocol.object(
+        await request('metrics-overview', {'series_secs': seriesSecs}),
+      );
+
+  @override
+  Future<Map<String, dynamic>> metricsBreakdown({
+    required String dim,
+    String range = 'session',
+    String? origin,
+    int limit = 50,
+    String sort = 'total',
+  }) async => DaemonProtocol.object(
+    await request('metrics-breakdown', {
+      'dim': dim,
+      'range': range,
+      'origin': ?origin,
+      'limit': limit,
+      'sort': sort,
+    }),
+  );
+
+  @override
+  Future<Map<String, dynamic>> metricsHistory({
+    required String scopeType,
+    String scopeKey = 'all',
+    String range = '1h',
+  }) async => DaemonProtocol.object(
+    await request('metrics-history', {
+      'scope_type': scopeType,
+      'scope_key': scopeKey,
+      'range': range,
+    }),
+  );
+
+  @override
+  Future<Map<String, dynamic>> metricsReset({
+    required String target,
+    String? key,
+  }) async => DaemonProtocol.object(
+    await request('metrics-reset', {'target': target, 'key': ?key}),
+  );
+
+  @override
+  Future<Map<String, dynamic>> metricsConfigSet({
+    bool? enabled,
+    bool? recordDomains,
+    bool? recordProcesses,
+    int? minutelyRetentionHours,
+    int? hourlyRetentionDays,
+    int? dailyRetentionDays,
+    int? maxDbSizeMb,
+  }) async => DaemonProtocol.object(
+    await request('metrics-config-set', {
+      'enabled': ?enabled,
+      'record_domains': ?recordDomains,
+      'record_processes': ?recordProcesses,
+      'minutely_retention_hours': ?minutelyRetentionHours,
+      'hourly_retention_days': ?hourlyRetentionDays,
+      'daily_retention_days': ?dailyRetentionDays,
+      'max_db_size_mb': ?maxDbSizeMb,
+    }),
+  );
+
+  @override
+  Future<List<Map<String, dynamic>>> closedConns({int limit = 200}) async =>
+      DaemonProtocol.objects(await request('closed-conns', {'limit': limit}));
 }
 
 /// One JSON request and one JSON response per Unix socket connection.

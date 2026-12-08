@@ -757,7 +757,9 @@ void main() {
     size(tester);
     await tester.pumpWidget(ZnetApp(client: SharedExitStatusClient()));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('实时连接'));
+    await tester.tap(find.text('监控与连接'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('metrics-tab-connections')));
     await tester.pumpAndSettle();
     expect(find.text('对端 10.144.0.2'), findsOneWidget);
   });
@@ -768,7 +770,9 @@ void main() {
     size(tester);
     await tester.pumpWidget(ZnetApp(client: MockDaemonClient()));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('实时连接'));
+    await tester.tap(find.text('监控与连接'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('metrics-tab-connections')));
     await tester.pumpAndSettle();
 
     expect(find.text('请求时间'), findsOneWidget);

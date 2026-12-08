@@ -263,6 +263,7 @@ pub type NetworkResetHook =
 pub struct DaemonState {
     inner: Mutex<Inner>,
     registry: Arc<ConnectionRegistry>,
+    metrics: Mutex<Arc<crate::metrics::MetricsEngine>>,
     /// 运行期装配（规则引擎 / 线路 / URLTest / 共享）；`--dry-run` 也会挂一个。
     runtime: Mutex<Option<Arc<crate::runtime::Runtime>>>,
     overlay_transport: crate::runtime::OverlaySlot,
@@ -280,6 +281,12 @@ impl Default for DaemonState {
 impl DaemonState {
     /// 空状态：`Stopped`、无线路、无场景、无路由。
     pub fn new() -> Self {
+        let registry = Arc::new(ConnectionRegistry::new());
+        let metrics = Arc::new(crate::metrics::MetricsEngine::new(
+            crate::metrics::MetricsConfig::default(),
+            None,
+        ));
+        registry.set_metrics(Arc::clone(&metrics));
         Self {
             inner: Mutex::new(Inner {
                 phase: Phase::Stopped,
@@ -306,13 +313,45 @@ impl DaemonState {
                 takeover_error: None,
                 overlay_generation: 0,
             }),
-            registry: Arc::new(ConnectionRegistry::new()),
+            registry,
+            metrics: Mutex::new(metrics),
             runtime: Mutex::new(None),
             overlay_transport: Default::default(),
             config_path: None,
             mutation: Mutex::new(()),
             network_reset_hook: Mutex::new(None),
         }
+    }
+
+    /// 替换监控引擎（例如挂载带 SQLite 持久化的 `MetricsEngine`）并同步绑定到连接注册表。
+    pub fn set_metrics(&self, metrics: Arc<crate::metrics::MetricsEngine>) {
+        self.registry.set_metrics(Arc::clone(&metrics));
+        *self.metrics.lock().unwrap() = metrics;
+    }
+
+    /// 获取监控引擎句柄。
+    pub fn metrics(&self) -> Arc<crate::metrics::MetricsEngine> {
+        Arc::clone(&self.metrics.lock().unwrap())
+    }
+
+    /// 读取当前各维度活跃连接计数。
+    pub fn active_dim_counts(&self) -> crate::metrics::engine::ActiveDimCounts {
+        self.registry.active_dim_counts()
+    }
+
+    /// 读取最近已关闭连接记录。
+    pub fn closed_connections(&self, limit: usize) -> Vec<crate::metrics::ClosedConnectionRecord> {
+        self.metrics().closed_connections(limit)
+    }
+
+    /// 触发一次活跃连接速率采样并同步到监控引擎。
+    pub fn sample_active_connections(&self, now_ts: u64) {
+        self.registry.sample_active_to_metrics(now_ts);
+    }
+
+    /// 当前代理 TUN 网卡名（若已启动）。
+    pub fn tun_device_name(&self) -> Option<String> {
+        self.inner.lock().unwrap().tun.clone()
     }
 
     /// 注入系统级强制网络还原回调（仅真实模式启用）。

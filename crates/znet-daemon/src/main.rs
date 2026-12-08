@@ -422,9 +422,45 @@ async fn run(args: Args) -> Result<(), String> {
             .collect(),
     );
     state.set_overlay_status(overlay_running, overlay_error);
+    let metrics_cfg = config.metrics.clone();
+    let metrics_store = if metrics_cfg.enabled && !metrics_cfg.db_path.trim().is_empty() {
+        let raw_db = PathBuf::from(metrics_cfg.db_path.trim());
+        let resolved_db = if raw_db.is_absolute() {
+            raw_db
+        } else {
+            args.config
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.join(&raw_db))
+                .unwrap_or(raw_db)
+        };
+        match znet_daemon::metrics::MetricsStore::open(&resolved_db) {
+            Ok(store) => {
+                println!("metrics db   {}", resolved_db.display());
+                Some(Arc::new(store))
+            }
+            Err(err) => {
+                eprintln!(
+                    "znetd: warning: failed to open metrics db {}: {err} (running in-memory)",
+                    resolved_db.display()
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    state.set_metrics(Arc::new(znet_daemon::metrics::MetricsEngine::new(
+        metrics_cfg,
+        metrics_store,
+    )));
     let state = Arc::new(state);
     let _subscription_refresh = ExitServerTask(tokio::spawn(
         znet_daemon::subscriptions::scheduled_refresh(Arc::clone(&state)),
+    ));
+    let _metrics_supervisor = ExitServerTask(spawn_metrics_supervisor(
+        Arc::clone(&state),
+        physical_device.clone(),
     ));
 
     for group in runtime.urltest_names() {
@@ -462,6 +498,7 @@ async fn run(args: Args) -> Result<(), String> {
     let backend: Arc<dyn tun_runner::PlatformBackend> =
         Arc::new(macos_mode::MacosBackend::new(physical_device));
 
+    let shutdown_state = Arc::clone(&state);
     let outcome = tun_runner::real_mode(
         backend,
         os_transport,
@@ -475,10 +512,92 @@ async fn run(args: Args) -> Result<(), String> {
     )
     .await;
     supervisor.abort();
+    let _ = tokio::task::spawn_blocking(move || {
+        let now_ts = znet_daemon::metrics::engine::now_unix_secs();
+        let _ = shutdown_state.metrics().flush_to_store(now_ts);
+    })
+    .await;
     if let Some(provider) = shutdown_provider {
         let _ = tokio::task::spawn_blocking(move || provider.stop()).await;
     }
     outcome
+}
+
+/// 后台实时监控采样与持久化任务：
+/// - 每 1 秒采样活跃连接速率 + OS 网卡分层字节数，推进 120s 波形与实时速率；
+/// - 每 30 秒单事务批量刷盘至 SQLite；
+/// - 启动后 60 秒以及此后每 1 小时执行一次 Rollup 归档 + TTL 清理 + 磁盘配额裁剪。
+fn spawn_metrics_supervisor(
+    state: Arc<DaemonState>,
+    physical_hint: Option<String>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(1));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut secs_since_flush: u64 = 0;
+        let mut secs_since_maint: u64 = 0;
+        let mut initial_maint_done = false;
+
+        loop {
+            ticker.tick().await;
+            let now_ts = znet_daemon::metrics::engine::now_unix_secs();
+            state.sample_active_connections(now_ts);
+
+            let znet_tun = state.tun_device_name();
+            let easytier_tun = state
+                .runtime()
+                .and_then(|rt| rt.config().network.dev_name.clone());
+            let phys = physical_hint.clone();
+            let layered = tokio::task::spawn_blocking(move || {
+                znet_platform::sample_layered_bytes(
+                    znet_tun.as_deref(),
+                    easytier_tun.as_deref(),
+                    phys.as_deref(),
+                )
+                .ok()
+            })
+            .await
+            .ok()
+            .flatten();
+
+            let metrics = state.metrics();
+            metrics.tick_1s(now_ts, layered);
+
+            secs_since_flush += 1;
+            secs_since_maint += 1;
+
+            if secs_since_flush >= 30 {
+                secs_since_flush = 0;
+                let m = Arc::clone(&metrics);
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Err(err) = m.flush_to_store(now_ts) {
+                        znet_daemon::logging::warn(
+                            "metrics",
+                            format!("flush_to_store failed: {err}"),
+                        );
+                    }
+                })
+                .await;
+            }
+
+            let due_maint = (!initial_maint_done && secs_since_maint >= 60)
+                || (initial_maint_done && secs_since_maint >= 3600);
+            if due_maint {
+                initial_maint_done = true;
+                secs_since_maint = 0;
+                let m = Arc::clone(&metrics);
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Err(err) = m.run_maintenance(now_ts) {
+                        znet_daemon::logging::warn(
+                            "metrics",
+                            format!("run_maintenance failed: {err}"),
+                        );
+                    }
+                })
+                .await;
+            }
+        }
+    })
 }
 
 /// 后台 EasyTier 监督任务的句柄。

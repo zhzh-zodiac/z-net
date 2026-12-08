@@ -217,6 +217,59 @@ pub enum Request {
     },
     /// 紧急一键还原网络配置：关闭代理接管与 EasyTier（保留配置），并执行无状态强制路由/DNS 清理。
     ResetNetwork,
+    /// 实时网络监控总览（整机物理 / 代理接管 / EasyTier 速率与 120s 波形、DNS 摘要、DB 占用）。
+    MetricsOverview {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        series_secs: Option<usize>,
+    },
+    /// 多维流量排行榜（出口线路 / 场景 / 域名 / 根域名 / IP / 进程 / 共享对端）。
+    MetricsBreakdown {
+        dim: crate::metrics::MetricDimension,
+        #[serde(default)]
+        range: crate::metrics::TimeRange,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+        #[serde(default)]
+        sort: crate::metrics::BreakdownSort,
+    },
+    /// 历史时间分桶趋势曲线（1h / 24h / today / 7d / 30d）。
+    MetricsHistory {
+        scope_type: String,
+        #[serde(default)]
+        scope_key: Option<String>,
+        #[serde(default)]
+        range: crate::metrics::TimeRange,
+    },
+    /// 手动重置或清空监控统计数据（全部 / 历史 / 已关闭连接 / 单条线路计费计数）。
+    MetricsReset {
+        target: crate::metrics::ResetTarget,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+    },
+    /// 运行时调整监控与隐私/保留策略配置（同时持久化到 `znet.toml`）。
+    MetricsConfigSet {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        record_domains: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        record_processes: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        minutely_retention_hours: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hourly_retention_days: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        daily_retention_days: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_db_size_mb: Option<u64>,
+    },
+    /// 最近已关闭连接环形缓冲（最新在前）。
+    ClosedConns {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
 }
 
 /// 控制响应。
@@ -661,6 +714,98 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
             }
             let report = state.run_network_reset();
             reset_network_response(state, report)
+        }
+        Request::MetricsOverview { series_secs } => {
+            let now_ts = crate::metrics::engine::now_unix_secs();
+            let secs = series_secs.unwrap_or(60).clamp(1, crate::metrics::DEFAULT_SPEED_RING_LEN);
+            let snapshot = state.metrics().overview(now_ts, secs, state.connections());
+            to_response(serde_json::to_value(snapshot))
+        }
+        Request::MetricsBreakdown {
+            dim,
+            range,
+            origin,
+            limit,
+            sort,
+        } => {
+            let now_ts = crate::metrics::engine::now_unix_secs();
+            let active = state.active_dim_counts();
+            let query = crate::metrics::BreakdownQuery {
+                dim: *dim,
+                range: *range,
+                origin: crate::metrics::TrafficOrigin::parse_filter(origin.as_deref()),
+                limit: limit.unwrap_or(50),
+                sort: *sort,
+            };
+            let resp = state.metrics().breakdown(&query, now_ts, &active);
+            to_response(serde_json::to_value(resp))
+        }
+        Request::MetricsHistory {
+            scope_type,
+            scope_key,
+            range,
+        } => {
+            let now_ts = crate::metrics::engine::now_unix_secs();
+            let query = crate::metrics::HistoryQuery {
+                scope_type: scope_type.clone(),
+                scope_key: scope_key.clone().unwrap_or_else(|| "all".to_owned()),
+                range: *range,
+            };
+            let resp = state.metrics().history(&query, now_ts);
+            to_response(serde_json::to_value(resp))
+        }
+        Request::MetricsReset { target, key } => {
+            let now_ts = crate::metrics::engine::now_unix_secs();
+            match state.metrics().reset(*target, key.as_deref(), now_ts) {
+                Ok(report) => to_response(serde_json::to_value(report)),
+                Err(err) => Response::err(err),
+            }
+        }
+        Request::MetricsConfigSet {
+            enabled,
+            record_domains,
+            record_processes,
+            minutely_retention_hours,
+            hourly_retention_days,
+            daily_retention_days,
+            max_db_size_mb,
+        } => {
+            let mut next_cfg = state.metrics().config();
+            if let Some(v) = enabled {
+                next_cfg.enabled = *v;
+            }
+            if let Some(v) = record_domains {
+                next_cfg.record_domains = *v;
+            }
+            if let Some(v) = record_processes {
+                next_cfg.record_processes = *v;
+            }
+            if let Some(v) = minutely_retention_hours {
+                next_cfg.minutely_retention_hours = (*v).clamp(1, 24 * 7);
+            }
+            if let Some(v) = hourly_retention_days {
+                next_cfg.hourly_retention_days = (*v).clamp(1, 365);
+            }
+            if let Some(v) = daily_retention_days {
+                next_cfg.daily_retention_days = (*v).clamp(7, 3650);
+            }
+            if let Some(v) = max_db_size_mb {
+                next_cfg.max_db_size_mb = (*v).clamp(5, 1024);
+            }
+            state.metrics().update_config(next_cfg.clone());
+            if state.runtime().is_some() {
+                if let Err(err) = state.update_config(None, |config| {
+                    config.metrics = next_cfg.clone();
+                    Ok(())
+                }) {
+                    return Response::err(err.to_string());
+                }
+            }
+            to_response(serde_json::to_value(next_cfg))
+        }
+        Request::ClosedConns { limit } => {
+            let items = state.closed_connections(limit.unwrap_or(200).min(1000));
+            to_response(serde_json::to_value(items))
         }
     }
 }

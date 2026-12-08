@@ -1306,15 +1306,17 @@ impl UdpRegistration {
     }
 
     pub fn finish_routing(&self, scene: Option<String>, outbound: String) -> bool {
-        self.registry.finish_routing(
-            self.id,
-            ConnectionRecord {
-                target: self.target.clone(),
-                scene,
-                outbound: Some(outbound),
-                peer: None,
-            },
-        )
+        let mut record = ConnectionRecord::new(self.target.clone())
+            .with_protocol("udp")
+            .with_outbound(outbound);
+        if let Some(sc) = scene {
+            record = record.with_scene(sc);
+        }
+        self.registry.finish_routing(self.id, record)
+    }
+
+    pub fn metric_handle(&self) -> Option<crate::metrics::MetricHandle> {
+        self.registry.metric_handle(self.id)
     }
 
     pub fn remove(&self) {
@@ -1539,15 +1541,20 @@ impl TcpRelay {
         let (id, cancellation) = if self.scene_router.is_some() {
             self.registry.register_pending(tuple.server.to_string())
         } else {
-            self.registry.register(ConnectionRecord {
-                target: tuple.server.to_string(),
-                scene: self.scene.clone(),
-                outbound: self
-                    .line
-                    .clone()
-                    .or_else(|| self.router.requested_name(None).ok()),
-                peer: None,
-            })
+            let mut rec = ConnectionRecord::new(tuple.server.to_string())
+                .with_protocol("tcp")
+                .with_dst_ip(tuple.server.ip().to_string());
+            if let Some(sc) = self.scene.clone() {
+                rec = rec.with_scene(sc);
+            }
+            if let Some(ob) = self
+                .line
+                .clone()
+                .or_else(|| self.router.requested_name(None).ok())
+            {
+                rec = rec.with_outbound(ob);
+            }
+            self.registry.register(rec)
         };
         self.sessions.insert(
             handle,
@@ -1586,9 +1593,15 @@ impl TcpRelay {
                         ) => route,
                     },
                 };
+                let mut resolved_domain: Option<String> = None;
+                let mut resolved_process: Option<String> = None;
+                let mut resolved_rule: Option<String> = None;
                 if let Some(route) = route {
                     scene = route.scene.or(scene);
+                    resolved_process = route.process;
+                    resolved_rule = route.rule;
                     if let Some(domain) = route.domain {
+                        resolved_domain = Some(domain.clone());
                         if router
                             .kind_of(&route.outbound)
                             .is_some_and(|kind| kind != "direct")
@@ -1600,17 +1613,30 @@ impl TcpRelay {
                     line = Some(route.outbound);
                 }
 
-                let record = ConnectionRecord {
-                    target: target.to_string(),
-                    scene,
-                    outbound: line.clone().or_else(|| router.requested_name(None).ok()),
-                    peer: None,
-                };
+                let mut record = ConnectionRecord::new(target.to_string())
+                    .with_protocol("tcp")
+                    .with_dst_ip(tuple.server.ip().to_string());
+                if let Some(dom) = resolved_domain {
+                    record = record.with_domain(dom);
+                }
+                if let Some(proc_name) = resolved_process {
+                    record = record.with_process(proc_name);
+                }
+                if let Some(rule) = resolved_rule {
+                    record = record.with_rule(rule);
+                }
+                if let Some(sc) = scene {
+                    record = record.with_scene(sc);
+                }
+                if let Some(ob) = line.clone().or_else(|| router.requested_name(None).ok()) {
+                    record = record.with_outbound(ob);
+                }
                 if !registry.finish_routing(id, record) {
                     return;
                 }
             }
 
+            let dial_started = Instant::now();
             let dial = tokio::time::timeout(
                 Duration::from_secs(10),
                 router.dial(line.as_deref(), &target),
@@ -1624,6 +1650,17 @@ impl TcpRelay {
             };
             match result {
                 Ok(Ok((line_name, conn))) => {
+                    let dial_ms = dial_started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                    registry.set_dial_latency(id, dial_ms);
+                    if let Some(metrics) = registry.metrics() {
+                        metrics.record_dial_result(
+                            &line_name,
+                            true,
+                            Some(dial_ms),
+                            crate::metrics::engine::now_unix_secs(),
+                        );
+                    }
+                    let metric_handle = registry.metric_handle(id);
                     crate::logging::debug(
                         "tcp",
                         format!("connected {target_display} via {line_name}"),
@@ -1632,8 +1669,13 @@ impl TcpRelay {
                         if cancellation.is_cancelled() {
                             return;
                         }
-                        spawn_writer(write_half, upstream_rx, Arc::clone(&cancellation));
-                        spawn_reader(read_half, inbound_tx, cancellation);
+                        spawn_writer(
+                            write_half,
+                            upstream_rx,
+                            Arc::clone(&cancellation),
+                            metric_handle.clone(),
+                        );
+                        spawn_reader(read_half, inbound_tx, cancellation, metric_handle);
                         established.fetch_add(1, Ordering::Relaxed);
                         return;
                     }
@@ -1643,6 +1685,23 @@ impl TcpRelay {
                     );
                 }
                 Ok(Err(err)) => {
+                    if let Some(metrics) = registry.metrics() {
+                        let ob_name = requested_line
+                            .as_deref()
+                            .or_else(|| router.requested_name(None).ok().as_deref().map(|_| ""))
+                            .unwrap_or("default");
+                        let fallback = router.requested_name(None).ok();
+                        let name = requested_line
+                            .as_deref()
+                            .or(fallback.as_deref())
+                            .unwrap_or(ob_name);
+                        metrics.record_dial_result(
+                            name,
+                            false,
+                            None,
+                            crate::metrics::engine::now_unix_secs(),
+                        );
+                    }
                     crate::logging::warn(
                         "tcp",
                         format!(
@@ -1652,6 +1711,19 @@ impl TcpRelay {
                     );
                 }
                 Err(_) => {
+                    if let Some(metrics) = registry.metrics() {
+                        let fallback = router.requested_name(None).ok();
+                        let name = requested_line
+                            .as_deref()
+                            .or(fallback.as_deref())
+                            .unwrap_or("default");
+                        metrics.record_dial_result(
+                            name,
+                            false,
+                            None,
+                            crate::metrics::engine::now_unix_secs(),
+                        );
+                    }
                     crate::logging::warn(
                         "tcp",
                         format!(
@@ -1741,6 +1813,7 @@ fn spawn_writer(
     mut write_half: BoxStreamConn,
     mut rx: mpsc::Receiver<Vec<u8>>,
     cancellation: Arc<Cancellation>,
+    metric_handle: Option<crate::metrics::MetricHandle>,
 ) {
     tokio::spawn(async move {
         loop {
@@ -1748,8 +1821,12 @@ fn spawn_writer(
                 _ = cancellation.cancelled() => break,
                 chunk = rx.recv() => match chunk {
                     Some(chunk) => {
+                        let len = chunk.len() as u64;
                         if write_half.write_all(&chunk).await.is_err() {
                             break;
+                        }
+                        if let Some(handle) = &metric_handle {
+                            handle.add_up(len);
                         }
                     }
                     None => break,
@@ -1764,6 +1841,7 @@ fn spawn_reader(
     mut read_half: BoxStreamConn,
     tx: mpsc::Sender<Vec<u8>>,
     cancellation: Arc<Cancellation>,
+    metric_handle: Option<crate::metrics::MetricHandle>,
 ) {
     tokio::spawn(async move {
         let mut buf = vec![0u8; 16 * 1024];
@@ -1773,6 +1851,9 @@ fn spawn_reader(
                 read = read_half.read(&mut buf) => match read {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        if let Some(handle) = &metric_handle {
+                            handle.add_down(n as u64);
+                        }
                         if tx.send(buf[..n].to_vec()).await.is_err() {
                             break;
                         }
