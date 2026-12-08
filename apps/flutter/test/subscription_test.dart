@@ -169,16 +169,31 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('subscription shortcut sets and marks a fixed default node', (
+  testWidgets('subscription shortcut locks node in group and sets default', (
     tester,
   ) async {
     desktop(tester);
     final client = MockDaemonClient();
+    await client.subscriptionUpsert({
+      'id': 'second',
+      'name': '第二订阅',
+      'url': 'https://example.com/second',
+      'region_groups': true,
+    });
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
     await tap(tester, find.byKey(const Key('pick-subscription-demo')));
+    expect(find.text('AnyTLS 订阅 · 选择节点'), findsOneWidget);
+    expect(find.text('第二订阅'), findsNothing);
+    expect(find.byKey(const Key('target-option-direct')), findsNothing);
+    expect(find.byKey(const Key('target-option-sub:second/hk-01')), findsNothing);
     await tap(tester, find.byKey(const Key('target-option-sub:demo/hk-01')));
-    expect((await client.status())['exit'], 'sub:demo/hk-01');
+    expect((await client.status())['exit'], 'sub:demo');
+    final demo = (await client.subscriptionList()).firstWhere(
+      (s) => s['id'] == 'demo',
+    );
+    expect(demo['select_mode'], 'manual-select');
+    expect(demo['selected_node'], 'sub:demo/hk-01');
     final row = find.byKey(const Key('exit-row-sub:demo'));
     expect(
       find.descendant(of: row, matching: find.text('已锁定 · 香港 01')),
@@ -190,6 +205,19 @@ void main() {
       find.descendant(of: node, matching: find.byIcon(Icons.check)),
       findsOneWidget,
     );
+    await tap(tester, find.text('取消'));
+
+    // Multi-source scenario picker offers source chips and shows locked wording
+    // instead of contradicting "自动选优".
+    await tap(tester, find.byKey(const Key('edit-scene-company-vpn')));
+    await tap(tester, find.byKey(const Key('edit-outbound')));
+    expect(find.byKey(const Key('target-source-all')), findsOneWidget);
+    expect(find.byKey(const Key('target-source-base')), findsOneWidget);
+    expect(find.byKey(const Key('target-source-sub:demo')), findsOneWidget);
+    expect(find.byKey(const Key('target-source-sub:second')), findsOneWidget);
+    await tap(tester, find.byKey(const Key('target-source-sub:demo')));
+    expect(find.text('📌 跟随订阅锁定（全部）'), findsOneWidget);
+    expect(find.byKey(const Key('target-option-sub:second/hk-01')), findsNothing);
     await tester.pumpWidget(const SizedBox());
   });
 

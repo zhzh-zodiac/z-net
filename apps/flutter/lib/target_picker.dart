@@ -158,6 +158,187 @@ class TargetChoice extends StatelessWidget {
   }
 }
 
+typedef SubscriptionNodeSelection = ({String? region, String? node});
+
+Future<SubscriptionNodeSelection?> showSubscriptionNodePicker(
+  BuildContext context, {
+  required Map<String, dynamic> subscription,
+  required String currentExit,
+}) => showDialog<SubscriptionNodeSelection>(
+  context: context,
+  builder: (context) => _SubscriptionNodePicker(
+    subscription: subscription,
+    currentExit: currentExit,
+  ),
+);
+
+class _SubscriptionNodePicker extends StatefulWidget {
+  const _SubscriptionNodePicker({
+    required this.subscription,
+    required this.currentExit,
+  });
+
+  final Map<String, dynamic> subscription;
+  final String currentExit;
+
+  @override
+  State<_SubscriptionNodePicker> createState() =>
+      _SubscriptionNodePickerState();
+}
+
+class _SubscriptionNodePickerState extends State<_SubscriptionNodePicker> {
+  String query = '';
+  String? selectedRegion;
+  bool regionTouched = false;
+
+  bool matches(Iterable<Object?> fields) {
+    if (query.isEmpty) return true;
+    final haystack = fields.whereType<Object>().join(' ').toLowerCase();
+    return query.split(RegExp(r'\s+')).every(haystack.contains);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = ZnetColors.of(context);
+    final sub = widget.subscription;
+    final id = '${sub['id']}';
+    final name = '${sub['name'] ?? id}';
+    final group = 'sub:$id';
+    final scopes = subscriptionRegions(sub);
+    final nodes = subscriptionNodes(sub);
+    final current = widget.currentExit;
+    final currentIsThisSub = targetSubscriptionId(current) == id;
+    final initialRegion = currentIsThisSub ? targetRegion(current) : null;
+    final region = regionTouched
+        ? selectedRegion
+        : (scopes.any((r) => r['code'] == initialRegion)
+              ? initialRegion
+              : null);
+    final target = region == null ? group : '$group:$region';
+    final scope = subscriptionRegionLabel(sub, region);
+    final locked = current.startsWith('$group/') && region == null
+        ? current
+        : subscriptionLockedNode(sub, region);
+    final visibleNodes = nodes
+        .where((n) => region == null || n['region_code'] == region)
+        .where(
+          (n) => matches([
+            n['raw_name'],
+            n['outbound_name'],
+            n['region_label'],
+            n['region_code'],
+            n['protocol'],
+          ]),
+        )
+        .toList();
+    final autoMatches = matches([target, scope, '自动选优', 'auto']);
+
+    return AlertDialog(
+      title: Text('$name · 选择节点'),
+      content: SizedBox(
+        width: 560,
+        height: MediaQuery.sizeOf(context).height * 0.6,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            TextField(
+              key: const Key('target-search'),
+              decoration: const InputDecoration(
+                hintText: '搜索节点名称、地区或协议',
+                prefixIcon: Icon(Icons.search),
+              ),
+              onChanged: (value) => setState(() {
+                query = value.trim().toLowerCase();
+              }),
+            ),
+            if (scopes.isNotEmpty) ...[
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  for (final code in <String?>[
+                    null,
+                    ...scopes.map((r) => r['code'] as String),
+                  ])
+                    ChoiceChip(
+                      label: Text(subscriptionRegionLabel(sub, code)),
+                      selected: region == code,
+                      onSelected: (_) => setState(() {
+                        regionTouched = true;
+                        selectedRegion = code;
+                      }),
+                    ),
+                ],
+              ),
+            ],
+            const SizedBox(height: 8),
+            Expanded(
+              child: CustomScrollView(
+                slivers: [
+                  if (autoMatches)
+                    SliverToBoxAdapter(
+                      child: TargetChoice(
+                        key: ValueKey('target-option-$target'),
+                        title: '⚡ 自动选优（$scope）',
+                        subtitle: locked == null
+                            ? '按测速自动选择最快节点'
+                            : '点击取消锁定，恢复按测速自动选优',
+                        selected: locked == null,
+                        onTap: () => Navigator.pop<SubscriptionNodeSelection>(
+                          context,
+                          (region: region, node: null),
+                        ),
+                      ),
+                    ),
+                  SliverList.builder(
+                    itemCount: visibleNodes.length,
+                    itemBuilder: (context, index) {
+                      final node = visibleNodes[index];
+                      final outbound = '${node['outbound_name']}';
+                      return TargetChoice(
+                        key: ValueKey('target-option-$outbound'),
+                        title: '${node['raw_name']}',
+                        subtitle: nodeDetails(
+                          node,
+                          node['latency_ms'] as num?,
+                        ),
+                        selected: locked == outbound,
+                        onTap: () => Navigator.pop<SubscriptionNodeSelection>(
+                          context,
+                          (region: region, node: outbound),
+                        ),
+                      );
+                    },
+                  ),
+                  if (!autoMatches && visibleNodes.isEmpty)
+                    const SliverToBoxAdapter(
+                      child: Padding(
+                        padding: EdgeInsets.symmetric(vertical: 24),
+                        child: Center(child: Text('没有匹配的节点')),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              '共 ${visibleNodes.length} / ${nodes.length} 个节点',
+              style: monoStyle(fontSize: 11, color: palette.textMuted),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('取消'),
+        ),
+      ],
+    );
+  }
+}
+
 Future<String?> showTargetPicker(
   BuildContext context, {
   required String currentTarget,
@@ -193,9 +374,11 @@ class _TargetPicker extends StatefulWidget {
 
 class _TargetPickerState extends State<_TargetPicker> {
   String query = '';
+  String? sourceFilter;
   final Map<String, String?> regions = {};
 
   bool matches(Iterable<Object?> fields) {
+    if (query.isEmpty) return true;
     final haystack = fields.whereType<Object>().join(' ').toLowerCase();
     return query.split(RegExp(r'\s+')).every(haystack.contains);
   }
@@ -217,6 +400,23 @@ class _TargetPickerState extends State<_TargetPicker> {
             targetSubscriptionId(line['name']) == null)
           line['name'] as String: line,
     };
+    final effectiveSource = query.isNotEmpty
+        ? 'all'
+        : sourceFilter ??
+              (focused != null
+                  ? 'sub:$focused'
+                  : subscriptions.length >= 2
+                  ? (currentId != null ? 'sub:$currentId' : 'base')
+                  : 'all');
+    final showBase = effectiveSource == 'all' || effectiveSource == 'base';
+    final visibleSubscriptions = effectiveSource == 'all'
+        ? subscriptions
+        : effectiveSource.startsWith('sub:')
+        ? subscriptions
+              .where((s) => 'sub:${s['id']}' == effectiveSource)
+              .toList()
+        : const <Map<String, dynamic>>[];
+
     Widget choice(String target, String title, String subtitle) => TargetChoice(
       key: ValueKey('target-option-$target'),
       title: title,
@@ -226,29 +426,30 @@ class _TargetPickerState extends State<_TargetPicker> {
     );
 
     final base = <Widget>[
-      for (final entry in lines.entries)
-        if (matches([
-          entry.key,
-          if (entry.value['type'] == 'direct') '直连',
-          entry.value['type'],
-        ]))
-          Builder(
-            builder: (context) {
-              final label = formatTarget(
-                entry.key,
-                subscriptions: subscriptions,
-                lines: [entry.value],
-              );
-              return choice(entry.key, label.title, label.subtitle);
-            },
-          ),
+      if (showBase)
+        for (final entry in lines.entries)
+          if (matches([
+            entry.key,
+            if (entry.value['type'] == 'direct') '直连',
+            entry.value['type'],
+          ]))
+            Builder(
+              builder: (context) {
+                final label = formatTarget(
+                  entry.key,
+                  subscriptions: subscriptions,
+                  lines: [entry.value],
+                );
+                return choice(entry.key, label.title, label.subtitle);
+              },
+            ),
     ];
     Widget heading(String title) => Padding(
       padding: const EdgeInsets.only(top: 12, bottom: 4),
       child: Text(title, style: Theme.of(context).textTheme.titleSmall),
     );
     final subscriptionSlivers = <Widget>[];
-    for (final sub in subscriptions) {
+    for (final sub in visibleSubscriptions) {
       final id = '${sub['id']}';
       final group = 'sub:$id';
       final scopes = subscriptionRegions(sub);
@@ -293,7 +494,7 @@ class _TargetPickerState extends State<_TargetPicker> {
           .where((n) => region == null || n['region_code'] == region)
           .toList();
       if (matchesInSubscription.isEmpty &&
-          !matches([sub['name'], target, scope, '自动选优']) &&
+          !matches([sub['name'], target, scope, '自动选优', '跟随订阅锁定']) &&
           searchedRegion == null) {
         continue;
       }
@@ -306,28 +507,32 @@ class _TargetPickerState extends State<_TargetPicker> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              heading('${sub['name']}'),
+              if (effectiveSource == 'all') heading('${sub['name']}'),
               if (scopes.isNotEmpty)
-                Wrap(
-                  spacing: 8,
-                  children: [
-                    for (final code in <String?>[
-                      null,
-                      ...scopes.map((r) => r['code'] as String),
-                    ])
-                      ChoiceChip(
-                        label: Text(subscriptionRegionLabel(sub, code)),
-                        selected: region == code,
-                        onSelected: (_) => setState(() => regions[id] = code),
-                      ),
-                  ],
+                Padding(
+                  padding: const EdgeInsets.only(top: 6, bottom: 4),
+                  child: Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      for (final code in <String?>[
+                        null,
+                        ...scopes.map((r) => r['code'] as String),
+                      ])
+                        ChoiceChip(
+                          label: Text(subscriptionRegionLabel(sub, code)),
+                          selected: region == code,
+                          onSelected: (_) => setState(() => regions[id] = code),
+                        ),
+                    ],
+                  ),
                 ),
               choice(
                 target,
-                '⚡ 自动选优（$scope）',
+                locked == null ? '⚡ 自动选优（$scope）' : '📌 跟随订阅锁定（$scope）',
                 locked == null
-                    ? ''
-                    : '组内已锁定 · ${subscriptionNodeName(locked, lockedNode)}',
+                    ? '按测速自动选择最快节点'
+                    : '当前锁定 · ${subscriptionNodeName(locked, lockedNode)}',
               ),
             ],
           ),
@@ -354,6 +559,7 @@ class _TargetPickerState extends State<_TargetPicker> {
         width: 560,
         height: MediaQuery.sizeOf(context).height * 0.6,
         child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             TextField(
               key: const Key('target-search'),
@@ -365,20 +571,63 @@ class _TargetPickerState extends State<_TargetPicker> {
                 query = value.trim().toLowerCase();
               }),
             ),
+            if (subscriptions.isNotEmpty && query.isEmpty) ...[
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  ChoiceChip(
+                    key: const Key('target-source-all'),
+                    label: const Text('全部'),
+                    selected: effectiveSource == 'all',
+                    onSelected: (_) => setState(() => sourceFilter = 'all'),
+                  ),
+                  ChoiceChip(
+                    key: const Key('target-source-base'),
+                    label: const Text('基础线路'),
+                    selected: effectiveSource == 'base',
+                    onSelected: (_) => setState(() => sourceFilter = 'base'),
+                  ),
+                  for (final sub in subscriptions)
+                    ChoiceChip(
+                      key: Key('target-source-sub:${sub['id']}'),
+                      label: Text('${sub['name']}'),
+                      selected: effectiveSource == 'sub:${sub['id']}',
+                      onSelected: (_) =>
+                          setState(() => sourceFilter = 'sub:${sub['id']}'),
+                    ),
+                ],
+              ),
+            ],
             const SizedBox(height: 8),
             Expanded(
               child: CustomScrollView(
                 slivers: [
                   if (base.isNotEmpty && focused == null)
-                    SliverList.list(children: [heading('基础线路'), ...base]),
-                  if (subscriptionSlivers.isNotEmpty)
+                    SliverList.list(
+                      children: [
+                        if (effectiveSource == 'all') heading('基础线路'),
+                        ...base,
+                      ],
+                    ),
+                  if (subscriptionSlivers.isNotEmpty &&
+                      effectiveSource == 'all')
                     SliverToBoxAdapter(child: heading('订阅')),
                   ...subscriptionSlivers,
                   if (base.isNotEmpty && focused != null)
-                    SliverList.list(children: [heading('基础线路'), ...base]),
+                    SliverList.list(
+                      children: [
+                        if (effectiveSource == 'all') heading('基础线路'),
+                        ...base,
+                      ],
+                    ),
                   if (base.isEmpty && subscriptionSlivers.isEmpty)
                     const SliverToBoxAdapter(
-                      child: Center(child: Text('没有匹配的线路')),
+                      child: Padding(
+                        padding: EdgeInsets.symmetric(vertical: 24),
+                        child: Center(child: Text('没有匹配的线路')),
+                      ),
                     ),
                 ],
               ),

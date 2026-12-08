@@ -423,11 +423,41 @@ pub async fn refresh(state: &DaemonState, request: &Request) -> Response {
                 ));
             }
         }
-        if let Some(sub) = upsert_sub {
+        if let Some(mut sub) = upsert_sub {
             if !sub.enabled {
                 fallback_default_exit(config, &sub.id);
             }
+            if sub.name.trim().is_empty() || sub.name == sub.id {
+                if let Some(title) = caches
+                    .iter()
+                    .find(|c| c.id == sub.id)
+                    .and_then(|c| c.profile_title.as_deref())
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                {
+                    sub.name = title.to_owned();
+                } else if sub.name.trim().is_empty() {
+                    sub.name = sub.id.clone();
+                }
+            }
             upsert(config, sub);
+        } else {
+            for cache in &caches {
+                if let Some(title) = cache
+                    .profile_title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                {
+                    if let Some(existing) =
+                        config.subscriptions.iter_mut().find(|s| s.id == cache.id)
+                    {
+                        if existing.name.trim().is_empty() || existing.name == existing.id {
+                            existing.name = title.to_owned();
+                        }
+                    }
+                }
+            }
         }
         Ok(caches)
     });

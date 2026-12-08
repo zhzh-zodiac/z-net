@@ -820,6 +820,34 @@ extension _ConsolePageExt on _DashboardState {
     (_) => '默认出口已切换为 ${_targetLabel(target).title}',
   );
 
+  Future<void> _selectSubscriptionNode(
+    Map<String, dynamic> sub,
+    SubscriptionNodeSelection picked,
+  ) {
+    final id = '${sub['id']}';
+    final target = picked.region == null
+        ? 'sub:$id'
+        : 'sub:$id:${picked.region}';
+    final scope = subscriptionRegionLabel(sub, picked.region);
+    final node = picked.node == null
+        ? null
+        : subscriptionNodes(
+            sub,
+          ).where((n) => n['outbound_name'] == picked.node).firstOrNull;
+    final message = picked.node == null
+        ? '${sub['name']}（$scope）已切回自动选优并设为默认出口'
+        : '${sub['name']} 已锁定「${subscriptionNodeName(picked.node!, node)}」并设为默认出口';
+    return _action(() async {
+      await _client.subscriptionSelect(
+        id: id,
+        region: picked.region,
+        mode: picked.node == null ? 'auto-urltest' : 'manual-select',
+        node: picked.node,
+      );
+      return _client.exitSet(target);
+    }, (_) => message);
+  }
+
   Widget _subSceneEditorFields(
     SceneGroupSummary group,
     _SubSceneDraft draft,
@@ -1199,12 +1227,13 @@ extension _ConsolePageExt on _DashboardState {
           onPressed: _busy
               ? null
               : () async {
-                  final target = await _pickTarget(
-                    currentExit,
-                    subscriptionId: '${sub['id']}',
+                  final picked = await showSubscriptionNodePicker(
+                    context,
+                    subscription: sub,
+                    currentExit: currentExit,
                   );
-                  if (mounted && target != null) {
-                    await _setDefaultTarget(target);
+                  if (mounted && picked != null) {
+                    await _selectSubscriptionNode(sub, picked);
                   }
                 },
           child: const Text('选节点'),
@@ -1252,6 +1281,8 @@ extension _ConsolePageExt on _DashboardState {
                       children: [
                         Text(
                           '${sub['name']}  ·  SUB · ${sub['node_count']} 节点',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
                             fontSize: 12.5,
                             fontWeight: FontWeight.w600,
@@ -1259,6 +1290,8 @@ extension _ConsolePageExt on _DashboardState {
                         ),
                         Text(
                           subtitle,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                           style: monoStyle(
                             fontSize: 10,
                             color: palette.textMuted,
