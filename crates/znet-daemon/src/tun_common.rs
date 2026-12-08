@@ -29,14 +29,18 @@ use znet_transport::Transport;
 ///
 /// 独立于 `FakeIpPool`（`198.18.0.0/15`）以及 EasyTier 虚拟网段（如 `10.144.0.0/24`），
 /// 避免把假 IP 或组网 VIP 当成本机回环地址。
+#[allow(dead_code)]
 pub(super) const PROXY_TUN_IPV4: Ipv4Addr = Ipv4Addr::new(100, 127, 255, 1);
+#[allow(dead_code)]
 pub(super) const PROXY_TUN_PREFIX: u8 = 30;
+#[allow(dead_code)]
 pub(super) const PROXY_TUN_NET: &str = "100.127.255.0/30";
 
 /// 系统 DNS 接管后指向的虚拟 DNS 地址（位于 Fake-IP 网段 `198.18.0.0/15` 内）。
 ///
 /// 发往该地址的 UDP:53 请求进入 TUN 后由内置 `DnsInterceptor` 拦截；
 /// 不占用宿主机 53 端口，也不会走回环 `lo0` 绕过 TUN。
+#[allow(dead_code)]
 pub(super) const FAKE_DNS_IP: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
 
 /// 并发 Bypass DNS 请求上限，防止 DNS 风暴堆积无界任务。

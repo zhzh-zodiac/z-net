@@ -233,9 +233,81 @@ jobs:
           path: ${{ steps.pkg.outputs.artifact }}
           if-no-files-found: error
 
+  build-linux:
+    name: Package Linux Headless (x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version label
+        id: meta
+        shell: bash
+        env:
+          VERSION_LABEL: ${{ inputs.version_label }}
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            ver="${GITHUB_REF_NAME}"
+          elif [[ -n "${VERSION_LABEL}" ]]; then
+            ver="${VERSION_LABEL}"
+          else
+            ver="${GITHUB_SHA::7}"
+          fi
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Download EasyTier (${{ env.EASYTIER_VERSION }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          zip_path="${tmp_dir}/easytier.zip"
+          url="https://github.com/EasyTier/EasyTier/releases/download/${EASYTIER_VERSION}/easytier-linux-x86_64-${EASYTIER_VERSION}.zip"
+          curl -fsSL --retry 3 --retry-delay 2 -o "${zip_path}" "${url}"
+          unzip -q "${zip_path}" -d "${tmp_dir}/extract"
+          mkdir -p easytier
+          for bin in easytier-core easytier-cli; do
+            found="$(find "${tmp_dir}/extract" -type f -name "${bin}" | head -n 1)"
+            [[ -n "${found}" ]] || { echo "Missing ${bin} in EasyTier archive" >&2; exit 1; }
+            install -m 755 "${found}" "easytier/${bin}"
+          done
+          ls -la easytier/
+
+      - name: Run Rust tests
+        if: ${{ !inputs.skip_tests }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --workspace
+
+      - name: Package Linux headless bundle
+        id: pkg
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x scripts/package-linux.sh scripts/install-linux-service.sh scripts/uninstall-linux-service.sh
+          ./scripts/package-linux.sh --tar
+          ver="${{ steps.meta.outputs.version }}"
+          tar_out="dist/z-net-${ver}-linux-x86_64.tar.gz"
+          mv dist/z-net-linux-x86_64.tar.gz "${tar_out}"
+          ls -lh "${tar_out}"
+          echo "artifact=${tar_out}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: z-net-linux-x86_64
+          path: ${{ steps.pkg.outputs.artifact }}
+          if-no-files-found: error
+
   release:
     name: Publish GitHub Release
-    needs: [build-macos, build-windows]
+    needs: [build-macos, build-windows, build-linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write

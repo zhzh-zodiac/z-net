@@ -116,6 +116,7 @@ pub(super) struct TakeoverSession {
 }
 
 impl TakeoverSession {
+    #[allow(dead_code)]
     pub fn new(
         tun_name: String,
         writer: Arc<dyn PacketWriter>,

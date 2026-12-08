@@ -11,7 +11,11 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-BIN_DIR="${REPO_ROOT}/target/release"
+if [[ -x "${SCRIPT_DIR}/znetd" ]]; then
+  BIN_DIR="${SCRIPT_DIR}"
+else
+  BIN_DIR="${REPO_ROOT}/target/release"
+fi
 CONFIG_PATH="/etc/znet/znet.toml"
 
 while [[ $# -gt 0 ]]; do
@@ -44,13 +48,23 @@ for bin in znetd znet-cli; do
   install -m 755 "${BIN_DIR}/${bin}" "/usr/local/bin/${bin}"
 done
 
+for et_bin in easytier-core easytier-cli; do
+  if [[ -x "${BIN_DIR}/${et_bin}" ]]; then
+    install -m 755 "${BIN_DIR}/${et_bin}" "/usr/local/bin/${et_bin}"
+  fi
+done
+
 if ! command -v easytier-core >/dev/null 2>&1 && [[ ! -x /usr/local/bin/easytier-core ]]; then
   echo "提示: 尚未检测到 easytier-core。请从 EasyTier Releases 下载 Linux 版 easytier-core 和 easytier-cli 放到 /usr/local/bin/。" >&2
 fi
 
 mkdir -p "$(dirname "${CONFIG_PATH}")" /var/lib/znet
 if [[ ! -f "${CONFIG_PATH}" ]]; then
-  cp "${REPO_ROOT}/examples/znet.linux-exit.example.toml" "${CONFIG_PATH}"
+  if [[ -f "${SCRIPT_DIR}/znet.linux-exit.example.toml" ]]; then
+    cp "${SCRIPT_DIR}/znet.linux-exit.example.toml" "${CONFIG_PATH}"
+  else
+    cp "${REPO_ROOT}/examples/znet.linux-exit.example.toml" "${CONFIG_PATH}"
+  fi
   chmod 600 "${CONFIG_PATH}"
   echo "已生成默认配置: ${CONFIG_PATH}（请修改 network_name / network_secret / virtual_ipv4 / peers 后再启动）"
 fi

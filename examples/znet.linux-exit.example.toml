@@ -22,6 +22,7 @@ peers = ["tcp://public.easytier.top:11010"]
 # 其他接入同一组网的 z-net 客户端可直接发现并选用此服务器作为出口。
 enable_exit_node = true
 proxy_network = false
+dev_name = "et0"
 mtu = 1380
 
 # ---------------------------------------------------------------------------
