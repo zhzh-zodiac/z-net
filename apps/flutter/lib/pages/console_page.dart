@@ -2329,7 +2329,7 @@ extension _ConsolePageExt on _DashboardState {
                     icon: const Icon(Icons.delete_outline_rounded, size: 16),
                     label: const Text('删除场景'),
                     style: TextButton.styleFrom(
-                      foregroundColor: const Color(0xFFF87171),
+                      foregroundColor: Theme.of(context).colorScheme.error,
                     ),
                   ),
                 ),

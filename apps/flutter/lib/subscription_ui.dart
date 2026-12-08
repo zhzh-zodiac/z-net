@@ -398,22 +398,24 @@ Future<void> showSubscriptionImport(
                     ),
                     if (error != null) ...[
                       const SizedBox(height: 12),
-                      Container(
-                        padding: const EdgeInsets.all(10),
-                        decoration: BoxDecoration(
-                          color: Colors.redAccent.withValues(alpha: 0.10),
-                          borderRadius: BorderRadius.circular(8),
-                          border: Border.all(
-                            color: Colors.redAccent.withValues(alpha: 0.35),
-                          ),
-                        ),
-                        child: SelectableText(
-                          error!,
-                          style: monoStyle(
-                            fontSize: 12,
-                            color: Colors.redAccent,
-                          ),
-                        ),
+                      Builder(
+                        builder: (context) {
+                          final errColor = Theme.of(context).colorScheme.error;
+                          return Container(
+                            padding: const EdgeInsets.all(10),
+                            decoration: BoxDecoration(
+                              color: errColor.withValues(alpha: 0.10),
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(
+                                color: errColor.withValues(alpha: 0.35),
+                              ),
+                            ),
+                            child: SelectableText(
+                              error!,
+                              style: monoStyle(fontSize: 12, color: errColor),
+                            ),
+                          );
+                        },
                       ),
                     ],
                     const SizedBox(height: 18),
@@ -789,7 +791,7 @@ class _SubscriptionDetailState extends State<SubscriptionDetail> {
               ),
               TextButton(
                 style: TextButton.styleFrom(
-                  foregroundColor: Colors.redAccent.shade100,
+                  foregroundColor: Theme.of(context).colorScheme.error,
                 ),
                 onPressed: busy
                     ? null

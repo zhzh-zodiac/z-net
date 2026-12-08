@@ -54,7 +54,7 @@ class ZnetPalette extends ThemeExtension<ZnetPalette> {
     amber: Color(0xFFF59E0B),
     textPrimary: Color(0xFFF1F5F9),
     textSecondary: Color(0xFF94A3B8),
-    textMuted: Color(0xFF64748B),
+    textMuted: Color(0xFF7C8EA6),
     switchOff: Color(0xFF273042),
   );
 
@@ -71,7 +71,7 @@ class ZnetPalette extends ThemeExtension<ZnetPalette> {
     amber: Color(0xFFD97706),
     textPrimary: Color(0xFF0F172A),
     textSecondary: Color(0xFF475569),
-    textMuted: Color(0xFF94A3B8),
+    textMuted: Color(0xFF64748B),
     switchOff: Color(0xFFCBD5E1),
   );
 
@@ -158,7 +158,20 @@ ThemeData znetTheme(Brightness brightness) {
         outline: palette.borderStrong,
         outlineVariant: palette.border,
         error: dark ? const Color(0xFFF87171) : const Color(0xFFDC2626),
+        onError: Colors.white,
+        inverseSurface: dark
+            ? const Color(0xFFF1F5F9)
+            : const Color(0xFF1E293B),
+        onInverseSurface: dark
+            ? const Color(0xFF0F172A)
+            : const Color(0xFFF8FAFC),
       );
+  final snackBg = dark ? palette.surfaceHover : const Color(0xFF1E293B);
+  final snackFg = dark ? palette.textPrimary : const Color(0xFFF8FAFC);
+  final baseTypography = Typography.material2021(
+    platform: TargetPlatform.macOS,
+    colorScheme: scheme,
+  );
   return ThemeData(
     useMaterial3: true,
     brightness: brightness,
@@ -180,6 +193,12 @@ ThemeData znetTheme(Brightness brightness) {
     dialogTheme: DialogThemeData(
       backgroundColor: palette.surface,
       elevation: 0,
+      titleTextStyle: TextStyle(
+        color: palette.textPrimary,
+        fontSize: 17,
+        fontWeight: FontWeight.w600,
+      ),
+      contentTextStyle: TextStyle(color: palette.textSecondary, fontSize: 13),
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(16),
         side: BorderSide(color: palette.borderStrong),
@@ -190,10 +209,48 @@ ThemeData znetTheme(Brightness brightness) {
       scrimColor: Colors.black.withValues(alpha: dark ? 0.55 : 0.25),
     ),
     snackBarTheme: SnackBarThemeData(
-      backgroundColor: dark ? palette.surfaceHover : const Color(0xFF1E293B),
-      contentTextStyle: TextStyle(color: palette.textPrimary, fontSize: 13),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+      backgroundColor: snackBg,
+      contentTextStyle: TextStyle(color: snackFg, fontSize: 13),
+      actionTextColor: dark ? palette.accent : const Color(0xFF5EEAD4),
+      closeIconColor: dark ? palette.textSecondary : const Color(0xFFCBD5E1),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(10),
+        side: dark ? BorderSide(color: palette.borderStrong) : BorderSide.none,
+      ),
       behavior: SnackBarBehavior.floating,
+    ),
+    tooltipTheme: TooltipThemeData(
+      decoration: BoxDecoration(
+        color: const Color(0xFF1E293B),
+        borderRadius: BorderRadius.circular(6),
+        border: dark ? Border.all(color: palette.borderStrong) : null,
+      ),
+      textStyle: const TextStyle(color: Color(0xFFF8FAFC), fontSize: 12),
+    ),
+    chipTheme: ChipThemeData(
+      backgroundColor: palette.surfaceHover,
+      selectedColor: palette.accentSoft,
+      checkmarkColor: palette.accent,
+      side: BorderSide(color: palette.border),
+      labelStyle: TextStyle(color: palette.textPrimary, fontSize: 12.5),
+      secondaryLabelStyle: TextStyle(
+        color: palette.accent,
+        fontSize: 12.5,
+        fontWeight: FontWeight.w600,
+      ),
+    ),
+    listTileTheme: ListTileThemeData(
+      textColor: palette.textPrimary,
+      iconColor: palette.textSecondary,
+      subtitleTextStyle: TextStyle(color: palette.textSecondary, fontSize: 12),
+    ),
+    popupMenuTheme: PopupMenuThemeData(
+      color: palette.surface,
+      textStyle: TextStyle(color: palette.textPrimary, fontSize: 13),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(10),
+        side: BorderSide(color: palette.borderStrong),
+      ),
     ),
     dividerTheme: DividerThemeData(color: palette.border, thickness: 1),
     inputDecorationTheme: InputDecorationTheme(
@@ -254,18 +311,27 @@ ThemeData znetTheme(Brightness brightness) {
       indicatorColor: palette.accentSoft,
       height: 60,
       elevation: 0,
-      labelTextStyle: WidgetStatePropertyAll(
-        TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600),
+      iconTheme: WidgetStateProperty.resolveWith(
+        (states) => IconThemeData(
+          color: states.contains(WidgetState.selected)
+              ? palette.accent
+              : palette.textSecondary,
+        ),
+      ),
+      labelTextStyle: WidgetStateProperty.resolveWith(
+        (states) => TextStyle(
+          fontSize: 11.5,
+          fontWeight: FontWeight.w600,
+          color: states.contains(WidgetState.selected)
+              ? palette.accent
+              : palette.textSecondary,
+        ),
       ),
     ),
-    textTheme:
-        Typography.material2021(
-          platform: TargetPlatform.macOS,
-          colorScheme: scheme,
-        ).black.apply(
-          bodyColor: palette.textPrimary,
-          displayColor: palette.textPrimary,
-        ),
+    textTheme: (dark ? baseTypography.white : baseTypography.black).apply(
+      bodyColor: palette.textPrimary,
+      displayColor: palette.textPrimary,
+    ),
   );
 }
 
@@ -294,7 +360,7 @@ Color latencyColor(BuildContext context, Object? latency) {
   if (latency is! num) return palette.textMuted;
   if (latency < 100) return palette.accent;
   if (latency <= 250) return palette.amber;
-  return const Color(0xFFF87171);
+  return Theme.of(context).colorScheme.error;
 }
 
 /// 无边框、纯白圆形滑块的精简开关（替代 Material 3 大号 Switch）。
