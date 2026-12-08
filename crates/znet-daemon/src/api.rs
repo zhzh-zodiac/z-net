@@ -449,6 +449,14 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
         Request::PeerExitsDiscover { peer } => Response::ok(json!({"peer": peer, "exits": []})),
         Request::UpsertOutbound { outbound } => {
             mutation_response(state.update_config(None, |config| {
+                if let OutboundConfig::PeerExit { peer, .. } = outbound {
+                    let local_vip = config.network.virtual_ipv4.addr();
+                    if *peer == local_vip {
+                        return Err(NetError::Config(format!(
+                            "peer-exit target {peer} matches this device's own virtual IP ({local_vip}); cannot point a peer exit to yourself"
+                        )));
+                    }
+                }
                 if let Some(existing) = config
                     .outbounds
                     .iter_mut()
@@ -944,6 +952,13 @@ fn outbound_view(outbound: &OutboundConfig) -> Value {
             sni,
             skip_cert_verify,
             ..
+        }
+        | OutboundConfig::Vless {
+            name,
+            server,
+            sni,
+            skip_cert_verify,
+            ..
         } => {
             let port = server
                 .rsplit_once(':')
@@ -1113,6 +1128,21 @@ fn apply_net_join(
         .map(str::to_owned);
     if let Some(name) = &instance {
         EasyTierConfig::new(name.as_str(), &joined.network_name, joined.virtual_ipv4).validate()?;
+    }
+    // 同一张组网内校验虚拟 IP 是否已被在线对端占用，防止 VIP 冲突导致路由抢占和反复掉线。
+    let snapshot = state.status();
+    if snapshot.network_name.as_deref() == Some(joined.network_name.as_str()) {
+        let target_ip = joined.virtual_ipv4.addr();
+        if let Some(conflict) = snapshot
+            .peers
+            .iter()
+            .find(|peer| peer.vip.is_some_and(|vip| vip == target_ip))
+        {
+            return Err(NetError::Config(format!(
+                "virtual IP {target_ip} conflicts with online peer {:?}; please choose a unique virtual IP",
+                conflict.hostname
+            )));
+        }
     }
     let secret = network_secret
         .map(str::trim)
@@ -2371,6 +2401,86 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
         assert!(!saved.network.enabled);
         assert_eq!(saved.network.network_name, original_network.network_name);
         assert_eq!(saved.network.virtual_ipv4, original_network.virtual_ipv4);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn upsert_outbound_rejects_peer_exit_pointing_to_self() {
+        let path = std::env::temp_dir().join(format!(
+            "znet-api-self-peer-exit-{}.toml",
+            std::process::id()
+        ));
+        let state = configured_state(path.clone());
+        let local_vip = state
+            .runtime()
+            .unwrap()
+            .config()
+            .network
+            .virtual_ipv4
+            .addr();
+        let resp = handle(
+            &state,
+            &Request::UpsertOutbound {
+                outbound: OutboundConfig::PeerExit {
+                    name: "self-loop".into(),
+                    peer: local_vip,
+                    port: 10802,
+                    username: None,
+                    password: None,
+                },
+            },
+        );
+        assert!(!resp.is_ok(), "pointing peer-exit to self must fail");
+        let err = resp.error.unwrap_or_default();
+        assert!(
+            err.contains("matches this device's own virtual IP"),
+            "unexpected error: {err}"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn net_join_rejects_virtual_ip_conflicting_with_online_peer() {
+        let path = std::env::temp_dir().join(format!(
+            "znet-api-vip-conflict-{}.toml",
+            std::process::id()
+        ));
+        let state = configured_state(path.clone());
+        let net_name = state
+            .runtime()
+            .unwrap()
+            .config()
+            .network
+            .network_name
+            .clone();
+        state.set_network_config(
+            net_name.clone(),
+            Some(stdlib_net("10.144.0.3/24")),
+            Vec::new(),
+            Vec::new(),
+        );
+        let mut peer = znet_overlay::PeerInfo::new(42, "znet-zz-pc");
+        peer.vip = Some("10.144.0.9".parse().unwrap());
+        state.update_overlay(vec![peer], Some(stdlib_net("10.144.0.3/24")));
+
+        let resp = handle(
+            &state,
+            &Request::NetJoin {
+                instance_name: None,
+                network_name: net_name,
+                virtual_ipv4: "10.144.0.9/24".into(),
+                peers: vec!["tcp://router.lan:11010".into()],
+                network_secret: None,
+                subnets: None,
+                enable_exit_node: None,
+            },
+        );
+        assert!(!resp.is_ok(), "conflicting VIP must be rejected");
+        let err = resp.error.unwrap_or_default();
+        assert!(
+            err.contains("conflicts with online peer") && err.contains("znet-zz-pc"),
+            "unexpected error: {err}"
+        );
         let _ = std::fs::remove_file(path);
     }
 

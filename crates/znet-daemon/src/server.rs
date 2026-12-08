@@ -138,8 +138,19 @@ impl BoundControlServer {
             Self::Unix(listener) => tokio::spawn(serve_connection(listener.accept().await?.0,state)),
         })
     }
-    pub async fn serve(self,state: Arc<DaemonState>) -> std::io::Result<()> {
-        loop { self.accept(state.clone()).await?; }
+    pub async fn serve(self, state: Arc<DaemonState>) -> std::io::Result<()> {
+        loop {
+            if let Err(err) = self.accept(state.clone()).await {
+                // 瞬时错误（例如 EMFILE 打开文件数短暂耗尽、ECONNABORTED 客户端提前断开）
+                // 绝不能退出循环关闭控制面监听 socket，否则主进程活着但控制面永久失联。
+                crate::logging::warn(
+                    "control-server",
+                    format!("accept failed ({err}); backing off 100ms"),
+                );
+                eprintln!("znetd: warning: control server accept failed ({err}); retrying");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
     }
 }
 

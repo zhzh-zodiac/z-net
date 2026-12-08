@@ -983,6 +983,61 @@ extension _NetworkPageExt on _DashboardState {
                     ),
                   ),
                 ],
+                ...() {
+                  final localVipRaw = '${_status['virtual_ipv4'] ?? ''}'.trim();
+                  final localIp = localVipRaw.split('/').first.trim();
+                  final conflictPeers = <String>[];
+                  if (localIp.isNotEmpty) {
+                    for (final p in peers) {
+                      final pVip = '${p['vip'] ?? ''}'.split('/').first.trim();
+                      if (pVip == localIp) {
+                        final host = '${p['hostname'] ?? p['peer_id'] ?? '未知设备'}'.trim();
+                        conflictPeers.add(host);
+                      }
+                    }
+                  }
+                  if (conflictPeers.isEmpty) return const <Widget>[];
+                  final errColor = Theme.of(context).colorScheme.error;
+                  return <Widget>[
+                    const SizedBox(height: 10),
+                    Container(
+                      key: const Key('vip-conflict-banner'),
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 8,
+                      ),
+                      decoration: BoxDecoration(
+                        color: errColor.withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(
+                          color: errColor.withValues(alpha: 0.45),
+                        ),
+                      ),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Icon(
+                            Icons.warning_amber_rounded,
+                            size: 16,
+                            color: errColor,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              '检测到虚拟 IP 冲突：$localIp 同时被本机与 ${conflictPeers.join('、')} 使用，会导致组网掉线及出口不可用。请点击「配置组网」修改其中一台设备的虚拟 IP。',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                color: errColor,
+                                height: 1.35,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ];
+                }(),
               ],
             ),
           ),

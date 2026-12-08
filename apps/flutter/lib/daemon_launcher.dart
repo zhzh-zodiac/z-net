@@ -188,6 +188,12 @@ cat > "\$plist" <<'PLIST'
   </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
+  <key>SoftResourceLimits</key><dict>
+    <key>NumberOfFiles</key><integer>65536</integer>
+  </dict>
+  <key>HardResourceLimits</key><dict>
+    <key>NumberOfFiles</key><integer>65536</integer>
+  </dict>
   <key>StandardOutPath</key><string>/Library/Logs/z-net/znetd.log</string>
   <key>StandardErrorPath</key><string>/Library/Logs/z-net/znetd.log</string>
 </dict></plist>
