@@ -287,25 +287,28 @@ impl SubscriptionFetcher {
             {
                 return Err(bad("compressed subscriptions are unsupported"));
             }
+            let body = read_body(&mut stream, &headers).await?;
+            let body = String::from_utf8(body).map_err(|_| bad("subscription is not UTF-8"))?;
             if headers
                 .get("content-type")
                 .is_some_and(|s| s.to_ascii_lowercase().contains("text/html"))
             {
-                return Err(bad("HTML is not a subscription"));
+                let lower = body
+                    .trim_start_matches('\u{feff}')
+                    .trim_start()
+                    .to_ascii_lowercase();
+                if lower.contains("<!doctype") || lower.contains("<html") {
+                    return Err(bad("HTML is not a subscription"));
+                }
             }
-            let body = read_body(&mut stream, &headers).await?;
             return Ok(FetchResponse {
-                body: String::from_utf8(body).map_err(|_| bad("subscription is not UTF-8"))?,
+                body,
                 userinfo: headers
                     .get("subscription-userinfo")
                     .map(|v| SubscriptionUserInfo::parse(v)),
-                profile_title: headers.get("content-disposition").and_then(|s| {
-                    s.split(';').find_map(|p| {
-                        p.trim()
-                            .strip_prefix("filename=")
-                            .map(|v| v.trim_matches('"').to_owned())
-                    })
-                }),
+                profile_title: headers
+                    .get("content-disposition")
+                    .and_then(|s| parse_content_disposition_filename(s)),
                 update_interval_hours: headers
                     .get("profile-update-interval")
                     .and_then(|s| s.parse().ok()),
@@ -313,6 +316,32 @@ impl SubscriptionFetcher {
         }
         unreachable!()
     }
+}
+fn parse_content_disposition_filename(header: &str) -> Option<String> {
+    let mut plain = None;
+    for part in header.split(';').map(str::trim) {
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim().trim_matches('"');
+        if key.eq_ignore_ascii_case("filename*") {
+            if let Some((_, encoded)) = val.split_once("''") {
+                let decoded = url::form_urlencoded::parse(
+                    format!("x={}", encoded.replace('+', "%2B")).as_bytes(),
+                )
+                .next()
+                .map(|(_, v)| v.into_owned())
+                .unwrap_or_default();
+                if !decoded.is_empty() {
+                    return Some(decoded);
+                }
+            }
+        } else if key.eq_ignore_ascii_case("filename") && !val.is_empty() {
+            plain = Some(val.to_owned());
+        }
+    }
+    plain
 }
 fn bad(s: impl Into<String>) -> NetError {
     NetError::Config(s.into())

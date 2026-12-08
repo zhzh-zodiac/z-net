@@ -645,3 +645,46 @@ async fn fetch_route_uses_ip_target_for_literal_hosts() {
         server.await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn text_html_header_allows_non_html_subscription_and_decodes_rfc5987_filename() {
+    let transport = Arc::new(MockTransport::new());
+    let yaml_body = "proxies:\n  - { name: 'HK 01', type: trojan, server: 198.51.100.1, port: 443, password: secret }\n";
+    let server = mock_response(
+        transport.clone(),
+        "192.0.2.70:80",
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Disposition: attachment;filename*=UTF-8''%E5%AE%9D%E5%8F%AF%E6%A2%A6\r\nContent-Length: {}\r\n\r\n{yaml_body}",
+            yaml_body.len()
+        ),
+    )
+    .await;
+    let fetcher = SubscriptionFetcher::new(transport, Arc::new(StaticHostResolver::default()));
+    let mut config = sub();
+    config.url = "http://192.0.2.70/sub".into();
+    let resp = fetcher.fetch(&config).await.unwrap();
+    assert_eq!(resp.profile_title.as_deref(), Some("宝可梦"));
+    let cache = resp.parse(&config).unwrap();
+    assert_eq!(cache.nodes.len(), 1);
+    assert_eq!(cache.profile_title.as_deref(), Some("宝可梦"));
+    server.await.unwrap();
+
+    // Actual HTML body with text/html Content-Type must still be rejected.
+    let transport = Arc::new(MockTransport::new());
+    let html_body = "<!doctype html><html><body>Login required</body></html>";
+    let server = mock_response(
+        transport.clone(),
+        "192.0.2.71:80",
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Length: {}\r\n\r\n{html_body}",
+            html_body.len()
+        ),
+    )
+    .await;
+    let fetcher = SubscriptionFetcher::new(transport, Arc::new(StaticHostResolver::default()));
+    let mut config = sub();
+    config.url = "http://192.0.2.71/sub".into();
+    let err = fetcher.fetch(&config).await.unwrap_err().to_string();
+    assert!(err.contains("HTML is not a subscription"), "unexpected error: {err}");
+    server.await.unwrap();
+}
