@@ -21,6 +21,14 @@ done
 rm -f /var/run/znetd.sock
 rm -f "$helper"
 install -m 755 "$source_bin" "$helper"
+source_bin_dir="$(dirname "$source_bin")"
+helper_dir="$(dirname "$helper")"
+for companion in easytier-core easytier-cli; do
+  if [[ -f "$source_bin_dir/$companion" ]]; then
+    rm -f "$helper_dir/$companion"
+    install -m 755 "$source_bin_dir/$companion" "$helper_dir/$companion"
+  fi
+done
 if [[ ! -f "$config" ]]; then
   user="${SUDO_USER:-}"
   if [[ -z "$user" ]]; then echo 'SUDO_USER is required to migrate config.' >&2; exit 1; fi

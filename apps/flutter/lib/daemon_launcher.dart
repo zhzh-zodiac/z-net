@@ -20,6 +20,10 @@ class DaemonLauncher {
   static const String macosHelperSocket = '/var/run/znetd.sock';
   static const String macosHelperBinary = '/usr/local/libexec/znet/znetd';
   static const String macosHelperLogPath = '/Library/Logs/z-net/znetd.log';
+  static const List<String> macosHelperCompanionBinaries = [
+    'easytier-core',
+    'easytier-cli',
+  ];
 
   /// Computes `<size>:<mtime_secs>` for the bundled `znetd` binary.
   String? bundledDaemonFingerprint() {
@@ -54,23 +58,61 @@ class DaemonLauncher {
   }
 
   /// Returns true when a macOS root helper is installed but differs from the
-  /// newer `znetd` bundled with this app (so the UI can prompt a 1-click update).
+  /// newer `znetd` (or its bundled companion binaries) shipped with this app
+  /// (so the UI can prompt a 1-click update).
   bool isMacosHelperOutdated() {
     if (!Platform.isMacOS) return false;
-    final installed = File(macosHelperBinary);
-    if (!installed.existsSync()) return false;
     final bundledPath = _findDaemonBinary();
     if (bundledPath == null || bundledPath == macosHelperBinary) return false;
-    final bundled = File(bundledPath);
+    return isMacosHelperOutdatedAt(
+      bundledDaemonPath: bundledPath,
+      installedDaemonPath: macosHelperBinary,
+    );
+  }
+
+  /// Testable core of [isMacosHelperOutdated]: compares the installed `znetd`
+  /// and any bundled companion binaries (`easytier-core`, `easytier-cli`)
+  /// against the copies beside [installedDaemonPath].
+  static bool isMacosHelperOutdatedAt({
+    required String bundledDaemonPath,
+    required String installedDaemonPath,
+  }) {
+    final installed = File(installedDaemonPath);
+    if (!installed.existsSync()) return false;
+    final bundled = File(bundledDaemonPath);
     if (!bundled.existsSync()) return false;
     try {
-      final installedStat = installed.statSync();
-      final bundledStat = bundled.statSync();
-      return bundledStat.size != installedStat.size ||
-          bundledStat.modified.isAfter(installedStat.modified);
+      if (_isBinaryOutdated(bundled: bundled, installed: installed)) {
+        return true;
+      }
+      final bundledDir = bundled.parent.path;
+      final installedDir = installed.parent.path;
+      for (final name in macosHelperCompanionBinaries) {
+        final bundledCompanion = File('$bundledDir/$name');
+        if (!bundledCompanion.existsSync()) continue;
+        final installedCompanion = File('$installedDir/$name');
+        if (!installedCompanion.existsSync()) return true;
+        if (_isBinaryOutdated(
+          bundled: bundledCompanion,
+          installed: installedCompanion,
+        )) {
+          return true;
+        }
+      }
+      return false;
     } catch (_) {
       return false;
     }
+  }
+
+  static bool _isBinaryOutdated({
+    required File bundled,
+    required File installed,
+  }) {
+    final installedStat = installed.statSync();
+    final bundledStat = bundled.statSync();
+    return bundledStat.size != installedStat.size ||
+        bundledStat.modified.isAfter(installedStat.modified);
   }
 
   static String _psQuote(String value) => value.replaceAll("'", "''");
@@ -115,6 +157,16 @@ rm -f /var/run/znetd.sock
 # 先删除旧文件再安装，确保 Apple Silicon 使用全新 inode 避免 AMFI 缓存冲突
 rm -f "\$helper"
 install -m 755 "\$source_bin" "\$helper"
+
+# 一并同步同目录下的 EasyTier 兄弟二进制，供 launchd 下的 znetd 直接解析
+source_bin_dir="\$(dirname "\$source_bin")"
+helper_dir="\$(dirname "\$helper")"
+for companion in easytier-core easytier-cli; do
+  if [[ -f "\$source_bin_dir/\$companion" ]]; then
+    rm -f "\$helper_dir/\$companion"
+    install -m 755 "\$source_bin_dir/\$companion" "\$helper_dir/\$companion"
+  fi
+done
 
 if [[ ! -f "\$target_cfg" || ( -f "\$source_cfg" && "\$source_cfg" -nt "\$target_cfg" ) ]]; then
   install -m 600 "\$source_cfg" "\$target_cfg"

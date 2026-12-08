@@ -27,11 +27,82 @@ void main() {
     );
     expect(script, contains('com.znet.daemon'));
     expect(script, contains('/usr/local/libexec/znet/znetd'));
+    expect(script, contains('easytier-core'));
+    expect(script, contains('easytier-cli'));
     expect(script, contains('/var/run/znetd.sock'));
     expect(script, contains('--service'));
     expect(script, contains('subscriptions'));
     expect(script, contains("O'\\''Brien"));
     expect(script, contains('launchctl bootstrap system'));
+  });
+
+  test('isMacosHelperOutdatedAt detects missing or stale EasyTier companions', () async {
+    final temp = await Directory.systemTemp.createTemp('znet-helper-test-');
+    addTearDown(() => temp.delete(recursive: true));
+
+    final bundledDir = await Directory('${temp.path}/bundled').create();
+    final installedDir = await Directory('${temp.path}/installed').create();
+
+    final bundledZnetd = File('${bundledDir.path}/znetd')
+      ..writeAsStringSync('znetd-v1');
+    final installedZnetd = File('${installedDir.path}/znetd')
+      ..writeAsStringSync('znetd-v1');
+    final t0 = DateTime.utc(2026, 1, 1, 0, 0, 0);
+    bundledZnetd.setLastModifiedSync(t0);
+    installedZnetd.setLastModifiedSync(t0);
+
+    // No bundled EasyTier companions -> up to date.
+    expect(
+      DaemonLauncher.isMacosHelperOutdatedAt(
+        bundledDaemonPath: bundledZnetd.path,
+        installedDaemonPath: installedZnetd.path,
+      ),
+      isFalse,
+    );
+
+    // Bundled easytier-core / easytier-cli exist, but installed copies are missing -> outdated.
+    final bundledCore = File('${bundledDir.path}/easytier-core')
+      ..writeAsStringSync('core-v1')
+      ..setLastModifiedSync(t0);
+    final bundledCli = File('${bundledDir.path}/easytier-cli')
+      ..writeAsStringSync('cli-v1')
+      ..setLastModifiedSync(t0);
+    expect(
+      DaemonLauncher.isMacosHelperOutdatedAt(
+        bundledDaemonPath: bundledZnetd.path,
+        installedDaemonPath: installedZnetd.path,
+      ),
+      isTrue,
+    );
+
+    // Copy both companions with matching size and mtime -> up to date.
+    final installedCore = File('${installedDir.path}/easytier-core')
+      ..writeAsStringSync('core-v1')
+      ..setLastModifiedSync(t0);
+    File('${installedDir.path}/easytier-cli')
+      ..writeAsStringSync('cli-v1')
+      ..setLastModifiedSync(t0);
+    expect(
+      DaemonLauncher.isMacosHelperOutdatedAt(
+        bundledDaemonPath: bundledZnetd.path,
+        installedDaemonPath: installedZnetd.path,
+      ),
+      isFalse,
+    );
+
+    // Newer or different-sized bundled easytier-core -> outdated.
+    bundledCore
+      ..writeAsStringSync('core-v2-longer')
+      ..setLastModifiedSync(t0);
+    expect(installedCore.existsSync(), isTrue);
+    expect(bundledCli.existsSync(), isTrue);
+    expect(
+      DaemonLauncher.isMacosHelperOutdatedAt(
+        bundledDaemonPath: bundledZnetd.path,
+        installedDaemonPath: installedZnetd.path,
+      ),
+      isTrue,
+    );
   });
 
   test('external TCP daemon receives pause request on graceful exit', () async {
