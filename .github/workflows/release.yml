@@ -1,0 +1,259 @@
+name: Release Package
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version_label:
+        description: 'Artifact version suffix (defaults to short SHA)'
+        required: false
+        default: ''
+      skip_tests:
+        description: 'Skip unit tests before packaging'
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  EASYTIER_VERSION: v2.6.4
+  WINTUN_VERSION: '0.14.1'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-macos:
+    name: Package macOS (arm64)
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version label
+        id: meta
+        shell: bash
+        env:
+          VERSION_LABEL: ${{ inputs.version_label }}
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            ver="${GITHUB_REF_NAME}"
+          elif [[ -n "${VERSION_LABEL}" ]]; then
+            ver="${VERSION_LABEL}"
+          else
+            ver="${GITHUB_SHA::7}"
+          fi
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Download EasyTier (${{ env.EASYTIER_VERSION }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          zip_path="${tmp_dir}/easytier.zip"
+          url="https://github.com/EasyTier/EasyTier/releases/download/${EASYTIER_VERSION}/easytier-macos-aarch64-${EASYTIER_VERSION}.zip"
+          curl -fsSL --retry 3 --retry-delay 2 -o "${zip_path}" "${url}"
+          unzip -q "${zip_path}" -d "${tmp_dir}/extract"
+          mkdir -p easytier
+          for bin in easytier-core easytier-cli; do
+            found="$(find "${tmp_dir}/extract" -type f -name "${bin}" | head -n 1)"
+            [[ -n "${found}" ]] || { echo "Missing ${bin} in EasyTier archive" >&2; exit 1; }
+            install -m 755 "${found}" "easytier/${bin}"
+          done
+          ls -la easytier/
+
+      - name: Run Rust & Flutter tests
+        if: ${{ !inputs.skip_tests }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --workspace
+          (cd apps/flutter && flutter pub get && flutter analyze && flutter test)
+
+      - name: Fetch Flutter dependencies
+        if: ${{ inputs.skip_tests }}
+        working-directory: apps/flutter
+        run: flutter pub get
+
+      - name: Package macOS app & DMG
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/package-macos.sh --dmg
+          ver="${{ steps.meta.outputs.version }}"
+          dmg_out="dist/z-net-${ver}-macos-arm64.dmg"
+          mv dist/z-net-macos-arm64.dmg "${dmg_out}"
+          ls -lh "${dmg_out}"
+          echo "artifact=${dmg_out}" >> "$GITHUB_OUTPUT"
+        id: pkg
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: z-net-macos-arm64
+          path: ${{ steps.pkg.outputs.artifact }}
+          if-no-files-found: error
+
+  build-windows:
+    name: Package Windows (x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version label
+        id: meta
+        shell: pwsh
+        env:
+          VERSION_LABEL: ${{ inputs.version_label }}
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $ver = $env:GITHUB_REF_NAME
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:VERSION_LABEL)) {
+            $ver = $env:VERSION_LABEL.Trim()
+          } else {
+            $ver = $env:GITHUB_SHA.Substring(0, 7)
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Download Wintun (${{ env.WINTUN_VERSION }}) & EasyTier (${{ env.EASYTIER_VERSION }})
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $deps = Join-Path $env:RUNNER_TEMP 'znet-deps'
+          New-Item -ItemType Directory -Path $deps -Force | Out-Null
+
+          # 1) Wintun amd64 DLL
+          $wintunZip = Join-Path $deps 'wintun.zip'
+          Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-$($env:WINTUN_VERSION).zip" -OutFile $wintunZip
+          $wintunDir = Join-Path $deps 'wintun'
+          Expand-Archive -Path $wintunZip -DestinationPath $wintunDir -Force
+          $wintunDll = Join-Path $wintunDir 'wintun\bin\amd64\wintun.dll'
+          if (-not (Test-Path -LiteralPath $wintunDll)) {
+            throw "wintun.dll not found at $wintunDll"
+          }
+          Copy-Item -LiteralPath $wintunDll -Destination 'wintun.dll' -Force
+
+          # 2) EasyTier Windows x86_64 binaries
+          $etZip = Join-Path $deps 'easytier.zip'
+          $etUrl = "https://github.com/EasyTier/EasyTier/releases/download/$($env:EASYTIER_VERSION)/easytier-windows-x86_64-$($env:EASYTIER_VERSION).zip"
+          Invoke-WebRequest -Uri $etUrl -OutFile $etZip
+          $etDir = Join-Path $deps 'easytier'
+          Expand-Archive -Path $etZip -DestinationPath $etDir -Force
+          New-Item -ItemType Directory -Path 'easytier' -Force | Out-Null
+          foreach ($name in @('easytier-core.exe', 'easytier-cli.exe', 'Packet.dll')) {
+            $found = Get-ChildItem -Path $etDir -Recurse -File -Filter $name | Select-Object -First 1
+            if (-not $found) {
+              throw "Missing $name in EasyTier archive"
+            }
+            Copy-Item -LiteralPath $found.FullName -Destination (Join-Path 'easytier' $name) -Force
+          }
+          Get-ChildItem easytier
+
+      - name: Run Rust & Flutter tests
+        if: ${{ !inputs.skip_tests }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test --workspace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Push-Location apps\flutter
+          try {
+            flutter pub get
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            flutter analyze
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            flutter test
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Fetch Flutter dependencies
+        if: ${{ inputs.skip_tests }}
+        working-directory: apps/flutter
+        run: flutter pub get
+
+      - name: Package Windows portable bundle
+        id: pkg
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package-windows.ps1 -WintunDll wintun.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $bundleDir = 'dist\z-net-windows-x64'
+          foreach ($req in @('z-net.exe', 'znetd.exe', 'znet-cli.exe', 'wintun.dll', 'easytier-core.exe', 'easytier-cli.exe', 'Packet.dll')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $bundleDir $req))) {
+              throw "Missing required file in Windows bundle: $req"
+            }
+          }
+
+          $ver = '${{ steps.meta.outputs.version }}'
+          $zipPath = "dist\z-net-$ver-windows-x64.zip"
+          if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+          Compress-Archive -Path $bundleDir -DestinationPath $zipPath -CompressionLevel Optimal
+          Get-Item $zipPath | Format-Table Name,Length
+          "artifact=$zipPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: z-net-windows-x64
+          path: ${{ steps.pkg.outputs.artifact }}
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-macos, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: release-assets
+        run: |
+          sha256sum z-net-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/z-net-*
+            release-assets/SHA256SUMS.txt
