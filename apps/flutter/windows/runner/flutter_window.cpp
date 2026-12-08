@@ -187,18 +187,26 @@ void FlutterWindow::RestoreWindowPlacement() {
   if (!GetWindowRect(handle, &current)) {
     return;
   }
-  const LONG window_width = current.right - current.left;
-  const LONG window_height = current.bottom - current.top;
-  LONG x = work.left + (work.right - work.left - window_width) / 2;
-  LONG y = work.top + (work.bottom - work.top - window_height) / 2;
+  const LONG work_width = work.right - work.left;
+  const LONG work_height = work.bottom - work.top;
+  LONG window_width = current.right - current.left;
+  LONG window_height = current.bottom - current.top;
+  if (work_width > 0 && window_width > work_width) {
+    window_width = work_width;
+  }
+  if (work_height > 0 && window_height > work_height) {
+    window_height = work_height;
+  }
+  LONG x = work.left + (work_width - window_width) / 2;
+  LONG y = work.top + (work_height - window_height) / 2;
   if (x < work.left) {
     x = work.left;
   }
   if (y < work.top) {
     y = work.top;
   }
-  SetWindowPos(handle, nullptr, x, y, 0, 0,
-               SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE);
+  SetWindowPos(handle, nullptr, x, y, window_width, window_height,
+               SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 void FlutterWindow::SaveWindowPlacement() {
