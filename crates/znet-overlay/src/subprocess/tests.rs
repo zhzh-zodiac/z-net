@@ -298,6 +298,12 @@ fn native_tun_mode_spawns_config_file_and_waits_for_rpc_portal() {
     let lines: Vec<&str> = argv.lines().collect();
     assert_eq!(lines.first().copied(), Some("-c"));
     let toml_path = PathBuf::from(lines[1]);
+    assert_eq!(lines.get(2).copied(), Some("--rpc-portal"));
+    assert_eq!(
+        lines.get(3).copied(),
+        Some(cfg.rpc_portal.as_str()),
+        "native TUN mode must pass --rpc-portal on argv: {lines:?}"
+    );
     let toml = std::fs::read_to_string(&toml_path).unwrap();
     assert!(toml.contains("no_tun = false"), "{toml}");
     assert!(toml.contains("bind_device = true"), "{toml}");

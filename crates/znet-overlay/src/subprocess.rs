@@ -343,7 +343,14 @@ impl EasyTierProvider for SubprocessEasyTierProvider {
             (args, socks5, Some(plane), None)
         } else {
             let cfg_path = write_temp_easytier_config(config, rpc_portal.port())?;
-            let args = vec!["-c".to_owned(), cfg_path.to_string_lossy().into_owned()];
+            let args = vec![
+                "-c".to_owned(),
+                cfg_path.to_string_lossy().into_owned(),
+                // easytier-core 的 `-c` TOML 不解析 `rpc_portal`，必须通过 CLI 参数传入，
+                // 否则非默认端口（如 16888）会回落到 15888 导致就绪探测超时。
+                "--rpc-portal".to_owned(),
+                rpc_portal.to_string(),
+            ];
             (args, rpc_portal, None, Some(cfg_path))
         };
 
