@@ -43,8 +43,8 @@ class ZnetApp extends StatefulWidget {
 }
 
 class _ZnetAppState extends State<ZnetApp> {
-  // 桌面端默认深色：这是「精密仪器」气质的主场；浅色 / 跟随系统仍可在设置里切换。
-  ThemeMode mode = ThemeMode.dark;
+  // 默认跟随系统外观；浅色 / 深色可在侧栏快捷按钮或设置页切换。
+  ThemeMode mode = ThemeMode.system;
   AppLifecycleListener? _lifecycle;
 
   @override
@@ -709,6 +709,7 @@ class _DashboardState extends State<Dashboard> {
             : SizedBox(width: 400, child: _editDrawer()),
         body: SafeArea(
           child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               if (desktop) _sidebar(),
               Expanded(
@@ -717,7 +718,8 @@ class _DashboardState extends State<Dashboard> {
                     : _loadError != null && _status.isEmpty
                     ? _offline()
                     : SingleChildScrollView(
-                        child: Center(
+                        child: Align(
+                          alignment: Alignment.topCenter,
                           child: ConstrainedBox(
                             constraints: const BoxConstraints(maxWidth: 1040),
                             child: Padding(

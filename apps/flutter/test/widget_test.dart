@@ -542,12 +542,7 @@ void main() {
     size(tester, 920, 620);
     await tester.pumpWidget(ZnetApp(client: MockDaemonClient()));
     await tester.pumpAndSettle();
-    expect(
-      Theme.of(tester.element(find.byType(Dashboard))).scaffoldBackgroundColor,
-      darkCanvas,
-    );
-    await tester.tap(find.byKey(const Key('theme-toggle')));
-    await tester.pumpAndSettle();
+    expect(tester.widget<MaterialApp>(find.byType(MaterialApp)).themeMode, ThemeMode.system);
     expect(
       Theme.of(tester.element(find.byType(Dashboard))).scaffoldBackgroundColor,
       lightCanvas,
@@ -557,6 +552,12 @@ void main() {
     expect(
       Theme.of(tester.element(find.byType(Dashboard))).scaffoldBackgroundColor,
       darkCanvas,
+    );
+    await tester.tap(find.byKey(const Key('theme-toggle')));
+    await tester.pumpAndSettle();
+    expect(
+      Theme.of(tester.element(find.byType(Dashboard))).scaffoldBackgroundColor,
+      lightCanvas,
     );
     expect(tester.takeException(), isNull);
   });
@@ -617,5 +618,17 @@ void main() {
       await page(tester, title);
       expect(tester.takeException(), isNull);
     }
+  });
+
+  testWidgets('main content stays top-aligned on tall desktop windows', (
+    tester,
+  ) async {
+    size(tester, 1280, 1400);
+    await tester.pumpWidget(ZnetApp(client: MockDaemonClient()));
+    await tester.pumpAndSettle();
+    final scrollRect = tester.getRect(find.byType(SingleChildScrollView).first);
+    expect(scrollRect.top, 0);
+    expect(scrollRect.height, 1400);
+    expect(tester.takeException(), isNull);
   });
 }
