@@ -63,6 +63,9 @@ pub(crate) fn sync_scene_group(
         let mut scene = SceneRuleGroup::enabled(id, name, outbound).with_rules(rules.clone());
         if let Some(old) = previous.and_then(|group| group.scenes.iter().find(|scene| scene.id == id)) {
             scene.enabled = old.enabled;
+            if id == "proxy" && config.all_node_names().contains(&old.outbound) {
+                scene.outbound.clone_from(&old.outbound);
+            }
         }
         scene
     })
@@ -82,6 +85,32 @@ pub(crate) fn sync_scene_group(
         config.scene_groups.push(group);
     }
     Ok(())
+}
+
+pub(crate) fn fallback_removed_nodes(
+    config: &mut crate::config::ZnetConfig,
+    cache: &SubscriptionCache,
+) {
+    if !config.subscriptions.iter().any(|sub| sub.id == cache.id && sub.enabled) {
+        return;
+    }
+    let group = format!("sub:{}", cache.id);
+    let prefix = format!("{group}/");
+    let nodes: std::collections::HashSet<_> = cache
+        .nodes
+        .iter()
+        .map(|node| node.outbound_name.as_str())
+        .collect();
+    let targets = config.daemon.default_exit.iter_mut().chain(
+        config.scenes.iter_mut()
+            .chain(config.scene_groups.iter_mut().flat_map(|group| &mut group.scenes))
+            .map(|scene| &mut scene.outbound),
+    );
+    for target in targets {
+        if target.starts_with(&prefix) && !nodes.contains(target.as_str()) {
+            target.clone_from(&group);
+        }
+    }
 }
 
 /// 订阅不再贡献节点时，把指向它的默认出口回落到 `direct`。

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'daemon_client.dart';
 import 'theme.dart';
+import 'target_picker.dart';
 
 String subscriptionSummary(Map<String, dynamic> sub) =>
     '已导入 ${sub['node_count']} 节点 · ${DaemonProtocol.objects(sub['regions'] ?? []).length} 地区 · 跳过 ${sub['skipped_count']}'
@@ -513,8 +514,9 @@ Future<void> showSubscriptionDetail(
   BuildContext context,
   DaemonClient client,
   Map<String, dynamic> initial,
-  VoidCallback changed,
-) async {
+  VoidCallback changed, {
+  String? currentExit,
+}) async {
   await showDialog<void>(
     context: context,
     builder: (dialogContext) {
@@ -536,6 +538,7 @@ Future<void> showSubscriptionDetail(
             client: client,
             initial: initial,
             changed: changed,
+            currentExit: currentExit,
           ),
         ),
       );
@@ -549,10 +552,12 @@ class SubscriptionDetail extends StatefulWidget {
     required this.client,
     required this.initial,
     required this.changed,
+    this.currentExit,
   });
   final DaemonClient client;
   final Map<String, dynamic> initial;
   final VoidCallback changed;
+  final String? currentExit;
   @override
   State<SubscriptionDetail> createState() => _SubscriptionDetailState();
 }
@@ -560,7 +565,11 @@ class SubscriptionDetail extends StatefulWidget {
 class _SubscriptionDetailState extends State<SubscriptionDetail> {
   final ScrollController _scrollController = ScrollController();
   late Map<String, dynamic> sub = widget.initial;
-  String? region;
+  late String? region = targetSubscriptionId(currentExit ?? '') == sub['id']
+      ? targetRegion(currentExit!)
+      : null;
+  late String? currentExit = widget.currentExit;
+  String? feedback;
   String query = '';
   String? error;
   bool busy = false;
@@ -576,14 +585,30 @@ class _SubscriptionDetailState extends State<SubscriptionDetail> {
   bool get manual => region == null
       ? sub['select_mode'] == 'manual-select'
       : (sub['region_selections'] as Map? ?? {}).containsKey(region);
-  String? get selected => region == null
-      ? sub['selected_node'] as String?
-      : (sub['region_selections'] as Map? ?? {})[region] as String?;
-  Future<void> act(Future<void> Function() run) async {
+  String? get selected => subscriptionLockedNode(sub, region);
+
+  Future<void> selectNode([Map<String, dynamic>? node]) => act(() async {
+    await widget.client.subscriptionSelect(
+      id: '${sub['id']}',
+      region: region,
+      mode: node == null ? 'auto-urltest' : 'manual-select',
+      node: node?['outbound_name'] as String?,
+    );
+  }, message: node == null ? '已切回自动选优' : '已锁定为「${node['raw_name']}」');
+
+  num? nodeLatency(Map<String, dynamic> node) {
+    final name = node['outbound_name'];
+    return latencies.containsKey(name)
+        ? latencies[name]
+        : node['latency_ms'] as num?;
+  }
+
+  Future<void> act(Future<void> Function() run, {String? message}) async {
     if (busy) return;
     setState(() {
       busy = true;
       error = null;
+      feedback = null;
     });
     try {
       await run();
@@ -596,6 +621,7 @@ class _SubscriptionDetailState extends State<SubscriptionDetail> {
         ).map((r) => r['code']).toSet();
         setState(() {
           sub = next;
+          feedback = message;
           if (region != null && !validRegions.contains(region)) {
             region = null;
           }
@@ -620,14 +646,36 @@ class _SubscriptionDetailState extends State<SubscriptionDetail> {
     final used =
         ((info['upload'] as num?) ?? 0) + ((info['download'] as num?) ?? 0);
     final total = info['total'] as num?;
-    final allNodes = DaemonProtocol.objects(sub['nodes'] ?? []);
-    final nodes = allNodes
-        .where(
-          (n) =>
-              (region == null || n['region_code'] == region) &&
-              '${n['raw_name']}'.toLowerCase().contains(query.toLowerCase()),
-        )
-        .toList();
+    final allNodes = subscriptionNodes(sub);
+    final scopeNodes = allNodes.where(
+      (n) => region == null || n['region_code'] == region,
+    );
+    final nodes = scopeNodes.where((node) {
+      final searchable = [
+        node['raw_name'],
+        node['outbound_name'],
+        node['region_label'],
+        node['protocol'],
+      ].join(' ').toLowerCase();
+      return searchable.contains(query.trim().toLowerCase());
+    }).toList();
+    final locked = selected;
+    final effectiveNode = manual
+        ? scopeNodes
+              .where((node) => node['outbound_name'] == locked)
+              .firstOrNull
+        : fastestSubscriptionNode(scopeNodes, nodeLatency);
+    final ms = effectiveNode == null ? null : nodeLatency(effectiveNode);
+    final effectiveName = manual && locked != null
+        ? subscriptionNodeName(locked, effectiveNode)
+        : effectiveNode?['raw_name'];
+    final value = [
+      if (effectiveName != null) '$effectiveName',
+      if (ms != null) '$ms ms',
+    ].join(' · ');
+    final scope = subscriptionRegionLabel(sub, region);
+    final defaultTarget = locked ?? group;
+    final isDefault = currentExit == defaultTarget || currentExit == group;
     return Padding(
       padding: const EdgeInsets.fromLTRB(20, 18, 20, 14),
       child: Column(
@@ -688,7 +736,8 @@ class _SubscriptionDetailState extends State<SubscriptionDetail> {
                 ? null
                 : (enabled) => act(() async {
                     await widget.client.subscriptionSetImportRules(
-                      '${sub['id']}', enabled,
+                      '${sub['id']}',
+                      enabled,
                     );
                   }),
           ),
@@ -728,12 +777,15 @@ class _SubscriptionDetailState extends State<SubscriptionDetail> {
                 label: Text(busy ? '测速中…' : '测试延迟'),
               ),
               TextButton(
-                onPressed: busy
+                onPressed: busy || isDefault
                     ? null
                     : () => act(() async {
-                        await widget.client.exitSet(group);
-                      }),
-                child: const Text('设为默认出口'),
+                        await widget.client.exitSet(defaultTarget);
+                        if (mounted) {
+                          setState(() => currentExit = defaultTarget);
+                        }
+                      }, message: '已设为默认出口'),
+                child: Text(isDefault ? '✓ 当前默认出口' : '设为默认出口'),
               ),
               TextButton(
                 style: TextButton.styleFrom(
@@ -766,6 +818,39 @@ class _SubscriptionDetailState extends State<SubscriptionDetail> {
             ],
           ),
           const SizedBox(height: 4),
+          Container(
+            key: const Key('subscription-effective-status'),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+            decoration: BoxDecoration(
+              color: palette.accentSoft,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: palette.accentBorder),
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    manual
+                        ? '$scope · 📌 已锁定节点：${value.isEmpty ? '未知节点' : value}'
+                        : '$scope · ⚡ 自动选优（${value.isEmpty ? '暂无测速结果' : '当前最快：$value'}）',
+                  ),
+                ),
+                if (manual)
+                  TextButton(
+                    onPressed: busy ? null : () => selectNode(),
+                    child: const Text('恢复自动'),
+                  ),
+              ],
+            ),
+          ),
+          if (feedback != null)
+            Semantics(
+              liveRegion: true,
+              child: Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text(feedback!, style: TextStyle(color: palette.accent)),
+              ),
+            ),
           Wrap(
             spacing: 6,
             runSpacing: 4,
@@ -818,39 +903,6 @@ class _SubscriptionDetailState extends State<SubscriptionDetail> {
             onChanged: (v) => setState(() => query = v),
           ),
           const SizedBox(height: 6),
-          Row(
-            children: [
-              for (final m in [
-                ('auto-urltest', '自动选优'),
-                ('manual-select', '手动指定'),
-              ])
-                TextButton(
-                  style: TextButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
-                  ),
-                  onPressed: busy
-                      ? null
-                      : () => act(() async {
-                          await widget.client.subscriptionSelect(
-                            id: '${sub['id']}',
-                            region: region,
-                            mode: m.$1,
-                            node: m.$1 == 'manual-select' && nodes.isNotEmpty
-                                ? '${nodes.first['outbound_name']}'
-                                : null,
-                          );
-                        }),
-                  child: Text(
-                    m.$2,
-                    style: TextStyle(
-                      color: manual == (m.$1 == 'manual-select')
-                          ? palette.accent
-                          : palette.textMuted,
-                    ),
-                  ),
-                ),
-            ],
-          ),
           if (error != null) ...[
             const SizedBox(height: 6),
             Container(
@@ -858,7 +910,9 @@ class _SubscriptionDetailState extends State<SubscriptionDetail> {
               decoration: BoxDecoration(
                 color: palette.amber.withValues(alpha: 0.12),
                 borderRadius: BorderRadius.circular(8),
-                border: Border.all(color: palette.amber.withValues(alpha: 0.35)),
+                border: Border.all(
+                  color: palette.amber.withValues(alpha: 0.35),
+                ),
               ),
               child: SelectableText(
                 error!,
@@ -878,66 +932,42 @@ class _SubscriptionDetailState extends State<SubscriptionDetail> {
               child: Scrollbar(
                 controller: _scrollController,
                 thumbVisibility: true,
-                child: ListView.separated(
-                    controller: _scrollController,
-                    padding: const EdgeInsets.symmetric(vertical: 4),
-                    itemCount: nodes.length,
-                    separatorBuilder: (_, _) =>
-                        Divider(height: 1, color: palette.border),
-                    itemBuilder: (context, index) {
-                      final node = nodes[index];
-                      final name = '${node['outbound_name']}';
-                      final ms = latencies.containsKey(name)
-                          ? latencies[name]
-                          : node['latency_ms'];
-                      return ListTile(
-                        key: Key('subscription-node-$name'),
-                        dense: true,
-                        selected: selected == name,
-                        selectedTileColor: palette.accentSoft,
-                        title: Text(
-                          '${node['raw_name']}',
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            color: palette.textPrimary,
-                          ),
-                        ),
-                        subtitle: Text(
-                          '${node['region_label']} · ${node['protocol']}',
-                          style: TextStyle(
-                            fontSize: 10.5,
-                            color: palette.textMuted,
-                          ),
-                        ),
-                        trailing: Text(
-                          ms == null ? '—' : '$ms ms',
-                          style: monoStyle(
-                            fontSize: 11.5,
-                            color: latencyColor(context, ms as num?),
-                          ),
-                        ),
-                        onTap: busy
-                            ? null
-                            : () => act(() async {
-                                await widget.client.subscriptionSelect(
-                                  id: '${sub['id']}',
-                                  region: region,
-                                  mode: 'manual-select',
-                                  node: name,
-                                );
-                              }),
-                      );
-                    },
+                child: ListView.builder(
+                  controller: _scrollController,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 4,
+                    vertical: 2,
                   ),
+                  itemCount: nodes.length + 1,
+                  itemBuilder: (context, index) {
+                    if (index == 0) {
+                      return TargetChoice(
+                        key: const Key('subscription-node-auto'),
+                        title: '⚡ 自动选优（按测速最快）',
+                        selected: !manual,
+                        onTap: busy ? null : () => selectNode(),
+                      );
+                    }
+                    final node = nodes[index - 1];
+                    final name = node['outbound_name'];
+                    return TargetChoice(
+                      key: Key('subscription-node-$name'),
+                      title: '${node['raw_name']}',
+                      subtitle: nodeDetails(node, nodeLatency(node)),
+                      selected: manual && locked == name,
+                      onTap: busy ? null : () => selectNode(node),
+                    );
+                  },
                 ),
               ),
             ),
+          ),
           const SizedBox(height: 10),
           Row(
             children: [
               Expanded(
                 child: Text(
-                  '共 ${nodes.length} / ${allNodes.length} 个节点 · ${manual ? '手动指定' : '自动选优'}',
+                  '共 ${nodes.length} / ${allNodes.length} 个节点',
                   style: monoStyle(fontSize: 11.5, color: palette.textMuted),
                 ),
               ),

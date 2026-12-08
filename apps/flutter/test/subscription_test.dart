@@ -2,6 +2,20 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:znet_flutter/app.dart';
 import 'package:znet_flutter/mock_daemon_client.dart';
+import 'package:znet_flutter/target_picker.dart';
+
+class _LegacySelectionClient extends MockDaemonClient {
+  @override
+  Future<List<Map<String, dynamic>>> subscriptionList() async {
+    final subscriptions = await super.subscriptionList();
+    for (final sub in subscriptions) {
+      if (sub['select_mode'] == 'auto-urltest') {
+        sub['selected_node'] = 'sub:demo/hk-01';
+      }
+    }
+    return subscriptions;
+  }
+}
 
 void main() {
   void desktop(WidgetTester tester) {
@@ -10,45 +24,76 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
   }
+
   Future<void> tap(WidgetTester tester, Finder finder) async {
     await tester.ensureVisible(finder);
     await tester.tap(finder);
     await tester.pumpAndSettle();
   }
-  testWidgets('dashboard aggregates subscription and binds main group', (tester) async {
+
+  testWidgets('dashboard aggregates subscription and binds main group', (
+    tester,
+  ) async {
     desktop(tester);
     final client = MockDaemonClient();
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
     expect(find.textContaining('SUB · 3 节点'), findsOneWidget);
-    expect(find.byKey(const Key('subscription-node-sub:demo/hk-01')), findsNothing);
+    expect(
+      find.byKey(const Key('subscription-node-sub:demo/hk-01')),
+      findsNothing,
+    );
     expect(find.byKey(const Key('exit-sub:demo:hk')), findsNothing);
     await tap(tester, find.byKey(const Key('exit-sub:demo')));
     expect((await client.status())['exit'], 'sub:demo');
     await tester.pumpWidget(const SizedBox());
   });
-  testWidgets('detail filters regions searches selects nodes and binds region', (tester) async {
-    desktop(tester);
-    final client = MockDaemonClient();
-    await tester.pumpWidget(ZnetApp(client: client));
-    await tester.pumpAndSettle();
-    await tap(tester, find.byKey(const Key('manage-subscription-demo')));
-    expect(find.textContaining('GiB · 到期'), findsOneWidget);
-    expect(find.byKey(const Key('subscription-node-sub:demo/hk-01')), findsOneWidget);
-    await tap(tester, find.byKey(const Key('subscription-region-sg')));
-    expect(find.byKey(const Key('subscription-node-sub:demo/hk-01')), findsNothing);
-    await tap(tester, find.byKey(const Key('subscription-node-sub:demo/sg-01')));
-    expect((await client.subscriptionList()).first['region_selections']['sg'], 'sub:demo/sg-01');
-    await tap(tester, find.text('设为默认出口'));
-    expect((await client.status())['exit'], 'sub:demo:sg');
-    await tap(tester, find.text('测试延迟'));
-    expect(client.testRuns, 1);
-    await tester.enterText(find.byKey(const Key('subscription-search')), '不存在');
-    await tester.pumpAndSettle();
-    expect(find.byKey(const Key('subscription-node-sub:demo/sg-01')), findsNothing);
-    await tester.pumpWidget(const SizedBox());
-  });
-  testWidgets('import supports offline content and displays skipped reasons', (tester) async {
+  testWidgets(
+    'detail filters regions searches selects nodes and binds region',
+    (tester) async {
+      desktop(tester);
+      final client = MockDaemonClient();
+      await tester.pumpWidget(ZnetApp(client: client));
+      await tester.pumpAndSettle();
+      await tap(tester, find.byKey(const Key('manage-subscription-demo')));
+      expect(find.textContaining('GiB · 到期'), findsOneWidget);
+      expect(
+        find.byKey(const Key('subscription-node-sub:demo/hk-01')),
+        findsOneWidget,
+      );
+      await tap(tester, find.byKey(const Key('subscription-region-sg')));
+      expect(
+        find.byKey(const Key('subscription-node-sub:demo/hk-01')),
+        findsNothing,
+      );
+      await tap(
+        tester,
+        find.byKey(const Key('subscription-node-sub:demo/sg-01')),
+      );
+      expect(
+        (await client.subscriptionList()).first['region_selections']['sg'],
+        'sub:demo/sg-01',
+      );
+      await tap(tester, find.text('设为默认出口'));
+      expect((await client.status())['exit'], 'sub:demo/sg-01');
+      expect(find.text('✓ 当前默认出口'), findsOneWidget);
+      await tap(tester, find.text('测试延迟'));
+      expect(client.testRuns, 1);
+      await tester.enterText(
+        find.byKey(const Key('subscription-search')),
+        '不存在',
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('subscription-node-sub:demo/sg-01')),
+        findsNothing,
+      );
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+  testWidgets('import supports offline content and displays skipped reasons', (
+    tester,
+  ) async {
     desktop(tester);
     final client = MockDaemonClient();
     await tester.pumpWidget(ZnetApp(client: client));
@@ -58,7 +103,10 @@ void main() {
     expect(find.text('按地区自动分组'), findsOneWidget);
     await tap(tester, find.text('离线文本 / 单节点'));
     await tester.enterText(find.byKey(const Key('subscription-id')), 'offline');
-    await tester.enterText(find.byKey(const Key('subscription-content-true')), 'anytls://pass@sg.example:443#SG');
+    await tester.enterText(
+      find.byKey(const Key('subscription-content-true')),
+      'anytls://pass@sg.example:443#SG',
+    );
     await tap(tester, find.byKey(const Key('subscription-import-submit')));
     expect(find.byKey(const Key('subscription-import-dialog')), findsNothing);
     expect(find.textContaining('已导入 3 节点 · 3 地区 · 跳过 1'), findsOneWidget);
@@ -66,18 +114,114 @@ void main() {
     expect((await client.subscriptionList()).last['id'], 'offline');
     await tester.pumpWidget(const SizedBox());
   });
-  testWidgets('scene editor offers subscription main and region groups', (tester) async {
+  testWidgets('scene editor offers subscription main and region groups', (
+    tester,
+  ) async {
     desktop(tester);
     final client = MockDaemonClient();
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
     await tap(tester, find.byKey(const Key('edit-scene-company-vpn')));
     await tap(tester, find.byKey(const Key('edit-outbound')));
-    await tap(tester, find.text('sub:demo:hk').last);
+    await tap(tester, find.widgetWithText(ChoiceChip, '香港'));
+    await tap(tester, find.byKey(const Key('target-option-sub:demo:hk')));
     await tap(tester, find.byKey(const Key('save-scene')));
     expect((await client.sceneList()).first['outbound'], 'sub:demo:hk');
     await tester.pumpWidget(const SizedBox());
   });
+  testWidgets('scene editor saves a concrete node found by raw target', (
+    tester,
+  ) async {
+    desktop(tester);
+    final client = MockDaemonClient();
+    await tester.pumpWidget(ZnetApp(client: client));
+    await tester.pumpAndSettle();
+    await tap(tester, find.byKey(const Key('edit-scene-company-vpn')));
+    await tap(tester, find.byKey(const Key('edit-outbound')));
+    await tester.enterText(
+      find.byKey(const Key('target-search')),
+      'sub:demo/sg-01',
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('target-option-sub:demo/hk-01')), findsNothing);
+    await tap(tester, find.byKey(const Key('target-option-sub:demo/sg-01')));
+    expect(find.text('固定节点 · 46 ms'), findsOneWidget);
+    await tap(tester, find.byKey(const Key('save-scene')));
+    expect((await client.sceneList()).first['outbound'], 'sub:demo/sg-01');
+    expect(find.text('→ AnyTLS 订阅 · 新加坡 01'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('subscription shortcut sets and marks a fixed default node', (
+    tester,
+  ) async {
+    desktop(tester);
+    final client = MockDaemonClient();
+    await tester.pumpWidget(ZnetApp(client: client));
+    await tester.pumpAndSettle();
+    await tap(tester, find.byKey(const Key('pick-subscription-demo')));
+    await tap(tester, find.byKey(const Key('target-option-sub:demo/hk-01')));
+    expect((await client.status())['exit'], 'sub:demo/hk-01');
+    final row = find.byKey(const Key('exit-sub:demo'));
+    expect(
+      find.descendant(of: row, matching: find.text('已锁定 · 香港 01')),
+      findsOneWidget,
+    );
+    await tap(tester, find.byKey(const Key('pick-subscription-demo')));
+    final node = find.byKey(const Key('target-option-sub:demo/hk-01'));
+    expect(
+      find.descendant(of: node, matching: find.byIcon(Icons.check)),
+      findsOneWidget,
+    );
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('a regional default exit shows its active scope', (tester) async {
+    desktop(tester);
+    final client = MockDaemonClient();
+    await client.exitSet('sub:demo:sg');
+    await tester.pumpWidget(ZnetApp(client: client));
+    await tester.pumpAndSettle();
+    expect(find.text('新加坡 · 自动选优 · 当前 新加坡 01'), findsOneWidget);
+    await tap(tester, find.byKey(const Key('manage-subscription-demo')));
+    expect(find.text('✓ 当前默认出口'), findsOneWidget);
+    expect(find.text('新加坡 · ⚡ 自动选优（当前最快：新加坡 01 · 46 ms）'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('management selection and auto reset move the check mark', (
+    tester,
+  ) async {
+    desktop(tester);
+    final client = _LegacySelectionClient();
+    await tester.pumpWidget(ZnetApp(client: client));
+    await tester.pumpAndSettle();
+    await tap(tester, find.byKey(const Key('manage-subscription-demo')));
+    final node = find.byKey(const Key('subscription-node-sub:demo/hk-01'));
+    final auto = find.byKey(const Key('subscription-node-auto'));
+    Finder check(Finder row) =>
+        find.descendant(of: row, matching: find.byIcon(Icons.check));
+    expect(check(auto), findsOneWidget);
+    expect(check(node), findsNothing);
+    await tap(tester, node);
+    expect(find.text('全部 · 📌 已锁定节点：香港 01 · 32 ms'), findsOneWidget);
+    expect(find.text('已锁定为「香港 01」'), findsOneWidget);
+    expect(find.text('恢复自动'), findsOneWidget);
+    expect(check(node), findsOneWidget);
+    expect(check(auto), findsNothing);
+    await tap(tester, auto);
+    expect(find.text('全部 · ⚡ 自动选优（当前最快：香港 01 · 32 ms）'), findsOneWidget);
+    expect(find.text('已切回自动选优'), findsOneWidget);
+    expect(check(auto), findsOneWidget);
+    expect(check(node), findsNothing);
+    expect(tester.widget<TargetChoice>(node).selected, isFalse);
+    expect(
+      (await client.subscriptionList()).first['selected_node'],
+      'sub:demo/hk-01',
+    );
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('sharing offers subscription group targets', (tester) async {
     desktop(tester);
     final client = MockDaemonClient();

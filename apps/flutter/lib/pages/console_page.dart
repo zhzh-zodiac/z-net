@@ -80,10 +80,11 @@ extension _ConsolePageExt on _DashboardState {
         : phase == 'degraded'
         ? '仅控制面（空跑）'
         : '未连接';
+    final exit = _status['exit'];
     final summary =
         '虚拟 IP ${_status['virtual_ipv4'] ?? '未分配'} · '
         '活跃连接 ${_conns.length} · '
-        '默认出口 ${_status['exit'] ?? '未设置'}';
+        '默认出口 ${exit is String ? _targetLabel(exit).title : '未设置'}';
     final left = Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -555,7 +556,7 @@ extension _ConsolePageExt on _DashboardState {
                     children: [
                       Expanded(
                         child: Text(
-                          '→ ${scene.outbound} · ${scene.ruleCount} 条规则',
+                          '→ ${_targetLabel(scene.outbound).title} · ${scene.ruleCount} 条规则',
                           style: monoStyle(
                             fontSize: 11,
                             color: palette.textSecondary,
@@ -659,6 +660,56 @@ extension _ConsolePageExt on _DashboardState {
     );
   }
 
+  List<Map<String, dynamic>> get _targetLines => [
+    for (final group in _groups) {'name': group['name'], 'type': 'urltest'},
+    for (final group in _sceneGroups)
+      for (final scene in group.scenes)
+        if (scene.outbound != 'direct')
+          {'name': scene.outbound, 'type': 'urltest'},
+    ..._routeRows,
+  ];
+
+  TargetLabel _targetLabel(String target) =>
+      formatTarget(target, subscriptions: _subscriptions, lines: _lines);
+
+  Future<String?> _pickTarget(String current, {String? subscriptionId}) =>
+      showTargetPicker(
+        context,
+        currentTarget: current,
+        lines: _targetLines,
+        subscriptions: _subscriptions,
+        initialSubscriptionId: subscriptionId,
+      );
+
+  Widget _targetField(Key key, String target, ValueChanged<String> changed) {
+    final label = formatTarget(
+      target,
+      subscriptions: _subscriptions,
+      lines: _targetLines.reversed.toList(),
+    );
+    return OutlinedButton(
+      key: key,
+      onPressed: _busy
+          ? null
+          : () async {
+              final value = await _pickTarget(target);
+              if (mounted && value != null) changed(value);
+            },
+      child: ListTile(
+        contentPadding: EdgeInsets.zero,
+        dense: true,
+        title: Text(label.title),
+        subtitle: Text(label.subtitle),
+        trailing: const Icon(Icons.unfold_more),
+      ),
+    );
+  }
+
+  Future<void> _setDefaultTarget(String target) => _action(
+    () => _client.exitSet(target),
+    (_) => '默认出口已切换为 ${_targetLabel(target).title}',
+  );
+
   Widget _subSceneEditorFields(
     SceneGroupSummary group,
     _SubSceneDraft draft,
@@ -684,23 +735,11 @@ extension _ConsolePageExt on _DashboardState {
           ],
         ),
         const SizedBox(height: 10),
-        DropdownButtonFormField<String>(
-          key: const Key('scene-group-sub-outbound'),
-          isExpanded: true,
-          decoration: const InputDecoration(labelText: '目标线路'),
-          initialValue: draft.outbound,
-          items: [
-            for (final name in {draft.outbound, ..._outbounds})
-              DropdownMenuItem(
-                value: name,
-                child: Text(name, overflow: TextOverflow.ellipsis),
-              ),
-          ],
-          onChanged: _busy
-              ? null
-              : (value) => _updateState(
-                  () => draft.outbound = value ?? draft.outbound,
-                ),
+        const Text('目标线路'),
+        _targetField(
+          const Key('scene-group-sub-outbound'),
+          draft.outbound,
+          (value) => _updateState(() => draft.outbound = value),
         ),
         const SizedBox(height: 10),
         TextField(
@@ -907,7 +946,7 @@ extension _ConsolePageExt on _DashboardState {
                   Expanded(
                     child: Align(
                       alignment: Alignment.centerLeft,
-                      child: _routePill('→ ${scene['outbound']}', palette),
+                      child: _routePill('→ ${_targetLabel('${scene['outbound']}').title}', palette),
                     ),
                   ),
                   const SizedBox(width: 8),
@@ -993,36 +1032,40 @@ extension _ConsolePageExt on _DashboardState {
     final palette = ZnetColors.of(context);
     final group = 'sub:${sub['id']}';
     final currentExit = '${_status['exit'] ?? ''}';
-    final selected = currentExit == group || currentExit.startsWith('$group:');
-    final activeRegion = currentExit.startsWith('$group:')
-        ? currentExit.substring(group.length + 1)
-        : null;
+    final selected = targetSubscriptionId(currentExit) == sub['id'];
+    final activeRegion = selected ? targetRegion(currentExit) : null;
     final activeGroup = activeRegion == null ? group : '$group:$activeRegion';
-    final regionSelections = sub['region_selections'] as Map? ?? {};
-    final active =
-        (activeRegion == null
-            ? sub['selected_node']
-            : regionSelections[activeRegion]) ??
-        _groupOf(activeGroup)?['fastest'] ??
-        _groupOf(group)?['fastest'];
-    final nodes = DaemonProtocol.objects(sub['nodes'] ?? []);
-    final current = nodes
-        .where((n) => n['outbound_name'] == active)
-        .firstOrNull;
-    final regions = DaemonProtocol.objects(sub['regions'] ?? []);
-    final regionLabel = activeRegion == null
-        ? (current?['region_label'] ?? '全部地区')
-        : (regions
-                  .where((r) => r['code'] == activeRegion)
-                  .firstOrNull?['label'] ??
-              activeRegion);
-    final ms = current?['latency_ms'];
+    final locked = currentExit.startsWith('$group/')
+        ? currentExit
+        : subscriptionLockedNode(sub, activeRegion);
+    final nodes = subscriptionNodes(sub);
+    final scopeNodes = nodes.where(
+      (n) => activeRegion == null || n['region_code'] == activeRegion,
+    );
+    final active = locked ?? (_groupOf(activeGroup)?['fastest'] as String?);
+    final current =
+        scopeNodes.where((n) => n['outbound_name'] == active).firstOrNull ??
+        (locked != null
+            ? null
+            : fastestSubscriptionNode(
+                    scopeNodes,
+                    (n) => n['latency_ms'] as num?,
+                  ) ??
+                  scopeNodes.firstOrNull);
+
+    final subtitle = [
+      if (activeRegion != null) subscriptionRegionLabel(sub, activeRegion),
+      if (locked != null)
+        '已锁定 · ${subscriptionNodeName(locked, current)}'
+      else ...[
+        '自动选优',
+        if (current != null) '当前 ${current['raw_name']}',
+      ],
+    ].join(' · ');
+    final ms = current?['latency_ms'] as num?;
     return InkWell(
       key: Key('exit-$group'),
-      onTap: _busy
-          ? null
-          : () =>
-                _action(() => _client.exitSet(group), (_) => '默认出口已切换为 $group'),
+      onTap: _busy ? null : () => _setDefaultTarget(group),
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
         decoration: BoxDecoration(
@@ -1045,7 +1088,7 @@ extension _ConsolePageExt on _DashboardState {
                     ),
                   ),
                   Text(
-                    '${current?['raw_name'] ?? '自动选优'} · $regionLabel',
+                    subtitle,
                     style: monoStyle(fontSize: 10, color: palette.textMuted),
                   ),
                 ],
@@ -1053,10 +1096,22 @@ extension _ConsolePageExt on _DashboardState {
             ),
             Text(
               ms == null ? '—' : '$ms ms',
-              style: monoStyle(
-                fontSize: 11,
-                color: latencyColor(context, ms as num?),
-              ),
+              style: monoStyle(fontSize: 11, color: latencyColor(context, ms)),
+            ),
+            TextButton(
+              key: Key('pick-subscription-${sub['id']}'),
+              onPressed: _busy
+                  ? null
+                  : () async {
+                      final target = await _pickTarget(
+                        currentExit,
+                        subscriptionId: '${sub['id']}',
+                      );
+                      if (mounted && target != null) {
+                        await _setDefaultTarget(target);
+                      }
+                    },
+              child: const Text('选节点'),
             ),
             IconButton(
               tooltip: '刷新 ${sub['name']}',
@@ -1074,7 +1129,7 @@ extension _ConsolePageExt on _DashboardState {
               onPressed: () =>
                   showSubscriptionDetail(context, _client, sub, () {
                     _refresh(silent: true);
-                  }),
+                  }, currentExit: currentExit),
               icon: const Icon(Icons.tune, size: 16),
             ),
           ],
@@ -1926,7 +1981,6 @@ extension _ConsolePageExt on _DashboardState {
   Widget _editDrawer() {
     final palette = ZnetColors.of(context);
     final scene = _editing!;
-    final options = <String>{_draftOutbound, ..._outbounds}.toList();
     return Material(
       color: palette.surface,
       child: SafeArea(
@@ -2001,19 +2055,10 @@ extension _ConsolePageExt on _DashboardState {
                 ),
               ),
               const SizedBox(height: 6),
-              DropdownButtonFormField<String>(
-                key: const Key('edit-outbound'),
-                isExpanded: true,
-                initialValue: _draftOutbound,
-                items: options
-                    .map(
-                      (name) =>
-                          DropdownMenuItem(value: name, child: Text(name)),
-                    )
-                    .toList(),
-                onChanged: (value) => _updateState(
-                  () => _draftOutbound = value ?? _draftOutbound,
-                ),
+              _targetField(
+                const Key('edit-outbound'),
+                _draftOutbound,
+                (value) => _updateState(() => _draftOutbound = value),
               ),
               const SizedBox(height: 14),
               Text(

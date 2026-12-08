@@ -1457,6 +1457,88 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
     }
 
     #[test]
+    fn subscription_node_targets_survive_refresh_or_fall_back() {
+        let dir = std::env::temp_dir().join(format!(
+            "znet-api-subscription-targets-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let state = configured_state(path.clone());
+        let import = |name| {
+            let response = handle(
+                &state,
+                &Request::SubscriptionImportText {
+                    id: "feed".into(),
+                    name: None,
+                    content: format!(
+                        "proxies:\n  - {{name: {name}, type: socks5, server: 192.0.2.1, port: 1080}}\n\
+                         rules:\n  - DOMAIN-SUFFIX,proxy.example,PROXY\n"
+                    ),
+                    import_rules: Some(true),
+                },
+            );
+            assert!(response.is_ok(), "{:?}", response.error);
+        };
+        import("HK");
+        let runtime = state.runtime().unwrap();
+        let node = runtime.subscriptions()["feed"].nodes[0].outbound_name.clone();
+        let group = "sub:feed";
+        let missing = "sub:feed/missing";
+
+        let response = handle(&state, &Request::ExitSet { outbound: missing.into() });
+        assert!(!response.is_ok());
+        let mut invalid = runtime.config().clone();
+        invalid.scenes[0].outbound = missing.into();
+        assert!(invalid.validate().is_err());
+        invalid.scenes[0].outbound = node.clone();
+        invalid.scene_groups[0].scenes[0].outbound = missing.into();
+        assert!(invalid.validate().is_err());
+
+        state.update_config(None, |config| {
+            config.scenes[0].outbound.clone_from(&node);
+            config.scene_groups[0].scenes[0].outbound.clone_from(&node);
+            config.scene_groups[0].enabled = true;
+            Ok(())
+        }).unwrap();
+        let response = handle(&state, &Request::ExitSet { outbound: node.clone() });
+        assert!(response.is_ok(), "{:?}", response.error);
+        let rebuilt = Runtime::build(
+            ZnetConfig::load_validated(&path).unwrap(),
+            Arc::new(MockTransport::new()),
+        ).unwrap();
+        assert_eq!(rebuilt.config().default_exit().as_deref(), Some(node.as_str()));
+        assert_eq!(rebuilt.router().kind_of(&node), Some("socks5"));
+        assert_eq!(rebuilt.router().resolve_node(&node), Some(node.clone()));
+
+        // Both remote refresh and text import apply the cache through update_subscriptions.
+        let refresh = |cache: znet_sub::SubscriptionCache| {
+            state.update_subscriptions(&["feed".into()], |_| Ok(vec![cache])).unwrap();
+        };
+        refresh(runtime.subscriptions()["feed"].clone());
+        let retained = ZnetConfig::load_validated(&path).unwrap();
+        assert_eq!(retained.scene_groups[0].scenes[0].outbound, node);
+
+        import("Japan");
+        let fallback = ZnetConfig::load_validated(&path).unwrap();
+        assert_eq!(fallback.daemon.default_exit.as_deref(), Some(group));
+        assert_eq!(fallback.scenes[0].outbound, group);
+        assert_eq!(fallback.scene_groups[0].scenes[0].outbound, group);
+        assert_eq!(state.exit().as_deref(), Some(group));
+        assert!(!state.runtime().unwrap().router().names().contains(&node));
+
+        state.update_config(None, |config| {
+            config.subscriptions[0].region_groups = true;
+            config.scene_groups[0].scenes[0].outbound = "sub:feed:hk".into();
+            Ok(())
+        }).unwrap();
+        import("HK");
+        let retained = ZnetConfig::load_validated(&path).unwrap();
+        assert_eq!(retained.scene_groups[0].scenes[0].outbound, "sub:feed:hk");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn reference_errors_and_failed_changes_keep_disk_and_runtime_consistent() {
         let path = std::env::temp_dir().join(format!("znet-api-refs-{}.toml", std::process::id()));
         let state = configured_state(path.clone());

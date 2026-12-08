@@ -196,13 +196,6 @@ impl Runtime {
             }
         }
         let default_exit = config.default_exit();
-        if let Some(name) = &default_exit {
-            if !config.all_node_names().iter().any(|node| node == name) {
-                return Err(NetError::Config(format!(
-                    "default exit {name:?} does not name an outbound or urltest group"
-                )));
-            }
-        }
 
         let host_resolver = reuse_dns.as_ref().map(|(_,r)| r.clone()).unwrap_or_else(|| Arc::new(DirectDnsResolver::new(
             Arc::clone(&transport),

@@ -383,13 +383,6 @@ impl DaemonState {
         let outbounds = config.outbounds()?;
         let scenes = config.scenes();
         let default_exit = config.default_exit();
-        if let Some(name) = &default_exit {
-            if !config.all_node_names().iter().any(|node| node == name) {
-                return Err(NetError::Config(format!(
-                    "default exit {name:?} does not name an outbound or urltest group"
-                )));
-            }
-        }
 
         let current = self.runtime();
         // 先重建（可能失败），成功后才动任何共享状态。
@@ -652,12 +645,6 @@ impl DaemonState {
             config.source_path = Some(path.clone());
         }
         let caches = edit(&mut config)?;
-        for id in ids {
-            let cache = caches.iter().find(|cache| cache.id == *id)
-                .or_else(|| runtime.subscriptions().get(id));
-            crate::subscriptions::sync_scene_group(&mut config, id, cache)?;
-        }
-        let scene_groups_changed = config.scene_groups != runtime.config().scene_groups;
         let dir = config.subscription_cache_dir();
         let mut backups = Vec::new();
         let removed: Vec<_> = ids
@@ -700,6 +687,15 @@ impl DaemonState {
                     Err(e) => return Err(e.into()),
                 }
             }
+            for cache in &caches {
+                crate::subscriptions::fallback_removed_nodes(&mut config, cache);
+            }
+            for id in ids {
+                let cache = caches.iter().find(|cache| cache.id == *id)
+                    .or_else(|| runtime.subscriptions().get(id));
+                crate::subscriptions::sync_scene_group(&mut config, id, cache)?;
+            }
+            let scene_groups_changed = config.scene_groups != runtime.config().scene_groups;
             let scope = format!("@subscriptions:{}", ids.join(","));
             self.apply_config(&config, true, (!scene_groups_changed).then_some(scope.as_str()))
         })();

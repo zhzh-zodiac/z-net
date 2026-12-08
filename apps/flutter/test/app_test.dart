@@ -261,7 +261,9 @@ void main() {
 
     await tester.tap(find.byKey(const Key('scene-group-sub-outbound')));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('sub:demo').last);
+    await tester.enterText(find.byKey(const Key('target-search')), 'anytls 台湾');
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('target-option-sub:demo/tw-01')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('scene-group-sub-save')));
     await tester.pumpAndSettle();
@@ -270,7 +272,7 @@ void main() {
       includeRules: true,
     )).single.scenes.first;
     expect(saved.enabled, isFalse);
-    expect(saved.outbound, 'sub:demo');
+    expect(saved.outbound, 'sub:demo/tw-01');
     expect(saved.ruleCount, 3503);
     expect(saved.rules, [
       ...originalRules.where((rule) => rule != 'DOMAIN,remove-me.test'),
@@ -281,7 +283,7 @@ void main() {
     await tester.tap(find.byKey(const Key('scene-group-sub-back')));
     await tester.pumpAndSettle();
     expect(toggle, findsOneWidget);
-    expect(find.text('→ sub:demo · 3503 条规则'), findsOneWidget);
+    expect(find.text('→ AnyTLS 订阅 · 台湾 01 · 3503 条规则'), findsOneWidget);
   });
 
   testWidgets(

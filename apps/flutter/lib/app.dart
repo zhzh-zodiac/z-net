@@ -11,6 +11,7 @@ import 'daemon_launcher.dart';
 import 'theme.dart';
 import 'mesh_topology.dart';
 import 'subscription_ui.dart';
+import 'target_picker.dart';
 
 part 'pages/console_page.dart';
 part 'pages/network_page.dart';

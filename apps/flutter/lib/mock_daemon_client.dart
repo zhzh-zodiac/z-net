@@ -71,6 +71,18 @@ class MockDaemonClient implements DaemonClient {
   ];
   bool _isSubscriptionGroup(Object? name) =>
       _subscriptionGroups.any((g) => g['name'] == name);
+  bool _isOutbound(Object? name) =>
+      _outbounds.any((o) => o['name'] == name) ||
+      name == 'AnyTLS-URLTest' ||
+      _isSubscriptionGroup(name) ||
+      _subscriptions
+          .where((sub) => sub['enabled'] == true)
+          .any(
+            (sub) => DaemonProtocol.objects(
+              sub['nodes'],
+            ).any((node) => node['outbound_name'] == name),
+          );
+
   @override
   Future<List<Map<String, dynamic>>> subscriptionList() async =>
       DaemonProtocol.objects(jsonDecode(jsonEncode(_subscriptions)));
@@ -445,6 +457,11 @@ class MockDaemonClient implements DaemonClient {
       (scene) => scene.id == sceneId,
       orElse: () => throw DaemonException('unknown sub-scene'),
     );
+    if (outbound != null &&
+        !_isOutbound(outbound) &&
+        !(group.isSubscription && outbound == 'direct')) {
+      throw DaemonException('unknown outbound: $outbound');
+    }
     final nextEnabled = enabled ?? (toggle ? !scene.enabled : null);
     _subSceneOverrides.putIfAbsent((groupId, sceneId), () => {}).addAll({
       'name': ?name,
@@ -683,9 +700,7 @@ class MockDaemonClient implements DaemonClient {
     if (id is! String ||
         id.trim().isEmpty ||
         scene['name'] is! String ||
-        !(_outbounds.any((o) => o['name'] == target) ||
-            target == 'AnyTLS-URLTest' ||
-            _isSubscriptionGroup(target))) {
+        !_isOutbound(target)) {
       throw DaemonException('invalid scene or unknown outbound: $target');
     }
     final index = _scenes.indexWhere((s) => s['id'] == id);
@@ -743,9 +758,7 @@ class MockDaemonClient implements DaemonClient {
 
   @override
   Future<Map<String, dynamic>> exitSet(String outbound) async {
-    if (!(_outbounds.any((o) => o['name'] == outbound) ||
-        outbound == 'AnyTLS-URLTest' ||
-        _isSubscriptionGroup(outbound))) {
+    if (!_isOutbound(outbound)) {
       throw DaemonException('unknown outbound: $outbound');
     }
     _exit = outbound;

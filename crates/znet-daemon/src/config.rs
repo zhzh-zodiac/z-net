@@ -368,13 +368,10 @@ impl ZnetConfig {
             }
         }
 
-        // 4) 场景若指向 URLTest 组，组必须存在（否则 runtime 找不到可拨号的线路）。
+        let targets = self.all_node_names();
         for scene in &self.scenes {
-            let target = scene.outbound.as_str();
-            if !names.contains(&target)
-                && !group_names.contains(&target)
-                && !self.subscription_target(target)
-            {
+            let target = &scene.outbound;
+            if !targets.contains(target) {
                 return Err(NetError::Config(format!(
                     "scene {:?} references unknown outbound/urltest group {target:?}",
                     scene.id
@@ -411,13 +408,8 @@ impl ZnetConfig {
                         "empty or duplicate scene ID {:?} in group {:?}", scene.id, group.id
                     )));
                 }
-                let target = scene.outbound.as_str();
-                if !names.contains(&target)
-                    && !group_names.contains(&target)
-                    && !self.subscription_target(target)
-                    && !self.cached_subscription_node(target)
-                    && !(group.is_subscription() && target == "direct")
-                {
+                let target = &scene.outbound;
+                if !(targets.contains(target) || group.is_subscription() && target == "direct") {
                     return Err(NetError::Config(format!(
                         "scene {}/{} references unknown outbound {target:?}", group.id, scene.id
                     )));
@@ -432,7 +424,7 @@ impl ZnetConfig {
         self.daemon
             .validate_targets(&self.outbounds, &self.subscription_names(), &self.urltest)?;
         if let Some(target) = &self.daemon.default_exit {
-            if !self.all_node_names().contains(target) {
+            if !targets.contains(target) {
                 return Err(NetError::Config(format!("unknown default exit {target:?}")));
             }
         }
@@ -454,15 +446,6 @@ impl ZnetConfig {
     pub fn subscription_target(&self, name: &str) -> bool {
         self.subscription_names().iter().any(|n| n == name)
     }
-    fn cached_subscription_node(&self, name: &str) -> bool {
-        let Some((id, _)) = name.strip_prefix("sub:").and_then(|name| name.split_once('/')) else {
-            return false;
-        };
-        self.subscriptions.iter().any(|sub| sub.enabled && sub.id == id)
-            && znet_sub::SubscriptionCache::load(self.subscription_cache_dir().join(format!("{id}.json")))
-                .is_ok_and(|cache| cache.nodes.iter().any(|node| node.outbound_name == name))
-    }
-
     pub fn subscription_cache_dir(&self) -> PathBuf {
         self.source_path
             .as_deref()
@@ -492,7 +475,7 @@ impl ZnetConfig {
             .map(|outbound| outbound.name().to_owned())
     }
 
-    /// 需要参与规则匹配的全部节点名（线路 + URLTest 组）。
+    /// 可用于场景和默认出口的线路、组及已启用订阅的缓存节点。
     pub fn all_node_names(&self) -> Vec<String> {
         let mut names: Vec<String> = self
             .outbounds
@@ -501,6 +484,22 @@ impl ZnetConfig {
             .collect();
         names.extend(self.urltest.iter().map(|group| group.name.clone()));
         names.extend(self.subscription_names());
+        let cache_dir = self.subscription_cache_dir();
+        for sub in self.subscriptions.iter().filter(|sub| sub.enabled) {
+            let Ok(cache) =
+                znet_sub::SubscriptionCache::load(cache_dir.join(format!("{}.json", sub.id)))
+            else {
+                continue;
+            };
+            if cache.id == sub.id && cache.nodes.len() <= znet_sub::MAX_NODES {
+                let prefix = format!("sub:{}/", sub.id);
+                names.extend(cache.nodes.into_iter().filter_map(|node| {
+                    (node.outbound_name.starts_with(&prefix)
+                        && node.outbound.name() == node.outbound_name)
+                        .then_some(node.outbound_name)
+                }));
+            }
+        }
         names
     }
 
