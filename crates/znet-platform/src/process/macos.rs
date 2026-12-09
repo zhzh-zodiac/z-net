@@ -7,6 +7,8 @@ use std::ptr;
 use super::*;
 
 unsafe extern "C" {
+    fn znet_proc_is_inet_socket(pid: libc::c_int, fd: libc::c_int) -> libc::c_int;
+
     fn znet_proc_socket(
         pid: libc::c_int,
         fd: libc::c_int,
@@ -253,10 +255,68 @@ fn executable(pid: i32) -> io::Result<ProcessMatch> {
     Ok(ProcessMatch::new(pid as u32, command, path))
 }
 
+fn is_inet_socket(pid: i32, fd: i32) -> bool {
+    unsafe { znet_proc_is_inet_socket(pid, fd) == 1 }
+}
+
+/// 枚举当前拥有 Internet socket 文件描述符的本机进程（按应用展示名去重）。
+pub(super) fn list_active_network_processes() -> Vec<ProcessMatch> {
+    let Ok(all_pids) = pids() else {
+        return Vec::new();
+    };
+    let mut fds = Vec::new();
+    let mut by_name: HashMap<String, ProcessMatch> = HashMap::new();
+    for pid in all_pids {
+        let has_socket = match socket_fds(pid, &mut fds) {
+            Ok(mut iter) => iter.any(|fd| is_inet_socket(pid, fd)),
+            Err(_) => false,
+        };
+        if !has_socket {
+            continue;
+        }
+        let Ok(process) = executable(pid) else {
+            continue;
+        };
+        let key = process.display_name().to_ascii_lowercase();
+        let replace = match by_name.get(&key) {
+            None => true,
+            Some(existing) => existing.app_bundle().is_none() && process.app_bundle().is_some(),
+        };
+        if replace {
+            by_name.insert(key, process);
+        }
+    }
+    let mut result: Vec<ProcessMatch> = by_name.into_values().collect();
+    result.sort_by(|a, b| {
+        a.display_name()
+            .to_ascii_lowercase()
+            .cmp(&b.display_name().to_ascii_lowercase())
+    });
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::{TcpListener, TcpStream, UdpSocket};
+
+    #[test]
+    fn distinguishes_inet_sockets_from_unix_sockets() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::{UnixDatagram, UnixStream};
+
+        let pid = std::process::id() as i32;
+        for bind in ["127.0.0.1:0", "[::1]:0"] {
+            let tcp = TcpListener::bind(bind).unwrap();
+            let udp = UdpSocket::bind(bind).unwrap();
+            assert!(is_inet_socket(pid, tcp.as_raw_fd()));
+            assert!(is_inet_socket(pid, udp.as_raw_fd()));
+        }
+        let (datagram, _) = UnixDatagram::pair().unwrap();
+        let (stream, _) = UnixStream::pair().unwrap();
+        assert!(!is_inet_socket(pid, datagram.as_raw_fd()));
+        assert!(!is_inet_socket(pid, stream.as_raw_fd()));
+    }
 
     #[test]
     fn resolves_real_tcp_and_udp_sockets() {

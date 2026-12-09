@@ -55,9 +55,9 @@ pub use netmon::{
     RecoverySnapshot, RecoverySupervisor, DEFAULT_POLL_INTERVAL,
 };
 pub use process::{
-    app_bundle_of, parse_lsof_path, parse_lsof_sockets, CachedProcessResolver, CommandExecutor,
-    LsofSocket, MacProcessResolver, MockProcessResolver, ProcessMatch, ProcessResolver, SocketKey,
-    SocketProto, SystemExecutor,
+    app_bundle_of, list_active_network_processes, parse_lsof_path, parse_lsof_sockets,
+    CachedProcessResolver, CommandExecutor, LsofSocket, MacProcessResolver, MockProcessResolver,
+    ProcessMatch, ProcessResolver, SocketKey, SocketProto, SystemExecutor,
 };
 pub use restore::{
     run_best_effort, CommandPair, CommandRunner, DryRun, NetworkResetReport, SystemCommand,

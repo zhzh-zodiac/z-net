@@ -402,12 +402,27 @@ extension _ConsolePageExt on _DashboardState {
               );
             },
           ),
-          action: TextButton.icon(
-            key: const Key('add-scene'),
-            onPressed: _busy ? null : () => _openEditor(null),
-            icon: const Icon(Icons.add_rounded, size: 15),
-            label: const Text('新增场景'),
-            style: TextButton.styleFrom(foregroundColor: palette.textSecondary),
+          action: Wrap(
+            spacing: 2,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              TextButton.icon(
+                key: const Key('capture-active-targets'),
+                onPressed: _busy ? null : _showCaptureSheet,
+                icon: const Icon(Icons.radar_rounded, size: 15),
+                label: const Text('一键捕获分流'),
+                style: TextButton.styleFrom(foregroundColor: palette.accent),
+              ),
+              TextButton.icon(
+                key: const Key('add-scene'),
+                onPressed: _busy ? null : () => _openEditor(null),
+                icon: const Icon(Icons.add_rounded, size: 15),
+                label: const Text('新增场景'),
+                style: TextButton.styleFrom(
+                  foregroundColor: palette.textSecondary,
+                ),
+              ),
+            ],
           ),
         ),
         _section(

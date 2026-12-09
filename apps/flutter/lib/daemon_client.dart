@@ -193,6 +193,7 @@ abstract class DaemonClient {
     int? maxDbSizeMb,
   });
   Future<List<Map<String, dynamic>>> closedConns({int limit = 200});
+  Future<Map<String, dynamic>> discoverActive();
 }
 
 /// Base JSON-Lines socket client shared by UDS (macOS/Linux) and loopback TCP (Windows).
@@ -556,6 +557,11 @@ abstract class _SocketDaemonClient implements DaemonClient {
   @override
   Future<List<Map<String, dynamic>>> closedConns({int limit = 200}) async =>
       DaemonProtocol.objects(await request('closed-conns', {'limit': limit}));
+
+  @override
+  Future<Map<String, dynamic>> discoverActive() async => DaemonProtocol.object(
+    await request('discover-active', const {}, const Duration(seconds: 10)),
+  );
 }
 
 /// One JSON request and one JSON response per Unix socket connection.

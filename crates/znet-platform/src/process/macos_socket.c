@@ -5,6 +5,17 @@
 #include <netinet/in.h>
 #include <string.h>
 
+int znet_proc_is_inet_socket(int pid, int fd) {
+    struct socket_fdinfo info = {0};
+    int size = proc_pidfdinfo(pid, fd, PROC_PIDFDSOCKETINFO, &info, sizeof(info));
+    if (size != (int)sizeof(info))
+        return 0;
+
+    const struct socket_info *socket = &info.psi;
+    return (socket->soi_family == AF_INET || socket->soi_family == AF_INET6) &&
+           (socket->soi_kind == SOCKINFO_TCP || socket->soi_kind == SOCKINFO_IN);
+}
+
 int znet_proc_socket(int pid, int fd, int protocol, int family, uint8_t *local,
                      uint8_t *remote, uint16_t *ports) {
     struct socket_fdinfo info = {0};

@@ -1599,4 +1599,79 @@ class MockDaemonClient implements DaemonClient {
   @override
   Future<List<Map<String, dynamic>>> closedConns({int limit = 200}) async =>
       _closedConns.take(limit).map((c) => Map<String, dynamic>.from(c)).toList();
+
+  @override
+  Future<Map<String, dynamic>> discoverActive() async => {
+    'apps': [
+      {
+        'name': 'Cursor',
+        'rule': 'PROCESS-NAME,Cursor',
+        'executable': '/Applications/Cursor.app/Contents/MacOS/Cursor',
+        'active_conns': 3,
+        'recent_conns': 12,
+        'current_outbound': 'OpenClash-ET',
+        'sources': ['active_conn', 'system'],
+        'is_system': false,
+      },
+      {
+        'name': 'Google Chrome',
+        'rule': 'PROCESS-NAME,Google Chrome',
+        'executable':
+            '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+        'active_conns': 5,
+        'recent_conns': 24,
+        'current_outbound': 'Direct',
+        'sources': ['active_conn', 'recent', 'system'],
+        'is_system': false,
+      },
+      {
+        'name': 'Slack',
+        'rule': 'PROCESS-NAME,Slack',
+        'executable': '/Applications/Slack.app/Contents/MacOS/Slack',
+        'active_conns': 1,
+        'recent_conns': 4,
+        'current_outbound': 'Direct',
+        'sources': ['recent', 'system'],
+        'is_system': false,
+      },
+      {
+        'name': 'mDNSResponder',
+        'rule': 'PROCESS-NAME,mDNSResponder',
+        'executable': '/usr/sbin/mDNSResponder',
+        'active_conns': 0,
+        'recent_conns': 0,
+        'sources': ['system'],
+        'is_system': true,
+      },
+    ],
+    'domains': [
+      {
+        'domain': 'openai.com',
+        'rule': 'DOMAIN-SUFFIX,openai.com',
+        'subdomains': ['api.openai.com', 'chatgpt.com'],
+        'active_conns': 2,
+        'recent_conns': 8,
+        'current_outbound': 'OpenClash-ET',
+        'sources': ['active_conn'],
+      },
+      {
+        'domain': 'github.com',
+        'rule': 'DOMAIN-SUFFIX,github.com',
+        'subdomains': ['api.github.com', 'gist.github.com'],
+        'active_conns': 1,
+        'recent_conns': 6,
+        'current_outbound': 'Direct',
+        'sources': ['active_conn', 'recent'],
+      },
+      {
+        'domain': 'google.com',
+        'rule': 'DOMAIN-SUFFIX,google.com',
+        'subdomains': ['www.google.com'],
+        'active_conns': 0,
+        'recent_conns': 3,
+        'current_outbound': 'Direct',
+        'sources': ['recent'],
+      },
+    ],
+  };
 }

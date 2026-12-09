@@ -6,6 +6,7 @@ import 'dart:ui' show AppExitResponse;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'browser_tabs.dart';
 import 'daemon_client.dart';
 import 'daemon_launcher.dart';
 import 'metrics_widgets.dart';
@@ -14,6 +15,7 @@ import 'mesh_topology.dart';
 import 'subscription_ui.dart';
 import 'target_picker.dart';
 
+part 'pages/capture_sheet.dart';
 part 'pages/console_page.dart';
 part 'pages/network_page.dart';
 part 'pages/connections_page.dart';

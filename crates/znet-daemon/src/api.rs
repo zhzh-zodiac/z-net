@@ -270,6 +270,8 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<usize>,
     },
+    /// 发现当前正在使用的本机应用与网站（用于一键捕获分流）。
+    DiscoverActive,
 }
 
 /// 控制响应。
@@ -809,6 +811,10 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
         Request::ClosedConns { limit } => {
             let items = state.closed_connections(limit.unwrap_or(200).min(1000));
             to_response(serde_json::to_value(items))
+        }
+        Request::DiscoverActive => {
+            let snapshot = crate::discover::discover_active_targets(state);
+            to_response(serde_json::to_value(snapshot))
         }
     }
 }

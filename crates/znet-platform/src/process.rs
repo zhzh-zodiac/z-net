@@ -153,6 +153,21 @@ pub fn app_bundle_of(executable: &Path) -> Option<&Path> {
     None
 }
 
+/// 枚举当前拥有活跃网络 socket 的本机进程（按展示名去重）。
+///
+/// macOS 基于 libproc 扫描本机进程的 socket FD；其余平台当前返回空列表，
+/// 由上层 daemon 结合活跃连接与流量监控记录补充。
+pub fn list_active_network_processes() -> Vec<ProcessMatch> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::list_active_network_processes()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
+    }
+}
+
 /// 进程归属查询。
 ///
 /// 做成 trait 是为了让 `znet-daemon` 的规则引擎可以在单测里注入
