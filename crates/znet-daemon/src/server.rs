@@ -166,7 +166,7 @@ where
             continue;
         }
         let response = match api::decode_request(&line) {
-            Ok(request) => api::handle_async(&state, &request).await,
+            Ok(request) => api::handle_async_shared(Arc::clone(&state), request).await,
             Err(err) => Response::err(err.to_string()),
         };
         let encoded = api::encode_response(&response).map_err(std::io::Error::other)?;

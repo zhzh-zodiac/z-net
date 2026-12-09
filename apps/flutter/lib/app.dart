@@ -433,7 +433,6 @@ class _DashboardState extends State<Dashboard> {
         final waiting = !_demo && _status['tun_available'] == true;
         final attempts = waiting ? 40 : 1;
         for (var attempt = 0; attempt < attempts; attempt++) {
-          await _client.status();
           await _refresh(silent: true);
           if (!mounted) return;
           final err = '${_status['takeover_error'] ?? ''}'.trim();

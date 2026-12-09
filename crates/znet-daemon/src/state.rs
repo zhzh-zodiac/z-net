@@ -237,6 +237,8 @@ struct Inner {
     tun_available: bool,
     /// 用户是否希望接管（默认 `true`）；暂停 / 恢复只改这个开关。
     takeover_desired: bool,
+    /// `SetTakeover` 轻量持久化覆盖值（不改内存 Runtime config，避免触发全量重建或误收敛）。
+    auto_takeover_override: Option<bool>,
     /// 数据面是否已真正接管系统路由 / DNS。
     takeover_active: bool,
     /// 组网名 / 本机节点名 / 静态对端 / 发布子网（`status` 与后台 supervisor 都读这份）。
@@ -300,6 +302,7 @@ impl DaemonState {
                 epoch: 0,
                 tun_available: znet_platform::tun_available(),
                 takeover_desired: true,
+                auto_takeover_override: None,
                 takeover_active: false,
                 instance_name: None,
                 network_name: None,
@@ -667,9 +670,28 @@ impl DaemonState {
 
     fn persist(&self, config: &crate::config::ZnetConfig) -> NetResult<()> {
         if let Some(path) = &self.config_path {
-            config.save_atomic(path)?;
+            if let Some(auto_takeover) = self.inner.lock().unwrap().auto_takeover_override {
+                let mut to_save = config.clone();
+                to_save.daemon.auto_takeover = auto_takeover;
+                to_save.save_atomic(path)?;
+            } else {
+                config.save_atomic(path)?;
+            }
         }
         Ok(())
+    }
+
+    /// 轻量持久化 `daemon.auto_takeover` 开关，不重建 `Runtime` 也不重编译规则表。
+    ///
+    /// 避免在订阅包含数千条规则时，仅开关系统接管就触发整套 Runtime 重建导致控制面超时。
+    pub fn persist_auto_takeover(&self, enabled: bool) -> NetResult<()> {
+        let _guard = self.mutation.lock().unwrap();
+        self.inner.lock().unwrap().auto_takeover_override = Some(enabled);
+        let Some(runtime) = self.runtime() else {
+            return Ok(());
+        };
+        let config = runtime.config().clone();
+        self.persist(&config)
     }
 
     pub fn update_config<F>(&self, scene: Option<&str>, edit: F) -> NetResult<ReloadOutcome>
@@ -681,7 +703,11 @@ impl DaemonState {
             .runtime()
             .ok_or_else(|| NetError::Config("configuration changes require a runtime".into()))?;
         let mut config = runtime.config().clone();
+        let prev_auto_takeover = config.daemon.auto_takeover;
         edit(&mut config)?;
+        if config.daemon.auto_takeover != prev_auto_takeover {
+            self.inner.lock().unwrap().auto_takeover_override = None;
+        }
         self.apply_config(&config, true, scene)
     }
 
@@ -854,6 +880,9 @@ impl DaemonState {
         let mut inner = self.inner.lock().unwrap();
         let previous = inner.takeover_desired;
         inner.takeover_desired = enabled;
+        if inner.auto_takeover_override.is_some() {
+            inner.auto_takeover_override = Some(enabled);
+        }
         if !inner.tun_available {
             if !enabled && inner.phase == Phase::Degraded {
                 inner.phase = Phase::Paused;

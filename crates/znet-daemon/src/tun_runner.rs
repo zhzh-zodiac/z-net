@@ -318,15 +318,25 @@ async fn takeover_cycle(
 ) -> Result<(), String> {
     state.set_phase(Phase::Starting);
 
-    // 每轮接管前现场探测物理出口，避免开机无网、休眠唤醒或切网后绑定失效网卡。
-    let physical = backend.probe_physical();
+    // 每轮接管前现场探测物理出口，放到 blocking 池避免 PowerShell / networksetup 阻塞 Tokio worker。
+    let probe_backend = Arc::clone(&backend);
+    let physical = tokio::task::spawn_blocking(move || probe_backend.probe_physical())
+        .await
+        .map_err(|err| format!("probe_physical task failed: {err}"))?;
     if let Some(ref ep) = physical {
         apply_physical_endpoint(ep, &os_transport, &state, &runtime);
         recovery.overlay_reprobe_notify.notify_one();
     }
 
     let remote_subnets = remote_overlay_subnets(&state.overlay_routes(), &config.network.subnets);
-    let mut session = backend.enter_takeover(config, &remote_subnets, physical.as_ref())?;
+    let enter_backend = Arc::clone(&backend);
+    let enter_config = config.clone();
+    let enter_physical = physical.clone();
+    let mut session = tokio::task::spawn_blocking(move || {
+        enter_backend.enter_takeover(&enter_config, &remote_subnets, enter_physical.as_ref())
+    })
+    .await
+    .map_err(|err| format!("enter_takeover task failed: {err}"))??;
     let tun_name = session.tun_name.clone();
     let writer = Arc::clone(&session.writer);
     let active_physical = session.active_physical.clone().or(physical);
@@ -382,7 +392,9 @@ async fn takeover_cycle(
     }
 
     logging::info("takeover", "restoring system routes and DNS");
-    let restore = session.restore();
+    let restore = tokio::task::spawn_blocking(move || session.restore())
+        .await
+        .unwrap_or_else(|err| Err(format!("restore task failed: {err}")));
     state.set_takeover_active(false);
     if clear_tun_on_restore {
         state.clear_tun();

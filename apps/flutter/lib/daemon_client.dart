@@ -437,7 +437,11 @@ abstract class _SocketDaemonClient implements DaemonClient {
   @override
   Future<Map<String, dynamic>> setTakeover(bool enabled) async =>
       DaemonProtocol.object(
-        await request('set-takeover', {'enabled': enabled}),
+        await request(
+          'set-takeover',
+          {'enabled': enabled},
+          const Duration(seconds: 15),
+        ),
       );
 
   @override

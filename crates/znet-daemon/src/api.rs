@@ -651,14 +651,9 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
         Request::Ping => Response::ok(json!({ "pong": true })),
         Request::SetTakeover { enabled } => {
             state.set_takeover_desired(*enabled);
-            // 持久化总开关，重启后仍然停留在用户选择的状态。
-            if state.runtime().is_some() {
-                if let Err(err) = state.update_config(None, |config| {
-                    config.daemon.auto_takeover = *enabled;
-                    Ok(())
-                }) {
-                    return Response::err(err.to_string());
-                }
+            // 轻量持久化总开关，不重建 Runtime 也不重编译规则，重启后仍然停留在用户选择的状态。
+            if let Err(err) = state.persist_auto_takeover(*enabled) {
+                return Response::err(err.to_string());
             }
             Response::ok(json!({ "enabled": enabled, "phase": state.phase().as_str() }))
         }
@@ -1041,6 +1036,25 @@ pub async fn handle_async(state: &DaemonState, request: &Request) -> Response {
         };
     }
     handle(state, request)
+}
+
+/// 供 `server` 入口使用：异步命令直接执行，同步命令（含可能持锁写盘/编译规则的配置变更）
+/// 统一调度到 `tokio::task::spawn_blocking`，避免阻塞 Tokio 异步 worker 线程。
+pub async fn handle_async_shared(state: std::sync::Arc<DaemonState>, request: Request) -> Response {
+    let is_async_cmd = matches!(
+        request,
+        Request::ResetNetwork
+            | Request::SubscriptionRefresh { .. }
+            | Request::SubscriptionUpsert { refresh: true, .. }
+            | Request::PeerExitsDiscover { .. }
+            | Request::UrlTest { .. }
+    );
+    if is_async_cmd {
+        return handle_async(&state, &request).await;
+    }
+    tokio::task::spawn_blocking(move || handle(&state, &request))
+        .await
+        .unwrap_or_else(|err| Response::err(format!("control command task failed: {err}")))
 }
 
 fn urltest_json(view: &crate::runtime::UrlTestView) -> Value {
