@@ -427,7 +427,8 @@ fn p3_uri_list() -> String {
     let hy2 = "hysteria2://hy%40pass@192.0.2.24:443?sni=hy.example&insecure=1&obfs=salamander&obfs-password=ob&up=50&down=100#Hy2%20Node";
     let hy2_short = "hy2://short-pass@192.0.2.25:443#Hy2%20Short";
     // 仍应被干净跳过。
-    let vless = "vless://00000000-0000-0000-0000-000000000000@192.0.2.26:443#VLESS";
+    let vless = "vless://00000000-0000-0000-0000-000000000000@192.0.2.26:443?security=tls&sni=vl.example#VLESS";
+    let tuic = "tuic://00000000-0000-0000-0000-000000000000:pw@192.0.2.29:443#TUIC";
     let ssr = "ssr://MTkyLjAuMi4yNzo4Mzg4Om9yaWdpbjphZXMtMjU2LWNmYjpwbGFpbjpjR0Z6Y3c9PQ";
     let vmess_bad_aid = format!(
         "vmess://{}",
@@ -441,7 +442,7 @@ fn p3_uri_list() -> String {
     );
     [
         sip002, legacy, trojan.to_string(), vmess, hy2.to_string(),
-        hy2_short.to_string(), vless.to_string(), ssr.to_string(), vmess_bad_aid,
+        hy2_short.to_string(), vless.to_string(), tuic.to_string(), ssr.to_string(), vmess_bad_aid,
     ]
     .join("\n")
 }
@@ -449,8 +450,8 @@ fn p3_uri_list() -> String {
 #[test]
 fn uri_list_p3_protocols_parse_and_unsupported_skipped() {
     let cache = parse_subscription(&sub(), &p3_uri_list()).unwrap();
-    assert_eq!(cache.nodes.len(), 6, "six supported URI nodes");
-    assert_eq!(cache.skipped.len(), 3, "vless / ssr / alterId");
+    assert_eq!(cache.nodes.len(), 7, "seven supported URI nodes");
+    assert_eq!(cache.skipped.len(), 3, "tuic / ssr / alterId");
 
     let Outbound::Shadowsocks(sip002) = &cache.nodes[0].outbound else {
         panic!("expected ss")
@@ -491,7 +492,14 @@ fn uri_list_p3_protocols_parse_and_unsupported_skipped() {
     };
     assert_eq!(short.password, "short-pass");
 
-    for protocol in ["vless", "ssr", "vmess"] {
+    let Outbound::Vless(vl) = &cache.nodes[6].outbound else {
+        panic!("expected vless://")
+    };
+    assert_eq!(vl.uuid, "00000000-0000-0000-0000-000000000000");
+    assert!(vl.tls);
+    assert_eq!(vl.sni.as_deref(), Some("vl.example"));
+
+    for protocol in ["tuic", "ssr", "vmess"] {
         assert!(
             cache.skipped.iter().any(|s| s.protocol == protocol),
             "{protocol} should be skipped"
@@ -687,4 +695,39 @@ async fn text_html_header_allows_non_html_subscription_and_decodes_rfc5987_filen
     let err = fetcher.fetch(&config).await.unwrap_err().to_string();
     assert!(err.contains("HTML is not a subscription"), "unexpected error: {err}");
     server.await.unwrap();
+}
+
+#[test]
+fn vless_clash_yaml_and_uri_parsing() {
+    let yaml = r#"
+proxies:
+  - { name: '🇸🇬 【亚洲】新加坡01丨Vless', type: vless, server: 54.255.153.17, port: 443, uuid: 0cba6bad-7533-4a49-a150-819f5880b098, udp: true, flow: xtls-rprx-vision, tls: true, skip-cert-verify: true, client-fingerprint: chrome, servername: www.shopify.com }
+  - { name: '🇯🇵 Reality', type: vless, server: 52.195.164.215, port: 443, uuid: 0cba6bad-7533-4a49-a150-819f5880b098, tls: true, reality-opts: { public-key: abc } }
+"#;
+    let cache = parse_subscription(&sub(), yaml).unwrap();
+    assert_eq!(cache.nodes.len(), 1);
+    assert_eq!(cache.skipped.len(), 1);
+    assert!(cache.skipped[0].reason.contains("reality"));
+    let Outbound::Vless(v) = &cache.nodes[0].outbound else {
+        panic!("expected vless outbound");
+    };
+    assert_eq!(v.uuid, "0cba6bad-7533-4a49-a150-819f5880b098");
+    assert_eq!(v.flow.as_deref(), Some("xtls-rprx-vision"));
+    assert!(v.tls);
+    assert!(v.skip_cert_verify);
+    assert_eq!(v.sni.as_deref(), Some("www.shopify.com"));
+    assert!(v.udp);
+
+    let uri_sub = "vless://0cba6bad-7533-4a49-a150-819f5880b098@52.195.164.215:443?security=tls&sni=www.bing.com&flow=xtls-rprx-vision&allowInsecure=1#JP%20Vless\nvless://0cba6bad-7533-4a49-a150-819f5880b098@52.195.164.215:443?security=reality&pbk=abc#SkipReality";
+    let uri_cache = parse_subscription(&sub(), uri_sub).unwrap();
+    assert_eq!(uri_cache.nodes.len(), 1);
+    assert_eq!(uri_cache.skipped.len(), 1);
+    assert_eq!(uri_cache.nodes[0].region_code, "jp");
+    let Outbound::Vless(u) = &uri_cache.nodes[0].outbound else {
+        panic!("expected vless outbound");
+    };
+    assert_eq!(u.flow.as_deref(), Some("xtls-rprx-vision"));
+    assert!(u.tls);
+    assert!(u.skip_cert_verify);
+    assert_eq!(u.sni.as_deref(), Some("www.bing.com"));
 }

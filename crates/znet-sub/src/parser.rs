@@ -9,7 +9,7 @@ use std::{
 };
 use znet_core::{
     AnyTlsOutbound, HttpOutbound, Hysteria2Outbound, NetError, NetResult, Outbound, ServerAddr,
-    ShadowsocksOutbound, Socks5Outbound, TrojanOutbound, VmessOutbound,
+    ShadowsocksOutbound, Socks5Outbound, TrojanOutbound, VlessOutbound, VmessOutbound,
 };
 pub const MAX_BODY: usize = 4 * 1024 * 1024;
 pub const MAX_NODES: usize = 500;
@@ -296,7 +296,7 @@ fn uri(line: &str) -> NetResult<(String, String, Outbound)> {
         .unwrap_or_else(|| u.host_str().unwrap_or("node").into());
     if !matches!(
         protocol.as_str(),
-        "anytls" | "socks5" | "http" | "trojan" | "hysteria2" | "hy2"
+        "anytls" | "socks5" | "http" | "trojan" | "vless" | "hysteria2" | "hy2"
     ) && !is_hy2
     {
         return Err(NetError::Unsupported(protocol));
@@ -304,7 +304,7 @@ fn uri(line: &str) -> NetResult<(String, String, Outbound)> {
     let host = u.host_str().ok_or_else(|| config("node missing host"))?;
     let default_port = match protocol.as_str() {
         "http" => Some(80),
-        "trojan" => Some(443),
+        "trojan" | "vless" => Some(443),
         "hysteria2" | "hy2" => Some(443),
         _ => None,
     };
@@ -360,6 +360,61 @@ fn uri(line: &str) -> NetResult<(String, String, Outbound)> {
             o.udp = param(&pairs, &["udp"]).map(flag).unwrap_or(true);
             Outbound::Trojan(o)
         }
+        "vless" => {
+            let uuid = (!user.is_empty())
+                .then_some(user)
+                .ok_or_else(|| config("vless URI missing uuid"))?;
+            let security = param(&pairs, &["security"]).unwrap_or("none");
+            if security.eq_ignore_ascii_case("reality")
+                || param(&pairs, &["pbk"]).is_some_and(|v| !v.is_empty())
+            {
+                return Err(NetError::Unsupported(
+                    "vless reality is not supported".into(),
+                ));
+            }
+            if let Some(enc) = param(&pairs, &["encryption"]).filter(|v| !v.is_empty()) {
+                if !enc.eq_ignore_ascii_case("none") {
+                    return Err(NetError::Unsupported(format!(
+                        "vless encryption {enc:?} is not supported"
+                    )));
+                }
+            }
+            let flow = param(&pairs, &["flow"])
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned);
+            if let Some(ref f) = flow {
+                if !f.eq_ignore_ascii_case("xtls-rprx-vision")
+                    && !f.eq_ignore_ascii_case("xtls-rprx-vision-udp443")
+                {
+                    return Err(NetError::Unsupported(format!(
+                        "vless flow {f:?} is not supported"
+                    )));
+                }
+            }
+            let vless_network = param(&pairs, &["type", "network"]).unwrap_or("tcp");
+            check_transport(vless_network)?;
+            let mut o = VlessOutbound::new("", addr, uuid);
+            o.flow = flow;
+            o.tls = security.eq_ignore_ascii_case("tls") || security.eq_ignore_ascii_case("xtls");
+            o.sni = param(&pairs, &["sni", "peer", "servername"]).map(str::to_owned);
+            o.skip_cert_verify =
+                flag_param(&pairs, &["allowInsecure", "insecure", "skip-cert-verify"]);
+            o.alpn = param(&pairs, &["alpn"])
+                .map(|v| {
+                    v.split(',')
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if vless_network.eq_ignore_ascii_case("ws") {
+                o.ws_path = Some(param(&pairs, &["path"]).unwrap_or("/").to_owned());
+                o.ws_host = param(&pairs, &["host"]).map(str::to_owned);
+            }
+            o.udp = param(&pairs, &["udp"]).map(flag).unwrap_or(true);
+            Outbound::Vless(o)
+        }
         "hysteria2" | "hy2" => {
             let password = pass
                 .filter(|p| !p.is_empty())
@@ -391,7 +446,7 @@ fn yaml_node(v: &serde_yaml::Value) -> NetResult<(String, String, Outbound)> {
     let protocol = text("type");
     if !matches!(
         protocol.as_str(),
-        "anytls" | "socks5" | "http" | "ss" | "trojan" | "vmess" | "hysteria2"
+        "anytls" | "socks5" | "http" | "ss" | "trojan" | "vmess" | "vless" | "hysteria2"
     ) {
         return Err(NetError::Unsupported(protocol));
     }
@@ -515,6 +570,72 @@ fn yaml_node(v: &serde_yaml::Value) -> NetResult<(String, String, Outbound)> {
             }
             o.udp = v["udp"].as_bool().unwrap_or(true);
             Outbound::Vmess(o)
+        }
+        "vless" => {
+            if !v["reality-opts"].is_null() {
+                return Err(NetError::Unsupported(
+                    "vless reality is not supported".into(),
+                ));
+            }
+            if let Some(enc) = v["encryption"].as_str().filter(|s| !s.is_empty()) {
+                if !enc.eq_ignore_ascii_case("none") {
+                    return Err(NetError::Unsupported(format!(
+                        "vless encryption {enc:?} is not supported"
+                    )));
+                }
+            }
+            let uuid = text("uuid");
+            if uuid.is_empty() {
+                return Err(config("vless node missing uuid"));
+            }
+            let flow = v["flow"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if let Some(ref f) = flow {
+                if !f.eq_ignore_ascii_case("xtls-rprx-vision")
+                    && !f.eq_ignore_ascii_case("xtls-rprx-vision-udp443")
+                {
+                    return Err(NetError::Unsupported(format!(
+                        "vless flow {f:?} is not supported"
+                    )));
+                }
+            }
+            let vless_network = v["network"].as_str().unwrap_or("tcp");
+            check_transport(vless_network)?;
+            let mut o = VlessOutbound::new("", addr, uuid);
+            o.flow = flow;
+            o.tls = v["tls"].as_bool().unwrap_or(false);
+            o.sni = v["servername"]
+                .as_str()
+                .or_else(|| v["sni"].as_str())
+                .map(str::to_owned);
+            o.skip_cert_verify = v["skip-cert-verify"].as_bool().unwrap_or(false);
+            o.alpn = v["alpn"]
+                .as_sequence()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|s| s.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if vless_network.eq_ignore_ascii_case("ws") {
+                let opts = &v["ws-opts"];
+                o.ws_path = Some(
+                    opts["path"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("/")
+                        .to_owned(),
+                );
+                o.ws_host = opts["headers"]["Host"]
+                    .as_str()
+                    .or_else(|| opts["headers"]["host"].as_str())
+                    .map(str::to_owned);
+            }
+            o.udp = v["udp"].as_bool().unwrap_or(true);
+            Outbound::Vless(o)
         }
         "hysteria2" => {
             let mut o = Hysteria2Outbound::new("", addr, text("password"));
@@ -776,6 +897,7 @@ pub fn parse_subscription(config: &SubscriptionConfig, body: &str) -> NetResult<
             Outbound::Shadowsocks(o) => o.name = full.clone(),
             Outbound::Trojan(o) => o.name = full.clone(),
             Outbound::Vmess(o) => o.name = full.clone(),
+            Outbound::Vless(o) => o.name = full.clone(),
             Outbound::Hysteria2(o) => o.name = full.clone(),
             _ => unreachable!(),
         }

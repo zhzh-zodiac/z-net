@@ -22,8 +22,8 @@ pub use endpoint::Endpoint;
 pub use error::{ErrorKind, NetError, NetResult};
 pub use outbound::{
     AnyTlsOutbound, DirectOutbound, HttpOutbound, Hysteria2Outbound, Outbound, OutboundKind,
-    PeerExitOutbound, ShadowsocksOutbound, Socks5Outbound, TrojanOutbound, VmessOutbound,
-    DEFAULT_EXIT_DISCOVERY_PORT, DEFAULT_PEER_EXIT_PORT,
+    PeerExitOutbound, ShadowsocksOutbound, Socks5Outbound, TrojanOutbound, VlessOutbound,
+    VmessOutbound, DEFAULT_EXIT_DISCOVERY_PORT, DEFAULT_PEER_EXIT_PORT,
 };
 pub use scene::{SceneGroup, SceneGroupSource, SceneRuleGroup};
 pub use server_addr::ServerAddr;

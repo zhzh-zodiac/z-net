@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 use znet_core::{
     AnyTlsOutbound, DirectOutbound, HttpOutbound, Hysteria2Outbound, NetError, NetResult, Outbound,
     PeerExitOutbound, SceneGroup, SceneRuleGroup, ShadowsocksOutbound, Socks5Outbound, TrojanOutbound,
-    VmessOutbound, DEFAULT_EXIT_DISCOVERY_PORT, DEFAULT_PEER_EXIT_PORT,
+    VlessOutbound, VmessOutbound, DEFAULT_EXIT_DISCOVERY_PORT, DEFAULT_PEER_EXIT_PORT,
 };
 use znet_overlay::{EasyTierConfig, PeerUri};
 
@@ -915,6 +915,30 @@ pub enum OutboundConfig {
         #[serde(default = "default_true")]
         udp: bool,
     },
+    /// VLESS 出口（支持 TLS / WebSocket / `xtls-rprx-vision`）。
+    Vless {
+        name: String,
+        server: String,
+        #[serde(default)]
+        transport: TransportKind,
+        uuid: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        flow: Option<String>,
+        #[serde(default)]
+        tls: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sni: Option<String>,
+        #[serde(default)]
+        skip_cert_verify: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        alpn: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ws_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ws_host: Option<String>,
+        #[serde(default = "default_true")]
+        udp: bool,
+    },
     /// Hysteria 2 出口（QUIC + HTTP/3）。
     Hysteria2 {
         name: String,
@@ -979,6 +1003,7 @@ impl OutboundConfig {
             | OutboundConfig::Shadowsocks { name, .. }
             | OutboundConfig::Trojan { name, .. }
             | OutboundConfig::Vmess { name, .. }
+            | OutboundConfig::Vless { name, .. }
             | OutboundConfig::Hysteria2 { name, .. }
             | OutboundConfig::PeerExit { name, .. } => name,
         }
@@ -994,6 +1019,7 @@ impl OutboundConfig {
             OutboundConfig::Shadowsocks { .. } => "ss",
             OutboundConfig::Trojan { .. } => "trojan",
             OutboundConfig::Vmess { .. } => "vmess",
+            OutboundConfig::Vless { .. } => "vless",
             OutboundConfig::Hysteria2 { .. } => "hysteria2",
             OutboundConfig::PeerExit { .. } => "peer-exit",
         }
@@ -1009,6 +1035,7 @@ impl OutboundConfig {
             | OutboundConfig::Shadowsocks { transport, .. }
             | OutboundConfig::Trojan { transport, .. }
             | OutboundConfig::Vmess { transport, .. }
+            | OutboundConfig::Vless { transport, .. }
             | OutboundConfig::Hysteria2 { transport, .. } => {
                 *transport == TransportKind::Overlay
             }
@@ -1173,6 +1200,39 @@ impl OutboundConfig {
                     tls: *tls,
                     sni: sni.clone(),
                     skip_cert_verify: *skip_cert_verify,
+                    ws_path: ws_path.clone(),
+                    ws_host: ws_host.clone(),
+                    udp: *udp,
+                })
+            }
+            OutboundConfig::Vless {
+                name,
+                server,
+                transport,
+                uuid,
+                flow,
+                tls,
+                sni,
+                skip_cert_verify,
+                alpn,
+                ws_path,
+                ws_host,
+                udp,
+            } => {
+                if uuid.trim().is_empty() {
+                    return Err(NetError::Config(format!(
+                        "vless outbound {name:?} requires a uuid"
+                    )));
+                }
+                Outbound::Vless(VlessOutbound {
+                    name: name.clone(),
+                    server: endpoint_of(*transport, server)?,
+                    uuid: uuid.clone(),
+                    flow: flow.clone(),
+                    tls: *tls,
+                    sni: sni.clone(),
+                    skip_cert_verify: *skip_cert_verify,
+                    alpn: alpn.clone(),
                     ws_path: ws_path.clone(),
                     ws_host: ws_host.clone(),
                     udp: *udp,
@@ -2309,12 +2369,21 @@ obfs = "salamander"
 obfs_password = "obfs-secret"
 up_mbps = 50
 down_mbps = 100
+[[outbounds]]
+name = "vl1"
+type = "vless"
+server = "192.0.2.14:443"
+uuid = "0cba6bad-7533-4a49-a150-819f5880b098"
+flow = "xtls-rprx-vision"
+tls = true
+sni = "vl.example"
+skip_cert_verify = true
 "#,
         )
         .unwrap();
 
         let outbounds = cfg.outbounds().unwrap();
-        assert_eq!(outbounds.len(), 4);
+        assert_eq!(outbounds.len(), 5);
 
         let ss = &outbounds[0];
         assert_eq!(ss.kind().as_str(), "ss");
@@ -2340,6 +2409,13 @@ down_mbps = 100
         assert_eq!(hy.up_mbps, Some(50));
         assert_eq!(hy.down_mbps, Some(100));
         assert!(!hy.skip_cert_verify);
+
+        let Outbound::Vless(vl) = &outbounds[4] else { panic!() };
+        assert_eq!(vl.flow.as_deref(), Some("xtls-rprx-vision"));
+        assert!(vl.tls);
+        assert!(vl.skip_cert_verify);
+        assert_eq!(vl.sni.as_deref(), Some("vl.example"));
+        assert!(vl.udp);
 
         // 空密码 / 不支持的密码方法必须在配置层被拒绝。
         let bad_ss = OutboundConfig::Shadowsocks {

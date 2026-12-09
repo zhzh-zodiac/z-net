@@ -188,7 +188,7 @@ Future<void> showSubscriptionImport(
                         dialogContext,
                         label: offline ? '订阅内容 / 节点链接' : '订阅 URL',
                         hint: offline
-                            ? '粘贴 Base64 / Clash YAML / anytls:// / ss:// / trojan://'
+                            ? '粘贴 Base64 / Clash YAML / anytls:// / ss:// / trojan:// / vless://'
                             : 'https://example.com/sub/...',
                       ),
                       onChanged: (v) => content = v,

@@ -23,6 +23,7 @@ use znet_core::{Endpoint, Hysteria2Outbound, ShadowsocksOutbound, Target};
 use znet_proxy::hysteria2::Hysteria2Client;
 use znet_proxy::ss::{ChunkOpener, ChunkSealer, CipherMethod, SsClient};
 use znet_proxy::trojan::{password_hash_hex, TrojanClient};
+use znet_proxy::vless::{self, VlessClient};
 use znet_proxy::vmess::{cmd_key, kdf, make_nonce, parse_uuid, BodyCipher, VmessCipher, VmessClient};
 use znet_transport::{Datagram, OsTransport, StreamConn, Transport};
 
@@ -598,4 +599,255 @@ async fn trojan_udp_tls_loopback() {
     })
     .await
     .unwrap();
+}
+
+// ================================================================== VLESS
+
+const VLESS_UUID: &str = "0cba6bad-7533-4a49-a150-819f5880b098";
+
+async fn read_vless_request_header<S: tokio::io::AsyncRead + Unpin>(
+    s: &mut S,
+) -> (Vec<u8>, Vec<u8>, u8, u16) {
+    let mut head = [0u8; 18];
+    s.read_exact(&mut head).await.expect("vless head");
+    assert_eq!(head[0], 0x00, "vless version");
+    let uuid = head[1..17].to_vec();
+    let addons_len = head[17] as usize;
+    let mut addons = vec![0u8; addons_len];
+    if addons_len > 0 {
+        s.read_exact(&mut addons).await.expect("vless addons");
+    }
+    let mut cmd_port_atyp = [0u8; 4];
+    s.read_exact(&mut cmd_port_atyp).await.expect("cmd/port/atyp");
+    let cmd = cmd_port_atyp[0];
+    let port = u16::from_be_bytes([cmd_port_atyp[1], cmd_port_atyp[2]]);
+    let addr_len = match cmd_port_atyp[3] {
+        0x01 => 4,
+        0x03 => 16,
+        0x02 => {
+            let mut l = [0u8; 1];
+            s.read_exact(&mut l).await.expect("domain len");
+            l[0] as usize
+        }
+        other => panic!("unexpected vless atyp {other}"),
+    };
+    let mut addr = vec![0u8; addr_len];
+    s.read_exact(&mut addr).await.expect("vless addr");
+    (uuid, addons, cmd, port)
+}
+
+#[tokio::test]
+async fn vless_plain_tcp_echo() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let expected_uuid = vless::parse_uuid(VLESS_UUID).unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let (uuid, addons, cmd, port) = read_vless_request_header(&mut stream).await;
+        assert_eq!(uuid, expected_uuid);
+        assert!(addons.is_empty());
+        assert_eq!(cmd, vless::CMD_TCP);
+        assert_eq!(port, 80);
+
+        let mut payload = [0u8; 11];
+        stream.read_exact(&mut payload).await.unwrap();
+        assert_eq!(&payload, b"hello-vless");
+
+        // VLESS v0 response header [0x00, 0x00] + echoed payload
+        stream.write_all(&[0x00, 0x00]).await.unwrap();
+        stream.write_all(&payload).await.unwrap();
+    });
+
+    let client = VlessClient::new(transport(), Endpoint::direct(addr), VLESS_UUID);
+    let mut conn = client
+        .connect(&Target::domain("example.com", 80).unwrap())
+        .await
+        .unwrap();
+    conn.write_all(b"hello-vless").await.unwrap();
+    let reply = read_exact_len(conn.as_mut(), 11).await;
+    assert_eq!(&reply, b"hello-vless");
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn vless_vision_tls_and_direct_splice() {
+    let acceptor = self_signed_acceptor().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let expected_uuid = vless::parse_uuid(VLESS_UUID).unwrap();
+
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = acceptor.accept(tcp).await.unwrap();
+        let (uuid, addons, cmd, port) = read_vless_request_header(&mut tls).await;
+        assert_eq!(uuid, expected_uuid);
+        assert_eq!(addons, b"\x0a\x10xtls-rprx-vision");
+        assert_eq!(cmd, vless::CMD_TCP);
+        assert_eq!(port, 443);
+
+        // 读取客户端首帧 Vision 填充包：[UUID(16)][cmd(1)][content_len(2)][pad_len(2)][content][pad]
+        let mut frame_uuid = [0u8; 16];
+        tls.read_exact(&mut frame_uuid).await.unwrap();
+        assert_eq!(frame_uuid, expected_uuid);
+        let mut frame_hdr = [0u8; 5];
+        tls.read_exact(&mut frame_hdr).await.unwrap();
+        let content_len = u16::from_be_bytes([frame_hdr[1], frame_hdr[2]]) as usize;
+        let pad_len = u16::from_be_bytes([frame_hdr[3], frame_hdr[4]]) as usize;
+        let mut content = vec![0u8; content_len];
+        tls.read_exact(&mut content).await.unwrap();
+        let mut pad = vec![0u8; pad_len];
+        tls.read_exact(&mut pad).await.unwrap();
+        assert_eq!(&content, b"ping-vision");
+
+        // 服务端返回：VLESS 响应头 + Vision DIRECT 帧（0x02）+ 切裸 TCP 直写后续字节。
+        let mut resp = vec![0x00, 0x00];
+        resp.extend_from_slice(&expected_uuid);
+        resp.push(0x02); // VISION_CMD_DIRECT
+        resp.extend_from_slice(&6u16.to_be_bytes());
+        resp.extend_from_slice(&4u16.to_be_bytes());
+        resp.extend_from_slice(b"part1:");
+        resp.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+        tls.write_all(&resp).await.unwrap();
+        tls.flush().await.unwrap();
+
+        // 取出底层裸 TCP，直接发未经过外层 TLS 的后续字节，验证读侧无缝切换。
+        let (mut raw_tcp, _) = tls.into_inner();
+        raw_tcp.write_all(b"part2-direct").await.unwrap();
+        raw_tcp.flush().await.unwrap();
+    });
+
+    let client = VlessClient::new(transport(), Endpoint::direct(addr), VLESS_UUID)
+        .with_tls(true)
+        .with_sni("localhost")
+        .with_skip_cert_verify(true)
+        .with_flow(vless::FLOW_VISION);
+    let mut conn = client
+        .connect(&Target::domain("example.com", 443).unwrap())
+        .await
+        .unwrap();
+    conn.write_all(b"ping-vision").await.unwrap();
+    let reply = read_exact_len(conn.as_mut(), 18).await;
+    assert_eq!(&reply, b"part1:part2-direct");
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn vless_udp_roundtrip() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let expected_uuid = vless::parse_uuid(VLESS_UUID).unwrap();
+    let logical: SocketAddr = "192.0.2.9:53".parse().unwrap();
+    let dst = Endpoint::direct(logical);
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let (uuid, addons, cmd, port) = read_vless_request_header(&mut stream).await;
+        assert_eq!(uuid, expected_uuid);
+        assert!(addons.is_empty());
+        assert_eq!(cmd, vless::CMD_UDP);
+        assert_eq!(port, 53);
+
+        stream.write_all(&[0x00, 0x00]).await.unwrap();
+        for payload in [b"q1".as_slice(), b"query-two".as_slice()] {
+            let mut len_buf = [0u8; 2];
+            stream.read_exact(&mut len_buf).await.unwrap();
+            let len = usize::from(u16::from_be_bytes(len_buf));
+            let mut body = vec![0u8; len];
+            stream.read_exact(&mut body).await.unwrap();
+            assert_eq!(body, payload);
+            stream.write_all(&len_buf).await.unwrap();
+            stream.write_all(&body).await.unwrap();
+        }
+    });
+
+    let client = VlessClient::new(transport(), Endpoint::direct(addr), VLESS_UUID);
+    let mut udp = client
+        .connect_udp(&Target::Ip(logical), logical)
+        .await
+        .unwrap();
+    let mut buf = [0u8; 64];
+    for payload in [b"q1".as_slice(), b"query-two".as_slice()] {
+        assert_eq!(udp.send_to(payload, dst).await.unwrap(), payload.len());
+        let (n, src) = udp.recv_from(&mut buf).await.unwrap();
+        assert_eq!(src, dst);
+        assert_eq!(&buf[..n], payload);
+    }
+    server.await.unwrap();
+}
+
+/// 手工联调测试：通过环境变量 `ZNET_LIVE_VLESS_ADDR` / `ZNET_LIVE_VLESS_UUID` / `ZNET_LIVE_VLESS_SNI`
+/// 验证真实 VLESS (`xtls-rprx-vision`) 节点的 HTTP 204 与 HTTPS (TLS 1.3) 端到端连通性。
+#[tokio::test]
+#[ignore]
+async fn vless_vision_live_smoke() {
+    let addr: SocketAddr = std::env::var("ZNET_LIVE_VLESS_ADDR")
+        .expect("set ZNET_LIVE_VLESS_ADDR=ip:port")
+        .parse()
+        .expect("valid socket addr");
+    let uuid = std::env::var("ZNET_LIVE_VLESS_UUID").expect("set ZNET_LIVE_VLESS_UUID");
+    let sni = std::env::var("ZNET_LIVE_VLESS_SNI").expect("set ZNET_LIVE_VLESS_SNI");
+
+    let client = VlessClient::new(transport(), Endpoint::direct(addr), uuid)
+        .with_tls(true)
+        .with_sni(sni)
+        .with_skip_cert_verify(true)
+        .with_flow(vless::FLOW_VISION);
+
+    // 1. Plain HTTP 204
+    let mut http_conn = client
+        .connect(&Target::domain("www.gstatic.com", 80).unwrap())
+        .await
+        .expect("connect HTTP");
+    http_conn
+        .write_all(b"GET /generate_204 HTTP/1.1\r\nHost: www.gstatic.com\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write HTTP");
+    let mut buf = [0u8; 512];
+    let n = http_conn.read(&mut buf).await.expect("read HTTP");
+    let head = String::from_utf8_lossy(&buf[..n]);
+    assert!(head.contains("204"), "unexpected HTTP response: {head}");
+
+    // 2. HTTPS (inner TLS 1.3 -> triggers server VISION_CMD_DIRECT splice)
+    let tls_cfg = znet_proxy::tls::client_config(false, &[]).expect("tls cfg");
+    let raw_https = client
+        .connect(&Target::domain("www.google.com", 443).unwrap())
+        .await
+        .expect("connect HTTPS");
+    let (tls_side, bridge_side) = tokio::io::duplex(64 * 1024);
+    let (mut r, mut w) = raw_https.split_conn().expect("split");
+    let (mut brx, mut btx) = tokio::io::split(bridge_side);
+    tokio::spawn(async move {
+        let mut b = [0u8; 16 * 1024];
+        while let Ok(n) = r.read(&mut b).await {
+            if n == 0 || btx.write_all(&b[..n]).await.is_err() {
+                break;
+            }
+        }
+        let _ = btx.shutdown().await;
+    });
+    tokio::spawn(async move {
+        let mut b = [0u8; 16 * 1024];
+        while let Ok(n) = brx.read(&mut b).await {
+            if n == 0 || w.write_all(&b[..n]).await.is_err() {
+                break;
+            }
+        }
+        let _ = w.shutdown().await;
+    });
+    let server_name = rustls::pki_types::ServerName::try_from("www.google.com".to_owned()).unwrap();
+    let mut inner_tls = tokio_rustls::TlsConnector::from(tls_cfg)
+        .connect(server_name, tls_side)
+        .await
+        .expect("inner TLS handshake");
+    inner_tls
+        .write_all(b"GET /generate_204 HTTP/1.1\r\nHost: www.google.com\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write HTTPS");
+    let n = inner_tls.read(&mut buf).await.expect("read HTTPS");
+    let https_head = String::from_utf8_lossy(&buf[..n]);
+    assert!(
+        https_head.contains("204"),
+        "unexpected HTTPS response: {https_head}"
+    );
 }

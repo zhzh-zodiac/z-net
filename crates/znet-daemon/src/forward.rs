@@ -35,6 +35,7 @@ use znet_proxy::hysteria2::Hysteria2Client;
 use znet_proxy::ss::SsClient;
 use znet_proxy::trojan::TrojanClient;
 use znet_proxy::urltest::UrlTest;
+use znet_proxy::vless::VlessClient;
 use znet_proxy::vmess::VmessClient;
 use znet_proxy::{Auth, HttpConnectClient, ProxyAuth, Socks5Client};
 use znet_stack::{TcpEvent, TcpTerminator, UdpDatagram, UdpKey, UdpNat};
@@ -117,6 +118,21 @@ pub enum Line {
         tls: bool,
         sni: Option<String>,
         skip_cert_verify: bool,
+        ws_path: Option<String>,
+        ws_host: Option<String>,
+        udp: bool,
+    },
+    /// VLESS 出口（支持 TLS / WebSocket / `xtls-rprx-vision`）。
+    Vless {
+        transport: Arc<dyn Transport>,
+        server: ServerAddr,
+        resolver: Option<Arc<dyn HostResolver>>,
+        uuid: String,
+        flow: Option<String>,
+        tls: bool,
+        sni: Option<String>,
+        skip_cert_verify: bool,
+        alpn: Vec<String>,
         ws_path: Option<String>,
         ws_host: Option<String>,
         udp: bool,
@@ -317,6 +333,20 @@ impl Line {
                 ws_host: o.ws_host.clone(),
                 udp: o.udp,
             },
+            Outbound::Vless(o) => Line::Vless {
+                transport,
+                server: o.server.clone(),
+                resolver: Some(Arc::clone(&resolver)),
+                uuid: o.uuid.clone(),
+                flow: o.flow.clone(),
+                tls: o.tls,
+                sni: o.sni.clone(),
+                skip_cert_verify: o.skip_cert_verify,
+                alpn: o.alpn.clone(),
+                ws_path: o.ws_path.clone(),
+                ws_host: o.ws_host.clone(),
+                udp: o.udp,
+            },
             Outbound::Hysteria2(o) => Line::Hysteria2 {
                 transport,
                 server: o.server.clone(),
@@ -349,6 +379,7 @@ impl Line {
             Line::Shadowsocks { .. } => "ss",
             Line::Trojan { .. } => "trojan",
             Line::Vmess { .. } => "vmess",
+            Line::Vless { .. } => "vless",
             Line::Hysteria2 { .. } => "hysteria2",
         }
     }
@@ -517,6 +548,40 @@ impl Line {
                     .connect(target)
                     .await
             }
+            Line::Vless {
+                transport,
+                server,
+                resolver,
+                uuid,
+                flow,
+                tls,
+                sni,
+                skip_cert_verify,
+                alpn,
+                ws_path,
+                ws_host,
+                udp: _,
+            } => {
+                let mut client = VlessClient::new(Arc::clone(transport), server.clone(), uuid);
+                client = client
+                    .with_tls(*tls)
+                    .with_skip_cert_verify(*skip_cert_verify)
+                    .with_alpn(alpn.iter().cloned());
+                if let Some(flow) = flow {
+                    client = client.with_flow(flow.clone());
+                }
+                if let Some(resolver) = resolver {
+                    client = client.with_resolver(Arc::clone(resolver));
+                }
+                if let Some(sni) = sni {
+                    client = client.with_sni(sni.clone());
+                }
+                if let Some(path) = ws_path {
+                    let host = ws_host.clone().unwrap_or_default();
+                    client = client.with_ws(path.clone(), host);
+                }
+                client.connect(target).await
+            }
             Line::Hysteria2 {
                 transport,
                 server,
@@ -560,7 +625,8 @@ impl Line {
             Line::AnyTls { udp, .. }
             | Line::Shadowsocks { udp, .. }
             | Line::Trojan { udp, .. }
-            | Line::Vmess { udp, .. } => *udp,
+            | Line::Vmess { udp, .. }
+            | Line::Vless { udp, .. } => *udp,
             Line::Hysteria2 { obfs, .. } => obfs.is_none(),
             Line::Http { .. } => false,
         }
@@ -770,6 +836,49 @@ impl Line {
                     .with_skip_cert_verify(*skip_cert_verify)
                     .connect_udp(target, logical_dest)
                     .await?;
+                Ok(Box::new(ScopedUdpDatagram {
+                    socket,
+                    _lifetime: lifetime,
+                }))
+            }
+            Line::Vless {
+                transport,
+                server,
+                resolver,
+                uuid,
+                flow: _,
+                tls,
+                sni,
+                skip_cert_verify,
+                alpn,
+                ws_path,
+                ws_host,
+                udp,
+            } => {
+                if !udp {
+                    return Err(NetError::Unsupported("vless node has UDP disabled".into()));
+                }
+                let lifetime = UdpStreamLifetime(Cancellation::new());
+                let transport = Arc::new(UdpStreamTransport {
+                    inner: Arc::clone(transport),
+                    cancellation: Arc::clone(&lifetime.0),
+                });
+                let mut client = VlessClient::new(transport, server.clone(), uuid);
+                client = client
+                    .with_tls(*tls)
+                    .with_skip_cert_verify(*skip_cert_verify)
+                    .with_alpn(alpn.iter().cloned());
+                if let Some(resolver) = resolver {
+                    client = client.with_resolver(Arc::clone(resolver));
+                }
+                if let Some(sni) = sni {
+                    client = client.with_sni(sni.clone());
+                }
+                if let Some(path) = ws_path {
+                    let host = ws_host.clone().unwrap_or_default();
+                    client = client.with_ws(path.clone(), host);
+                }
+                let socket = client.connect_udp(target, logical_dest).await?;
                 Ok(Box::new(ScopedUdpDatagram {
                     socket,
                     _lifetime: lifetime,

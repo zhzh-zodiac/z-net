@@ -26,6 +26,8 @@ pub enum OutboundKind {
     Trojan,
     /// VMess（AEAD，alterId = 0）。
     Vmess,
+    /// VLESS（含可选 TLS / WebSocket / `xtls-rprx-vision`）。
+    Vless,
     /// Hysteria 2（QUIC / HTTP3）。
     Hysteria2,
     /// 组网内对端出口（经 EasyTier 虚拟 Socket 到对端代理端口）。
@@ -42,6 +44,7 @@ impl OutboundKind {
             OutboundKind::Shadowsocks => "ss",
             OutboundKind::Trojan => "trojan",
             OutboundKind::Vmess => "vmess",
+            OutboundKind::Vless => "vless",
             OutboundKind::Hysteria2 => "hysteria2",
             OutboundKind::PeerExit => "peer-exit",
         }
@@ -64,6 +67,7 @@ pub enum Outbound {
     Shadowsocks(ShadowsocksOutbound),
     Trojan(TrojanOutbound),
     Vmess(VmessOutbound),
+    Vless(VlessOutbound),
     Hysteria2(Hysteria2Outbound),
     PeerExit(PeerExitOutbound),
 }
@@ -79,6 +83,7 @@ impl Outbound {
             Outbound::Shadowsocks(o) => &o.name,
             Outbound::Trojan(o) => &o.name,
             Outbound::Vmess(o) => &o.name,
+            Outbound::Vless(o) => &o.name,
             Outbound::Hysteria2(o) => &o.name,
             Outbound::PeerExit(o) => &o.name,
         }
@@ -93,6 +98,7 @@ impl Outbound {
             Outbound::Shadowsocks(_) => OutboundKind::Shadowsocks,
             Outbound::Trojan(_) => OutboundKind::Trojan,
             Outbound::Vmess(_) => OutboundKind::Vmess,
+            Outbound::Vless(_) => OutboundKind::Vless,
             Outbound::Hysteria2(_) => OutboundKind::Hysteria2,
             Outbound::PeerExit(_) => OutboundKind::PeerExit,
         }
@@ -108,6 +114,7 @@ impl Outbound {
             Outbound::Shadowsocks(o) => o.server.as_endpoint(),
             Outbound::Trojan(o) => o.server.as_endpoint(),
             Outbound::Vmess(o) => o.server.as_endpoint(),
+            Outbound::Vless(o) => o.server.as_endpoint(),
             Outbound::Hysteria2(o) => o.server.as_endpoint(),
             Outbound::PeerExit(o) => Some(Endpoint::overlay(o.peer, o.port)),
         }
@@ -123,6 +130,7 @@ impl Outbound {
             Self::Shadowsocks(o) => Some(o.server.clone()),
             Self::Trojan(o) => Some(o.server.clone()),
             Self::Vmess(o) => Some(o.server.clone()),
+            Self::Vless(o) => Some(o.server.clone()),
             Self::Hysteria2(o) => Some(o.server.clone()),
             Self::PeerExit(o) => Some(Endpoint::overlay(o.peer, o.port).into()),
         }
@@ -136,6 +144,7 @@ impl Outbound {
             Self::Shadowsocks(o) => o.server.domain_host(),
             Self::Trojan(o) => o.server.domain_host(),
             Self::Vmess(o) => o.server.domain_host(),
+            Self::Vless(o) => o.server.domain_host(),
             Self::Hysteria2(o) => o.server.domain_host(),
             _ => None,
         }
@@ -151,6 +160,7 @@ impl Outbound {
             Outbound::Shadowsocks(o) => o.server.is_overlay(),
             Outbound::Trojan(o) => o.server.is_overlay(),
             Outbound::Vmess(o) => o.server.is_overlay(),
+            Outbound::Vless(o) => o.server.is_overlay(),
             Outbound::Hysteria2(o) => o.server.is_overlay(),
             Outbound::Direct(_) => false,
         }
@@ -388,6 +398,53 @@ impl VmessOutbound {
             tls: false,
             sni: None,
             skip_cert_verify: false,
+            ws_path: None,
+            ws_host: None,
+            udp: true,
+        }
+    }
+}
+
+/// VLESS 出口（支持 TLS / WebSocket / `xtls-rprx-vision`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VlessOutbound {
+    pub name: String,
+    pub server: ServerAddr,
+    pub uuid: String,
+    /// 可选流控（如 `"xtls-rprx-vision"`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow: Option<String>,
+    #[serde(default)]
+    pub tls: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sni: Option<String>,
+    #[serde(default)]
+    pub skip_cert_verify: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alpn: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_host: Option<String>,
+    #[serde(default = "default_true")]
+    pub udp: bool,
+}
+
+impl VlessOutbound {
+    pub fn new(
+        name: impl Into<String>,
+        server: impl Into<ServerAddr>,
+        uuid: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            server: server.into(),
+            uuid: uuid.into(),
+            flow: None,
+            tls: false,
+            sni: None,
+            skip_cert_verify: false,
+            alpn: Vec::new(),
             ws_path: None,
             ws_host: None,
             udp: true,

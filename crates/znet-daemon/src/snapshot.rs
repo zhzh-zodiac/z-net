@@ -283,6 +283,7 @@ fn sanitize_outbound(outbound: &OutboundConfig) -> Option<OutboundConfig> {
         | OutboundConfig::Shadowsocks { .. }
         | OutboundConfig::Trojan { .. }
         | OutboundConfig::Vmess { .. }
+        | OutboundConfig::Vless { .. }
         | OutboundConfig::Hysteria2 { .. } => None,
         // 物理承载的 SOCKS5 / HTTP 是本机私有出口，快照里同样不出现。
         OutboundConfig::Socks5 { .. } | OutboundConfig::Http { .. } => None,
@@ -462,6 +463,20 @@ cidrs = ["192.168.9.0/24"]
                 up_mbps: None,
                 down_mbps: None,
             },
+            OutboundConfig::Vless {
+                name: "vl1".into(),
+                server: "192.0.2.14:443".into(),
+                transport: TransportKind::Direct,
+                uuid: "0cba6bad-7533-4a49-a150-819f5880b098".into(),
+                flow: Some("xtls-rprx-vision".into()),
+                tls: true,
+                sni: Some("vl.example".into()),
+                skip_cert_verify: true,
+                alpn: Vec::new(),
+                ws_path: None,
+                ws_host: None,
+                udp: true,
+            },
         ]);
 
         let snap = ConfigSnapshot::export(&source);
@@ -470,17 +485,22 @@ cidrs = ["192.168.9.0/24"]
             "ss-credential",
             "tj-credential",
             "hy-credential",
+            "0cba6bad-7533-4a49-a150-819f5880b098",
             "192.0.2.10:8388",
             "192.0.2.11:443",
             "192.0.2.12:443",
             "192.0.2.13:443",
+            "192.0.2.14:443",
         ] {
             assert!(!json.contains(secret), "{secret} must not be exported");
         }
-        assert!(snap
-            .outbounds
-            .iter()
-            .all(|o| o.kind() != "ss" && o.kind() != "trojan" && o.kind() != "vmess" && o.kind() != "hysteria2"));
+        assert!(snap.outbounds.iter().all(|o| {
+            o.kind() != "ss"
+                && o.kind() != "trojan"
+                && o.kind() != "vmess"
+                && o.kind() != "vless"
+                && o.kind() != "hysteria2"
+        }));
 
         // 导入侧：携带这些线路的快照必须整体被拒（它们是私有线路）。
         let mut crafted = snap.clone();

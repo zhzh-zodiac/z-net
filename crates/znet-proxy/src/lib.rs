@@ -33,6 +33,7 @@ pub mod ss;
 pub mod tls;
 pub mod trojan;
 pub mod urltest;
+pub mod vless;
 pub mod vmess;
 pub mod ws;
 
@@ -45,6 +46,7 @@ pub use relay::relay_bidirectional;
 pub use socks5::{Auth, Socks5Client, Socks5Request, Socks5Server, Socks5UdpAssociation};
 pub use ss::{CipherMethod, SsClient, SsUdpSocket};
 pub use trojan::{TrojanClient, TrojanUdpSocket};
+pub use vless::{VlessClient, VlessUdpSocket};
 pub use vmess::{VmessClient, VmessUdpSocket};
 
 fn udp_buffer_too_small() -> std::io::Error {
