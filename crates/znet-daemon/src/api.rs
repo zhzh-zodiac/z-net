@@ -1143,15 +1143,20 @@ fn apply_net_join(
     if let Some(name) = &instance {
         EasyTierConfig::new(name.as_str(), &joined.network_name, joined.virtual_ipv4).validate()?;
     }
-    // 同一张组网内校验虚拟 IP 是否已被在线对端占用，防止 VIP 冲突导致路由抢占和反复掉线。
+    // 同一张组网内校验虚拟 IP 是否已被其他在线对端占用，防止 VIP 冲突导致路由抢占和反复掉线；
+    // 放行与本机同名的刚重启旧会话残留。
     let snapshot = state.status();
     if snapshot.network_name.as_deref() == Some(joined.network_name.as_str()) {
         let target_ip = joined.virtual_ipv4.addr();
-        if let Some(conflict) = snapshot
-            .peers
-            .iter()
-            .find(|peer| peer.vip.is_some_and(|vip| vip == target_ip))
-        {
+        let effective_instance = instance
+            .as_deref()
+            .or(snapshot.instance_name.as_deref())
+            .unwrap_or("");
+        if let Some(conflict) = snapshot.peers.iter().find(|peer| {
+            peer.vip.is_some_and(|vip| vip == target_ip)
+                && (effective_instance.is_empty()
+                    || !peer.hostname.eq_ignore_ascii_case(effective_instance))
+        }) {
             return Err(NetError::Config(format!(
                 "virtual IP {target_ip} conflicts with online peer {:?}; please choose a unique virtual IP",
                 conflict.hostname

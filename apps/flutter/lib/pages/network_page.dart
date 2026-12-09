@@ -986,18 +986,35 @@ extension _NetworkPageExt on _DashboardState {
                 ...() {
                   final localVipRaw = '${_status['virtual_ipv4'] ?? ''}'.trim();
                   final localIp = localVipRaw.split('/').first.trim();
-                  final conflictPeers = <String>[];
+                  final localInstance =
+                      '${_status['instance_name'] ?? ''}'.trim();
+                  final otherConflicts = <String>[];
+                  var hasSameNameResidual = false;
                   if (localIp.isNotEmpty) {
                     for (final p in peers) {
                       final pVip = '${p['vip'] ?? ''}'.split('/').first.trim();
                       if (pVip == localIp) {
-                        final host = '${p['hostname'] ?? p['peer_id'] ?? '未知设备'}'.trim();
-                        conflictPeers.add(host);
+                        final host =
+                            '${p['hostname'] ?? p['peer_id'] ?? '未知设备'}'.trim();
+                        if (localInstance.isNotEmpty &&
+                            host.toLowerCase() == localInstance.toLowerCase()) {
+                          hasSameNameResidual = true;
+                        } else {
+                          otherConflicts.add(host);
+                        }
                       }
                     }
                   }
-                  if (conflictPeers.isEmpty) return const <Widget>[];
-                  final errColor = Theme.of(context).colorScheme.error;
+                  if (otherConflicts.isEmpty && !hasSameNameResidual) {
+                    return const <Widget>[];
+                  }
+                  final isHardConflict = otherConflicts.isNotEmpty;
+                  final bannerColor = isHardConflict
+                      ? Theme.of(context).colorScheme.error
+                      : palette.amber;
+                  final bannerText = isHardConflict
+                      ? '检测到虚拟 IP 冲突：$localIp 同时被本机与 ${otherConflicts.join('、')} 使用，会导致组网掉线及出口不可用。请点击「配置组网」修改其中一台设备的虚拟 IP。'
+                      : '检测到本机同名（$localInstance）的旧组网会话残留（$localIp），通常在重启组网后约 30 秒内自动消失；若持续存在请检查是否有另一台设备使用了相同虚拟 IP。';
                   return <Widget>[
                     const SizedBox(height: 10),
                     Container(
@@ -1008,27 +1025,29 @@ extension _NetworkPageExt on _DashboardState {
                         vertical: 8,
                       ),
                       decoration: BoxDecoration(
-                        color: errColor.withValues(alpha: 0.12),
+                        color: bannerColor.withValues(alpha: 0.12),
                         borderRadius: BorderRadius.circular(8),
                         border: Border.all(
-                          color: errColor.withValues(alpha: 0.45),
+                          color: bannerColor.withValues(alpha: 0.45),
                         ),
                       ),
                       child: Row(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Icon(
-                            Icons.warning_amber_rounded,
+                            isHardConflict
+                                ? Icons.warning_amber_rounded
+                                : Icons.info_outline_rounded,
                             size: 16,
-                            color: errColor,
+                            color: bannerColor,
                           ),
                           const SizedBox(width: 8),
                           Expanded(
                             child: Text(
-                              '检测到虚拟 IP 冲突：$localIp 同时被本机与 ${conflictPeers.join('、')} 使用，会导致组网掉线及出口不可用。请点击「配置组网」修改其中一台设备的虚拟 IP。',
+                              bannerText,
                               style: TextStyle(
                                 fontSize: 11.5,
-                                color: errColor,
+                                color: bannerColor,
                                 height: 1.35,
                               ),
                             ),
