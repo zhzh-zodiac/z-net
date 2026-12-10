@@ -38,6 +38,68 @@ if ($WintunDll) {
   $WintunDll = (Resolve-Path -LiteralPath $WintunDll).Path
 }
 
+function Start-ZNetAndWait {
+  if ((Get-Service -Name ZNetDaemon).Status -ne 'Running') {
+    Start-Service -Name ZNetDaemon
+  }
+  (Get-Service -Name ZNetDaemon).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+
+  $tokenPath = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'z-net\control.token'
+  $token = $null
+  if (Test-Path -LiteralPath $tokenPath -PathType Leaf) {
+    $token = [IO.File]::ReadAllText($tokenPath).Trim()
+    if ($token -cnotmatch '^[0-9a-fA-F]{64}$') { throw 'Invalid installed control token' }
+  }
+  $deadline = [DateTime]::UtcNow.AddSeconds(30)
+  do {
+    $client = [Net.Sockets.TcpClient]::new()
+    $hmac = $null
+    try {
+      $connection = $client.ConnectAsync('127.0.0.1', 17777)
+      if (-not $connection.Wait(1000)) { throw 'IPC connection timed out' }
+      $stream = $client.GetStream()
+      $stream.ReadTimeout = 1000
+      $stream.WriteTimeout = 1000
+      $encoding = [Text.UTF8Encoding]::new($false)
+      $reader = [IO.StreamReader]::new($stream, $encoding)
+      $writer = [IO.StreamWriter]::new($stream, $encoding)
+      $writer.NewLine = "`n"
+      $request = '{"cmd":"status"}'
+      if ($token) {
+        $greeting = $reader.ReadLine()
+        if (-not ($greeting -cmatch '^([0-9a-fA-F]{64}) ([0-9a-fA-F]{64})$')) { throw 'Invalid IPC challenge' }
+        $challenge = $Matches[2]
+        $hmac = [Security.Cryptography.HMACSHA256]::new($encoding.GetBytes($token))
+        $expected = [BitConverter]::ToString($hmac.ComputeHash($encoding.GetBytes("challenge:${challenge}`n$challenge"))).Replace('-', '').ToLowerInvariant()
+        if ($Matches[1] -cne $expected) { throw 'Invalid IPC challenge proof' }
+        $proof = [BitConverter]::ToString($hmac.ComputeHash($encoding.GetBytes("request:${challenge}`n$request"))).Replace('-', '').ToLowerInvariant()
+        $writer.WriteLine("$proof $request")
+      } else {
+        # An older installation can still be checked during rollback.
+        $writer.WriteLine($request)
+      }
+      $writer.Flush()
+      $response = $reader.ReadLine()
+      if ($token) {
+        if (-not $response -or $response.Length -lt 65 -or $response[64] -ne ' ') { throw 'Missing IPC response proof' }
+        $proof = $response.Substring(0, 64)
+        $response = $response.Substring(65)
+        $expected = [BitConverter]::ToString($hmac.ComputeHash($encoding.GetBytes("response:${challenge}`n$response"))).Replace('-', '').ToLowerInvariant()
+        if ($proof -cne $expected) { throw 'Invalid IPC response proof' }
+      }
+      if (($response | ConvertFrom-Json).ok -eq $true -and
+          (Get-Service -Name ZNetDaemon).Status -eq 'Running') { return }
+    } catch {
+      $lastFailure = $_.Exception.Message
+    } finally {
+      if ($hmac) { $hmac.Dispose() }
+      $client.Dispose()
+    }
+    Start-Sleep -Milliseconds 500
+  } while ([DateTime]::UtcNow -lt $deadline)
+  throw "ZNetDaemon did not answer an IPC status request: $lastFailure"
+}
+
 Push-Location $RepoRoot
 try {
   if (-not $SkipBuild) {
@@ -153,6 +215,8 @@ try {
       }
     }
 
+    $backedUp = $false
+    $published = $false
     try {
       if ($serviceWasRunning) {
         Write-Host '==> stopping ZNetDaemon service'
@@ -167,30 +231,42 @@ try {
         Start-Sleep -Milliseconds 500
       }
 
-      $backedUp = $false
       if (Test-Path -LiteralPath $out) {
         [System.IO.Directory]::Move($out, $backup)
         $backedUp = $true
       }
-      try {
-        [System.IO.Directory]::Move($staging, $out)
+      [System.IO.Directory]::Move($staging, $out)
+      $published = $true
+      if ($serviceWasRunning) {
+        Write-Host '==> starting ZNetDaemon and checking IPC readiness'
+        Start-ZNetAndWait
       }
-      catch {
+    }
+    catch {
+      $updateError = $_
+      try {
+        if ($published) {
+          if ($serviceWasRunning -and (Get-Service -Name ZNetDaemon).Status -ne 'Stopped') {
+            Stop-Service -Name ZNetDaemon
+            (Get-Service -Name ZNetDaemon).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
+          }
+          [System.IO.Directory]::Move($out, $staging)
+        }
         if ($backedUp) {
           [System.IO.Directory]::Move($backup, $out)
         }
-        throw
+        if ($serviceWasRunning) {
+          Write-Host '==> restarting ZNetDaemon after rollback'
+          Start-ZNetAndWait
+        }
       }
-      if ($backedUp) {
-        Remove-Item -LiteralPath $backup -Recurse -Force
+      catch {
+        throw "Packaging failed: $updateError. Rollback failed: $_. Check $out and $backup."
       }
+      throw $updateError
     }
-    finally {
-      if ($serviceWasRunning) {
-        Write-Host '==> starting ZNetDaemon service'
-        Start-Service -Name ZNetDaemon
-        (Get-Service -Name ZNetDaemon).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
-      }
+    if ($backedUp) {
+      Remove-Item -LiteralPath $backup -Recurse -Force
     }
   }
   finally {

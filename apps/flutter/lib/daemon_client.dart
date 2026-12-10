@@ -2,6 +2,15 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
+
+String? windowsServiceDirectory() {
+  if (!Platform.isWindows) return null;
+  final programFiles = Platform.environment['ProgramW6432'] ??
+      Platform.environment['ProgramFiles'];
+  return programFiles == null ? null : '$programFiles\\z-net';
+}
+
 /// Default local control endpoint, preferring an installed Unix helper.
 String? defaultDaemonEndpoint() {
   if (Platform.isWindows) return 'tcp://127.0.0.1:17777';
@@ -16,10 +25,14 @@ String? defaultDaemonEndpoint() {
 
 /// A single daemon response. The daemon reports command failures with ok=false.
 class DaemonException implements Exception {
-  DaemonException(this.message);
+  const DaemonException(this.message);
   final String message;
   @override
   String toString() => message;
+}
+
+class DaemonUnavailableException extends DaemonException {
+  const DaemonUnavailableException(super.message);
 }
 
 class DaemonProtocol {
@@ -28,12 +41,13 @@ class DaemonProtocol {
     Map<String, Object?> fields = const {},
   ]) => '${jsonEncode({'cmd': command, ...fields})}\n';
 
-  static Object? decode(String line) {
+  static Object? decode(String line, {bool includeFailureData = false}) {
     final Object? value = jsonDecode(line.trim());
     if (value is! Map<String, dynamic> || value['ok'] is! bool) {
       throw const FormatException('Invalid daemon response');
     }
-    if (value['ok'] == false) {
+    if (value['ok'] == false &&
+        !(includeFailureData && value['data'] is Map<String, dynamic>)) {
       throw DaemonException(
         value['error']?.toString() ?? 'Daemon command failed',
       );
@@ -196,6 +210,17 @@ abstract class DaemonClient {
   Future<Map<String, dynamic>> discoverActive();
 }
 
+final _controlChallenge = RegExp(r'^([a-fA-F0-9]{64}) ([a-fA-F0-9]{64})$');
+
+bool _controlProofMatches(Hmac mac, String proof, String message) {
+  final expected = mac.convert(utf8.encode(message)).toString();
+  var difference = 0;
+  for (var i = 0; i < expected.length; i++) {
+    difference |= expected.codeUnitAt(i) ^ proof.codeUnitAt(i);
+  }
+  return difference == 0;
+}
+
 /// Base JSON-Lines socket client shared by UDS (macOS/Linux) and loopback TCP (Windows).
 abstract class _SocketDaemonClient implements DaemonClient {
   _SocketDaemonClient({this.timeout = const Duration(seconds: 5)});
@@ -203,24 +228,79 @@ abstract class _SocketDaemonClient implements DaemonClient {
 
   Future<Socket> connectSocket();
 
+  String? get controlToken => null;
+
   Future<Object?> request(
     String command, [
     Map<String, Object?> fields = const {},
     Duration? requestTimeout,
   ]) async {
-    final socket = await connectSocket();
+    final Socket socket;
     try {
-      final reply = socket
-          .cast<List<int>>()
-          .transform(utf8.decoder)
-          .transform(const LineSplitter())
-          .first
-          .timeout(requestTimeout ?? timeout);
-      socket.add(utf8.encode(DaemonProtocol.encode(command, fields)));
-      await socket.flush();
-      return DaemonProtocol.decode(await reply);
+      socket = await connectSocket();
+    } catch (error) {
+      if (command == 'reset-network') {
+        throw DaemonUnavailableException(error.toString());
+      }
+      rethrow;
+    }
+    final lines = StreamIterator(
+      socket.cast<List<int>>().transform(utf8.decoder).transform(
+        const LineSplitter(),
+      ),
+    );
+    try {
+      return await (() async {
+        final token = controlToken;
+        String? challenge;
+        Hmac? mac;
+        final request = DaemonProtocol.encode(command, fields);
+        if (token == null) {
+          socket.write(request);
+        } else {
+          final greeting = await lines.moveNext()
+              ? _controlChallenge.firstMatch(lines.current)
+              : null;
+          mac = Hmac(sha256, utf8.encode(token));
+          challenge = greeting?.group(2);
+          if (challenge == null ||
+              !_controlProofMatches(mac, greeting!.group(1)!,
+                'challenge:$challenge\n$challenge')) {
+            throw const FormatException('Control challenge authentication failed');
+          }
+          final proof = mac.convert(
+            utf8.encode('request:$challenge\n${request.trimRight()}'),
+          );
+          socket.write('$proof $request');
+        }
+        await socket.flush();
+        if (!await lines.moveNext()) {
+          throw const FormatException('Daemon closed the control connection');
+        }
+        var response = lines.current;
+        if (mac == null && _controlChallenge.hasMatch(response)) {
+          throw const FormatException(
+            'TCP daemon requires ZNET_CONTROL_TOKEN or access to the Windows service token',
+          );
+        }
+        if (mac != null) {
+          if (response.length < 65 || response[64] != ' ') {
+            throw const FormatException('Control response authentication failed');
+          }
+          final proof = response.substring(0, 64);
+          response = response.substring(65);
+          if (!_controlProofMatches(mac, proof, 'response:$challenge\n$response')) {
+            throw const FormatException('Control response authentication failed');
+          }
+        }
+        return DaemonProtocol.decode(
+          response,
+          includeFailureData: command == 'reset-network',
+        );
+      })().timeout(requestTimeout ?? timeout);
     } finally {
       socket.destroy();
+      await lines.cancel();
     }
   }
 
@@ -247,9 +327,12 @@ abstract class _SocketDaemonClient implements DaemonClient {
   @override
   Future<Map<String, dynamic>> subscriptionRefresh({String? id}) async =>
       DaemonProtocol.object(
-        await request('subscription-refresh', {
-          'id': id,
-        }, const Duration(seconds: 30)),
+        await request(
+          'subscription-refresh',
+          {'id': id},
+          // The daemon allows two minutes for serial batch fetches.
+          Duration(seconds: id == null ? 150 : 30),
+        ),
       );
   @override
   Future<Map<String, dynamic>> subscriptionSelect({
@@ -451,7 +534,7 @@ abstract class _SocketDaemonClient implements DaemonClient {
 
   @override
   Future<Map<String, dynamic>> resetNetwork() async => DaemonProtocol.object(
-    await request('reset-network', const {}, const Duration(seconds: 15)),
+    await request('reset-network', const {}, const Duration(seconds: 60)),
   );
 
   @override
@@ -603,6 +686,22 @@ class TcpDaemonClient extends _SocketDaemonClient {
 
   final String host;
   final int port;
+
+  String? runtimeToken;
+
+  @override
+  String? get controlToken {
+    final configured = runtimeToken ?? Platform.environment['ZNET_CONTROL_TOKEN'];
+    if (configured != null) return configured;
+    if (!Platform.isWindows || host != '127.0.0.1' || port != 17777) return null;
+    final serviceDirectory = windowsServiceDirectory();
+    if (serviceDirectory == null) return null;
+    try {
+      return File('$serviceDirectory\\control.token').readAsStringSync().trim();
+    } on FileSystemException {
+      return null;
+    }
+  }
 
   @override
   Future<Socket> connectSocket() =>

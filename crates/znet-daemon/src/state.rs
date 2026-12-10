@@ -43,6 +43,8 @@ pub enum Phase {
     Degraded,
     /// 用户主动暂停接管：系统路由 / DNS 已还原，daemon 与 UI 仍在运行。
     Paused,
+    Restoring,
+    RestoreFailed,
 }
 
 impl Phase {
@@ -54,6 +56,8 @@ impl Phase {
             Phase::Stopping => "stopping",
             Phase::Degraded => "degraded",
             Phase::Paused => "paused",
+            Phase::Restoring => "restoring",
+            Phase::RestoreFailed => "restore-failed",
         }
     }
 }
@@ -185,9 +189,14 @@ pub struct StatusReport {
     /// 最近一次启动覆盖网失败的原因。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlay_error: Option<String>,
-    /// 最近一次开启/还原单 TUN 接管失败的原因（例如未以管理员或 SYSTEM 服务运行）。
+    /// 最近一次开启单 TUN 接管失败的原因。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub takeover_error: Option<String>,
+    /// The failure that left system changes pending restoration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_error: Option<String>,
+    #[serde(default)]
+    pub restore_retry_pending: bool,
     /// 诊断日志开关状态。
     #[serde(default)]
     pub debug_logging: bool,
@@ -253,8 +262,29 @@ struct Inner {
     discovery_running: bool,
     discovery_error: Option<String>,
     takeover_error: Option<String>,
+    restore_error: Option<String>,
+    restore_retry_pending: bool,
     /// 组网配置世代：`net join` 每次推进它，触发 supervisor 热重启 EasyTier。
     overlay_generation: u64,
+}
+
+pub(crate) struct NetworkResetGuard<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for NetworkResetGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+pub type RestoreAction = Box<dyn FnMut() -> Result<(), String> + Send>;
+
+pub fn retry_pending_restore(pending: &Mutex<Option<RestoreAction>>) -> Result<(), String> {
+    let mut pending = pending.lock().unwrap_or_else(|err| err.into_inner());
+    if let Some(restore) = pending.as_mut() {
+        restore()?;
+        *pending = None;
+    }
+    Ok(())
 }
 
 /// 无状态强制网络还原回调（由真实模式 `znetd` 注入；`--dry-run` 与单测缺省为 `None`）。
@@ -272,6 +302,12 @@ pub struct DaemonState {
     config_path: Option<PathBuf>,
     mutation: Mutex<()>,
     network_reset_hook: Mutex<Option<NetworkResetHook>>,
+    /// Held from the start of takeover until all healing and rollback have finished.
+    pub takeover_lifecycle: Arc<tokio::sync::Mutex<()>>,
+    /// Active rollback action, kept until it completes successfully.
+    pub pending_restore: Arc<Mutex<Option<RestoreAction>>>,
+    takeover_intent: Mutex<()>,
+    reset_in_progress: std::sync::atomic::AtomicBool,
 }
 
 impl Default for DaemonState {
@@ -314,6 +350,8 @@ impl DaemonState {
                 discovery_running: false,
                 discovery_error: None,
                 takeover_error: None,
+                restore_error: None,
+                restore_retry_pending: false,
                 overlay_generation: 0,
             }),
             registry,
@@ -323,6 +361,10 @@ impl DaemonState {
             config_path: None,
             mutation: Mutex::new(()),
             network_reset_hook: Mutex::new(None),
+            takeover_lifecycle: Arc::default(),
+            pending_restore: Arc::default(),
+            takeover_intent: Mutex::new(()),
+            reset_in_progress: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -684,14 +726,23 @@ impl DaemonState {
     /// 轻量持久化 `daemon.auto_takeover` 开关，不重建 `Runtime` 也不重编译规则表。
     ///
     /// 避免在订阅包含数千条规则时，仅开关系统接管就触发整套 Runtime 重建导致控制面超时。
-    pub fn persist_auto_takeover(&self, enabled: bool) -> NetResult<()> {
-        let _guard = self.mutation.lock().unwrap();
-        self.inner.lock().unwrap().auto_takeover_override = Some(enabled);
-        let Some(runtime) = self.runtime() else {
-            return Ok(());
-        };
-        let config = runtime.config().clone();
-        self.persist(&config)
+    pub fn set_takeover_persisted(&self, enabled: bool) -> NetResult<Phase> {
+        let _intent = self.takeover_intent.lock().unwrap();
+        if self.reset_in_progress() {
+            return Err(NetError::Config("network reset is in progress".into()));
+        }
+        let _mutation = self.mutation.lock().unwrap();
+        if let (Some(path), Some(runtime)) = (&self.config_path, self.runtime()) {
+            let mut config = runtime.config().clone();
+            config.daemon.auto_takeover = enabled;
+            config.save_atomic(path)?;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        inner.auto_takeover_override = Some(enabled);
+        Self::set_takeover_intent(&mut inner, enabled);
+        inner.takeover_error = None;
+        inner.restore_retry_pending = inner.restore_error.is_some();
+        Ok(inner.phase)
     }
 
     pub fn update_config<F>(&self, scene: Option<&str>, edit: F) -> NetResult<ReloadOutcome>
@@ -844,7 +895,11 @@ impl DaemonState {
 
     /// 设置阶段。
     pub fn set_phase(&self, phase: Phase) {
-        self.inner.lock().unwrap().phase = phase;
+        let mut inner = self.inner.lock().unwrap();
+        // An in-flight takeover or recovery may finish after Shutdown was accepted.
+        if inner.phase != Phase::Stopping || phase == Phase::Stopped {
+            inner.phase = phase;
+        }
     }
 
     /// 当前阶段。
@@ -872,6 +927,29 @@ impl DaemonState {
         self.inner.lock().unwrap().takeover_desired
     }
 
+    pub fn takeover_requested(&self) -> bool {
+        !self.reset_in_progress() && self.takeover_desired()
+    }
+
+    pub(crate) fn reset_in_progress(&self) -> bool {
+        self.reset_in_progress
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn begin_reset(&self) -> Option<NetworkResetGuard<'_>> {
+        use std::sync::atomic::Ordering;
+        let _intent = self.takeover_intent.lock().unwrap();
+        self.reset_in_progress
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        Some(NetworkResetGuard(&self.reset_in_progress))
+    }
+
+    pub fn retain_failed_restore(&self, error: String, restore: RestoreAction) {
+        *self.pending_restore.lock().unwrap() = Some(restore);
+        self.set_restore_error(Some(error));
+    }
+
     /// 设置接管开关，返回设置前的值。
     ///
     /// 无真实 TUN 能力时阶段只有 `Degraded` / `Paused` 两种，这里同步切换，
@@ -879,10 +957,15 @@ impl DaemonState {
     pub fn set_takeover_desired(&self, enabled: bool) -> bool {
         let mut inner = self.inner.lock().unwrap();
         let previous = inner.takeover_desired;
-        inner.takeover_desired = enabled;
+        Self::set_takeover_intent(&mut inner, enabled);
         if inner.auto_takeover_override.is_some() {
             inner.auto_takeover_override = Some(enabled);
         }
+        previous
+    }
+
+    fn set_takeover_intent(inner: &mut Inner, enabled: bool) {
+        inner.takeover_desired = enabled;
         if !inner.tun_available {
             if !enabled && inner.phase == Phase::Degraded {
                 inner.phase = Phase::Paused;
@@ -890,7 +973,6 @@ impl DaemonState {
                 inner.phase = Phase::Degraded;
             }
         }
-        previous
     }
 
     /// 记录数据面是否已真正接管。
@@ -901,6 +983,28 @@ impl DaemonState {
     /// 记录最近一次接管失败的原因（成功或重新尝试时传入 `None` 清空）。
     pub fn set_takeover_error(&self, error: Option<String>) {
         self.inner.lock().unwrap().takeover_error = error;
+    }
+
+    pub fn restore_error(&self) -> Option<String> {
+        self.inner.lock().unwrap().restore_error.clone()
+    }
+
+    pub fn restore_retry_pending(&self) -> bool {
+        self.inner.lock().unwrap().restore_retry_pending
+    }
+
+    pub fn set_restore_error(&self, error: Option<String>) {
+        let mut inner = self.inner.lock().unwrap();
+        if !matches!(inner.phase, Phase::Stopping | Phase::Stopped) {
+            inner.phase = if error.is_some() {
+                Phase::RestoreFailed
+            } else {
+                Phase::Paused
+            };
+        }
+        inner.takeover_active = false;
+        inner.restore_error = error;
+        inner.restore_retry_pending = false;
     }
 
     /// 用 EasyTier 的实时状态刷新对端与路由。
@@ -1300,6 +1404,8 @@ impl DaemonState {
             discovery_running: inner.discovery_running,
             discovery_error: inner.discovery_error.clone(),
             takeover_error: inner.takeover_error.clone(),
+            restore_error: inner.restore_error.clone(),
+            restore_retry_pending: inner.restore_retry_pending,
             debug_logging: crate::logging::is_enabled(),
             log_path: crate::logging::log_path().map(|p| p.display().to_string()),
             daemon_fingerprint: current_daemon_fingerprint(),

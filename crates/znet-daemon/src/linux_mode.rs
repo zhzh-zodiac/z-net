@@ -75,6 +75,7 @@ impl PlatformBackend for LinuxHeadlessBackend {
 
     fn enter_takeover(
         &self,
+        _state: &DaemonState,
         _config: &ZnetConfig,
         _remote_subnets: &[IpNet],
         _physical: Option<&PhysicalEndpoint>,

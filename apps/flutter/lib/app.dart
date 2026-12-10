@@ -132,6 +132,7 @@ class _DashboardState extends State<Dashboard> {
   String? _logPath;
   int _page = 0;
   int _version = 0;
+  int _metricsGeneration = 0;
   String? _loadError;
   String _query = '';
   String _filter = 'all';
@@ -144,6 +145,8 @@ class _DashboardState extends State<Dashboard> {
   List<Map<String, dynamic>> _subscriptions = [];
   Map<String, dynamic>? _metricsOverview;
   Map<String, dynamic>? _metricsBreakdown;
+  (String, String, String, String)? _metricsBreakdownFilter;
+
   Map<String, Map<String, dynamic>> _outboundMetrics = {};
   List<Map<String, dynamic>> _closedConns = [];
   String _metricsTab = 'overview';
@@ -247,7 +250,7 @@ class _DashboardState extends State<Dashboard> {
       if (_page == 3 && (_status['debug_logging'] == true || _logLines.isNotEmpty)) {
         unawaited(_refreshLogs(silent: true));
       }
-      await _refreshMetrics(version: version);
+      await _refreshMetrics();
     } catch (error) {
       if (!mounted || version != _version || silent) return;
       setState(() {
@@ -258,12 +261,16 @@ class _DashboardState extends State<Dashboard> {
     }
   }
 
-  Future<void> _refreshMetrics({int? version}) async {
-    final expectedVersion = version ?? _version;
-    final tab = _metricsTab;
-    final range = _metricsRange;
-    final origin = _metricsOrigin == 'all' ? null : _metricsOrigin;
-    final dim = tab == 'domain' ? _domainMode : tab;
+  (String, String, String, String) get _metricsFilter =>
+      (_metricsTab, _metricsRange, _metricsOrigin, _domainMode);
+
+  Future<void> _refreshMetrics() async {
+    final generation = ++_metricsGeneration;
+    final filter = _metricsFilter;
+    final (tab, range, originFilter, domainMode) = filter;
+    final origin = originFilter == 'all' ? null : originFilter;
+    final dim = tab == 'domain' ? domainMode : tab;
+    final loadClosed = _showClosedConns || (_page == 2 && tab == 'connections');
     final isBreakdownTab =
         tab == 'outbound' ||
         tab == 'domain' ||
@@ -312,17 +319,24 @@ class _DashboardState extends State<Dashboard> {
       } catch (_) {}
     }
 
-    if (_showClosedConns || (_page == 2 && tab == 'connections')) {
+    if (loadClosed) {
       try {
         closed = await _client.closedConns(limit: 200);
       } catch (_) {}
     }
 
-    if (!mounted || expectedVersion != _version) return;
+    if (!mounted ||
+        generation != _metricsGeneration ||
+        filter != _metricsFilter) {
+      return;
+    }
     setState(() {
       if (overview != null) _metricsOverview = overview;
       if (outboundMap != null) _outboundMetrics = outboundMap;
-      if (breakdown != null) _metricsBreakdown = breakdown;
+      if (breakdown != null) {
+        _metricsBreakdown = breakdown;
+        _metricsBreakdownFilter = filter;
+      }
       if (closed != null) _closedConns = closed;
     });
   }
@@ -372,6 +386,7 @@ class _DashboardState extends State<Dashboard> {
   Future<void> _switchDemo(bool value) async {
     if (value && widget.demoClient == null) return;
     ++_version;
+    ++_metricsGeneration;
     setState(() {
       _demo = value;
       _client = value ? widget.demoClient! : widget.client;
@@ -391,6 +406,14 @@ class _DashboardState extends State<Dashboard> {
   ///
   /// Windows 真实 TUN 的还原（删路由、删 NRPT 规则）与重新下发都由 daemon
   /// 异步完成，所以这里轮询到阶段落定为止；演示 / 空跑模式一次刷新即可。
+  String? _takeoverStatusError() {
+    for (final field in ['restore_error', 'takeover_error']) {
+      final error = '${_status[field] ?? ''}'.trim();
+      if (error.isNotEmpty) return error;
+    }
+    return null;
+  }
+
   Future<void> _toggleTakeover(bool enabled) async {
     if (_busy) return;
     if (!enabled) {
@@ -437,8 +460,8 @@ class _DashboardState extends State<Dashboard> {
         for (var attempt = 0; attempt < attempts; attempt++) {
           await _refresh(silent: true);
           if (!mounted) return;
-          final err = '${_status['takeover_error'] ?? ''}'.trim();
-          if (enabled && err.isNotEmpty) {
+          final err = _takeoverStatusError();
+          if (err != null && _status['restore_retry_pending'] != true) {
             takeoverError = err;
             break;
           }
@@ -446,7 +469,7 @@ class _DashboardState extends State<Dashboard> {
             needsInstall = true;
             break;
           }
-          if (!waiting || _status['phase'] == expected) {
+          if (_status['phase'] == expected || (_demo && !waiting)) {
             settled = true;
             break;
           }
@@ -479,13 +502,13 @@ class _DashboardState extends State<Dashboard> {
         for (var attempt = 0; attempt < 40; attempt++) {
           await _refresh(silent: true);
           if (!mounted) return;
-          if (_status['phase'] == 'running') {
-            settled = true;
+          final err = _takeoverStatusError();
+          if (err != null && _status['restore_retry_pending'] != true) {
+            takeoverError = err;
             break;
           }
-          final err = '${_status['takeover_error'] ?? ''}'.trim();
-          if (err.isNotEmpty) {
-            takeoverError = err;
+          if (_status['phase'] == 'running') {
+            settled = true;
             break;
           }
           if (attempt < 39) {
@@ -507,7 +530,9 @@ class _DashboardState extends State<Dashboard> {
       }
       if (takeoverError != null) {
         failed = true;
-        final hint = takeoverError.toLowerCase().contains('administrator')
+        final hint = !enabled
+            ? '还原系统网络失败：$takeoverError'
+            : takeoverError.toLowerCase().contains('administrator')
             ? '开启接管失败：需要管理员权限（请安装后台服务，或右键以管理员身份运行 z-net.exe）'
             : '开启接管失败：$takeoverError';
         _toast(hint);
@@ -515,7 +540,9 @@ class _DashboardState extends State<Dashboard> {
         _toast(enabled ? '已恢复单 TUN 接管' : '已暂停接管，路由与 DNS 已还原');
       } else {
         final stillTransitioning =
-            _status['phase'] == 'starting' || _status['phase'] == 'stopping';
+            _status['phase'] == 'starting' ||
+            _status['phase'] == 'stopping' ||
+            _status['phase'] == 'restoring';
         if (!stillTransitioning ||
             (enabled && widget.onInstallService != null)) {
           failed = true;
@@ -566,7 +593,9 @@ class _DashboardState extends State<Dashboard> {
   bool? get _effectiveTakeoverPending {
     if (_takeoverPendingTarget != null) return _takeoverPendingTarget;
     if (_status['phase'] == 'starting') return true;
-    if (_status['phase'] == 'stopping') return false;
+    if (_status['phase'] == 'stopping' || _status['phase'] == 'restoring') {
+      return false;
+    }
     return null;
   }
 
@@ -579,6 +608,7 @@ class _DashboardState extends State<Dashboard> {
                 : '已接管 · Wintun / utun',
           'degraded' => '仅控制面（空跑）',
           'paused' => '已暂停接管（系统直连）',
+          'restore-failed' => '系统网络还原失败',
           _ => '未连接',
         };
 
@@ -588,6 +618,7 @@ class _DashboardState extends State<Dashboard> {
       : switch (_status['phase']) {
           'running' => '单 TUN 已接管',
           'paused' => '已暂停接管',
+          'restore-failed' => '还原失败',
           'degraded' => '仅控制面（空跑）',
           _ => '未连接',
         };

@@ -9,12 +9,12 @@
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use ipnet::IpNet;
-use tokio::sync::{mpsc, Notify, Semaphore};
+use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinSet;
 
 use znet_daemon::logging;
@@ -25,7 +25,7 @@ use znet_transport::InterfaceBinding;
 
 use super::tun_common::{
     is_ignored_udp_dst, is_tcp, matches_magic_dns_zone, remote_overlay_subnets, spawn_bypass_dns,
-    spawn_magic_dns, RoutedUdpTable, UdpSessionTable, MAX_BYPASS_DNS_CONCURRENCY,
+    spawn_magic_dns, DnsJobs, RoutedUdpTable, UdpSessionTable,
 };
 use super::*;
 
@@ -35,8 +35,17 @@ const NETWORK_MONITOR_INTERVAL: Duration = Duration::from_secs(1);
 struct NotifyRecovery {
     wake_pending: AtomicBool,
     interface_changed: AtomicBool,
+    network_generation: AtomicU64,
+    dns_invalidate: Notify,
     recovery_notify: Notify,
     overlay_reprobe_notify: Arc<Notify>,
+}
+
+impl NotifyRecovery {
+    fn invalidate_dns(&self) {
+        self.network_generation.fetch_add(1, Ordering::AcqRel);
+        self.dns_invalidate.notify_one();
+    }
 }
 
 impl RecoveryHook for NotifyRecovery {
@@ -49,6 +58,7 @@ impl RecoveryHook for NotifyRecovery {
             ),
         );
         self.interface_changed.store(true, Ordering::Release);
+        self.invalidate_dns();
         self.recovery_notify.notify_one();
         self.overlay_reprobe_notify.notify_one();
     }
@@ -56,6 +66,7 @@ impl RecoveryHook for NotifyRecovery {
     fn reprobe(&self, reason: &str) {
         if reason == "wake" {
             self.wake_pending.store(true, Ordering::Release);
+            self.invalidate_dns();
             self.recovery_notify.notify_one();
             self.overlay_reprobe_notify.notify_one();
         }
@@ -102,7 +113,7 @@ pub(super) trait PacketWriter: Send + Sync {
     fn write_packet(&self, packet: &[u8]) -> Result<(), String>;
 }
 
-/// 一轮已生效的系统接管会话；退出 `data_loop` 时由 [`TakeoverSession::restore`] 完整还原。
+/// A takeover session and its retryable restore action.
 pub(super) struct TakeoverSession {
     pub tun_name: String,
     pub writer: Arc<dyn PacketWriter>,
@@ -112,7 +123,7 @@ pub(super) struct TakeoverSession {
     pub cycle_rx: Option<mpsc::Receiver<Result<Vec<u8>, String>>>,
     /// 还原时是否应清空 `state.tun`（Windows 暂停时销毁虚拟网卡为 `true`，macOS 常驻 utun 为 `false`）。
     pub clear_tun_on_restore: bool,
-    restore_fn: Option<Box<dyn FnOnce() -> Result<(), String> + Send>>,
+    restore_fn: znet_daemon::state::RestoreAction,
 }
 
 impl TakeoverSession {
@@ -123,7 +134,7 @@ impl TakeoverSession {
         active_physical: Option<PhysicalEndpoint>,
         cycle_rx: Option<mpsc::Receiver<Result<Vec<u8>, String>>>,
         clear_tun_on_restore: bool,
-        restore_fn: impl FnOnce() -> Result<(), String> + Send + 'static,
+        restore_fn: impl FnMut() -> Result<(), String> + Send + 'static,
     ) -> Self {
         Self {
             tun_name,
@@ -131,15 +142,7 @@ impl TakeoverSession {
             active_physical,
             cycle_rx,
             clear_tun_on_restore,
-            restore_fn: Some(Box::new(restore_fn)),
-        }
-    }
-
-    pub fn restore(mut self) -> Result<(), String> {
-        if let Some(f) = self.restore_fn.take() {
-            f()
-        } else {
-            Ok(())
+            restore_fn: Box::new(restore_fn),
         }
     }
 }
@@ -155,6 +158,14 @@ pub(super) trait PlatformBackend: Send + Sync {
         state: &DaemonState,
     ) -> Result<Option<mpsc::Receiver<Result<Vec<u8>, String>>>, String>;
 
+    /// Replace a stopped persistent reader before the next takeover.
+    fn refresh_persistent_reader(
+        &self,
+        _state: &DaemonState,
+    ) -> Result<Option<mpsc::Receiver<Result<Vec<u8>, String>>>, String> {
+        Ok(None)
+    }
+
     /// 探测当前活跃物理出口。
     fn probe_physical(&self) -> Option<PhysicalEndpoint>;
 
@@ -163,9 +174,32 @@ pub(super) trait PlatformBackend: Send + Sync {
         None
     }
 
+    /// Compare the configuration inputs to the installed platform plan.
+    fn platform_takeover_config_changed(
+        &self,
+        _installed: &ZnetConfig,
+        _next: &ZnetConfig,
+    ) -> bool {
+        false
+    }
+
+    // EasyTier owns its native TUN and subnet routes. [bypass] is a scene rule;
+    // OS gateway bypass routes derive from physical DNS and literal peers.
+    fn takeover_config_changed(&self, installed: &ZnetConfig, next: &ZnetConfig) -> bool {
+        installed.daemon.capture_internet != next.daemon.capture_internet
+            || installed.daemon.mtu != next.daemon.mtu
+            || installed.dns.enabled != next.dns.enabled
+            || (next.dns.enabled && installed.dns.fake_ip_range != next.dns.fake_ip_range)
+            || (next.daemon.capture_internet
+                && znet_platform::ipv4_bypass_cidrs(&[], &installed.network.peers)
+                    != znet_platform::ipv4_bypass_cidrs(&[], &next.network.peers))
+            || self.platform_takeover_config_changed(installed, next)
+    }
+
     /// 进入一轮接管：配置 TUN IP/MTU、下发防环路与接管路由、接管系统 DNS。
     fn enter_takeover(
         &self,
+        _state: &DaemonState,
         config: &ZnetConfig,
         remote_subnets: &[IpNet],
         physical: Option<&PhysicalEndpoint>,
@@ -189,7 +223,6 @@ pub(super) async fn real_mode(
     runtime: Arc<Runtime>,
     state: Arc<DaemonState>,
     server: BoundControlServer,
-    overlay: Option<OverlaySession>,
     overlay_reprobe_notify: Arc<Notify>,
 ) -> Result<(), String> {
     let mut persistent_rx = backend.prepare_startup(&state)?;
@@ -217,39 +250,36 @@ pub(super) async fn real_mode(
     let server_task = tokio::spawn(async move { server.serve(server_state).await });
 
     while state.phase() != Phase::Stopping {
-        if state.takeover_desired() {
-            state.set_takeover_error(None);
+        if state.takeover_requested() {
             let current_runtime = state.runtime().unwrap_or_else(|| Arc::clone(&runtime));
             let current_config = current_runtime.config().clone();
-            if let Err(err) = takeover_cycle(
+            let _ = takeover_cycle(
                 Arc::clone(&backend),
                 &current_config,
                 Arc::clone(&os_transport),
                 Arc::clone(&transport),
                 current_runtime,
                 Arc::clone(&state),
-                persistent_rx.as_mut(),
+                &mut persistent_rx,
                 &recovery,
             )
-            .await
-            {
-                let label = backend.label();
-                eprintln!("znetd: {label} takeover failed (staying paused): {err}");
-                logging::error("takeover", format!("{label} takeover failed: {err}"));
-                state.set_takeover_desired(false);
-                state.set_takeover_active(false);
-                state.set_takeover_error(Some(err));
-                if persistent_rx.is_none() {
-                    state.clear_tun();
+            .await;
+        } else {
+            if state.restore_retry_pending() {
+                let _guard = state.takeover_lifecycle.lock().await;
+                if state.restore_error().is_some() {
+                    let _ = restore_pending(&state).await;
                 }
+            }
+            state.set_takeover_active(false);
+            if state.phase() != Phase::Stopping && state.restore_error().is_none() {
                 state.set_phase(Phase::Paused);
             }
-        } else {
-            state.set_takeover_active(false);
-            state.set_phase(Phase::Paused);
             // 常驻 TUN 暂停期间丢弃通道残留旧帧，防止恢复瞬间灌入过期报文。
             if let Some(rx) = persistent_rx.as_mut() {
-                while rx.try_recv().is_ok() {}
+                for _ in 0..rx.len() {
+                    let _ = rx.try_recv();
+                }
             }
             tokio::select! {
                 _ = shutdown_signal() => state.set_phase(Phase::Stopping),
@@ -275,10 +305,16 @@ pub(super) async fn real_mode(
 
     drop(monitor_handle);
     server_task.abort();
+    let _ = server_task.await;
+    let restore = if state.restore_error().is_some() {
+        let _guard = state.takeover_lifecycle.lock().await;
+        restore_pending(&state).await
+    } else {
+        Ok(())
+    };
     state.set_takeover_active(false);
     state.set_phase(Phase::Stopped);
-    drop(overlay);
-    Ok(())
+    restore
 }
 
 fn apply_physical_endpoint(
@@ -305,6 +341,16 @@ fn apply_physical_endpoint(
     );
 }
 
+async fn restore_pending(state: &DaemonState) -> Result<(), String> {
+    let pending = Arc::clone(&state.pending_restore);
+    let result =
+        tokio::task::spawn_blocking(move || znet_daemon::state::retry_pending_restore(&pending))
+            .await
+            .unwrap_or_else(|err| Err(format!("restore task failed: {err}")));
+    state.set_restore_error(result.as_ref().err().cloned());
+    result
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn takeover_cycle(
     backend: Arc<dyn PlatformBackend>,
@@ -313,9 +359,63 @@ async fn takeover_cycle(
     transport: Arc<dyn Transport>,
     runtime: Arc<Runtime>,
     state: Arc<DaemonState>,
-    persistent_rx: Option<&mut mpsc::Receiver<Result<Vec<u8>, String>>>,
+    persistent_rx: &mut Option<mpsc::Receiver<Result<Vec<u8>, String>>>,
     recovery: &NotifyRecovery,
 ) -> Result<(), String> {
+    let _guard = state.takeover_lifecycle.lock().await;
+    if !state.takeover_requested() || state.phase() == Phase::Stopping {
+        return Ok(());
+    }
+    state.set_takeover_error(None);
+    let result = run_takeover_cycle(
+        Arc::clone(&backend),
+        config,
+        os_transport,
+        transport,
+        runtime,
+        Arc::clone(&state),
+        persistent_rx,
+        recovery,
+    )
+    .await;
+    if state.phase() == Phase::Starting && state.restore_error().is_none() {
+        state.set_phase(Phase::Paused);
+    }
+    if let Err(err) = &result {
+        logging::error(
+            "takeover",
+            format!("{} takeover failed: {err}", backend.label()),
+        );
+        state.set_takeover_desired(false);
+        state.set_takeover_active(false);
+        state.set_takeover_error(Some(err.clone()));
+        if persistent_rx.is_none() {
+            state.clear_tun();
+        }
+        if state.phase() != Phase::Stopping && state.restore_error().is_none() {
+            state.set_phase(Phase::Paused);
+        }
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_takeover_cycle(
+    backend: Arc<dyn PlatformBackend>,
+    config: &ZnetConfig,
+    os_transport: Arc<OsTransport>,
+    transport: Arc<dyn Transport>,
+    runtime: Arc<Runtime>,
+    state: Arc<DaemonState>,
+    persistent_rx: &mut Option<mpsc::Receiver<Result<Vec<u8>, String>>>,
+    recovery: &NotifyRecovery,
+) -> Result<(), String> {
+    if state.restore_error().is_some() {
+        restore_pending(&state).await?;
+    }
+    if !state.takeover_requested() || state.phase() == Phase::Stopping {
+        return Ok(());
+    }
     state.set_phase(Phase::Starting);
 
     // 每轮接管前现场探测物理出口，放到 blocking 池避免 PowerShell / networksetup 阻塞 Tokio worker。
@@ -328,12 +428,33 @@ async fn takeover_cycle(
         recovery.overlay_reprobe_notify.notify_one();
     }
 
+    if !state.takeover_requested() || state.phase() == Phase::Stopping {
+        return Ok(());
+    }
+    let reader_backend = Arc::clone(&backend);
+    let reader_state = Arc::clone(&state);
+    if let Some(rx) =
+        tokio::task::spawn_blocking(move || reader_backend.refresh_persistent_reader(&reader_state))
+            .await
+            .map_err(|err| format!("TUN reader setup failed: {err}"))??
+    {
+        *persistent_rx = Some(rx);
+    }
+    if !state.takeover_requested() || state.phase() == Phase::Stopping {
+        return Ok(());
+    }
     let remote_subnets = remote_overlay_subnets(&state.overlay_routes(), &config.network.subnets);
     let enter_backend = Arc::clone(&backend);
     let enter_config = config.clone();
     let enter_physical = physical.clone();
+    let enter_state = Arc::clone(&state);
     let mut session = tokio::task::spawn_blocking(move || {
-        enter_backend.enter_takeover(&enter_config, &remote_subnets, enter_physical.as_ref())
+        enter_backend.enter_takeover(
+            &enter_state,
+            &enter_config,
+            &remote_subnets,
+            enter_physical.as_ref(),
+        )
     })
     .await
     .map_err(|err| format!("enter_takeover task failed: {err}"))??;
@@ -344,8 +465,10 @@ async fn takeover_cycle(
     let mut cycle_rx = session.cycle_rx.take();
 
     state.set_tun(&tun_name);
-    state.set_takeover_active(true);
-    state.set_phase(Phase::Running);
+    if state.phase() != Phase::Stopping {
+        state.set_takeover_active(true);
+        state.set_phase(Phase::Running);
+    }
     logging::info(
         "takeover",
         format!(
@@ -358,32 +481,32 @@ async fn takeover_cycle(
         ),
     );
 
-    let rx = match (cycle_rx.as_mut(), persistent_rx) {
-        (Some(rx), _) => rx,
-        (None, Some(rx)) => rx,
-        (None, None) => {
-            let _ = session.restore();
-            return Err("platform backend provided no TUN packet receiver".into());
+    *state.pending_restore.lock().unwrap() = Some(session.restore_fn);
+    let mut recovery_jobs = JoinSet::new();
+    let cycle = match cycle_rx.as_mut().or(persistent_rx.as_mut()) {
+        Some(rx) => {
+            data_loop(
+                backend,
+                config,
+                os_transport,
+                transport,
+                runtime,
+                Arc::clone(&state),
+                tun_name,
+                writer,
+                rx,
+                active_physical,
+                &mut recovery_jobs,
+                recovery,
+            )
+            .await
         }
+        None => Err("platform backend provided no TUN packet receiver".into()),
     };
 
-    let mut recovery_jobs = JoinSet::new();
-    let cycle = data_loop(
-        backend,
-        config,
-        os_transport,
-        transport,
-        runtime,
-        Arc::clone(&state),
-        tun_name,
-        writer,
-        rx,
-        active_physical,
-        &mut recovery_jobs,
-        recovery,
-    )
-    .await;
-
+    if state.phase() != Phase::Stopping {
+        state.set_phase(Phase::Restoring);
+    }
     // A running blocking health check may still mutate routes. Drain it before restoring.
     while let Some(result) = recovery_jobs.join_next().await {
         if let Err(err) = result {
@@ -392,23 +515,24 @@ async fn takeover_cycle(
     }
 
     logging::info("takeover", "restoring system routes and DNS");
-    let restore = tokio::task::spawn_blocking(move || session.restore())
-        .await
-        .unwrap_or_else(|err| Err(format!("restore task failed: {err}")));
-    state.set_takeover_active(false);
+    let restore = restore_pending(&state).await;
     if clear_tun_on_restore {
         state.clear_tun();
     }
     state.registry().converge_all();
-    if state.phase() != Phase::Stopping {
-        state.set_phase(Phase::Paused);
-    }
     match (cycle, restore) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(e), Ok(())) => Err(e),
         (Ok(()), Err(r)) => Err(r),
         (Err(e), Err(r)) => Err(format!("{e}; {r}")),
     }
+}
+
+fn direct_dns_session(
+    transport: &Arc<dyn Transport>,
+) -> (UdpSessionTable, mpsc::Receiver<Vec<u8>>) {
+    let (tx, rx) = mpsc::channel(256);
+    (UdpSessionTable::new(Arc::clone(transport), false, tx), rx)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -430,14 +554,15 @@ async fn data_loop(
     let scene_router = Arc::new(runtime.scene_router());
     let mut tcp = TcpRelay::new(Arc::clone(&router), Arc::clone(state.registry()))
         .with_scene_router(Arc::clone(&scene_router));
-    let mut dns = runtime.dns_interceptor();
-    let mut active_epoch = state.epoch();
+    let mut active_runtime = Arc::clone(&runtime);
+    let mut dns = active_runtime.dns_interceptor();
+    let mut active_epoch = None;
     let mut dns_enabled = config.dns.enabled;
     let active_config = Arc::new(RwLock::new(config.clone()));
     let tracked_physical = Arc::new(RwLock::new(initial_physical));
 
     let (reply_tx, mut reply_rx) = mpsc::channel::<Vec<u8>>(256);
-    let mut direct_dns_udp = UdpSessionTable::new(Arc::clone(&transport), false, reply_tx.clone());
+    let (mut direct_dns_udp, mut direct_dns_replies) = direct_dns_session(&transport);
     let mut routed_udp = RoutedUdpTable::new(
         router,
         scene_router,
@@ -445,7 +570,10 @@ async fn data_loop(
         Arc::clone(state.registry()),
         reply_tx.clone(),
     );
-    let dns_limit = Arc::new(Semaphore::new(MAX_BYPASS_DNS_CONCURRENCY));
+    let mut dns_jobs = DnsJobs::new();
+    let mut dns_generation = 0u64;
+    let mut active_network_generation = recovery.network_generation.load(Ordering::Acquire);
+    let mut dns_recovering = false;
     let mut tick = tokio::time::interval(Duration::from_millis(10));
 
     let recovery_interval = config.daemon.recovery_poll().max(Duration::from_secs(2));
@@ -457,12 +585,69 @@ async fn data_loop(
     let recovery_busy = AtomicBool::new(false);
 
     loop {
+        if state.phase() == Phase::Stopping || !state.takeover_requested() {
+            routed_udp.clear();
+            direct_dns_udp.clear();
+            return Ok(());
+        }
+        let next_epoch = state.epoch();
+        let network_generation = recovery.network_generation.load(Ordering::Acquire);
+        if Some(next_epoch) != active_epoch || network_generation != active_network_generation {
+            active_network_generation = network_generation;
+            dns_generation = dns_generation.wrapping_add(1);
+            dns_jobs.abort_all();
+            direct_dns_udp.clear();
+            (direct_dns_udp, direct_dns_replies) = direct_dns_session(&transport);
+        }
+        if Some(next_epoch) != active_epoch {
+            if let Some(current) = state.runtime() {
+                if backend.takeover_config_changed(config, current.config()) {
+                    return Ok(());
+                }
+                let router = Arc::clone(current.router());
+                let scene_router = Arc::new(current.scene_router());
+                tcp.update_routing(Arc::clone(&router), Arc::clone(&scene_router));
+                routed_udp.update_routing(router, scene_router, Arc::clone(current.dns()));
+                dns = current.dns_interceptor();
+                dns_enabled = current.config().dns.enabled;
+                *active_config.write().unwrap_or_else(|e| e.into_inner()) =
+                    current.config().clone();
+                active_runtime = current;
+            }
+            active_epoch = Some(next_epoch);
+        }
         tokio::select! {
             _ = shutdown_signal() => {
                 state.set_phase(Phase::Stopping);
                 routed_udp.clear();
                 direct_dns_udp.clear();
                 return Ok(());
+            }
+            _ = recovery.dns_invalidate.notified() => {}
+            reply = dns_jobs.join_next(), if !dns_jobs.is_empty() => {
+                if let Some(Ok((generation, Some(packet)))) = reply {
+                    if generation == dns_generation
+                        && active_network_generation == recovery.network_generation.load(Ordering::Acquire)
+                        && active_epoch == Some(state.epoch())
+                        && !recovery.wake_pending.load(Ordering::Acquire)
+                        && !recovery.interface_changed.load(Ordering::Acquire)
+                        && !dns_recovering
+                    {
+                        writer.write_packet(&packet)?;
+                    }
+                }
+            }
+            reply = direct_dns_replies.recv() => {
+                if let Some(packet) = reply {
+                    if active_epoch == Some(state.epoch())
+                        && active_network_generation == recovery.network_generation.load(Ordering::Acquire)
+                        && !recovery.wake_pending.load(Ordering::Acquire)
+                        && !recovery.interface_changed.load(Ordering::Acquire)
+                        && !dns_recovering
+                    {
+                        writer.write_packet(&packet)?;
+                    }
+                }
             }
             reply = reply_rx.recv() => {
                 if let Some(reply) = reply {
@@ -478,6 +663,7 @@ async fn data_loop(
             _ = recovery.recovery_notify.notified(), if !recovery_busy.load(Ordering::Acquire) => {
                 let is_wake = recovery.wake_pending.swap(false, Ordering::AcqRel);
                 let interface_changed = recovery.interface_changed.swap(false, Ordering::AcqRel);
+                dns_recovering = is_wake || interface_changed;
                 if is_wake {
                     logging::info(
                         "network-recovery",
@@ -522,12 +708,16 @@ async fn data_loop(
                 });
             }
             result = recovery_jobs.join_next(), if !recovery_jobs.is_empty() => {
+                dns_recovering = false;
                 recovery_busy.store(false, Ordering::Release);
                 match result {
                     Some(Ok((reapply, is_wake, physical_refreshed))) => {
                         if is_wake || physical_refreshed || reapply {
+                            dns_generation = dns_generation.wrapping_add(1);
+                            dns_jobs.abort_all();
                             routed_udp.clear();
                             direct_dns_udp.clear();
+                            (direct_dns_udp, direct_dns_replies) = direct_dns_session(&transport);
                         }
                         if is_wake || physical_refreshed {
                             let cancelled = state.registry().converge_all();
@@ -547,25 +737,10 @@ async fn data_loop(
                 }
             }
             _ = tick.tick() => {
-                if state.phase() == Phase::Stopping || !state.takeover_desired() {
+                if state.phase() == Phase::Stopping || !state.takeover_requested() {
                     routed_udp.clear();
                     direct_dns_udp.clear();
                     return Ok(());
-                }
-                let next_epoch = state.epoch();
-                if next_epoch != active_epoch {
-                    if let Some(current) = state.runtime() {
-                        let router = Arc::clone(current.router());
-                        let scene_router = Arc::new(current.scene_router());
-                        tcp.update_routing(Arc::clone(&router), Arc::clone(&scene_router));
-                        routed_udp.update_routing(router, scene_router, Arc::clone(current.dns()));
-                        dns = current.dns_interceptor();
-                        dns_enabled = current.config().dns.enabled;
-                        *active_config.write().unwrap_or_else(|e| e.into_inner()) =
-                            current.config().clone();
-                        direct_dns_udp.clear();
-                    }
-                    active_epoch = next_epoch;
                 }
                 let now = znet_daemon::pipeline::now_millis();
                 for packet in tcp.pump(now).await.map_err(|err| err.to_string())? {
@@ -579,6 +754,15 @@ async fn data_loop(
                     return Err("tun reader stopped".into());
                 };
                 let packet = frame?;
+                if active_epoch != Some(state.epoch()) {
+                    continue;
+                }
+                if (dns_recovering || recovery.wake_pending.load(Ordering::Acquire)
+                    || recovery.interface_changed.load(Ordering::Acquire))
+                    && parse_udp(&packet).is_ok_and(|datagram| datagram.dst.port() == 53)
+                {
+                    continue;
+                }
                 let now = znet_daemon::pipeline::now_millis();
 
                 // 0) EasyTier MagicDNS 桥接：当启用 MagicDNS 且查询命中后缀（默认 *.et.net）时，
@@ -596,15 +780,12 @@ async fn data_loop(
                         };
                         if let Some(zone) = magic_zone {
                             if matches_magic_dns_zone(&datagram.payload, &zone) {
-                                let overlay_transport = state
-                                    .runtime()
-                                    .map(|r| Arc::clone(r.transport()))
-                                    .unwrap_or_else(|| Arc::clone(runtime.transport()));
+                                let overlay_transport = Arc::clone(active_runtime.transport());
                                 spawn_magic_dns(
-                                    &dns_limit,
+                                    &mut dns_jobs,
+                                    dns_generation,
                                     overlay_transport,
                                     datagram,
-                                    reply_tx.clone(),
                                 );
                                 continue;
                             }
@@ -630,13 +811,13 @@ async fn data_loop(
                             "dns",
                             format!("bypass dns query {} -> {}", datagram.src, datagram.dst),
                         );
-                        let upstreams = state.runtime().as_deref().unwrap_or(&runtime).direct_dns();
+                        let upstreams = active_runtime.direct_dns();
                         spawn_bypass_dns(
-                            &dns_limit,
+                            &mut dns_jobs,
+                                    dns_generation,
                             Arc::clone(&transport),
                             datagram,
                             upstreams,
-                            reply_tx.clone(),
                         );
                         continue;
                     }
@@ -666,6 +847,7 @@ async fn data_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{atomic::AtomicUsize, Mutex};
     use znet_daemon::conns::{ConnectionRecord, RecordingDnsPurge};
     use znet_platform::{InterfaceKind, MockNetworkMonitor, NetworkEvent};
 
@@ -673,7 +855,8 @@ mod tests {
         monitor: Arc<MockNetworkMonitor>,
         checks: mpsc::UnboundedSender<()>,
         physical: PhysicalEndpoint,
-        first_check: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        gates: Mutex<std::collections::VecDeque<Option<std::sync::mpsc::Receiver<()>>>>,
+        events: Arc<Mutex<Vec<&'static str>>>,
     }
 
     impl PlatformBackend for MockBackend {
@@ -698,17 +881,22 @@ mod tests {
 
         fn enter_takeover(
             &self,
+            _state: &DaemonState,
             _config: &ZnetConfig,
             _remote_subnets: &[IpNet],
             _physical: Option<&PhysicalEndpoint>,
         ) -> Result<TakeoverSession, String> {
+            let events = Arc::clone(&self.events);
             Ok(TakeoverSession::new(
                 "mock0".into(),
                 Arc::new(MockWriter),
                 None,
                 None,
                 false,
-                || Ok(()),
+                move || {
+                    events.lock().unwrap().push("restore");
+                    Ok(())
+                },
             ))
         }
 
@@ -718,10 +906,11 @@ mod tests {
             _config: &ZnetConfig,
             _active_physical: Option<&PhysicalEndpoint>,
         ) -> HealthCheck {
-            let gate = self.first_check.lock().unwrap().take();
+            let gate = self.gates.lock().unwrap().pop_front().flatten();
             self.checks.send(()).unwrap();
             if let Some(gate) = gate {
                 gate.recv_timeout(Duration::from_secs(5)).unwrap();
+                self.events.lock().unwrap().push("heal route");
                 return HealthCheck::PhysicalRefreshed(self.physical.clone());
             }
             HealthCheck::Healthy
@@ -734,6 +923,107 @@ mod tests {
         fn write_packet(&self, _packet: &[u8]) -> Result<(), String> {
             unreachable!()
         }
+    }
+
+    #[tokio::test]
+    async fn wake_and_takeover_reload_cancel_pending_dns() {
+        let config = ZnetConfig::parse(
+            r#"
+            [network]
+            instance_name = "test"
+            network_name = "test"
+            virtual_ipv4 = "10.144.0.2/24"
+
+            [dns]
+            fake_ip_filter = ["x.example"]
+
+            [[outbounds]]
+            name = "direct"
+            type = "direct"
+        "#,
+        )
+        .unwrap();
+        let (checks, mut started) = mpsc::unbounded_channel();
+        let upstream = "192.0.2.53:53".parse().unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let backend = Arc::new(MockBackend {
+            monitor: Arc::new(MockNetworkMonitor::default()),
+            checks,
+            physical: PhysicalEndpoint {
+                name: "test0".into(),
+                index: NonZeroU32::new(1),
+                gateway: None,
+                dns_upstreams: vec![upstream],
+            },
+            gates: Mutex::default(),
+            events: events.clone(),
+        });
+        let os = Arc::new(OsTransport::new());
+        let transport: Arc<dyn Transport> = Arc::new(znet_transport::MockTransport::new());
+        let mut dns = transport
+            .bind_udp(znet_core::Endpoint::direct(upstream))
+            .await
+            .unwrap();
+        let runtime = Arc::new(Runtime::build(config.clone(), transport.clone()).unwrap());
+        let state = Arc::new(DaemonState::new().with_runtime(runtime.clone()));
+        let mut next = config.clone();
+        next.dns.enabled = !config.dns.enabled;
+        let cycle_state = state.clone();
+        let (packet_tx, rx) = mpsc::channel(1);
+        let recovery = Arc::new(NotifyRecovery::default());
+        let cycle_recovery = recovery.clone();
+        let cycle = tokio::spawn(async move {
+            takeover_cycle(
+                backend,
+                &config,
+                os,
+                transport,
+                runtime,
+                cycle_state,
+                &mut Some(rx),
+                &cycle_recovery,
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !state.status().takeover {
+                tokio::task::yield_now().await;
+            }
+            recovery.overlay_reprobe_notify.notified().await;
+            let query = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x01x\x07example\x00\x00\x01\x00\x01";
+            let packet = znet_stack::build_udp(
+                "100.127.255.1:53000".parse().unwrap(),
+                "198.18.0.1:53".parse().unwrap(),
+                query,
+            ).unwrap();
+            let mut response = [0; 512];
+            packet_tx.send(Ok(packet.clone())).await.unwrap();
+            let (len, old_source) = dns.recv_from(&mut response).await.unwrap();
+            response[2] |= 0x80;
+            recovery.reprobe("wake");
+            started.recv().await.unwrap();
+            // The mock TUN writer panics if a stale response is delivered.
+            let _ = dns.send_to(&response[..len], old_source).await;
+            recovery.overlay_reprobe_notify.notified().await;
+            // The wake hook itself also wakes the overlay supervisor. Retry until
+            // the data plane resumes forwarding after physical recovery.
+            let new_source = loop {
+                packet_tx.send(Ok(packet.clone())).await.unwrap();
+                if let Ok(result) = tokio::time::timeout(Duration::from_millis(50), dns.recv_from(&mut response)).await {
+                    break result.unwrap().1;
+                }
+            };
+            assert_ne!(old_source, new_source);
+            assert!(dns.send_to(&response[..len], old_source).await.is_err());
+            state.reload_config(&next).unwrap();
+            response[2] |= 0x80;
+            let _ = dns.send_to(&response[..len], new_source).await;
+            cycle.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(*events.lock().unwrap(), ["restore"]);
+        assert!(state.takeover_requested());
     }
 
     #[tokio::test]
@@ -757,6 +1047,8 @@ mod tests {
         let monitor = Arc::new(MockNetworkMonitor::default());
         let (checks, mut started) = mpsc::unbounded_channel();
         let (release, gate) = std::sync::mpsc::channel();
+        let (release_last, last_gate) = std::sync::mpsc::channel();
+        let events = Arc::new(Mutex::new(Vec::new()));
         let dns_server = SocketAddr::from(([192, 0, 2, 53], 53));
         let backend = Arc::new(MockBackend {
             monitor: monitor.clone(),
@@ -767,7 +1059,8 @@ mod tests {
                 gateway: None,
                 dns_upstreams: vec![dns_server],
             },
-            first_check: std::sync::Mutex::new(Some(gate)),
+            gates: Mutex::new([Some(gate), None, Some(last_gate)].into()),
+            events: Arc::clone(&events),
         });
         let os_transport = Arc::new(OsTransport::new());
         let transport: Arc<dyn Transport> = os_transport.clone();
@@ -786,7 +1079,8 @@ mod tests {
         let supervisor = Arc::new(RecoverySupervisor::new(monitor.clone(), bridge));
         let handle = supervisor.start(NETWORK_MONITOR_INTERVAL).unwrap();
         let cycle_runtime = Arc::clone(&runtime);
-        let (_packet_tx, mut rx) = mpsc::channel(1);
+        let (_packet_tx, rx) = mpsc::channel(1);
+        let mut rx = Some(rx);
         let cycle = tokio::spawn(async move {
             takeover_cycle(
                 backend,
@@ -795,7 +1089,7 @@ mod tests {
                 transport,
                 cycle_runtime,
                 cycle_state,
-                Some(&mut rx),
+                &mut rx,
                 &recovery,
             )
             .await
@@ -840,8 +1134,22 @@ mod tests {
             }
             assert_eq!(purge.reasons(), ["exit-change", "wake"]);
 
+            assert_eq!(monitor.emit(NetworkEvent::Wake), 1);
+            assert_eq!(started.recv().await, Some(()));
             state.set_takeover_desired(false);
+            while state.phase() != Phase::Restoring {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(*events.lock().unwrap(), ["heal route"]);
+            assert_eq!(monitor.emit(NetworkEvent::Wake), 1);
+            release_last.send(()).unwrap();
             cycle.await.unwrap().unwrap();
+            assert_eq!(state.phase(), Phase::Paused);
+            assert_eq!(
+                *events.lock().unwrap(),
+                ["heal route", "heal route", "restore"]
+            );
+            assert!(started.try_recv().is_err());
         })
         .await
         .expect("event checks and shutdown must finish before the 60-second fallback tick");
@@ -849,6 +1157,36 @@ mod tests {
         assert_eq!(monitor.subscribers(), 1);
         drop(handle);
         assert_eq!(monitor.emit(NetworkEvent::Wake), 0);
+    }
+
+    #[tokio::test]
+    async fn failed_session_restore_is_reported_and_retryable() {
+        let state = DaemonState::new();
+        state.set_phase(Phase::Restoring);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        *state.pending_restore.lock().unwrap() = Some(Box::new({
+            let attempts = Arc::clone(&attempts);
+            move || {
+                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err("DNS restore failed".into());
+                }
+                Ok(())
+            }
+        }));
+
+        assert!(restore_pending(&state).await.is_err());
+        assert_eq!(state.phase(), Phase::RestoreFailed);
+        assert_eq!(
+            state.status().restore_error.as_deref(),
+            Some("DNS restore failed")
+        );
+        assert!(state.pending_restore.lock().unwrap().is_some());
+
+        restore_pending(&state).await.unwrap();
+        assert_eq!(state.phase(), Phase::Paused);
+        assert!(state.status().restore_error.is_none());
+        assert!(state.pending_restore.lock().unwrap().is_none());
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

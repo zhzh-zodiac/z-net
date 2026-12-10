@@ -1,8 +1,10 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:znet_flutter/daemon_launcher.dart';
+import 'package:znet_flutter/daemon_client.dart';
 
 void main() {
   test('Windows service script installs the bundled daemon as SYSTEM', () {
@@ -10,20 +12,33 @@ void main() {
       r"C:\Portable App\znetd.exe",
       r"C:\Users\O'Brien\AppData\Roaming\z-net\znet.toml",
     );
-    expect(script, contains('sc.exe create ZNetDaemon'));
+    expect(script, contains(r'New-Service -Name ZNetDaemon -BinaryPathName $binPath'));
     expect(script, contains('--service'));
     expect(script, contains(r'C:\ProgramData\z-net\znet.toml'));
     expect(script, contains('LastWriteTimeUtc'));
     expect(script, contains('subscriptions'));
     expect(script, contains('127.0.0.1:17777'));
     expect(script, contains("O''Brien"));
-    expect(script, contains('obj= LocalSystem'));
+    expect(script, contains('LocalSystem'));
+    expect(script, contains("GetFolderPath('ProgramFiles')"));
+    expect(script, contains('SetAccessRuleProtection'));
+    expect(script, contains('S-1-3-4'));
+    expect(script, contains(r'Open-ProtectedDirectory $binDir $installAcl'));
+    expect(script, contains('ReparsePoint'));
+    expect(script, contains(r"$daemon = Join-Path $binDir 'znetd.exe'"));
+    expect(script, contains(r'-f $daemon, $target'));
+    expect(script, contains("'easytier-core.exe', 'easytier-cli.exe', 'Packet.dll'"));
+    expect(script, contains("'wintun.dll'"));
+    expect(script, contains('control.token'));
+    expect(script, contains('RandomNumberGenerator'));
+    expect(script, isNot(contains(r'"C:\Portable App\znetd.exe" --service')));
   });
 
   test('macOS helper script installs the bundled daemon via launchd', () {
     final script = DaemonLauncher.macosHelperInstallScript(
       "/Applications/z-net.app/Contents/MacOS/znetd",
       "/Users/O'Brien/Library/Application Support/z-net/znet.toml",
+      controlUid: 501,
     );
     expect(script, contains('com.znet.daemon'));
     expect(script, contains('/usr/local/libexec/znet/znetd'));
@@ -34,6 +49,7 @@ void main() {
     expect(script, contains('subscriptions'));
     expect(script, contains("O'\\''Brien"));
     expect(script, contains('launchctl bootstrap system'));
+    expect(script, contains('<key>ZNET_CONTROL_UID</key><string>501</string>'));
   });
 
   test('isMacosHelperOutdatedAt detects missing or stale EasyTier companions', () async {
@@ -105,6 +121,45 @@ void main() {
     );
   });
 
+  for (final signResponse in [true, false]) {
+    test('TCP daemon checks the response proof (signed: $signResponse)', () async {
+      final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(server.close);
+      final token = 'ab' * 32;
+      final challenge = 'cd' * 32;
+      final mac = Hmac(sha256, utf8.encode(token));
+      final serving = server.first.then((socket) async {
+        try {
+          final greeting = mac.convert(utf8.encode('challenge:$challenge\n$challenge'));
+          socket.writeln('$greeting $challenge');
+          await socket.flush();
+          final request = await socket
+              .cast<List<int>>()
+              .transform(utf8.decoder)
+              .transform(const LineSplitter())
+              .first;
+          const status = '{"cmd":"status"}';
+          final requestProof = mac.convert(utf8.encode('request:$challenge\n$status'));
+          expect(request, '$requestProof $status');
+          const response = '{"ok":true,"data":{"phase":"ready"}}';
+          final proof = mac.convert(utf8.encode('response:$challenge\n$response'));
+          socket.writeln(signResponse ? '$proof $response' : response);
+          await socket.flush();
+        } finally {
+          await socket.close();
+        }
+      });
+      final client = TcpDaemonClient('127.0.0.1', server.port)
+        ..runtimeToken = token;
+      if (signResponse) {
+        expect((await client.status())['phase'], 'ready');
+      } else {
+        await expectLater(client.status(), throwsFormatException);
+      }
+      await serving;
+    });
+  }
+
   test('external TCP daemon receives pause request on graceful exit', () async {
     final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     final received = <String>[];
@@ -161,7 +216,8 @@ void main() {
     final mac = DaemonLauncher.macosNetworkResetScript();
     expect(mac, contains('com.znet.daemon'));
     expect(mac, contains('easytier-core'));
-    expect(mac, contains('198.18.0.1'));
+    expect(mac, contains('--restore-macos-dns || exit 1'));
+    expect(mac, isNot(contains('networksetup -setdnsservers')));
     expect(mac, contains('route -n delete -net 0.0.0.0/1'));
     expect(mac, contains('dscacheutil -flushcache'));
   });

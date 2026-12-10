@@ -631,34 +631,25 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
             )),
             None => Response::err("snapshot export requires a runtime"),
         },
-        Request::ImportSnapshot { snapshot, replace } => match state.runtime() {
-            Some(runtime) => {
-                let mode = if *replace {
-                    crate::snapshot::ImportMode::Replace
-                } else {
-                    crate::snapshot::ImportMode::Merge
-                };
-                match snapshot.apply(runtime.config(), mode).and_then(|config| {
-                    state.update_config(None, |current| {
-                        *current = config;
-                        Ok(())
-                    })
-                }) {
-                    Ok(outcome) => to_response(serde_json::to_value(outcome)),
-                    Err(err) => Response::err(err.to_string()),
-                }
+        Request::ImportSnapshot { snapshot, replace } => {
+            let mode = if *replace {
+                crate::snapshot::ImportMode::Replace
+            } else {
+                crate::snapshot::ImportMode::Merge
+            };
+            match state.update_config(None, |current| {
+                *current = snapshot.apply(current, mode)?;
+                Ok(())
+            }) {
+                Ok(outcome) => to_response(serde_json::to_value(outcome)),
+                Err(err) => Response::err(err.to_string()),
             }
-            None => Response::err("snapshot import requires a runtime"),
-        },
-        Request::Ping => Response::ok(json!({ "pong": true })),
-        Request::SetTakeover { enabled } => {
-            state.set_takeover_desired(*enabled);
-            // 轻量持久化总开关，不重建 Runtime 也不重编译规则，重启后仍然停留在用户选择的状态。
-            if let Err(err) = state.persist_auto_takeover(*enabled) {
-                return Response::err(err.to_string());
-            }
-            Response::ok(json!({ "enabled": enabled, "phase": state.phase().as_str() }))
         }
+        Request::Ping => Response::ok(json!({ "pong": true })),
+        Request::SetTakeover { enabled } => match state.set_takeover_persisted(*enabled) {
+            Ok(phase) => Response::ok(json!({ "enabled": enabled, "phase": phase.as_str() })),
+            Err(err) => Response::err(err.to_string()),
+        },
         Request::SetOverlay { enabled } => {
             let result = state.update_config(None, |config| {
                 config.network.enabled = *enabled;
@@ -714,10 +705,13 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
             Response::ok(json!({ "shutdown": true }))
         }
         Request::ResetNetwork => {
-            if let Err(err) = disable_takeover_and_overlay(state) {
-                return Response::err(err);
-            }
-            let report = state.run_network_reset();
+            let Ok(_guard) = state.takeover_lifecycle.try_lock() else {
+                return reset_network_response(state, Err("takeover transition is in progress".into()));
+            };
+            let Some(_reset) = state.begin_reset() else {
+                return reset_network_response(state, Err("network reset is already in progress".into()));
+            };
+            let report = disable_takeover_and_overlay(state).and_then(|()| run_network_reset(state));
             reset_network_response(state, report)
         }
         Request::MetricsOverview { series_secs } => {
@@ -846,29 +840,61 @@ fn disable_takeover_and_overlay(state: &DaemonState) -> Result<(), String> {
     Ok(())
 }
 
-fn reset_network_response(
-    state: &DaemonState,
-    report: Option<znet_platform::NetworkResetReport>,
-) -> Response {
-    match report {
-        Some(report) => Response::ok(json!({
-            "takeover_disabled": true,
-            "overlay_disabled": true,
-            "system_reset_executed": true,
-            "phase": state.phase().as_str(),
+type ResetReport = znet_platform::NetworkResetReport;
+
+fn run_network_reset(state: &DaemonState) -> Result<ResetReport, String> {
+    if state.restore_error().is_some() {
+        let restored = crate::state::retry_pending_restore(&state.pending_restore);
+        state.set_restore_error(restored.as_ref().err().cloned());
+        restored?;
+    }
+    state
+        .run_network_reset()
+        .ok_or_else(|| "system reset unavailable".into())
+}
+
+fn reset_network_response(state: &DaemonState, report: Result<ResetReport, String>) -> Response {
+    let (report, executed) = match report {
+        Ok(report) => {
+            let executed = !report.executed.is_empty();
+            (report, executed)
+        }
+        Err(error) => (
+            ResetReport {
+                warnings: vec![error],
+                ..ResetReport::default()
+            },
+            false,
+        ),
+    };
+    let outcome = if report.warnings.is_empty() && report.succeeded > 0 {
+        "success"
+    } else if report.succeeded > 0 {
+        "partial"
+    } else {
+        "failed"
+    };
+    let status = state.status();
+    Response {
+        ok: outcome == "success",
+        data: Some(json!({
+            "outcome": outcome,
+            "takeover_disabled": !state.takeover_desired() && !status.takeover
+                && !matches!(status.phase, crate::state::Phase::Starting | crate::state::Phase::Restoring | crate::state::Phase::RestoreFailed),
+            "overlay_disabled": !status.overlay_enabled,
+            "system_reset_executed": executed,
+            "phase": status.phase.as_str(),
             "executed": report.executed,
             "succeeded": report.succeeded,
             "warnings": report.warnings,
         })),
-        None => Response::ok(json!({
-            "takeover_disabled": true,
-            "overlay_disabled": true,
-            "system_reset_executed": false,
-            "phase": state.phase().as_str(),
-            "executed": Vec::<String>::new(),
-            "succeeded": 0usize,
-            "warnings": Vec::<String>::new(),
-        })),
+        error: (outcome != "success").then(|| {
+            if report.warnings.is_empty() {
+                "no system reset commands succeeded".into()
+            } else {
+                report.warnings.join("; ")
+            }
+        }),
     }
 }
 
@@ -985,26 +1011,6 @@ fn outbound_view(outbound: &OutboundConfig) -> Value {
 ///
 /// `server` 用这个入口；其它命令仍然走同步的 [`handle`]，保持既有行为不变。
 pub async fn handle_async(state: &DaemonState, request: &Request) -> Response {
-    if matches!(request, Request::ResetNetwork) {
-        if let Err(err) = disable_takeover_and_overlay(state) {
-            return Response::err(err);
-        }
-        // 给正在运行的 takeover_cycle 最多 3 秒完成优雅释放（销毁 Wintun / 逆序回滚），
-        // 再执行无状态强清兜底。
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-        while state.status().takeover && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        let report = tokio::task::spawn_blocking({
-            let hook = state.clone_network_reset_hook();
-            move || hook.map(|f| f())
-        })
-        .await
-        .ok()
-        .flatten();
-        crate::logging::warn("reset-network", "completed emergency network reset");
-        return reset_network_response(state, report);
-    }
     if matches!(
         request,
         Request::SubscriptionRefresh { .. } | Request::SubscriptionUpsert { refresh: true, .. }
@@ -1044,13 +1050,47 @@ pub async fn handle_async(state: &DaemonState, request: &Request) -> Response {
     handle(state, request)
 }
 
+async fn reset_network_async(state: std::sync::Arc<DaemonState>) -> Response {
+    let Some(_reset) = state.begin_reset() else {
+        return reset_network_response(&state, Err("network reset is already in progress".into()));
+    };
+    state.set_takeover_desired(false);
+    let lifecycle = std::sync::Arc::clone(&state.takeover_lifecycle);
+    let guard = match tokio::time::timeout(
+        std::time::Duration::from_secs(12),
+        lifecycle.lock_owned(),
+    )
+    .await
+    {
+        Ok(guard) => guard,
+        Err(_) => {
+            return reset_network_response(
+                &state,
+                Err("timed out waiting for takeover restoration".into()),
+            )
+        }
+    };
+    let reset_state = std::sync::Arc::clone(&state);
+    let report = tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        disable_takeover_and_overlay(&reset_state)?;
+        run_network_reset(&reset_state)
+    })
+    .await
+    .unwrap_or_else(|err| Err(format!("network reset task failed: {err}")));
+    reset_network_response(&state, report)
+}
+
 /// 供 `server` 入口使用：异步命令直接执行，同步命令（含可能持锁写盘/编译规则的配置变更）
 /// 统一调度到 `tokio::task::spawn_blocking`，避免阻塞 Tokio 异步 worker 线程。
 pub async fn handle_async_shared(state: std::sync::Arc<DaemonState>, request: Request) -> Response {
+    if matches!(request, Request::ResetNetwork) {
+        return reset_network_async(state).await;
+    }
+
     let is_async_cmd = matches!(
         request,
-        Request::ResetNetwork
-            | Request::SubscriptionRefresh { .. }
+        Request::SubscriptionRefresh { .. }
             | Request::SubscriptionUpsert { refresh: true, .. }
             | Request::PeerExitsDiscover { .. }
             | Request::UrlTest { .. }
@@ -1240,6 +1280,75 @@ fn to_response(result: serde_json::Result<Value>) -> Response {
         Ok(value) => Response::ok(value),
         Err(err) => Response::err(format!("serialize error: {err}")),
     }
+}
+
+pub const CONTROL_TOKEN_ENV: &str = "ZNET_CONTROL_TOKEN";
+
+/// The installed Windows service shares its token via an ACL-protected file.
+pub fn control_token(endpoint: &str) -> Option<String> {
+    if let Ok(token) = std::env::var(CONTROL_TOKEN_ENV) {
+        return Some(token);
+    }
+    #[cfg(windows)]
+    if endpoint == "tcp://127.0.0.1:17777" {
+        let program_files = std::env::var_os("ProgramW6432")
+            .or_else(|| std::env::var_os("ProgramFiles"))?;
+        return std::fs::read_to_string(
+            std::path::PathBuf::from(program_files).join("z-net").join("control.token"),
+        )
+        .ok()
+        .map(|token| token.trim().to_owned());
+    }
+    let _ = endpoint;
+    None
+}
+
+fn control_mac(token: &str, domain: &str, challenge: &str, payload: &str) -> hmac::Hmac<sha2::Sha256> {
+    use hmac::Mac;
+    let mut mac = hmac::Hmac::new_from_slice(token.as_bytes()).expect("HMAC accepts any key size");
+    mac.update(domain.as_bytes());
+    mac.update(challenge.as_bytes());
+    mac.update(b"\n");
+    mac.update(payload.as_bytes());
+    mac
+}
+
+pub fn decode_control_challenge<'a>(token: &str, line: &'a str) -> NetResult<&'a str> {
+    let line = line.trim_end_matches(['\r', '\n']);
+    if let Some((_, nonce)) = line.split_once(' ') {
+        if nonce.len() == 64
+            && nonce.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && verify_control_line(token, "challenge:", nonce, line).is_some()
+        {
+            return Ok(nonce);
+        }
+    }
+    Err(NetError::Protocol("control challenge authentication failed".into()))
+}
+
+pub fn authenticate_control_request(token: &str, nonce: &str, request: &str) -> String {
+    sign_control_line(token, "request:", nonce, request)
+}
+
+pub(crate) fn sign_control_line(token: &str, domain: &str, challenge: &str, line: &str) -> String {
+    use hmac::Mac;
+    let payload = line.trim_end_matches(['\r', '\n']);
+    let proof = control_mac(token, domain, challenge, payload).finalize().into_bytes();
+    format!("{} {payload}\n", hex::encode(proof))
+}
+
+pub fn authenticate_control_response<'a>(token: &str, challenge: &str, line: &'a str) -> NetResult<&'a str> {
+    verify_control_line(token, "response:", challenge, line.trim_end_matches(['\r', '\n']))
+        .ok_or_else(|| NetError::Protocol("control response authentication failed".into()))
+}
+
+pub(crate) fn verify_control_line<'a>(token: &str, domain: &str, challenge: &str, line: &'a str) -> Option<&'a str> {
+    use hmac::Mac;
+    let (proof, request) = line.split_once(' ')?;
+    let mut bytes = [0; 32];
+    hex::decode_to_slice(proof, &mut bytes).ok()?;
+    control_mac(token, domain, challenge, request).verify_slice(&bytes).ok()?;
+    Some(request)
 }
 
 /// 编码一条请求为 JSON Lines 文本（带结尾换行）。
@@ -2378,6 +2487,60 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
     }
 
     #[test]
+    fn takeover_persistence_failure_preserves_intent_and_override() {
+        let path = std::env::temp_dir().join(format!(
+            "znet-api-takeover-save-failure-{}.toml",
+            std::process::id()
+        ));
+        let state = configured_state(path.clone());
+        assert!(handle(&state, &Request::SetTakeover { enabled: false }).is_ok());
+        state.set_takeover_error(Some("existing takeover failure".into()));
+        let phase = state.phase();
+
+        let backup = path.with_extension("backup");
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let failed = handle(&state, &Request::SetTakeover { enabled: true });
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&backup, &path).unwrap();
+
+        assert!(!failed.is_ok());
+        assert!(!state.takeover_desired());
+        assert_eq!(state.phase(), phase);
+        assert_eq!(
+            state.status().takeover_error.as_deref(),
+            Some("existing takeover failure")
+        );
+        state.update_config(None, |_| Ok(())).unwrap();
+        assert!(!ZnetConfig::load_validated(&path).unwrap().daemon.auto_takeover);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn opposite_takeover_requests_leave_disk_and_intent_in_agreement() {
+        let path = std::env::temp_dir().join(format!(
+            "znet-api-takeover-concurrent-{}.toml",
+            std::process::id()
+        ));
+        let state = configured_state(path.clone());
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for enabled in [true, false] {
+                let (state, start) = (&state, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    assert!(handle(state, &Request::SetTakeover { enabled }).is_ok());
+                });
+            }
+        });
+        assert_eq!(
+            ZnetConfig::load_validated(&path).unwrap().daemon.auto_takeover,
+            state.takeover_desired()
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn response_encode_decode_roundtrip() {
         let ok = Response::ok(json!({"a": 1}));
         assert_eq!(decode_response(&encode_response(&ok).unwrap()).unwrap(), ok);
@@ -2427,6 +2590,62 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
         assert_eq!(saved.network.network_name, original_network.network_name);
         assert_eq!(saved.network.virtual_ipv4, original_network.virtual_ipv4);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn emergency_reset_waits_for_starting_and_restoring() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let state = Arc::new(DaemonState::new());
+        let called = Arc::new(AtomicBool::new(false));
+        state.set_network_reset_hook(Arc::new({
+            let called = Arc::clone(&called);
+            move || {
+                called.store(true, Ordering::Release);
+                ResetReport {
+                    executed: vec!["restored DNS".into(), "remove route".into()],
+                    succeeded: 1,
+                    warnings: vec!["remove route failed".into()],
+                }
+            }
+        }));
+        let lifecycle = state.takeover_lifecycle.lock().await;
+        state.set_phase(crate::state::Phase::Starting);
+        let reset = tokio::spawn(handle_async_shared(
+            Arc::clone(&state),
+            Request::ResetNetwork,
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while state.takeover_desired() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!called.load(Ordering::Acquire));
+        state.set_phase(crate::state::Phase::Restoring);
+        tokio::task::yield_now().await;
+        assert!(!reset.is_finished());
+        assert!(!called.load(Ordering::Acquire));
+        state.set_phase(crate::state::Phase::Paused);
+        drop(lifecycle);
+        let response = reset.await.unwrap();
+        assert!(called.load(Ordering::Acquire));
+        assert!(!response.ok);
+        let report = response.data.unwrap();
+        assert_eq!(report["outcome"], "partial");
+        assert_eq!(report["warnings"][0], "remove route failed");
+    }
+
+    #[test]
+    fn unavailable_reset_returns_failed_report() {
+        let response = handle(&DaemonState::new(), &Request::ResetNetwork);
+        assert!(!response.ok);
+        let report = response.data.unwrap();
+        assert_eq!(report["outcome"], "failed");
+        assert_eq!(report["system_reset_executed"], false);
     }
 
     #[test]

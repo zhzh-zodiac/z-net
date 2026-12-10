@@ -10,7 +10,10 @@
 use std::net::{IpAddr, SocketAddr};
 
 use crate::error::PlatformError;
+use crate::macos::route::run_network_command;
 use crate::restore::{CommandPair, SystemCommand};
+#[cfg(target_os = "macos")]
+use crate::restore::{CommandRunner, SystemRunner};
 
 /// 本机 DNS 服务名（`networksetup -listallnetworkservices` 里的名字）。
 pub const DEFAULT_SERVICE: &str = "Wi-Fi";
@@ -174,50 +177,48 @@ pub fn parse_scutil_dns_ipv4(output: &str) -> Vec<SocketAddr> {
 
 /// 读取当前 macOS 物理网卡的真实 IPv4 上游 DNS（自动过滤回环与 `198.18.0.0/15`）。
 pub fn physical_dns_upstreams() -> Vec<SocketAddr> {
-    std::process::Command::new("scutil")
-        .arg("--dns")
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| parse_scutil_dns_ipv4(&String::from_utf8_lossy(&out.stdout)))
+    run_network_command("scutil", &["--dns"])
+        .map(|output| parse_scutil_dns_ipv4(&output))
         .unwrap_or_default()
 }
 
 /// 根据活跃物理设备名（如 `en8`）解析 macOS 网络服务名（如 `USB 10/100/1000 LAN`）。
-pub fn resolve_dns_service(configured: &str, physical_dev: Option<&str>) -> String {
+pub fn resolve_dns_service(
+    configured: &str,
+    physical_dev: Option<&str>,
+) -> Result<String, PlatformError> {
     let trimmed = configured.trim();
     if !trimmed.is_empty() && trimmed != DEFAULT_SERVICE {
-        return trimmed.to_owned();
+        return Ok(trimmed.to_owned());
     }
     if let Some(dev) = physical_dev {
-        if let Ok(output) = std::process::Command::new("networksetup")
-            .arg("-listnetworkserviceorder")
-            .output()
-        {
-            if output.status.success() {
-                let text = String::from_utf8_lossy(&output.stdout);
-                if let Some(service) = crate::netmon::parse_network_service_for_device(&text, dev) {
-                    return service;
-                }
-            }
+        let output = run_network_command("networksetup", &["-listnetworkserviceorder"])?;
+        if let Some(service) = crate::netmon::parse_network_service_for_device(&output, dev) {
+            return Ok(service);
         }
     }
-    if trimmed.is_empty() {
-        DEFAULT_SERVICE.to_owned()
-    } else {
-        trimmed.to_owned()
-    }
+    Ok(DEFAULT_SERVICE.to_owned())
 }
 
 /// 快照指定网络服务当前的 DNS 服务器列表，用于暂停/退出时原样还原。
-pub fn snapshot_service_dns(service: &str) -> Vec<IpAddr> {
-    std::process::Command::new("networksetup")
-        .args(["-getdnsservers", service])
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| parse_networksetup_dnsservers(&String::from_utf8_lossy(&out.stdout)))
-        .unwrap_or_default()
+pub fn snapshot_service_dns(service: &str) -> Result<Vec<IpAddr>, PlatformError> {
+    let output = run_network_command("networksetup", &["-getdnsservers", service])?;
+    parse_dns_snapshot(service, &output)
+}
+
+fn parse_dns_snapshot(service: &str, output: &str) -> Result<Vec<IpAddr>, PlatformError> {
+    let output = output.trim();
+    if output == format!("There aren't any DNS Servers set on {service}.") {
+        return Ok(Vec::new());
+    }
+    if !output.is_empty() {
+        if let Ok(servers) = output.lines().map(|line| line.trim().parse()).collect() {
+            return Ok(servers);
+        }
+    }
+    Err(PlatformError::Plan(format!(
+        "unrecognized DNS snapshot for {service}: {output:?}"
+    )))
 }
 
 /// 解析 `networksetup -listallnetworkservices` 输出中的启用服务名。
@@ -232,40 +233,112 @@ pub fn parse_networksetup_services(output: &str) -> Vec<String> {
         .collect()
 }
 
-/// 清理异常退出遗留在 macOS 网络服务上的指定 Fake-IP DNS，返回被清理的服务名列表。
-pub fn cleanup_stale_fake_dns(fake_dns_ip: IpAddr) -> Vec<String> {
-    let Ok(output) = std::process::Command::new("networksetup")
-        .arg("-listallnetworkservices")
-        .output()
-    else {
-        return Vec::new();
+// /var/db is writable only by root. Use a private, atomically published file
+// that survives process crashes and reboots.
+#[cfg(target_os = "macos")]
+const DNS_STATE: &str = "/var/db/com.znet.takeover-dns";
+
+#[cfg(target_os = "macos")]
+impl DnsPlan {
+    pub fn persist_snapshot(&self) -> Result<(), PlatformError> {
+        persist_snapshot(
+            std::path::Path::new(DNS_STATE),
+            self.service(),
+            self.previous(),
+        )
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn persist_snapshot(
+    path: &std::path::Path,
+    service: &str,
+    previous: &[IpAddr],
+) -> Result<(), PlatformError> {
+    use std::io::Write;
+    if service.is_empty() || service.contains(['\r', '\n']) {
+        return Err(PlatformError::Plan("invalid DNS service name".into()));
+    }
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    writeln!(file, "{service}")?;
+    for server in previous {
+        writeln!(file, "{server}")?;
+    }
+    file.as_file().sync_all()?;
+    // A pending snapshot must never be replaced by a newer capture.
+    file.persist_noclobber(path).map_err(|err| err.error)?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn read_snapshot(
+    path: &std::path::Path,
+    owner: u32,
+) -> Result<Option<(String, Vec<IpAddr>)>, PlatformError> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
     };
-    if !output.status.success() {
-        return Vec::new();
+    if !metadata.is_file() || metadata.uid() != owner || metadata.mode() & 0o077 != 0 {
+        return Err(PlatformError::Plan("unsafe DNS recovery state file".into()));
     }
-    let services = parse_networksetup_services(&String::from_utf8_lossy(&output.stdout));
-    let mut cleaned = Vec::new();
-    for service in services {
-        let dns = snapshot_service_dns(&service);
-        if dns.len() == 1 && dns[0] == fake_dns_ip {
-            if let Ok(out) = std::process::Command::new("networksetup")
-                .args(["-setdnsservers", &service, "Empty"])
-                .output()
-            {
-                if out.status.success() {
-                    cleaned.push(service);
-                }
-            }
+    let data = std::fs::read_to_string(path)?;
+    let mut lines = data.lines();
+    let service = lines.next().filter(|name| !name.is_empty());
+    let previous = lines.map(str::parse).collect::<Result<Vec<IpAddr>, _>>();
+    match (service, previous) {
+        (Some(service), Ok(previous)) => Ok(Some((service.to_owned(), previous))),
+        _ => Err(PlatformError::Plan(
+            "invalid DNS recovery state file".into(),
+        )),
+    }
+}
+
+/// Restore a saved service if it still points at the takeover DNS address.
+/// Other settings may have been changed independently since the crash.
+#[cfg(target_os = "macos")]
+pub fn cleanup_stale_fake_dns(fake_dns_ip: IpAddr) -> Result<Option<String>, PlatformError> {
+    recover_snapshot(
+        std::path::Path::new(DNS_STATE),
+        0,
+        fake_dns_ip,
+        snapshot_service_dns,
+        &mut SystemRunner,
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn recover_snapshot(
+    path: &std::path::Path,
+    owner: u32,
+    fake_dns_ip: IpAddr,
+    mut snapshot: impl FnMut(&str) -> Result<Vec<IpAddr>, PlatformError>,
+    runner: &mut dyn CommandRunner,
+) -> Result<Option<String>, PlatformError> {
+    let Some((service, previous)) = read_snapshot(path, owner)? else {
+        return Ok(None);
+    };
+    let current = snapshot(&service)?;
+    if current.contains(&fake_dns_ip) {
+        if current != [fake_dns_ip] {
+            return Err(PlatformError::Plan(format!(
+                "{service} has takeover DNS mixed with other servers"
+            )));
+        }
+        runner.run(&restore_dns_command(&service, &previous))?;
+        if snapshot(&service)? != previous {
+            return Err(PlatformError::Plan(format!(
+                "DNS verification failed after restoring {service}"
+            )));
         }
     }
-    if !cleaned.is_empty() {
-        use crate::restore::{CommandRunner, SystemRunner};
-        let mut runner = SystemRunner;
-        for pair in flush_cache_pairs() {
-            let _ = runner.run(&pair.apply);
-        }
+    for pair in flush_cache_pairs() {
+        runner.run(&pair.apply)?;
     }
-    cleaned
+    std::fs::remove_file(path)?;
+    Ok(Some(service))
 }
 
 #[cfg(test)]
@@ -288,6 +361,136 @@ Wi-Fi
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn snapshot_accepts_only_confirmed_dhcp_or_complete_static_dns() {
+        assert_eq!(
+            parse_dns_snapshot("Wi-Fi", "There aren't any DNS Servers set on Wi-Fi.\n").unwrap(),
+            Vec::<IpAddr>::new()
+        );
+        assert_eq!(
+            parse_dns_snapshot("Wi-Fi", "192.0.2.53\n2001:db8::53").unwrap(),
+            [ip("192.0.2.53"), ip("2001:db8::53")]
+        );
+        for invalid in [
+            "",
+            "invalid service",
+            "There aren't any DNS Servers set on Ethernet.",
+            "192.0.2.53\ninvalid",
+        ] {
+            assert!(parse_dns_snapshot("Wi-Fi", invalid).is_err());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn dns_journal_retains_original_servers_until_recovery_succeeds() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dns");
+        let owner = dir.path().metadata().unwrap().uid();
+        let original = [ip("192.0.2.53"), ip("2001:db8::53")];
+        let fake = ip("198.18.0.1");
+        persist_snapshot(&path, "USB LAN", &original).unwrap();
+        assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);
+        assert!(persist_snapshot(&path, "USB LAN", &[]).is_err());
+        let mut runner = crate::DryRun::failing_at(0);
+        assert!(recover_snapshot(
+            &path,
+            owner,
+            fake,
+            |_| Err(PlatformError::Plan("DNS query timed out".into())),
+            &mut runner
+        )
+        .is_err());
+        assert!(runner.executed().is_empty());
+        let current = |service: &str| {
+            assert_eq!(service, "USB LAN");
+            Ok(vec![fake])
+        };
+        assert!(recover_snapshot(&path, owner, fake, current, &mut runner).is_err());
+        assert_eq!(read_snapshot(&path, owner).unwrap().unwrap().1, original);
+        assert_eq!(
+            recover_snapshot(
+                &path,
+                owner,
+                fake,
+                {
+                    let mut reads = [vec![fake], original.to_vec()].into_iter();
+                    move |_| Ok(reads.next().unwrap())
+                },
+                &mut runner
+            )
+            .unwrap()
+            .as_deref(),
+            Some("USB LAN")
+        );
+        assert_eq!(
+            runner.executed()[0],
+            restore_dns_command("USB LAN", &original)
+        );
+        assert!(!path.exists());
+        assert!(recover_snapshot(
+            &path,
+            owner,
+            fake,
+            |_| panic!("no saved service"),
+            &mut runner
+        )
+        .unwrap()
+        .is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn dns_journal_retries_cache_flush_without_overwriting_new_dns() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dns");
+        let owner = dir.path().metadata().unwrap().uid();
+        let fake = ip("198.18.0.1");
+        persist_snapshot(&path, "Wi-Fi", &[]).unwrap();
+        let mut runner = crate::DryRun::failing_at(1);
+        assert!(recover_snapshot(
+            &path,
+            owner,
+            fake,
+            {
+                let mut reads = [vec![fake], Vec::new()].into_iter();
+                move |_| Ok(reads.next().unwrap())
+            },
+            &mut runner
+        )
+        .is_err());
+        assert_eq!(runner.executed(), [restore_dns_command("Wi-Fi", &[])]);
+        assert!(path.exists());
+
+        recover_snapshot(
+            &path,
+            owner,
+            fake,
+            |_| Ok(vec![ip("192.0.2.53")]),
+            &mut runner,
+        )
+        .unwrap();
+        assert_eq!(runner.executed().len(), 3);
+        assert!(!path.exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn dns_journal_rejects_symlinks_and_public_files() {
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dns");
+        let alias = dir.path().join("alias");
+        let owner = dir.path().metadata().unwrap().uid();
+        persist_snapshot(&path, "Wi-Fi", &[]).unwrap();
+        symlink(&path, &alias).unwrap();
+        assert!(read_snapshot(&alias, owner).is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_snapshot(&path, owner).is_err());
     }
 
     #[test]

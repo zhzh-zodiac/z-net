@@ -78,6 +78,41 @@ mod macos {
         }
     }
 
+    fn open_utun_socket() -> Result<OwnedFd, PlatformError> {
+        // SAFETY: the socket arguments identify the macOS kernel control domain.
+        let raw = unsafe { libc::socket(PF_SYSTEM, libc::SOCK_DGRAM, SYSPROTO_CONTROL) };
+        if raw < 0 {
+            return Err(PlatformError::Tun(format!(
+                "socket(PF_SYSTEM) failed: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        // SAFETY: raw is a newly opened descriptor and ownership is transferred once.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        set_close_on_exec(&fd)
+            .map_err(|error| PlatformError::Tun(format!("set utun FD_CLOEXEC: {error}")))?;
+        Ok(fd)
+    }
+
+    fn set_close_on_exec(fd: &OwnedFd) -> io::Result<()> {
+        let raw = fd.as_raw_fd();
+        // SAFETY: OwnedFd keeps the descriptor valid and these fcntl commands use integer flags.
+        unsafe {
+            let flags = libc::fcntl(raw, libc::F_GETFD);
+            if flags < 0 || libc::fcntl(raw, libc::F_SETFD, flags | libc::FD_CLOEXEC) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let flags = libc::fcntl(raw, libc::F_GETFD);
+            if flags < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if flags & libc::FD_CLOEXEC == 0 {
+                return Err(io::Error::other("FD_CLOEXEC was not set"));
+            }
+        }
+        Ok(())
+    }
+
     impl TunDevice {
         /// 包装一个由特权 helper 交付的 fd。
         pub fn from_fd(fd: OwnedFd, name: impl Into<String>) -> Self {
@@ -102,19 +137,9 @@ mod macos {
         /// 生产路径应优先走特权 helper + [`Self::from_fd`]；这个入口用于
         /// 单机调试与集成测试。
         pub fn open(unit: Option<u32>) -> Result<Self, PlatformError> {
-            // SAFETY: 参数布局取自 macOS <sys/kern_control.h> 与 <net/if_utun.h>；
-            // 结构体均为 #[repr(C)] 且先 zeroed 再逐字段填。fd 在创建成功后立即交给
-            // OwnedFd，因此后续任何失败路径都会 close 它，不会泄漏描述符。
+            let fd = open_utun_socket()?;
+            // SAFETY: CtlInfo and SockaddrCtl match the macOS kernel control ABI.
             unsafe {
-                let raw = libc::socket(PF_SYSTEM, libc::SOCK_DGRAM, SYSPROTO_CONTROL);
-                if raw < 0 {
-                    return Err(PlatformError::Tun(format!(
-                        "socket(PF_SYSTEM) failed: {}",
-                        io::Error::last_os_error()
-                    )));
-                }
-                let fd = OwnedFd::from_raw_fd(raw);
-
                 let mut info: CtlInfo = std::mem::zeroed();
                 info.ctl_name[..UTUN_CONTROL_NAME.len()]
                     .copy_from_slice(UTUN_CONTROL_NAME.as_bytes());
@@ -202,6 +227,29 @@ mod macos {
                     Err(PlatformError::Tun(format!("utun closed: {error}")))
                 }
                 _ => Err(PlatformError::Io(error)),
+            }
+        }
+
+        /// Bound blocking reads so a dedicated reader can observe its stop flag.
+        pub fn set_read_timeout(&self, timeout: std::time::Duration) -> io::Result<()> {
+            let time = libc::timeval {
+                tv_sec: timeout.as_secs() as libc::time_t,
+                tv_usec: timeout.subsec_micros() as libc::suseconds_t,
+            };
+            // SAFETY: time is an initialized timeval and remains live for setsockopt.
+            let result = unsafe {
+                libc::setsockopt(
+                    self.fd.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVTIMEO,
+                    (&time as *const libc::timeval).cast(),
+                    std::mem::size_of_val(&time) as libc::socklen_t,
+                )
+            };
+            if result == -1 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
             }
         }
 
@@ -295,6 +343,15 @@ mod macos {
 
         fn read_buf() -> Vec<u8> {
             vec![0u8; FRAME_HEADER_LEN + MAX_PACKET_LEN]
+        }
+
+        #[test]
+        fn newly_created_utun_socket_is_close_on_exec() {
+            let fd = open_utun_socket().unwrap();
+            // SAFETY: fd is still owned and F_GETFD only reads descriptor flags.
+            let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+            assert!(flags >= 0);
+            assert_ne!(flags & libc::FD_CLOEXEC, 0);
         }
 
         #[test]

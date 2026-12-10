@@ -164,14 +164,29 @@ extension _SettingsPageExt on _DashboardState {
     _updateState(() => _busy = true);
     _toast('正在还原系统网络配置...');
     try {
-      await _client.resetNetwork();
+      final report = await _client.resetNetwork();
       if (!mounted) return;
       await _refresh(silent: true);
       if (!mounted) return;
-      _toast('网络配置已还原，已恢复直连上网');
+      final warnings = (report['warnings'] as List?)?.join('；') ?? '';
+      final outcome = report['outcome'];
+      final succeeded = (report['succeeded'] as num?) ?? 0;
+      if (outcome == 'partial' ||
+          (outcome == null && succeeded > 0 && warnings.isNotEmpty)) {
+        _toast('网络配置部分还原：$warnings');
+      } else if (outcome == 'failed' ||
+          report['system_reset_executed'] != true ||
+          succeeded == 0 ||
+          warnings.isNotEmpty) {
+        _toast('网络还原未完成：${warnings.isEmpty ? '后台未确认还原' : warnings}');
+      } else {
+        _toast('网络配置已还原，已恢复直连上网');
+      }
     } catch (error) {
       if (!mounted) return;
-      if (!_demo && widget.onEmergencyResetNetwork != null) {
+      if (error is DaemonUnavailableException &&
+          !_demo &&
+          widget.onEmergencyResetNetwork != null) {
         _toast('后台服务无响应，正在请求管理员权限执行离线急救还原...');
         try {
           final ok = await widget.onEmergencyResetNetwork!();

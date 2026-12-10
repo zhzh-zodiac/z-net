@@ -5,7 +5,8 @@
 #   ./scripts/package-linux.sh [--out-dir <dir>] [--tar] [--skip-build]
 set -euo pipefail
 
-repo_root="$(cd "$(dirname "$0")/.." && pwd)"
+repo_root="$(cd "$(dirname "$0")/.." && pwd -P)"
+source "$repo_root/scripts/package-output.sh"
 arch="$(uname -m)"
 out_dir="dist/z-net-linux-${arch}"
 make_tar=0
@@ -13,7 +14,7 @@ skip_build=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --out-dir)
+    --out|--out-dir)
       [[ $# -ge 2 ]] || { echo "Missing value for --out-dir" >&2; exit 1; }
       out_dir="$2"
       shift 2
@@ -42,6 +43,11 @@ if [[ "$out_dir" = /* ]]; then
 else
   out="$repo_root/$out_dir"
 fi
+package_validate_output "$out"
+if [[ $make_tar -eq 1 && ( -d "${package_target}.tar.gz" || -L "${package_target}.tar.gz" ) ]]; then
+  echo "Unsafe archive path: ${package_target}.tar.gz" >&2
+  exit 1
+fi
 
 znetd_src="$repo_root/target/release/znetd"
 cli_src="$repo_root/target/release/znet-cli"
@@ -55,9 +61,8 @@ for f in "$znetd_src" "$cli_src"; do
   [[ -f "$f" ]] || { echo "Missing binary: $f" >&2; exit 1; }
 done
 
-echo "==> staging bundle at $out"
-rm -rf "$out"
-mkdir -p "$out"
+echo "==> staging bundle for $package_target"
+package_stage
 
 install -m 755 "$znetd_src" "$out/znetd"
 install -m 755 "$cli_src" "$out/znet-cli"
@@ -73,12 +78,15 @@ cp "$repo_root/examples/znet.linux-exit.example.toml" "$out/znet.linux-exit.exam
 install -m 755 "$repo_root/scripts/install-linux-service.sh" "$out/install-linux-service.sh"
 install -m 755 "$repo_root/scripts/uninstall-linux-service.sh" "$out/uninstall-linux-service.sh"
 
-ls -lh "$out"
+if [[ $make_tar -eq 1 ]]; then
+  tar -C "$(dirname -- "$out")" -czf "$package_temp/bundle.tar.gz" "$(basename -- "$out")"
+fi
 
+package_publish
+ls -lh "$out"
 if [[ $make_tar -eq 1 ]]; then
   tar_path="${out}.tar.gz"
-  rm -f "$tar_path"
-  tar -C "$(dirname "$out")" -czf "$tar_path" "$(basename "$out")"
+  mv -f -- "$package_temp/bundle.tar.gz" "$tar_path"
   echo "==> created $tar_path"
   ls -lh "$tar_path"
 fi

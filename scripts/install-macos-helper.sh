@@ -39,7 +39,9 @@ if [[ ! -f "$config" ]]; then
   if [[ ! -f "$old" ]]; then echo "Missing config $old" >&2; exit 1; fi
   install -m 600 "$old" "$config"
 fi
-cat > "$plist" <<'PLIST'
+control_uid="${SUDO_UID:-0}"
+[[ "$control_uid" =~ ^[0-9]+$ ]] || { echo 'Invalid SUDO_UID' >&2; exit 1; }
+cat > "$plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -49,6 +51,7 @@ cat > "$plist" <<'PLIST'
     <string>--config</string><string>/Library/Application Support/z-net/znet.toml</string>
     <string>--socket</string><string>/var/run/znetd.sock</string>
   </array>
+  <key>EnvironmentVariables</key><dict><key>ZNET_CONTROL_UID</key><string>$control_uid</string></dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>SoftResourceLimits</key><dict>

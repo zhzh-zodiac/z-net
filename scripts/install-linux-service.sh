@@ -77,6 +77,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+Environment=ZNET_CONTROL_UID=${SUDO_UID:-0}
 ExecStart=/usr/local/bin/znetd --config ${CONFIG_PATH} --service --socket /var/run/znetd.sock
 Restart=on-failure
 RestartSec=3

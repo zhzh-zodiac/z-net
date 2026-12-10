@@ -11,7 +11,16 @@ fi
 
 echo '==> [1/4] Stopping z-net daemon and EasyTier processes...'
 launchctl bootout system/com.znet.daemon 2>/dev/null || true
-pkill -9 znetd easytier-core 2>/dev/null || true
+pkill -9 -x znetd 2>/dev/null || true
+pkill -9 -x easytier-core 2>/dev/null || true
+for attempt in 1 2 3 4 5; do
+  pgrep -x znetd >/dev/null || break
+  sleep 0.2
+done
+if pgrep -x znetd >/dev/null; then
+  echo "znetd is still running; network reset aborted." >&2
+  exit 1
+fi
 
 echo '==> [2/4] Removing residual takeover routes...'
 route -n delete -net 0.0.0.0/1 2>/dev/null || true
@@ -20,12 +29,7 @@ route -n delete -net 198.18.0.0/15 2>/dev/null || true
 route -n delete -net 10.144.144.0/24 2>/dev/null || true
 
 echo '==> [3/4] Restoring network services pointing to 198.18.0.1 DNS...'
-networksetup -listallnetworkservices 2>/dev/null | tail -n +2 | grep -v '^\*' | while IFS= read -r s; do
-  if networksetup -getdnsservers "$s" 2>/dev/null | grep -qx '198.18.0.1'; then
-    echo "    resetting DNS on: $s"
-    networksetup -setdnsservers "$s" Empty 2>/dev/null || true
-  fi
-done
+/usr/local/libexec/znet/znetd --restore-macos-dns || exit 1
 
 echo '==> [4/4] Flushing macOS DNS cache...'
 dscacheutil -flushcache 2>/dev/null || true

@@ -12,16 +12,65 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
-#[cfg(test)]
 use tokio::net::TcpStream;
 #[cfg(unix)]
 use tokio::net::UnixListener;
 
 use crate::api::{self, Response};
 use crate::state::DaemonState;
+
+const MAX_CONNECTIONS: usize = 16;
+const MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+static COMMANDS: Semaphore = Semaphore::const_new(4);
+
+async fn read_request(
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    let mut line = Vec::new();
+    loop {
+        let bytes = reader.fill_buf().await?;
+        if bytes.is_empty() {
+            return if line.is_empty() {
+                Ok(None)
+            } else {
+                Err(std::io::ErrorKind::UnexpectedEof.into())
+            };
+        }
+        let newline = bytes.iter().position(|&byte| byte == b'\n');
+        let take = newline.map_or(bytes.len(), |index| index + 1);
+        if take > max_bytes - line.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "control request too large",
+            ));
+        }
+        line.extend_from_slice(&bytes[..take]);
+        reader.consume(take);
+        if newline.is_some() {
+            return String::from_utf8(line)
+                .map(Some)
+                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err));
+        }
+    }
+}
+
+async fn write_line(writer: &mut (impl AsyncWrite + Unpin), line: &str) -> std::io::Result<()> {
+    tokio::time::timeout(WRITE_TIMEOUT, async {
+        writer.write_all(line.as_bytes()).await?;
+        writer.flush().await
+    })
+    .await?
+}
 
 /// Parse a control endpoint. TCP is restricted to local loopback.
 pub fn tcp_endpoint(path: &Path) -> std::io::Result<Option<SocketAddr>> {
@@ -46,77 +95,203 @@ pub fn tcp_endpoint(path: &Path) -> std::io::Result<Option<SocketAddr>> {
     Ok(Some(addr))
 }
 
-#[derive(Debug, Clone)]
+#[cfg(unix)]
+fn root_socket_parent(path: &Path) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+
+    let canonical = match path.canonicalize() {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let path = std::path::absolute(path)?;
+            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+                return Err(error);
+            };
+            let directory = root_socket_parent(parent)?.join(name);
+            match std::fs::create_dir(&directory) {
+                Ok(()) => directory,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // Verify the entry below, including whether it is a symlink.
+                    directory
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(error) => return Err(error),
+    };
+    for ancestor in canonical.ancestors() {
+        let metadata = std::fs::symlink_metadata(ancestor)?;
+        let mode = metadata.mode();
+        // macOS ships /var/run writable by its system daemon group.
+        let macos_run = cfg!(target_os = "macos")
+            && ancestor == Path::new("/private/var/run")
+            && mode & 0o002 == 0;
+        if !metadata.is_dir()
+            || metadata.uid() != 0
+            || (!macos_run && mode & 0o022 != 0 && mode & 0o1000 == 0)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("untrusted control socket directory: {}", ancestor.display()),
+            ));
+        }
+    }
+    Ok(canonical)
+}
+
+#[derive(Clone)]
 pub struct ControlServer {
     path: PathBuf,
-    allow_non_root: bool,
+    #[cfg(unix)]
+    authorized_uid: Option<u32>,
+    token: Option<Arc<str>>,
 }
 
 impl ControlServer {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
-            allow_non_root: false,
+            #[cfg(unix)]
+            authorized_uid: None,
+            token: None,
         }
     }
-    pub fn allow_non_root(mut self, allow: bool) -> Self {
-        self.allow_non_root = allow;
+    #[cfg(unix)]
+    pub fn authorized_uid(mut self, uid: u32) -> Self {
+        self.authorized_uid = Some(uid);
         self
     }
+
+    pub fn tcp_token(mut self, token: String) -> Self {
+        self.token = Some(token.into());
+        self
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
 
     #[cfg(unix)]
     fn bind_unix(&self) -> std::io::Result<UnixListener> {
-        if let Some(parent) = self.path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
+        use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+        let parent = self
+            .path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let path = if nix::unistd::geteuid().is_root() {
+            let parent = root_socket_parent(parent)?;
+            let name = self.path.file_name().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "missing control socket name",
+                )
+            })?;
+            parent.join(name)
+        } else {
+            std::fs::create_dir_all(parent)?;
+            self.path.clone()
+        };
         // Serialize stale-socket recovery, including concurrent process starts.
         use nix::fcntl::{Flock, FlockArg};
-        use std::os::unix::fs::FileTypeExt;
-        let mut lock_path = self.path.as_os_str().to_owned();
+        let mut lock_path = path.as_os_str().to_owned();
         lock_path.push(".lock");
-        let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(lock_path)?;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(lock_path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.uid() != nix::unistd::geteuid().as_raw() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "untrusted control socket lock",
+            ));
+        }
         let _lock = Flock::lock(file, FlockArg::LockExclusiveNonblock)
-            .map_err(|(_,e)| std::io::Error::from(e))?;
-        let listener = match UnixListener::bind(&self.path) {
+            .map_err(|(_, e)| std::io::Error::from(e))?;
+        let listener = match UnixListener::bind(&path) {
             Ok(listener) => listener,
             Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
-                if !std::fs::symlink_metadata(&self.path)?.file_type().is_socket() {
+                let metadata = std::fs::symlink_metadata(&path)?;
+                if !metadata.file_type().is_socket()
+                    || (metadata.uid() != nix::unistd::geteuid().as_raw()
+                        && Some(metadata.uid()) != self.authorized_uid)
+                {
                     return Err(err);
                 }
-                match std::os::unix::net::UnixStream::connect(&self.path) {
+                match std::os::unix::net::UnixStream::connect(&path) {
                     Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
-                        std::fs::remove_file(&self.path)?;
-                        UnixListener::bind(&self.path)?
+                        std::fs::remove_file(&path)?;
+                        UnixListener::bind(&path)?
                     }
                     _ => return Err(err),
                 }
             }
             Err(err) => return Err(err),
         };
-        if self.allow_non_root {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o666))?;
+        let restrict = || -> std::io::Result<()> {
+            use nix::fcntl::{AtFlags, AT_FDCWD};
+            use nix::sys::stat::{fchmodat, FchmodatFlags, Mode};
+            use nix::unistd::{fchownat, Uid};
+            let follow = if cfg!(target_os = "macos") {
+                FchmodatFlags::NoFollowSymlink
+            } else {
+                // Privileged Linux binds only beneath root-owned protected directories.
+                FchmodatFlags::FollowSymlink
+            };
+            fchmodat(AT_FDCWD, &path, Mode::S_IRUSR | Mode::S_IWUSR, follow)?;
+            if let Some(uid) = self.authorized_uid {
+                fchownat(
+                    AT_FDCWD,
+                    &path,
+                    Some(Uid::from_raw(uid)),
+                    None,
+                    AtFlags::AT_SYMLINK_NOFOLLOW,
+                )?;
+            }
+            Ok(())
+        };
+        if let Err(error) = restrict() {
+            let _ = std::fs::remove_file(&path);
+            return Err(error);
         }
         Ok(listener)
     }
 
     pub async fn bind(&self) -> std::io::Result<BoundControlServer> {
         if let Some(addr) = tcp_endpoint(&self.path)? {
-            return Ok(BoundControlServer::Tcp(TcpListener::bind(addr).await?));
+            let token = self.token.clone()
+                .or_else(|| api::control_token(self.path.to_str().unwrap_or_default()).map(Arc::from))
+                .filter(|token| token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                .ok_or_else(|| std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "TCP control requires a 32-byte hex ZNET_CONTROL_TOKEN or the installed Windows service token",
+                ))?;
+            return Ok(BoundControlServer::Tcp(
+                TcpListener::bind(addr).await?,
+                token,
+            ));
         }
         #[cfg(unix)]
-        { self.bind_unix().map(BoundControlServer::Unix) }
+        {
+            Ok(BoundControlServer::Unix(
+                self.bind_unix()?,
+                self.authorized_uid
+                    .unwrap_or_else(|| nix::unistd::geteuid().as_raw()),
+            ))
+        }
         #[cfg(not(unix))]
-        { Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,"use tcp://127.0.0.1:port for the control address")) }
+        {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "use tcp://127.0.0.1:port for the control address",
+            ))
+        }
     }
 
     pub async fn run_once(&self, state: Arc<DaemonState>) -> std::io::Result<()> {
-        self.bind().await?.accept(state).await?.await?
+        self.bind().await?.accept(state).await?.await
     }
 
     pub async fn serve(self, state: Arc<DaemonState>) -> std::io::Result<()> {
@@ -125,53 +300,123 @@ impl ControlServer {
 }
 
 pub enum BoundControlServer {
-    Tcp(TcpListener),
+    Tcp(TcpListener, Arc<str>),
     #[cfg(unix)]
-    Unix(UnixListener),
+    Unix(UnixListener, u32),
 }
 
 impl BoundControlServer {
-    async fn accept(&self, state: Arc<DaemonState>) -> std::io::Result<tokio::task::JoinHandle<std::io::Result<()>>> {
-        Ok(match self {
-            Self::Tcp(listener) => tokio::spawn(serve_connection(listener.accept().await?.0,state)),
+    async fn accept(
+        &self,
+        state: Arc<DaemonState>,
+    ) -> std::io::Result<znet_transport::BoxFuture<'static, std::io::Result<()>>> {
+        match self {
+            Self::Tcp(listener, token) => {
+                let stream = listener.accept().await?.0;
+                Ok(Box::pin(serve_tcp(stream, state, token.clone())))
+            }
             #[cfg(unix)]
-            Self::Unix(listener) => tokio::spawn(serve_connection(listener.accept().await?.0,state)),
-        })
+            Self::Unix(listener, authorized_uid) => {
+                let stream = listener.accept().await?.0;
+                let authorized = stream.peer_cred().is_ok_and(|credentials| {
+                    credentials.uid() == 0 || credentials.uid() == *authorized_uid
+                });
+                Ok(Box::pin(async move {
+                    if authorized {
+                        serve_connection(stream, state).await?;
+                    }
+                    Ok(())
+                }))
+            }
+        }
     }
     pub async fn serve(self, state: Arc<DaemonState>) -> std::io::Result<()> {
+        let mut tasks = JoinSet::new();
+        let mut retry_at = tokio::time::Instant::now();
         loop {
-            if let Err(err) = self.accept(state.clone()).await {
-                // 瞬时错误（例如 EMFILE 打开文件数短暂耗尽、ECONNABORTED 客户端提前断开）
-                // 绝不能退出循环关闭控制面监听 socket，否则主进程活着但控制面永久失联。
-                crate::logging::warn(
-                    "control-server",
-                    format!("accept failed ({err}); backing off 100ms"),
-                );
-                eprintln!("znetd: warning: control server accept failed ({err}); retrying");
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            tokio::select! {
+                _ = tasks.join_next(), if !tasks.is_empty() => {}
+                result = async {
+                    tokio::time::sleep_until(retry_at).await;
+                    self.accept(state.clone()).await
+                }, if tasks.len() < MAX_CONNECTIONS => {
+                    match result {
+                        Ok(conn) => { tasks.spawn(conn); }
+                        Err(err) => {
+                        crate::logging::warn("control-server", format!("accept failed ({err}); retrying"));
+                        retry_at = tokio::time::Instant::now() + Duration::from_millis(100);
+                        }
+                    }
+                }
             }
         }
     }
 }
 
-/// Serve JSON Lines on either local transport.
+/// Authenticate the exact TCP request against a fresh, single-use challenge.
+async fn serve_tcp(
+    stream: TcpStream,
+    state: Arc<DaemonState>,
+    token: Arc<str>,
+) -> std::io::Result<()> {
+    let (reader, mut writer) = stream.into_split();
+    let mut nonce = [0u8; 32];
+    getrandom::fill(&mut nonce).map_err(|error| std::io::Error::other(error.to_string()))?;
+    let challenge = hex::encode(nonce);
+    let challenge_line = api::sign_control_line(&token, "challenge:", &challenge, &challenge);
+    write_line(&mut writer, &challenge_line).await?;
+    let mut reader = BufReader::new(reader);
+    let line = tokio::time::timeout(
+        Duration::from_secs(5),
+        read_request(&mut reader, MAX_REQUEST_BYTES),
+    )
+    .await??;
+    let verified = line.as_deref().and_then(|line| {
+        api::verify_control_line(
+            &token,
+            "request:",
+            &challenge,
+            line.trim_end_matches(['\r', '\n']),
+        )
+    });
+    let response = match verified {
+        Some(request) => dispatch(&state, request).await,
+        None => Response::err("control authentication failed"),
+    };
+    let mut encoded = api::encode_response(&response).map_err(std::io::Error::other)?;
+    if verified.is_some() {
+        encoded = api::sign_control_line(&token, "response:", &challenge, &encoded);
+    }
+    write_line(&mut writer, &encoded).await
+}
+
+async fn dispatch(state: &Arc<DaemonState>, request: &str) -> Response {
+    let _permit = COMMANDS
+        .acquire()
+        .await
+        .expect("command semaphore stays open");
+    match api::decode_request(request) {
+        Ok(request) => api::handle_async_shared(Arc::clone(state), request).await,
+        Err(err) => Response::err(err.to_string()),
+    }
+}
+
+/// Serve JSON Lines on a peer-authenticated Unix connection.
 pub async fn serve_connection<S>(stream: S, state: Arc<DaemonState>) -> std::io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let (reader, mut writer) = tokio::io::split(stream);
-    let mut lines = BufReader::new(reader).lines();
-    while let Some(line) = lines.next_line().await? {
+    let mut reader = BufReader::new(reader);
+    while let Some(line) =
+        tokio::time::timeout(READ_TIMEOUT, read_request(&mut reader, MAX_REQUEST_BYTES)).await??
+    {
         if line.trim().is_empty() {
             continue;
         }
-        let response = match api::decode_request(&line) {
-            Ok(request) => api::handle_async_shared(Arc::clone(&state), request).await,
-            Err(err) => Response::err(err.to_string()),
-        };
+        let response = dispatch(&state, &line).await;
         let encoded = api::encode_response(&response).map_err(std::io::Error::other)?;
-        writer.write_all(encoded.as_bytes()).await?;
-        writer.flush().await?;
+        write_line(&mut writer, &encoded).await?;
     }
     Ok(())
 }
@@ -200,15 +445,51 @@ mod tests {
         path
     }
 
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn macos_system_socket_parent_is_accepted() {
+        assert_eq!(
+            root_socket_parent(Path::new("/var/run")).unwrap(),
+            Path::new("/private/var/run")
+        );
+    }
+
     #[tokio::test]
-    async fn service_socket_allows_local_users() {
+    async fn socket_is_owner_only() {
         use std::os::unix::fs::PermissionsExt;
         let path = socket_path("permissions");
-        let server = ControlServer::new(&path).allow_non_root(true);
+        let server = ControlServer::new(&path);
         let listener = server.bind_unix().unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o666);
+        assert_eq!(mode & 0o777, 0o600);
         drop(listener);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn unix_rejects_an_unlisted_peer_before_dispatch() {
+        let uid = nix::unistd::geteuid().as_raw();
+        if uid == 0 {
+            return;
+        }
+        let path = socket_path("peer");
+        let server = ControlServer::new(&path);
+        let bound = BoundControlServer::Unix(server.bind_unix().unwrap(), uid.wrapping_add(1));
+        let state = state();
+        let mut client = UnixStream::connect(&path).await.unwrap();
+        let _ = client
+            .write_all(encode_request(&Request::Shutdown).unwrap().as_bytes())
+            .await;
+        bound
+            .accept(Arc::clone(&state))
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+        let mut response = String::new();
+        let _ = BufReader::new(client).read_line(&mut response).await;
+        assert!(response.is_empty());
+        assert_ne!(state.phase(), Phase::Stopping);
         std::fs::remove_file(path).unwrap();
     }
 
@@ -308,7 +589,8 @@ mod tests {
     async fn scene_group_commands_over_uds() {
         let path = socket_path("scene-groups");
         let server = ControlServer::new(path.clone());
-        let config = crate::config::ZnetConfig::parse(r#"
+        let config = crate::config::ZnetConfig::parse(
+            r#"
 [network]
 network_name = "test"
 instance_name = "test"
@@ -325,8 +607,12 @@ name = "Child"
 enabled = true
 outbound = "direct"
 rules = ["DOMAIN,example.test"]
-"#).unwrap();
-        let runtime = crate::runtime::Runtime::build(config, Arc::new(znet_transport::MockTransport::new())).unwrap();
+"#,
+        )
+        .unwrap();
+        let runtime =
+            crate::runtime::Runtime::build(config, Arc::new(znet_transport::MockTransport::new()))
+                .unwrap();
         let state = Arc::new(DaemonState::new().with_runtime(Arc::new(runtime)));
 
         let client = async {
@@ -334,17 +620,41 @@ rules = ["DOMAIN,example.test"]
             let (reader, mut writer) = stream.into_split();
             let mut lines = BufReader::new(reader).lines();
             for (request, expected) in [
-                (Request::SceneGroupList { include_rules: true }, Some(serde_json::json!("DOMAIN,example.test"))),
-                (Request::SceneGroupToggle { id: "Manual".into(), enabled: None }, None),
-                (Request::SceneGroupSubToggle { group_id: "manual".into(), scene_id: "child".into(), enabled: None }, None),
+                (
+                    Request::SceneGroupList {
+                        include_rules: true,
+                    },
+                    Some(serde_json::json!("DOMAIN,example.test")),
+                ),
+                (
+                    Request::SceneGroupToggle {
+                        id: "Manual".into(),
+                        enabled: None,
+                    },
+                    None,
+                ),
+                (
+                    Request::SceneGroupSubToggle {
+                        group_id: "manual".into(),
+                        scene_id: "child".into(),
+                        enabled: None,
+                    },
+                    None,
+                ),
                 (Request::Status, Some(serde_json::json!(false))),
             ] {
-                writer.write_all(encode_request(&request).unwrap().as_bytes()).await.unwrap();
-                let response = api::decode_response(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                writer
+                    .write_all(encode_request(&request).unwrap().as_bytes())
+                    .await
+                    .unwrap();
+                let response =
+                    api::decode_response(&lines.next_line().await.unwrap().unwrap()).unwrap();
                 assert!(response.ok, "{response:?}");
                 let data = response.data.unwrap();
                 match request {
-                    Request::SceneGroupList { .. } => assert_eq!(Some(data[0]["scenes"][0]["rules"][0].clone()), expected),
+                    Request::SceneGroupList { .. } => {
+                        assert_eq!(Some(data[0]["scenes"][0]["rules"][0].clone()), expected)
+                    }
                     Request::Status => {
                         let group = &data["scene_groups"][0];
                         assert_eq!(group["enabled"], true);
@@ -447,31 +757,120 @@ mod tcp_tests {
     }
 
     #[tokio::test]
-    async fn serves_tcp_on_loopback() {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = probe.local_addr().unwrap();
-        drop(probe);
-        let server = ControlServer::new(format!("tcp://{addr}"));
+    async fn authenticates_tcp_on_loopback() {
+        let token = "ab".repeat(32);
+        let server = ControlServer::new("tcp://127.0.0.1:0").tcp_token(token.clone());
+        let bound = server.bind().await.unwrap();
+        let BoundControlServer::Tcp(listener, _) = &bound else {
+            unreachable!()
+        };
+        let addr = listener.local_addr().unwrap();
         let state = Arc::new(DaemonState::new());
-        let task = tokio::spawn(async move { server.run_once(state).await });
-        let mut stream = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            loop {
-                match TcpStream::connect(addr).await {
-                    Ok(stream) => return stream,
-                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(5)).await,
+        let mut previous_proof = None;
+        for key in [
+            None,
+            Some("wrong"),
+            Some(token.as_str()),
+            Some(token.as_str()),
+        ] {
+            let stream = TcpStream::connect(addr).await.unwrap();
+            let task = tokio::spawn(bound.accept(state.clone()).await.unwrap());
+            let mut stream = BufReader::new(stream);
+            let mut challenge = String::new();
+            tokio::time::timeout(Duration::from_secs(3), stream.read_line(&mut challenge))
+                .await
+                .expect("TCP challenge timed out")
+                .unwrap();
+            assert!(api::decode_control_challenge("wrong", &challenge).is_err());
+            let nonce = api::decode_control_challenge(&token, &challenge).unwrap();
+            let request = api::encode_request(&Request::Ping).unwrap();
+            let replay = previous_proof.is_some();
+            let line = match key {
+                Some(_) if replay => previous_proof.take().unwrap(),
+                Some(key) => {
+                    let proof = api::authenticate_control_request(key, nonce, &request);
+                    if key == token {
+                        previous_proof = Some(proof.clone());
+                    }
+                    proof
                 }
+                None => request,
+            };
+            stream.get_mut().write_all(line.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            tokio::time::timeout(Duration::from_secs(3), stream.read_line(&mut response))
+                .await
+                .expect("TCP reply timed out")
+                .unwrap();
+            let accepted = key == Some(token.as_str()) && !replay;
+            let payload = if accepted {
+                api::authenticate_control_response(&token, nonce, &response).unwrap()
+            } else {
+                &response
+            };
+            assert_eq!(api::decode_response(payload).unwrap().is_ok(), accepted);
+            tokio::time::timeout(Duration::from_secs(3), task)
+                .await
+                .expect("TCP handler shutdown timed out")
+                .unwrap()
+                .unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod request_limit_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bounds_accepted_connections_and_aborts_them_on_shutdown() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = BoundControlServer::Tcp(listener, Arc::from("test-key"));
+            let state = Arc::new(DaemonState::new());
+            let task = tokio::spawn(server.serve(state));
+            let mut clients = Vec::new();
+            for _ in 0..MAX_CONNECTIONS {
+                let mut client = BufReader::new(TcpStream::connect(addr).await.unwrap());
+                assert_ne!(client.read_line(&mut String::new()).await.unwrap(), 0);
+                clients.push(client);
+            }
+            let mut waiting = BufReader::new(TcpStream::connect(addr).await.unwrap());
+            let mut challenge = String::new();
+            assert!(tokio::time::timeout(
+                Duration::from_millis(20),
+                waiting.read_line(&mut challenge)
+            )
+            .await
+            .is_err());
+            drop(clients.pop());
+            assert_ne!(waiting.read_line(&mut challenge).await.unwrap(), 0);
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            for mut client in clients {
+                assert_eq!(client.read_line(&mut String::new()).await.unwrap(), 0);
             }
         })
         .await
-        .expect("TCP control server did not bind");
-        stream
-            .write_all(api::encode_request(&Request::Ping).unwrap().as_bytes())
-            .await
-            .unwrap();
-        let mut lines = BufReader::new(stream).lines();
-        let line = lines.next_line().await.unwrap().unwrap();
-        assert!(api::decode_response(&line).unwrap().is_ok());
-        drop(lines);
-        task.await.unwrap().unwrap();
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejects_incomplete_overlong_line_and_preserves_frame_boundaries() {
+        let mut reader = BufReader::new(&b"12345"[..]);
+        assert_eq!(
+            read_request(&mut reader, 4).await.unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        let mut reader = BufReader::new(&b"123\n4\n"[..]);
+        assert_eq!(
+            read_request(&mut reader, 4).await.unwrap().as_deref(),
+            Some("123\n")
+        );
+        assert_eq!(
+            read_request(&mut reader, 4).await.unwrap().as_deref(),
+            Some("4\n")
+        );
     }
 }

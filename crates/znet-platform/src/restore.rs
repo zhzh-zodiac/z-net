@@ -138,27 +138,30 @@ pub struct SystemRunner;
 
 impl CommandRunner for SystemRunner {
     fn run(&mut self, command: &SystemCommand) -> Result<(), PlatformError> {
-        let output = std::process::Command::new(&command.program)
-            .args(&command.args)
-            .output()
-            .map_err(|e| {
-                PlatformError::command(command.program.clone(), command.args.clone(), e.to_string())
-            })?;
-        if output.status.success() {
-            return Ok(());
+        use crate::process::{CommandExecutor, SystemExecutor};
+        let result = SystemExecutor.run(&command.program, &command.args);
+        #[cfg(target_os = "macos")]
+        if let Err(PlatformError::Command { message, .. }) = &result {
+            if macos_delete_target_is_absent(command, message) {
+                return Ok(());
+            }
         }
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        let message = if !stderr.is_empty() { stderr } else { stdout };
-        Err(PlatformError::command(
-            command.program.clone(),
-            command.args.clone(),
-            if message.is_empty() {
-                format!("exit status {}", output.status)
-            } else {
-                message
-            },
-        ))
+        result.map(|_| ())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_delete_target_is_absent(command: &SystemCommand, message: &str) -> bool {
+    match (command.program.as_str(), command.args.as_slice()) {
+        ("route", [flag, action, ..]) if flag == "-n" && action == "delete" => {
+            message.contains("not in table")
+                || message.contains("writing to routing socket: No such process")
+        }
+        ("ifconfig", [interface, action, _]) if action == "delete" => {
+            message.contains("SIOCDIFADDR): Can't assign requested address")
+                || message.contains(&format!("interface {interface} does not exist"))
+        }
+        _ => false,
     }
 }
 
@@ -172,27 +175,40 @@ pub struct Takeover {
 impl Takeover {
     /// 执行全部接管动作。
     ///
-    /// 任何一条失败都会**逆序回滚已执行的部分**，然后返回错误——因此不存在
-    /// 「一半接管」的中间态留给调用方收拾。
+    /// On failure, attempts rollback before returning the error. Call
+    /// [`Self::apply_pairs`] to retain pending commands if that rollback fails.
     pub fn apply(
         pairs: &[CommandPair],
         runner: &mut dyn CommandRunner,
     ) -> Result<Self, PlatformError> {
         let mut takeover = Self::default();
+        takeover.apply_pairs(pairs, runner)?;
+        Ok(takeover)
+    }
+
+    /// Apply changes while keeping any failed rollback commands on this instance.
+    pub fn apply_pairs(
+        &mut self,
+        pairs: &[CommandPair],
+        runner: &mut dyn CommandRunner,
+    ) -> Result<(), PlatformError> {
         for pair in pairs {
             if let Err(error) = runner.run(&pair.apply) {
-                let note = match takeover.rollback(runner) {
+                // A timed-out mutation may have reached the OS before the child was killed.
+                if matches!(&error, PlatformError::Command { message, .. } if message == "timed out")
+                {
+                    self.restore.extend(pair.restore.iter().cloned());
+                }
+                let note = match self.restore(runner) {
                     Ok(()) => "; rolled back applied changes".to_owned(),
                     Err(e) => format!("; rollback also failed: {e}"),
                 };
                 return Err(PlatformError::Plan(format!("{error}{note}")));
             }
-            takeover.applied.push(pair.apply.clone());
-            if let Some(restore) = &pair.restore {
-                takeover.restore.push(restore.clone());
-            }
+            self.applied.push(pair.apply.clone());
+            self.restore.extend(pair.restore.iter().cloned());
         }
-        Ok(takeover)
+        Ok(())
     }
 
     /// 已接管（已执行）的动作。
@@ -234,7 +250,11 @@ impl Takeover {
         }
         failed.reverse();
         self.restore = failed;
-        if errors.is_empty() { Ok(()) } else { Err(PlatformError::Plan(errors.join("; "))) }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(PlatformError::Plan(errors.join("; ")))
+        }
     }
 }
 
@@ -371,7 +391,7 @@ mod tests {
         let err = takeover.restore(&mut runner).unwrap_err();
         assert!(err.to_string().contains(&expected[0].display_line()));
         assert_eq!(runner.executed(), &expected[1..]);
-        assert_eq!(takeover.restore_plan(),expected[..1]);
+        assert_eq!(takeover.restore_plan(), expected[..1]);
         takeover.restore(&mut runner).unwrap();
         assert!(takeover.is_empty());
     }
@@ -405,10 +425,54 @@ mod tests {
     }
 
     #[test]
+    fn apply_retains_rollback_after_a_timed_out_mutation() {
+        struct TimedOut;
+        impl CommandRunner for TimedOut {
+            fn run(&mut self, command: &SystemCommand) -> Result<(), PlatformError> {
+                Err(PlatformError::command(
+                    &command.program,
+                    command.args.clone(),
+                    "timed out",
+                ))
+            }
+        }
+
+        let mut takeover = Takeover::default();
+        let pairs = pairs();
+        let error = takeover.apply_pairs(&pairs, &mut TimedOut).unwrap_err();
+        assert!(error.to_string().contains("rollback also failed"));
+        let expected = pairs[0].restore.as_ref().unwrap();
+        assert_eq!(takeover.restore_plan(), [expected.clone()]);
+        let mut runner = DryRun::new();
+        takeover.restore(&mut runner).unwrap();
+        assert_eq!(runner.executed(), std::slice::from_ref(expected));
+        assert!(takeover.is_empty());
+    }
+
+    #[test]
     fn first_command_failure_applies_nothing() {
         let mut runner = DryRun::failing_at(0);
         assert!(Takeover::apply(&pairs(), &mut runner).is_err());
         assert!(runner.executed().is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_delete_accepts_only_expected_absence_errors() {
+        let delete = cmd("route -n delete -net 198.18.0.0/15");
+        assert!(macos_delete_target_is_absent(
+            &delete,
+            "exit status 1: route: writing to routing socket: not in table"
+        ));
+        assert!(!macos_delete_target_is_absent(&delete, "Permission denied"));
+        assert!(!macos_delete_target_is_absent(
+            &cmd("route -n add -net 198.18.0.0/15"),
+            "route: writing to routing socket: not in table"
+        ));
+        assert!(macos_delete_target_is_absent(
+            &cmd("ifconfig utun4 delete 10.144.144.1"),
+            "ifconfig: interface utun4 does not exist"
+        ));
     }
 
     #[test]

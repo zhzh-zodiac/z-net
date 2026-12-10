@@ -1308,6 +1308,17 @@ impl LineRouter {
         }
     }
 
+    pub async fn dial_before(
+        &self,
+        name: Option<&str>,
+        target: &Target,
+        deadline: tokio::time::Instant,
+    ) -> io::Result<(String, BoxStreamConn)> {
+        tokio::time::timeout_at(deadline, self.dial(name, target))
+            .await?
+            .map_err(io::Error::other)
+    }
+
     /// 按名字或默认线路拨号，返回 `(逻辑线路名, 连接)`。
     ///
     /// 未知线路名直接报错：静默回落到默认出口会把「规则指向了不存在的线路」

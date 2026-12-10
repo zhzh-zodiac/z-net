@@ -885,6 +885,7 @@ class MockDaemonClient implements DaemonClient {
       'takeover_disabled': true,
       'overlay_disabled': true,
       'system_reset_executed': true,
+      'outcome': 'success',
       'phase': 'paused',
       'executed': [
         'cleanup-managed-nrpt',

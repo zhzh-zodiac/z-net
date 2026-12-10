@@ -361,7 +361,7 @@ pub async fn refresh(state: &DaemonState, request: &Request) -> Response {
                 // 跳过它们而不是让整批失败。
                 subs.retain(|s| !s.url.is_empty());
                 if subs.is_empty() {
-                    return Response::ok(json!({"refreshed": []}));
+                    return Response::ok(json!({"refreshed": [], "failures": []}));
                 }
             }
             (subs, None)
@@ -376,32 +376,38 @@ pub async fn refresh(state: &DaemonState, request: &Request) -> Response {
     let mut refreshed = Vec::new();
     let mut failures = Vec::new();
     let fetcher = runtime.subscription_fetcher();
+    // Leave time for persistence and the reply within the client's batch timeout.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
     for sub in &subs {
-        match fetcher
-            .fetch(sub)
-            .await
-            .and_then(|response| response.parse(sub))
-        {
+        let fetched = if tokio::time::Instant::now() >= deadline {
+            Err(NetError::Timeout("batch refresh deadline reached".into()))
+        } else {
+            match tokio::time::timeout_at(deadline, fetcher.fetch(sub)).await {
+                Ok(response) => response.and_then(|response| response.parse(sub)),
+                Err(_) => Err(NetError::Timeout("batch refresh deadline reached".into())),
+            }
+        };
+        match fetched {
             Ok(cache) => {
                 refreshed.push(sub.id.clone());
                 caches.push(cache);
             }
             Err(e) => {
-                // 单个远端订阅失败不能拖垮整批：成功的缓存照样落盘。
                 let message = format!("subscription {} refresh failed: {e}", sub.id);
                 if upsert_sub.is_some() {
                     return Response::err(message);
                 }
-                failures.push(message);
+                failures.push((sub.id.clone(), message));
             }
         }
     }
     if caches.is_empty() {
         return Response::err(
             failures
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "no subscription was refreshed".into()),
+                .iter()
+                .map(|(_, message)| message.as_str())
+                .collect::<Vec<_>>()
+                .join("; "),
         );
     }
     let ids = refreshed.clone();
@@ -462,9 +468,12 @@ pub async fn refresh(state: &DaemonState, request: &Request) -> Response {
         Ok(caches)
     });
     let mut response = result(outcome);
-    if response.ok && !failures.is_empty() {
-        // 部分成功：缓存已落盘，但把失败原因带回去，便于 UI 标红。
-        response.error = Some(failures.join("; "));
+    if let Some(data) = response.data.as_mut() {
+        data["refreshed"] = json!(refreshed);
+        data["failures"] = json!(failures
+            .into_iter()
+            .map(|(id, error)| json!({ "id": id, "error": error }))
+            .collect::<Vec<_>>());
     }
     response
 }

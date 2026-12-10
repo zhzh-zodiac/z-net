@@ -255,8 +255,8 @@ impl ProcessResolver for CachedProcessResolver {
 
 /// 外部命令执行器。
 ///
-/// 与 [`crate::restore::CommandRunner`] 的区别：那个执行的是**会改动系统状态**的
-/// 接管命令（必须 dry-run / 还原）；这里只跑只读查询命令，返回 stdout 文本即可。
+/// Captures stdout for system commands. [`crate::restore::CommandRunner`]
+/// supplies the separate interface for journaling and dry-running mutations.
 pub trait CommandExecutor: Send + Sync {
     /// 执行命令并返回 stdout。
     fn run(&self, program: &str, args: &[String]) -> Result<String, PlatformError>;
@@ -283,7 +283,12 @@ pub struct SystemExecutor;
 
 impl CommandExecutor for SystemExecutor {
     fn run(&self, program: &str, args: &[String]) -> Result<String, PlatformError> {
-        command_stdout(program, args, Command::new(program).args(args).output()?)
+        self.run_cancellable(
+            program,
+            args,
+            Duration::from_secs(if cfg!(windows) { 10 } else { 3 }),
+            &AtomicBool::new(false),
+        )
     }
 
     fn run_cancellable(
@@ -303,6 +308,7 @@ impl CommandExecutor for SystemExecutor {
         let mut stderr = tempfile::tempfile()?;
         let mut child = Command::new(program)
             .args(args)
+            .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .stdout(stdout.try_clone()?)
             .stderr(stderr.try_clone()?)
@@ -335,8 +341,10 @@ impl CommandExecutor for SystemExecutor {
             stdout: Vec::new(),
             stderr: Vec::new(),
         };
-        stdout.read_to_end(&mut output.stdout)?;
-        stderr.read_to_end(&mut output.stderr)?;
+        let stdout_len = stdout.metadata()?.len();
+        let stderr_len = stderr.metadata()?.len();
+        stdout.take(stdout_len).read_to_end(&mut output.stdout)?;
+        stderr.take(stderr_len).read_to_end(&mut output.stderr)?;
         command_stdout(program, args, output)
     }
 }
@@ -344,10 +352,16 @@ impl CommandExecutor for SystemExecutor {
 fn command_stdout(program: &str, args: &[String], output: Output) -> Result<String, PlatformError> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if stderr.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
         return Err(PlatformError::command(
             program,
             args.to_vec(),
-            format!("exit status {}: {}", output.status, stderr.trim()),
+            format!("exit status {}: {}", output.status, detail),
         ));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())

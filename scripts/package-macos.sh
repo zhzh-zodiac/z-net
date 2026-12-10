@@ -5,7 +5,8 @@
 #   ./scripts/package-macos.sh [--out-dir <dir>] [--dmg] [--skip-build]
 set -euo pipefail
 
-repo_root="$(cd "$(dirname "$0")/.." && pwd)"
+repo_root="$(cd "$(dirname "$0")/.." && pwd -P)"
+source "$repo_root/scripts/package-output.sh"
 arch="$(uname -m)"
 out_dir="dist/z-net-macos-${arch}"
 make_dmg=0
@@ -13,7 +14,7 @@ skip_build=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --out-dir)
+    --out|--out-dir)
       [[ $# -ge 2 ]] || { echo "Missing value for --out-dir" >&2; exit 1; }
       out_dir="$2"
       shift 2
@@ -42,6 +43,11 @@ if [[ "$out_dir" = /* ]]; then
 else
   out="$repo_root/$out_dir"
 fi
+package_validate_output "$out"
+if [[ $make_dmg -eq 1 && ( -d "${package_target}.dmg" || -L "${package_target}.dmg" ) ]]; then
+  echo "Unsafe archive path: ${package_target}.dmg" >&2
+  exit 1
+fi
 
 app_src="$repo_root/apps/flutter/build/macos/Build/Products/Release/z-net.app"
 znetd_src="$repo_root/target/release/znetd"
@@ -60,9 +66,8 @@ for f in "$znetd_src" "$cli_src"; do
 done
 [[ -d "$app_src" ]] || { echo "Missing Flutter app bundle: $app_src" >&2; exit 1; }
 
-echo "==> staging bundle into $out"
-rm -rf "$out"
-mkdir -p "$out"
+echo "==> staging bundle for $package_target"
+package_stage
 
 cp -R "$app_src" "$out/z-net.app"
 install -m 755 "$znetd_src" "$out/z-net.app/Contents/MacOS/znetd"
@@ -93,18 +98,20 @@ install -m 755 "$cli_src" "$out/znet-cli"
 install -m 755 "$repo_root/scripts/install-macos-helper.sh" "$out/install-macos-helper.sh"
 install -m 755 "$repo_root/scripts/uninstall-macos-helper.sh" "$out/uninstall-macos-helper.sh"
 
+if [[ $make_dmg -eq 1 ]]; then
+  dmg_stage="$package_temp/dmg"
+  mkdir -- "$dmg_stage"
+  cp -R "$out/z-net.app" "$dmg_stage/z-net.app"
+  ln -s /Applications "$dmg_stage/Applications"
+  hdiutil create -volname "z-net" -srcfolder "$dmg_stage" -format UDZO "$package_temp/bundle.dmg" >/dev/null
+fi
+
+package_publish
 echo ""
 echo "Output: $out"
 echo "  App:  $out/z-net.app"
-
 if [[ $make_dmg -eq 1 ]]; then
   dmg_path="${out}.dmg"
-  echo "==> creating DMG: $dmg_path"
-  rm -f "$dmg_path"
-  dmg_stage="$(mktemp -d)"
-  trap 'rm -rf "$dmg_stage"' EXIT
-  cp -R "$out/z-net.app" "$dmg_stage/z-net.app"
-  ln -s /Applications "$dmg_stage/Applications"
-  hdiutil create -volname "z-net" -srcfolder "$dmg_stage" -ov -format UDZO "$dmg_path" >/dev/null
+  mv -f -- "$package_temp/bundle.dmg" "$dmg_path"
   echo "  DMG:  $dmg_path"
 fi

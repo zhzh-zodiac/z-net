@@ -1936,6 +1936,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
+name = "hex"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+
+[[package]]
 name = "hickory-proto"
 version = "0.25.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5426,6 +5432,9 @@ name = "znet-daemon"
 version = "0.1.0"
 dependencies = [
  "encoding_rs",
+ "getrandom 0.4.3",
+ "hex",
+ "hmac 0.12.1",
  "ipnet",
  "nix",
  "rcgen",
@@ -5433,6 +5442,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "smoltcp",
  "tokio",
  "tokio-rustls",
@@ -5457,9 +5467,11 @@ dependencies = [
  "ipnet",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "uuid",
  "znet-core",
+ "znet-platform",
  "znet-transport",
 ]
 
@@ -5468,6 +5480,7 @@ name = "znet-platform"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "getrandom 0.4.3",
  "ipnet",
  "libc",
  "tempfile",

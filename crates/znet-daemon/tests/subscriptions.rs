@@ -401,8 +401,15 @@ async fn batch_refresh_skips_offline_subs_and_survives_partial_failure() {
     // ...the offline one was skipped (its cache is still there, untouched)...
     assert!(f.dir.join("subscriptions/offline.json").exists());
     // ...and the failure is reported instead of aborting the batch.
-    let error = response.error.unwrap_or_default();
-    assert!(error.contains("broken"), "failure must name the sub: {error}");
+    assert!(response.error.is_none());
+    let data = response.data.unwrap();
+    assert_eq!(data["refreshed"], serde_json::json!(["healthy"]));
+    assert_eq!(data["failures"].as_array().unwrap().len(), 1);
+    assert_eq!(data["failures"][0]["id"], "broken");
+    assert!(data["failures"][0]["error"]
+        .as_str()
+        .unwrap()
+        .contains("broken"));
 
     server.await.unwrap();
 }

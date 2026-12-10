@@ -6,10 +6,12 @@ pub mod reset;
 pub mod route;
 pub mod tun;
 
+#[cfg(target_os = "macos")]
+pub use dns::cleanup_stale_fake_dns;
 pub use dns::{
-    cleanup_stale_fake_dns, flush_cache_pairs, parse_networksetup_dnsservers,
-    parse_networksetup_services, parse_scutil_dns_ipv4, physical_dns_upstreams,
-    resolve_dns_service, snapshot_service_dns, DnsPlan, DEFAULT_SERVICE,
+    flush_cache_pairs, parse_networksetup_dnsservers, parse_networksetup_services,
+    parse_scutil_dns_ipv4, physical_dns_upstreams, resolve_dns_service, snapshot_service_dns,
+    DnsPlan, DEFAULT_SERVICE,
 };
 pub use plan::TakeoverPlan;
 pub use reset::{emergency_reset, emergency_reset_commands};

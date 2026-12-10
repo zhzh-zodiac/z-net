@@ -84,6 +84,18 @@ struct Args {
 }
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    if std::env::args()
+        .skip(1)
+        .eq(["--restore-macos-dns".to_owned()])
+    {
+        if let Err(err) = macos_mode::reset_dns() {
+            eprintln!("znetd: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let args = match parse_args(std::env::args().skip(1)) {
         Ok(Some(args)) => args,
         Ok(None) => {
@@ -222,8 +234,17 @@ async fn run(args: Args) -> Result<(), String> {
         .or_else(|| config.daemon.socket.clone())
         .unwrap_or_else(znet_daemon::default_socket_path);
 
-    let server = ControlServer::new(&socket)
-        .allow_non_root(args.service)
+    let control = ControlServer::new(&socket);
+    #[cfg(unix)]
+    let control = if nix::unistd::geteuid().is_root() {
+        match std::env::var("ZNET_CONTROL_UID").or_else(|_| std::env::var("SUDO_UID")) {
+            Ok(uid) => control.authorized_uid(uid.parse().map_err(|_| "invalid control UID")?),
+            Err(_) => control,
+        }
+    } else {
+        control
+    };
+    let server = control
         .bind()
         .await
         .map_err(|e| format!("bind control endpoint {}: {e}", socket.display()))?;
@@ -355,7 +376,15 @@ async fn run(args: Args) -> Result<(), String> {
 
     // 真实模式总是构造 provider；是否启动由配置和后台 supervisor 决定。
     #[cfg(not(feature = "easytier-native"))]
-    let easytier_bin = config.daemon.resolve_easytier_bin();
+    let easytier_bin = if cfg!(windows) && args.service {
+        // The SCM installer stages companions beside the protected service executable.
+        // Configs migrated from portable installations may point at user-writable binaries.
+        std::env::current_exe()
+            .map_err(|error| format!("resolve service executable: {error}"))?
+            .with_file_name("easytier-core.exe")
+    } else {
+        config.daemon.resolve_easytier_bin()
+    };
     #[cfg(not(feature = "easytier-native"))]
     println!("easytier     {}", easytier_bin.display());
     #[cfg(feature = "easytier-native")]
@@ -537,7 +566,19 @@ async fn run(args: Args) -> Result<(), String> {
     }
     state.set_network_reset_hook(Arc::new(|| {
         let mut runner = znet_platform::SystemRunner;
-        znet_platform::emergency_reset_network(&mut runner)
+        let report = znet_platform::emergency_reset_network(&mut runner);
+        #[cfg(target_os = "macos")]
+        {
+            let mut report = report;
+            report.executed.push("restore and verify macOS DNS".into());
+            match macos_mode::reset_dns() {
+                Ok(()) => report.succeeded += 1,
+                Err(err) => report.warnings.push(err),
+            }
+            report
+        }
+        #[cfg(not(target_os = "macos"))]
+        report
     }));
     // 后台覆盖网监督：配置世代变化时热重启 EasyTier，并每 3 秒同步实时对端 / 子网。
     let overlay_reprobe_notify = Arc::new(Notify::new());
@@ -565,20 +606,29 @@ async fn run(args: Args) -> Result<(), String> {
         runtime,
         state,
         server,
-        overlay,
         overlay_reprobe_notify,
     )
     .await;
-    supervisor.abort();
+    shutdown_state.set_phase(Phase::Stopping);
+    let supervisor_result = supervisor.await;
+    let metrics_state = Arc::clone(&shutdown_state);
     let _ = tokio::task::spawn_blocking(move || {
         let now_ts = znet_daemon::metrics::engine::now_unix_secs();
-        let _ = shutdown_state.metrics().flush_to_store(now_ts);
+        let _ = metrics_state.metrics().flush_to_store(now_ts);
     })
     .await;
-    if let Some(provider) = shutdown_provider {
-        let _ = tokio::task::spawn_blocking(move || provider.stop()).await;
-    }
-    outcome
+    // Keep the startup guard alive until the supervisor has joined its blocking start.
+    let stop_result = tokio::task::spawn_blocking(move || {
+        let result = shutdown_provider.map_or(Ok(()), |provider| provider.stop());
+        drop(overlay);
+        result.map_err(|err| err.to_string())
+    })
+    .await
+    .map_err(|err| format!("overlay stop task failed: {err}"))?;
+    shutdown_state.set_phase(Phase::Stopped);
+    outcome?;
+    supervisor_result.map_err(|err| format!("overlay supervisor task failed: {err}"))?;
+    stop_result
 }
 
 /// 后台实时监控采样与持久化任务：
@@ -708,7 +758,7 @@ async fn supervise_overlay(
             _ = ticker.tick() => false,
             _ = overlay_reprobe_notify.notified() => true,
         };
-        if state.phase() == Phase::Stopping {
+        if matches!(state.phase(), Phase::Stopping | Phase::Stopped) {
             break;
         }
 
@@ -738,9 +788,15 @@ async fn supervise_overlay(
                 last_poll = std::time::Instant::now();
                 continue;
             }
+            if matches!(state.phase(), Phase::Stopping | Phase::Stopped) {
+                break;
+            }
             let easytier = network.to_easytier().map_err(|err| err.to_string())?;
             match start_overlay(&provider, easytier).await {
                 Ok(()) => {
+                    if matches!(state.phase(), Phase::Stopping | Phase::Stopped) {
+                        break;
+                    }
                     running = true;
                     live_vip = (!network.dhcp).then_some(network.virtual_ipv4);
                     state.set_overlay_status(true, None);

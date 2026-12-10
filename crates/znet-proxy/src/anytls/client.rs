@@ -14,12 +14,13 @@
 //! 读 / 写各起一个拷贝任务，因此底层可以是 `OsTransport` 的 TCP，
 //! 也可以是 EasyTier 虚拟 Socket，协议代码一行都不用改。
 
+use super::session::{SessionTasks, INBOUND_FRAMES};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use rustls::pki_types::ServerName;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio_rustls::TlsConnector;
 use znet_core::{AnyTlsOutbound, NetError, NetResult, ServerAddr, Target};
 use znet_transport::{resolve_server, BoxStreamConn, HostResolver, Transport};
@@ -137,7 +138,7 @@ impl AnyTlsClient {
         if self.password.is_empty() {
             return Err(NetError::Config("anytls password must not be empty".into()));
         }
-        let tls = self.open_tls().await?;
+        let (tls, mut tasks, bridge_done) = self.open_tls().await?;
         let (read, write) = tokio::io::split(tls);
 
         let scheme = Arc::new(RwLock::new(Arc::new(PaddingScheme::default_scheme())));
@@ -147,7 +148,8 @@ impl AnyTlsClient {
             .md5()
             .to_string();
 
-        let mut writer = SessionWriter::new(write, Arc::clone(&scheme));
+        let mut writer =
+            SessionWriter::new(write, Arc::clone(&scheme)).with_bridge_shutdown(bridge_done);
         // SETTINGS / SYN / 目标地址合并为第一个包，再交给填充整形。
         writer
             .queue(Frame::new(CMD_SETTINGS, 0, client_settings(&scheme_md5).into_bytes()).encode())
@@ -164,14 +166,20 @@ impl AnyTlsClient {
         writer.release().await.map_err(NetError::Io)?;
 
         let writer = Arc::new(Mutex::new(writer));
-        let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(read_loop(read, tx, scheme, DEFAULT_SID));
+        let (tx, rx) = mpsc::channel(INBOUND_FRAMES);
+        tasks.spawn(read_loop(read, tx, scheme, DEFAULT_SID));
 
-        Ok(Box::new(AnyTlsStream::new(DEFAULT_SID, rx, writer)))
+        Ok(Box::new(AnyTlsStream::new(DEFAULT_SID, rx, writer, tasks)))
     }
 
     /// 建立 TLS 并完成首包认证。
-    async fn open_tls(&self) -> NetResult<TlsStream> {
+    async fn open_tls(
+        &self,
+    ) -> NetResult<(
+        TlsStream,
+        SessionTasks,
+        oneshot::Receiver<std::io::Result<()>>,
+    )> {
         let conn = self
             .transport
             .dial(resolve_server(&self.server, self.resolver.as_deref()).await?)
@@ -182,9 +190,10 @@ impl AnyTlsClient {
         let (mut read_half, mut write_half) = conn.split_conn().ok_or_else(|| {
             NetError::Unsupported("anytls requires a transport that supports split_conn".into())
         })?;
+        let mut tasks = SessionTasks::default();
         let (mut bridge_rx, mut bridge_tx) = tokio::io::split(bridge_side);
 
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             let mut buf = vec![0u8; COPY_BUFFER];
             loop {
                 match read_half.read(&mut buf).await {
@@ -200,20 +209,20 @@ impl AnyTlsClient {
             let _ = bridge_tx.shutdown().await;
         });
 
-        tokio::spawn(async move {
-            let mut buf = vec![0u8; COPY_BUFFER];
-            loop {
-                match bridge_rx.read(&mut buf).await {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if write_half.write_all(&buf[..n]).await.is_err() {
-                            break;
-                        }
+        let (bridge_done, bridge_shutdown) = oneshot::channel();
+        tasks.spawn(async move {
+            let result = async {
+                let mut buf = vec![0u8; COPY_BUFFER];
+                loop {
+                    let n = bridge_rx.read(&mut buf).await?;
+                    if n == 0 {
+                        return write_half.shutdown().await;
                     }
-                    Err(_) => break,
+                    write_half.write_all(&buf[..n]).await?;
                 }
             }
-            let _ = write_half.shutdown().await;
+            .await;
+            let _ = bridge_done.send(result);
         });
 
         let config = self.tls_config()?;
@@ -239,7 +248,7 @@ impl AnyTlsClient {
         tls.flush()
             .await
             .map_err(|err| NetError::Protocol(format!("anytls auth flush failed: {err}")))?;
-        Ok(tls)
+        Ok((tls, tasks, bridge_shutdown))
     }
 
     fn tls_config(&self) -> NetResult<Arc<rustls::ClientConfig>> {
@@ -369,6 +378,29 @@ mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
     use znet_core::Endpoint;
+
+    #[tokio::test]
+    async fn cancelling_tls_setup_closes_the_underlying_transport() {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let transport = Arc::new(znet_transport::MockTransport::new());
+            let endpoint = Endpoint::loopback(8443);
+            let mut listener = transport.listen(endpoint).await.unwrap();
+            let client = AnyTlsClient::new(transport, endpoint, "secret");
+            let setup = tokio::spawn(async move {
+                client
+                    .connect(&Target::Ip("192.0.2.1:443".parse().unwrap()))
+                    .await
+            });
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut hello = [0; 4096];
+            assert_ne!(peer.read(&mut hello).await.unwrap(), 0);
+            setup.abort();
+            assert!(matches!(setup.await, Err(err) if err.is_cancelled()));
+            while peer.read(&mut hello).await.unwrap() != 0 {}
+        })
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn ipv4_target_uses_atyp_one() {

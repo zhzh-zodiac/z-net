@@ -142,7 +142,9 @@ impl<I: StreamConn> WsConn<I> {
                 break;
             }
             if head.len() > MAX_HEAD {
-                return Err(NetError::Protocol("WebSocket response head too large".into()));
+                return Err(NetError::Protocol(
+                    "WebSocket response head too large".into(),
+                ));
             }
         }
 
@@ -194,78 +196,84 @@ impl<I: StreamConn> WsConn<I> {
     }
 
     /// 从原始缓冲里解析出一帧，返回 (opcode, fin, payload)。
-    fn parse_frame(&mut self) -> Option<(u8, bool, Vec<u8>)> {
+    fn parse_frame(&mut self) -> io::Result<Option<DecodedFrame>> {
         parse_frame_from(&mut self.pending_raw)
     }
 }
 
 /// 从底层读一段原始字节追加到 `pending_raw`；返回 `false` 表示 EOF。
-async fn fill_into<I: StreamConn>(inner: &mut I, pending_raw: &mut Vec<u8>) -> io::Result<bool> {
-    let mut chunk = vec![0u8; 16 * 1024];
-    let n = inner.read(&mut chunk).await?;
-    if n == 0 {
-        return Ok(false);
-    }
-    pending_raw.extend_from_slice(&chunk[..n]);
-    Ok(true)
+const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PENDING_BYTES: usize = MAX_FRAME_BYTES + 14;
+type DecodedFrame = (u8, bool, Vec<u8>);
+
+fn invalid_frame(reason: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, reason)
 }
 
-/// 从原始缓冲里解析出一帧，返回 (opcode, fin, payload)。
-fn parse_frame_from(pending_raw: &mut Vec<u8>) -> Option<(u8, bool, Vec<u8>)> {
-    {
-        let buf: &Vec<u8> = pending_raw;
-        if buf.len() < 2 {
-            return None;
-        }
-        let fin = buf[0] & 0x80 != 0;
-        let opcode = buf[0] & 0x0f;
-        let masked = buf[1] & 0x80 != 0;
-        let len7 = (buf[1] & 0x7f) as usize;
-        let mut idx = 2;
-        let payload_len = match len7 {
-            126 => {
-                if buf.len() < idx + 2 {
-                    return None;
-                }
-                let v = u16::from_be_bytes([buf[idx], buf[idx + 1]]) as usize;
-                idx += 2;
-                v
-            }
-            127 => {
-                if buf.len() < idx + 8 {
-                    return None;
-                }
-                let mut v = 0u64;
-                for i in 0..8 {
-                    v = (v << 8) | buf[idx + i] as u64;
-                }
-                idx += 8;
-                v as usize
-            }
-            other => other,
-        };
-        let mask = if masked {
-            if buf.len() < idx + 4 {
-                return None;
-            }
-            let m = [buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]];
-            idx += 4;
-            Some(m)
-        } else {
-            None
-        };
-        if buf.len() < idx + payload_len {
-            return None;
-        }
-        let mut payload = buf[idx..idx + payload_len].to_vec();
-        if let Some(m) = mask {
-            for (i, b) in payload.iter_mut().enumerate() {
-                *b ^= m[i % 4];
-            }
-        }
-        pending_raw.drain(..idx + payload_len);
-        Some((opcode, fin, payload))
+async fn fill_into<I: StreamConn>(inner: &mut I, pending_raw: &mut Vec<u8>) -> io::Result<bool> {
+    let mut chunk = [0u8; 16 * 1024];
+    let remaining = MAX_PENDING_BYTES.saturating_sub(pending_raw.len());
+    if remaining == 0 {
+        return Err(invalid_frame("websocket receive buffer limit"));
     }
+    let capacity = remaining.min(chunk.len());
+    let n = inner.read(&mut chunk[..capacity]).await?;
+    pending_raw.extend_from_slice(&chunk[..n]);
+    Ok(n != 0)
+}
+
+fn parse_frame_from(buf: &mut Vec<u8>) -> io::Result<Option<DecodedFrame>> {
+    if buf.len() < 2 {
+        return Ok(None);
+    }
+    let fin = buf[0] & 0x80 != 0;
+    let opcode = buf[0] & 0x0f;
+    let masked = buf[1] & 0x80 != 0;
+    let (mut idx, length) = match buf[1] & 0x7f {
+        126 if buf.len() >= 4 => (4usize, u64::from(u16::from_be_bytes([buf[2], buf[3]]))),
+        127 if buf.len() >= 10 => (10, u64::from_be_bytes(buf[2..10].try_into().unwrap())),
+        126 | 127 => return Ok(None),
+        length => (2, u64::from(length)),
+    };
+    if length > MAX_FRAME_BYTES as u64
+        || (idx == 4 && length < 126)
+        || (idx == 10 && length <= u16::MAX.into())
+        || (opcode & 8 != 0 && (!fin || length > 125))
+    {
+        return Err(invalid_frame("invalid websocket frame length"));
+    }
+    let mask = if masked {
+        let Some(bytes) = buf.get(idx..idx + 4) else {
+            return Ok(None);
+        };
+        idx += 4;
+        Some(<[u8; 4]>::try_from(bytes).unwrap())
+    } else {
+        None
+    };
+    let end = idx
+        .checked_add(length as usize)
+        .ok_or_else(|| invalid_frame("websocket frame length overflow"))?;
+    let Some(bytes) = buf.get(idx..end) else {
+        return Ok(None);
+    };
+    let mut payload = bytes.to_vec();
+    if let Some(mask) = mask {
+        for (i, byte) in payload.iter_mut().enumerate() {
+            *byte ^= mask[i % 4];
+        }
+    }
+    buf.drain(..end);
+    Ok(Some((opcode, fin, payload)))
+}
+
+fn append_fragment(fragment: &mut Vec<u8>, payload: &[u8]) -> io::Result<()> {
+    if payload.len() > MAX_MESSAGE_BYTES.saturating_sub(fragment.len()) {
+        return Err(invalid_frame("websocket message limit"));
+    }
+    fragment.extend_from_slice(payload);
+    Ok(())
 }
 
 impl<I: StreamConn> WsReadHalf<I> {
@@ -285,10 +293,10 @@ impl<I: StreamConn> WsReadHalf<I> {
             if self.eof {
                 return Ok(0);
             }
-            while let Some((opcode, fin, payload)) = parse_frame_from(&mut self.pending_raw) {
+            while let Some((opcode, fin, payload)) = parse_frame_from(&mut self.pending_raw)? {
                 match opcode {
                     OP_BINARY | OP_TEXT | OP_CONTINUATION => {
-                        self.fragment.extend_from_slice(&payload);
+                        append_fragment(&mut self.fragment, &payload)?;
                         if !fin {
                             continue;
                         }
@@ -378,10 +386,10 @@ impl<I: StreamConn> StreamConn for WsConn<I> {
                     return Ok(0);
                 }
                 // 解尽可能多的帧
-                while let Some((opcode, fin, payload)) = self.parse_frame() {
+                while let Some((opcode, fin, payload)) = self.parse_frame()? {
                     match opcode {
                         OP_BINARY | OP_TEXT | OP_CONTINUATION => {
-                            self.fragment.extend_from_slice(&payload);
+                            append_fragment(&mut self.fragment, &payload)?;
                             if !fin {
                                 continue;
                             }
@@ -519,7 +527,10 @@ mod tests {
     #[test]
     fn accept_matches_rfc6455_example() {
         // RFC 6455 §1.3 的示例 key 与期望值。
-        assert_eq!(ws_accept("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+        assert_eq!(
+            ws_accept("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
     }
 
     #[test]
@@ -591,7 +602,9 @@ mod tests {
                 ws_accept(&key)
             );
             conn.write_all(resp.as_bytes()).await.unwrap();
-            conn.write_all(&server_frame(OP_BINARY, b"pong")).await.unwrap();
+            conn.write_all(&server_frame(OP_BINARY, b"pong"))
+                .await
+                .unwrap();
 
             // 客户端写半部发来的二进制帧必须能被服务端解出来。
             let mut frame = Vec::new();
@@ -600,7 +613,7 @@ mod tests {
                 let n = conn.read(&mut buf).await.unwrap();
                 assert_ne!(n, 0);
                 frame.extend_from_slice(&buf[..n]);
-                if let Some((opcode, _, payload)) = parse_frame_from(&mut frame) {
+                if let Some((opcode, _, payload)) = parse_frame_from(&mut frame).unwrap() {
                     assert_eq!(opcode, OP_BINARY);
                     assert_eq!(payload, b"ping");
                     break;
@@ -664,5 +677,29 @@ mod tests {
         assert!(read.write_all(b"nope").await.is_err());
         let mut buf = [0u8; 4];
         assert_eq!(write.read(&mut buf).await.unwrap(), 0);
+    }
+}
+
+#[cfg(test)]
+mod receive_limit_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_huge_lengths_from_header_alone() {
+        for length in [u64::MAX, 1 << 63, (MAX_FRAME_BYTES + 1) as u64] {
+            let mut frame = vec![0x82, 127];
+            frame.extend_from_slice(&length.to_be_bytes());
+            assert_eq!(
+                parse_frame_from(&mut frame).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_oversized_fragmented_message() {
+        let mut fragment = vec![0; MAX_MESSAGE_BYTES];
+        assert!(append_fragment(&mut fragment, &[1]).is_err());
+        assert_eq!(fragment.len(), MAX_MESSAGE_BYTES);
     }
 }

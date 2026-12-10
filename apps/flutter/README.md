@@ -4,7 +4,9 @@ macOS、Windows、iOS 共用的四视图原型：主控台、组网与设备、�
 
 ## 连接方式
 
-macOS 默认连接系统临时目录下的 `znet-daemon.sock`，可用 `ZNET_SOCKET` 指定 daemon 的 `--socket` 路径。Windows 默认连接本机 `127.0.0.1:17890`，也可通过 `ZNET_SOCKET=tcp://127.0.0.1:端口` 指定。iOS 默认使用演示数据。连接失败时可点击「体验演示」。
+macOS 和 Linux 优先连接已安装的系统 daemon，否则使用临时目录下的 `znet-daemon.sock`。系统安装时会授权发起安装的本地用户。Windows 默认连接 `tcp://127.0.0.1:17777`，服务安装后，授权用户的 Flutter 和 CLI 会从 Program Files 下的受保护目录读取控制令牌。
+
+可通过 `ZNET_SOCKET` 指定其他控制地址。手动运行 TCP daemon 时，请通过 `ZNET_CONTROL_TOKEN` 为 daemon 和客户端配置同一个随机的 32 字节令牌，以 64 个十六进制字符表示。iOS 默认使用演示数据。连接失败时可点击「体验演示」。
 
 客户端使用 `api.rs` 的 JSON Lines 命令名：`status`、`scene-list`、`scene-toggle`、`conns`、`net-routes`、`exit-set`、`url-test`、`reload`、`export-snapshot`、`import-snapshot`。场景编辑通过导出快照、修改场景、导入快照完成；daemon 的导入命令本身会热重载。快照由 daemon 脱敏，界面支持显示、复制与粘贴 JSON。
 

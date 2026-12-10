@@ -82,6 +82,7 @@ pub fn client_settings(padding_md5: &str) -> String {
 /// 输出侧：串行写入 + 按方案整形。
 pub struct SessionWriter<W> {
     w: W,
+    bridge_done: Option<tokio::sync::oneshot::Receiver<std::io::Result<()>>>,
     scheme: Arc<RwLock<Arc<PaddingScheme>>>,
     buffer: Vec<u8>,
     buffering: bool,
@@ -93,12 +94,21 @@ impl<W: AsyncWrite + Unpin + Send> SessionWriter<W> {
     pub fn new(w: W, scheme: Arc<RwLock<Arc<PaddingScheme>>>) -> Self {
         Self {
             w,
+            bridge_done: None,
             scheme,
             buffer: Vec::new(),
             buffering: true,
             send_padding: true,
             pkt: 0,
         }
+    }
+
+    pub(super) fn with_bridge_shutdown(
+        mut self,
+        bridge_done: tokio::sync::oneshot::Receiver<std::io::Result<()>>,
+    ) -> Self {
+        self.bridge_done = Some(bridge_done);
+        self
     }
 
     /// 写入一段字节；缓冲期内只入队（SETTINGS / SYN / 首个地址要合并成一个包）。
@@ -195,7 +205,15 @@ impl<W: AsyncWrite + Unpin + Send> SessionWriter<W> {
 
     /// 关闭底层写侧。
     pub async fn shutdown(&mut self) -> std::io::Result<()> {
-        self.w.shutdown().await
+        self.w.shutdown().await?;
+        if let Some(bridge_done) = &mut self.bridge_done {
+            let result = bridge_done
+                .await
+                .map_err(|_| std::io::ErrorKind::BrokenPipe)?;
+            self.bridge_done = None;
+            return result;
+        }
+        Ok(())
     }
 }
 
@@ -231,7 +249,7 @@ impl<R: AsyncRead + Unpin + Send> FrameReader<R> {
 /// 读循环：把属于 `sid` 的数据交给上层，并处理填充方案更新。
 pub async fn read_loop<R>(
     reader: R,
-    tx: mpsc::UnboundedSender<Vec<u8>>,
+    tx: mpsc::Sender<Vec<u8>>,
     scheme: Arc<RwLock<Arc<PaddingScheme>>>,
     sid: u32,
 ) where
@@ -246,7 +264,7 @@ pub async fn read_loop<R>(
         };
         match frame.cmd {
             CMD_PSH if frame.sid == sid => {
-                if tx.send(frame.data).is_err() {
+                if tx.send(frame.data).await.is_err() {
                     break;
                 }
             }
@@ -263,22 +281,45 @@ pub async fn read_loop<R>(
     // tx 随函数结束被丢弃，上层读侧看到 EOF。
 }
 
+// Each queued frame is at most MAX_FRAME_PAYLOAD bytes on the wire.
+pub(super) const INBOUND_FRAMES: usize = 16;
+
+#[derive(Default)]
+pub(super) struct SessionTasks(Vec<tokio::task::AbortHandle>);
+
+impl SessionTasks {
+    pub(super) fn spawn(&mut self, task: impl std::future::Future<Output = ()> + Send + 'static) {
+        self.0.push(tokio::spawn(task).abort_handle());
+    }
+}
+
+impl Drop for SessionTasks {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
+
 /// 单条复用流的 `StreamConn` 实现。
 pub struct AnyTlsStream<W> {
+    tasks: Arc<SessionTasks>,
     sid: u32,
-    rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    rx: mpsc::Receiver<Vec<u8>>,
     pending: Vec<u8>,
     pending_pos: usize,
     writer: Arc<tokio::sync::Mutex<SessionWriter<W>>>,
 }
 
 impl<W: AsyncWrite + Unpin + Send + 'static> AnyTlsStream<W> {
-    pub fn new(
+    pub(super) fn new(
         sid: u32,
-        rx: mpsc::UnboundedReceiver<Vec<u8>>,
+        rx: mpsc::Receiver<Vec<u8>>,
         writer: Arc<tokio::sync::Mutex<SessionWriter<W>>>,
+        tasks: SessionTasks,
     ) -> Self {
         Self {
+            tasks: Arc::new(tasks),
             sid,
             rx,
             pending: Vec::new(),
@@ -350,6 +391,7 @@ impl<W: AsyncWrite + Unpin + Send + 'static> StreamConn for AnyTlsStream<W> {
 
     fn split_conn(self: Box<Self>) -> Option<(BoxStreamConn, BoxStreamConn)> {
         let Self {
+            tasks,
             sid,
             rx,
             pending,
@@ -358,18 +400,24 @@ impl<W: AsyncWrite + Unpin + Send + 'static> StreamConn for AnyTlsStream<W> {
         } = *self;
         Some((
             Box::new(AnyTlsReadHalf {
+                _tasks: Arc::clone(&tasks),
                 rx,
                 pending,
                 pending_pos,
             }),
-            Box::new(AnyTlsWriteHalf { sid, writer }),
+            Box::new(AnyTlsWriteHalf {
+                sid,
+                writer,
+                _tasks: tasks,
+            }),
         ))
     }
 }
 
 /// 读半部。
 struct AnyTlsReadHalf {
-    rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    _tasks: Arc<SessionTasks>,
+    rx: mpsc::Receiver<Vec<u8>>,
     pending: Vec<u8>,
     pending_pos: usize,
 }
@@ -421,6 +469,7 @@ impl StreamConn for AnyTlsReadHalf {
 
 /// 写半部。
 struct AnyTlsWriteHalf<W> {
+    _tasks: Arc<SessionTasks>,
     sid: u32,
     writer: Arc<tokio::sync::Mutex<SessionWriter<W>>>,
 }
@@ -470,6 +519,52 @@ impl<W: AsyncWrite + Unpin + Send + 'static> StreamConn for AnyTlsWriteHalf<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dropping_last_split_half_cancels_idle_reader() {
+        let (wire, mut peer) = tokio::io::duplex(64);
+        let (reader, writer) = tokio::io::split(wire);
+        let scheme = Arc::new(RwLock::new(Arc::new(PaddingScheme::default_scheme())));
+        let writer = Arc::new(tokio::sync::Mutex::new(SessionWriter::new(
+            writer,
+            scheme.clone(),
+        )));
+        let (tx, rx) = mpsc::channel(INBOUND_FRAMES);
+        let mut tasks = SessionTasks::default();
+        tasks.spawn(read_loop(reader, tx, scheme, 1));
+        let task = tasks.0[0].clone();
+        let stream = Box::new(AnyTlsStream::new(1, rx, writer, tasks));
+        let (read, write) = stream.split_conn().unwrap();
+        drop(read);
+        assert!(!task.is_finished());
+        drop(write);
+        let mut byte = [0];
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), peer.read(&mut byte))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn full_inbound_queue_backpressures_reader() {
+        let frame = Frame::new(CMD_PSH, 1, vec![0; MAX_FRAME_PAYLOAD]).encode();
+        let bytes = frame.repeat(INBOUND_FRAMES + 1);
+        let (tx, mut rx) = mpsc::channel(INBOUND_FRAMES);
+        let scheme = Arc::new(RwLock::new(Arc::new(PaddingScheme::default_scheme())));
+        let mut reader = Box::pin(read_loop(std::io::Cursor::new(bytes), tx, scheme, 1));
+        tokio::select! {
+            biased;
+            _ = &mut reader => panic!("reader completed despite full queue"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(rx.len(), INBOUND_FRAMES);
+        assert_eq!(rx.recv().await.unwrap().len(), MAX_FRAME_PAYLOAD);
+        reader.await;
+        assert_eq!(rx.len(), INBOUND_FRAMES);
+    }
 
     #[test]
     fn frame_encoding_is_cmd_sid_len_data() {

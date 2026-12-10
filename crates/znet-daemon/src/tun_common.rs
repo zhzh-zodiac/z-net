@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use ipnet::IpNet;
 use tokio::sync::{mpsc, Semaphore};
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 use znet_core::{Endpoint, NetError, Target};
 use znet_daemon::conns::ConnectionRegistry;
@@ -42,6 +43,26 @@ pub(super) const PROXY_TUN_NET: &str = "100.127.255.0/30";
 /// 不占用宿主机 53 端口，也不会走回环 `lo0` 绕过 TUN。
 #[allow(dead_code)]
 pub(super) const FAKE_DNS_IP: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
+
+/// Virtual routes owned by the proxy TUN on macOS and Windows.
+#[cfg(any(target_os = "macos", windows, test))]
+pub(super) fn proxy_virtual_routes(dns: &znet_daemon::config::DnsConfig) -> Vec<IpNet> {
+    use znet_stack::dns::{FAKE_IP_BASE, FAKE_IP_PREFIX_LEN};
+
+    let mut routes = vec![PROXY_TUN_NET.parse().expect("valid proxy TUN network")];
+    if dns.enabled {
+        let configured = dns.fake_ip_range.trunc();
+        let pool = IpNet::new(FAKE_IP_BASE.into(), FAKE_IP_PREFIX_LEN).expect("valid fake IP pool");
+        // The built-in allocator and system DNS both use the pool's network.
+        if !configured.contains(&pool) {
+            routes.push(pool);
+        }
+        if !routes.iter().any(|route| route.contains(&configured)) {
+            routes.push(configured);
+        }
+    }
+    routes
+}
 
 /// 并发 Bypass DNS 请求上限，防止 DNS 风暴堆积无界任务。
 pub(super) const MAX_BYPASS_DNS_CONCURRENCY: usize = 64;
@@ -97,36 +118,104 @@ pub(super) async fn bypass_dns(
     packet: &UdpDatagram,
     upstreams: &[SocketAddr],
 ) -> Result<Vec<u8>, String> {
+    let query = forwarding_question(&packet.payload)?;
+    let deadline = Instant::now() + DNS_FORWARD_TIMEOUT;
     let mut errors = Vec::new();
-    for &upstream in upstreams {
-        let query = async {
-            let mut socket = transport
-                .bind_udp(Endpoint::direct(wildcard(upstream)))
-                .await
-                .map_err(|e| e.to_string())?;
-            socket
-                .send_to(&packet.payload, Endpoint::direct(upstream))
-                .await
-                .map_err(|e| e.to_string())?;
-            let mut answer = [0u8; 4096];
-            loop {
-                let (size, source) = socket
-                    .recv_from(&mut answer)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if source == Endpoint::direct(upstream) {
-                    return build_udp(packet.dst, packet.src, &answer[..size])
-                        .map_err(|e| e.to_string());
-                }
-            }
-        };
-        match tokio::time::timeout(Duration::from_secs(3), query).await {
+    for (index, &addr) in upstreams.iter().enumerate() {
+        let upstream = Endpoint::direct(addr);
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        // Reserve time for fallback servers within the same total budget.
+        let attempt = now + (deadline - now) / (upstreams.len() - index) as u32;
+        match tokio::time::timeout_at(
+            attempt,
+            forward_dns(
+                transport,
+                packet,
+                &query,
+                Endpoint::direct(wildcard(addr)),
+                upstream,
+            ),
+        )
+        .await
+        {
             Ok(Ok(reply)) => return Ok(reply),
             Ok(Err(err)) => errors.push(format!("{upstream}: {err}")),
             Err(_) => errors.push(format!("{upstream}: timed out")),
         }
     }
     Err(format!("no DNS upstream answered: {}", errors.join(", ")))
+}
+
+const DNS_FORWARD_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn forwarding_question(payload: &[u8]) -> Result<znet_stack::dns::DnsQuery, String> {
+    let query = znet_stack::dns::parse_query(payload).map_err(|err| err.to_string())?;
+    if payload[4..6] != [0, 1] {
+        return Err("DNS forwarding requires exactly one question".into());
+    }
+    // With one question there is no preceding domain name to reference.
+    let mut name = &query.question()[..query.question().len() - 4];
+    loop {
+        match name.split_first() {
+            Some((&0, [])) => break,
+            Some((&len, labels)) if (1..=63).contains(&len) => {
+                name = labels
+                    .get(usize::from(len)..)
+                    .ok_or("truncated DNS question name")?;
+            }
+            _ => return Err("invalid DNS question name".into()),
+        }
+    }
+    Ok(query)
+}
+
+fn matches_dns_response(query: &znet_stack::dns::DnsQuery, answer: &[u8]) -> bool {
+    answer.len() >= 12
+        && answer[0..2] == query.id.to_be_bytes()
+        && answer[2] & 0x80 != 0
+        && answer[2] & 0x78 == (query.flags >> 8) as u8 & 0x78
+        && answer[4..6] == [0, 1]
+        && answer
+            .get(12..12 + query.question().len())
+            .is_some_and(|question| {
+                let name_end = question.len() - 4;
+                question[..name_end].eq_ignore_ascii_case(&query.question()[..name_end])
+                    && question[name_end..] == query.question()[name_end..]
+            })
+}
+
+async fn forward_dns(
+    transport: &Arc<dyn Transport>,
+    packet: &UdpDatagram,
+    query: &znet_stack::dns::DnsQuery,
+    bind: Endpoint,
+    upstream: Endpoint,
+) -> Result<Vec<u8>, String> {
+    let mut socket = transport
+        .bind_udp(bind)
+        .await
+        .map_err(|err| err.to_string())?;
+    socket
+        .send_to(&packet.payload, upstream)
+        .await
+        .map_err(|err| err.to_string())?;
+    // Use a full UDP payload buffer so a truncated datagram cannot pass as a valid reply.
+    let mut answer = vec![0; 65_535];
+    loop {
+        let (size, source) = socket
+            .recv_from(&mut answer)
+            .await
+            .map_err(|err| err.to_string())?;
+        if source == upstream && matches_dns_response(query, &answer[..size]) {
+            return build_udp(packet.dst, packet.src, &answer[..size])
+                .map_err(|err| err.to_string());
+        }
+        // A continuously ready transport must still yield to the timeout and cancellation.
+        tokio::task::yield_now().await;
+    }
 }
 
 /// EasyTier 内置 MagicDNS 监听地址。
@@ -146,63 +235,43 @@ pub(super) fn matches_magic_dns_zone(payload: &[u8], zone: &str) -> bool {
     domain == zone || domain.ends_with(&format!(".{zone}"))
 }
 
-/// 将 MagicDNS 查询经 `OverlayOsTransport` 转发至 EasyTier 内部 DNS，避免与 z-net 系统 DNS 接管冲突。
+pub(super) type DnsJobs = JoinSet<(u64, Option<Vec<u8>>)>;
+
+/// Forward MagicDNS through EasyTier's overlay interface.
 pub(super) fn spawn_magic_dns(
-    limit: &Arc<Semaphore>,
+    jobs: &mut DnsJobs,
+    generation: u64,
     transport: Arc<dyn Transport>,
     datagram: UdpDatagram,
-    replies: mpsc::Sender<Vec<u8>>,
 ) {
-    let Ok(permit) = Arc::clone(limit).try_acquire_owned() else {
+    if jobs.len() >= MAX_BYPASS_DNS_CONCURRENCY {
         return;
-    };
-    tokio::spawn(async move {
-        let _permit = permit;
-        let query = async {
-            let upstream = Endpoint::overlay(
-                EASYTIER_MAGIC_DNS_ADDR.ip(),
-                EASYTIER_MAGIC_DNS_ADDR.port(),
-            );
-            let mut socket = transport
-                .bind_udp(upstream)
-                .await
-                .map_err(|e| e.to_string())?;
-            socket
-                .send_to(&datagram.payload, upstream)
-                .await
-                .map_err(|e| e.to_string())?;
-            let mut answer = [0u8; 4096];
-            loop {
-                let (size, _source) = socket
-                    .recv_from(&mut answer)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                return build_udp(datagram.dst, datagram.src, &answer[..size])
-                    .map_err(|e| e.to_string());
-            }
-        };
-        if let Ok(Ok(reply)) = tokio::time::timeout(Duration::from_secs(3), query).await {
-            let _ = replies.try_send(reply);
-        }
+    }
+    jobs.spawn(async move {
+        let result = tokio::time::timeout(DNS_FORWARD_TIMEOUT, async {
+            let query = forwarding_question(&datagram.payload)?;
+            let upstream =
+                Endpoint::overlay(EASYTIER_MAGIC_DNS_ADDR.ip(), EASYTIER_MAGIC_DNS_ADDR.port());
+            forward_dns(&transport, &datagram, &query, upstream, upstream).await
+        })
+        .await;
+        (generation, result.ok().and_then(Result::ok))
     });
 }
 
-/// 在并发上限内异步转发 Bypass DNS，并用非阻塞 `try_send` 写回 TUN 队列。
 pub(super) fn spawn_bypass_dns(
-    limit: &Arc<Semaphore>,
+    jobs: &mut DnsJobs,
+    generation: u64,
     transport: Arc<dyn Transport>,
     datagram: UdpDatagram,
     upstreams: Vec<SocketAddr>,
-    replies: mpsc::Sender<Vec<u8>>,
 ) {
-    let Ok(permit) = Arc::clone(limit).try_acquire_owned() else {
+    if jobs.len() >= MAX_BYPASS_DNS_CONCURRENCY {
         return;
-    };
-    tokio::spawn(async move {
-        let _permit = permit;
-        if let Ok(reply) = bypass_dns(&transport, &datagram, &upstreams).await {
-            let _ = replies.try_send(reply);
-        }
+    }
+    jobs.spawn(async move {
+        let reply = bypass_dns(&transport, &datagram, &upstreams).await.ok();
+        (generation, reply)
     });
 }
 
@@ -1218,7 +1287,11 @@ mod tests {
     fn remote_overlay_subnets_skips_exit_routes_and_local_overlap() {
         let mut routes = OverlayRoutes::new(Some("10.144.0.0/24".parse().unwrap()));
         routes.insert(SubnetRoute::new("192.168.1.0/24".parse().unwrap(), 1, None));
-        routes.insert(SubnetRoute::new("192.168.50.0/24".parse().unwrap(), 2, None));
+        routes.insert(SubnetRoute::new(
+            "192.168.50.0/24".parse().unwrap(),
+            2,
+            None,
+        ));
         routes.insert(SubnetRoute::new("0.0.0.0/0".parse().unwrap(), 3, None));
         routes.insert(SubnetRoute::new("0.0.0.0/1".parse().unwrap(), 3, None));
         let local = vec!["192.168.1.0/24".parse().unwrap()];
@@ -1246,7 +1319,11 @@ mod tests {
     async fn udp_session_table_reuses_socket_delivers_multiple_replies_and_evicts() {
         let counting = Arc::new(CountingTransport::new());
         let remote: SocketAddr = "203.0.113.10:9000".parse().unwrap();
-        let mut server = counting.inner.bind_udp(Endpoint::direct(remote)).await.unwrap();
+        let mut server = counting
+            .inner
+            .bind_udp(Endpoint::direct(remote))
+            .await
+            .unwrap();
         let server_task = tokio::spawn(async move {
             let mut buf = [0u8; 256];
             let mut sources = Vec::new();
@@ -1262,13 +1339,8 @@ mod tests {
 
         let (reply_tx, mut reply_rx) = mpsc::channel(16);
         let transport: Arc<dyn Transport> = counting.clone();
-        let mut table = UdpSessionTable::with_limits(
-            transport,
-            false,
-            reply_tx,
-            2,
-            Duration::from_secs(5),
-        );
+        let mut table =
+            UdpSessionTable::with_limits(transport, false, reply_tx, 2, Duration::from_secs(5));
         let client: SocketAddr = "10.144.0.3:50000".parse().unwrap();
         table.forward(UdpDatagram {
             src: client,
@@ -1292,7 +1364,10 @@ mod tests {
         assert_eq!(parse_udp(&r1).unwrap().payload, b"echo:one");
         assert_eq!(parse_udp(&r2).unwrap().payload, b"echo:two");
         let sources = server_task.await.unwrap();
-        assert_eq!(sources[0], sources[1], "same flow must keep stable source port");
+        assert_eq!(
+            sources[0], sources[1],
+            "same flow must keep stable source port"
+        );
         assert_eq!(counting.binds.load(Ordering::SeqCst), 1);
 
         // Capacity cap = 2: inserting 2 more distinct flows evicts the oldest.
@@ -1311,16 +1386,49 @@ mod tests {
         assert_eq!(table.len(), 0);
     }
 
+    #[test]
+    fn takeover_routes_cover_the_active_pool_with_an_extra_configured_subnet() {
+        let dns = znet_daemon::config::DnsConfig {
+            fake_ip_range: "203.0.0.0/15".parse().unwrap(),
+            ..Default::default()
+        };
+        let routes = proxy_virtual_routes(&dns);
+        assert!(routes
+            .iter()
+            .any(|route| route.contains(&IpAddr::V4(FAKE_DNS_IP))));
+        assert!(routes.contains(&dns.fake_ip_range.trunc()));
+    }
+
     #[tokio::test]
     async fn bypass_dns_falls_back_when_first_upstream_bind_fails() {
         let counting = Arc::new(CountingTransport::new());
         counting.fail_first_bind.store(1, Ordering::SeqCst);
         let bad: SocketAddr = "203.0.113.1:53".parse().unwrap();
         let good: SocketAddr = "203.0.113.2:53".parse().unwrap();
-        let mut server = counting.inner.bind_udp(Endpoint::direct(good)).await.unwrap();
+        let mut server = counting
+            .inner
+            .bind_udp(Endpoint::direct(good))
+            .await
+            .unwrap();
+        let mut wrong_source = counting
+            .inner
+            .bind_udp(Endpoint::direct(bad))
+            .await
+            .unwrap();
         tokio::spawn(async move {
             let mut buf = [0u8; 512];
             if let Ok((n, from)) = server.recv_from(&mut buf).await {
+                let _ = server.send_to(&buf[..n], from).await;
+                buf[2] |= 0x80;
+                buf[3] = 3;
+                let _ = wrong_source.send_to(&buf[..n], from).await;
+                buf[3] = 0;
+                buf[1] ^= 1;
+                let _ = server.send_to(&buf[..n], from).await;
+                buf[1] ^= 1;
+                buf[13] = b'y';
+                let _ = server.send_to(&buf[..n], from).await;
+                buf[13] = b'x';
                 let _ = server.send_to(&buf[..n], from).await;
             }
         });
@@ -1328,13 +1436,16 @@ mod tests {
         let query = UdpDatagram {
             src: "10.144.0.3:53000".parse().unwrap(),
             dst: "198.18.0.1:53".parse().unwrap(),
-            payload: b"\x12\x34dns-query".to_vec(),
+            payload: b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x01x\x00\x00\x01\x00\x01"
+                .to_vec(),
         };
         let reply = bypass_dns(&transport, &query, &[bad, good]).await.unwrap();
         let parsed = parse_udp(&reply).unwrap();
         assert_eq!(parsed.src, query.dst);
         assert_eq!(parsed.dst, query.src);
-        assert_eq!(parsed.payload, query.payload);
+        let mut expected = query.payload;
+        expected[2] |= 0x80;
+        assert_eq!(parsed.payload, expected);
         assert_eq!(counting.binds.load(Ordering::SeqCst), 2);
     }
 }

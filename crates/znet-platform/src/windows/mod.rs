@@ -42,3 +42,8 @@ pub use process::SystemIpHelper;
 pub use service::run_windows_service;
 #[cfg(target_os = "windows")]
 pub use wintun::{WintunAdapter, WintunSession};
+
+#[cfg(windows)]
+mod private_dir;
+#[cfg(windows)]
+pub use private_dir::PrivateTempDir;

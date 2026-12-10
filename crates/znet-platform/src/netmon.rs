@@ -748,14 +748,8 @@ pub fn find_interface_index_by_ipv4(target: std::net::Ipv4Addr) -> Option<std::n
     }
     #[cfg(target_os = "linux")]
     {
-        let output = std::process::Command::new("ip")
-            .args(["-o", "-4", "addr", "show"])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let text = String::from_utf8_lossy(&output.stdout);
+        let text =
+            crate::macos::route::run_network_command("ip", &["-o", "-4", "addr", "show"]).ok()?;
         let name = parse_ip_addr_ipv4(&text, target)?;
         std::num::NonZeroU32::new(interface_index(&name))
     }
@@ -1395,6 +1389,33 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, PlatformError::Command { message, .. } if message == "timed out"));
         assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_timeout_reaps_the_child() {
+        use crate::process::CommandExecutor;
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let executor = crate::process::SystemExecutor;
+        let err = executor.run_cancellable(
+            "/bin/sh",
+            &[
+                "-c".into(),
+                r#"printf '%s' "$$" > "$1"; exec /bin/sleep 10"#.into(),
+                "test".into(),
+                pid_file.to_str().unwrap().into(),
+            ],
+            Duration::from_millis(500),
+            &AtomicBool::new(false),
+        ).unwrap_err();
+        assert!(matches!(err, PlatformError::Command { message, .. } if message == "timed out"));
+        let pid = std::fs::read_to_string(pid_file).unwrap();
+        assert!(pid.parse::<u32>().unwrap() > 1);
+        assert!(matches!(
+            executor.run("/bin/sh", &["-c".into(), r#"kill -0 "$1""#.into(), "test".into(), pid]),
+            Err(PlatformError::Command { .. })
+        ));
     }
 
     #[cfg(unix)]

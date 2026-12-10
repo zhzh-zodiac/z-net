@@ -125,6 +125,7 @@ impl ProcessEasyTierCli {
             .arg("-o")
             .arg("json")
             .arg(sub)
+            .env_remove("ZNET_CONTROL_TOKEN")
             .stdin(Stdio::null());
         #[cfg(windows)]
         {
@@ -133,15 +134,15 @@ impl ProcessEasyTierCli {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
         let output = cmd.output().map_err(|err| {
-                NetError::Io(io::Error::new(
-                    err.kind(),
-                    format!(
-                        "failed to run {} {}: {err} (is easytier-cli installed?)",
-                        self.bin.display(),
-                        sub
-                    ),
-                ))
-            })?;
+            NetError::Io(io::Error::new(
+                err.kind(),
+                format!(
+                    "failed to run {} {}: {err} (is easytier-cli installed?)",
+                    self.bin.display(),
+                    sub
+                ),
+            ))
+        })?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -184,7 +185,7 @@ pub struct SubprocessEasyTierProvider {
     readiness_timeout: Duration,
     connect_timeout: Duration,
     shutdown_timeout: Duration,
-    state: Mutex<Option<RunningCore>>,
+    state: Arc<Mutex<Option<RunningCore>>>,
 }
 
 impl std::fmt::Debug for SubprocessEasyTierProvider {
@@ -202,7 +203,7 @@ struct RunningCore {
     rpc_portal: SocketAddr,
     plane: Option<Arc<SubprocessDataPlane>>,
     virtual_ipv4: Option<ipnet::IpNet>,
-    config_file: Option<PathBuf>,
+    config_file: Option<TempConfig>,
 }
 
 impl SubprocessEasyTierProvider {
@@ -217,7 +218,7 @@ impl SubprocessEasyTierProvider {
             readiness_timeout: DEFAULT_READINESS_TIMEOUT,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
-            state: Mutex::new(None),
+            state: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -270,8 +271,8 @@ impl SubprocessEasyTierProvider {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<RunningCore>> {
-        // 提供者的锁只保护「有没有子进程」这一小块状态，不会在里面 await 或回调上层，
-        // 因此中毒后直接取回内部值继续用，比 panic 更符合 daemon 的可用性要求。
+        // Serialize subprocess startup, shutdown and cleanup without invoking caller callbacks.
+        // Recover poisoned state so Drop can still reap the child and remove its config.
         self.state.lock().unwrap_or_else(|err| err.into_inner())
     }
 
@@ -301,17 +302,9 @@ impl SubprocessEasyTierProvider {
 
 impl Drop for SubprocessEasyTierProvider {
     fn drop(&mut self) {
-        if let Some(mut running) = self
-            .state
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .take()
-        {
+        if let Some(mut running) = self.lock().take() {
             let _ = running.child.kill();
             let _ = running.child.wait();
-            if let Some(path) = running.config_file.take() {
-                let _ = std::fs::remove_file(path);
-            }
         }
     }
 }
@@ -325,15 +318,15 @@ impl EasyTierProvider for SubprocessEasyTierProvider {
         config.validate()?;
         let rpc_portal = Self::rpc_portal_for(config)?;
 
-        {
-            let mut guard = self.lock();
-            if let Some(running) = guard.as_mut() {
-                if matches!(running.child.try_wait(), Ok(None)) {
-                    return Err(NetError::Other(
-                        "easytier-core is already running; call stop() first".into(),
-                    ));
-                }
+        // Share the lifecycle lock with stop, including the unregistered child during readiness.
+        let mut state = self.lock();
+        if let Some(running) = state.as_mut() {
+            if running.child.try_wait()?.is_none() {
+                return Err(NetError::Other(
+                    "easytier-core is already running; call stop() first".into(),
+                ));
             }
+            *state = None;
         }
 
         let (args, readiness_addr, plane, config_file) = if config.no_tun {
@@ -342,10 +335,10 @@ impl EasyTierProvider for SubprocessEasyTierProvider {
             let plane = Arc::new(SubprocessDataPlane::new(socks5, self.connect_timeout));
             (args, socks5, Some(plane), None)
         } else {
-            let cfg_path = write_temp_easytier_config(config, rpc_portal.port())?;
+            let cfg_path = TempConfig::new(config)?;
             let args = vec![
                 "-c".to_owned(),
-                cfg_path.to_string_lossy().into_owned(),
+                cfg_path.path().to_string_lossy().into_owned(),
                 // easytier-core 的 `-c` TOML 不解析 `rpc_portal`，必须通过 CLI 参数传入，
                 // 否则非默认端口（如 16888）会回落到 15888 导致就绪探测超时。
                 "--rpc-portal".to_owned(),
@@ -356,6 +349,7 @@ impl EasyTierProvider for SubprocessEasyTierProvider {
 
         let mut cmd = Command::new(&self.core_bin);
         cmd.args(&args)
+            .env_remove("ZNET_CONTROL_TOKEN")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -369,9 +363,6 @@ impl EasyTierProvider for SubprocessEasyTierProvider {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
         let mut child = cmd.spawn().map_err(|err| {
-            if let Some(path) = &config_file {
-                let _ = std::fs::remove_file(path);
-            }
             NetError::Io(io::Error::new(
                 err.kind(),
                 format!(
@@ -382,11 +373,33 @@ impl EasyTierProvider for SubprocessEasyTierProvider {
             ))
         })?;
 
-        if let Err(err) = wait_until_port_open(readiness_addr, self.readiness_timeout, &mut child) {
-            if let Some(path) = &config_file {
-                let _ = std::fs::remove_file(path);
+        wait_until_port_open(readiness_addr, self.readiness_timeout, &mut child)?;
+
+        if let Some(config_file) = &config_file {
+            let config_path = config_file.path();
+            let state = Arc::downgrade(&self.state);
+            let monitor = std::thread::Builder::new()
+                .name("easytier-config-cleanup".into())
+                .spawn(move || loop {
+                    std::thread::sleep(Duration::from_millis(250));
+                    let Some(state) = state.upgrade() else { break };
+                    let mut state = state.lock().unwrap_or_else(|err| err.into_inner());
+                    let Some(running) = state.as_mut() else { break };
+                    if running.config_file.as_ref().map(TempConfig::path).as_ref()
+                        != Some(&config_path)
+                    {
+                        break;
+                    }
+                    if matches!(running.child.try_wait(), Ok(Some(_))) {
+                        running.config_file.take();
+                        break;
+                    }
+                });
+            if let Err(error) = monitor {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error.into());
             }
-            return Err(err);
         }
 
         // 启动成功后持续排空 stderr 管道，防止 easytier-core 持续写日志塞满
@@ -399,12 +412,8 @@ impl EasyTierProvider for SubprocessEasyTierProvider {
                 });
         }
 
-        let virtual_ipv4 = if config.dhcp {
-            None
-        } else {
-            Some(config.ipv4)
-        };
-        *self.lock() = Some(RunningCore {
+        let virtual_ipv4 = if config.dhcp { None } else { Some(config.ipv4) };
+        *state = Some(RunningCore {
             child,
             rpc_portal,
             plane,
@@ -415,15 +424,13 @@ impl EasyTierProvider for SubprocessEasyTierProvider {
     }
 
     fn stop(&self) -> NetResult<()> {
-        let Some(mut running) = self.lock().take() else {
+        let mut state = self.lock();
+        let Some(running) = state.as_mut() else {
             return Ok(());
         };
-        let shutdown_timeout = self.shutdown_timeout;
-        let result = terminate(&mut running.child, shutdown_timeout);
-        if let Some(path) = running.config_file.take() {
-            let _ = std::fs::remove_file(path);
-        }
-        result
+        terminate(&mut running.child, self.shutdown_timeout)?;
+        *state = None;
+        Ok(())
     }
 
     fn status(&self) -> NetResult<OverlayStatus> {
@@ -495,15 +502,45 @@ impl EasyTierProvider for SubprocessEasyTierProvider {
     }
 }
 
-fn write_temp_easytier_config(config: &EasyTierConfig, rpc_port: u16) -> NetResult<PathBuf> {
-    let dir = std::env::temp_dir();
-    let path = dir.join(format!(
-        "znet-easytier-{}-{}.toml",
-        std::process::id(),
-        rpc_port
-    ));
-    std::fs::write(&path, config.to_toml()).map_err(NetError::Io)?;
-    Ok(path)
+struct TempConfig {
+    #[cfg(unix)]
+    directory: tempfile::TempDir,
+    #[cfg(windows)]
+    directory: znet_platform::windows::PrivateTempDir,
+}
+
+impl TempConfig {
+    fn new(config: &EasyTierConfig) -> NetResult<Self> {
+        use std::io::Write;
+
+        #[cfg(unix)]
+        let directory = {
+            use std::os::unix::fs::PermissionsExt;
+            tempfile::Builder::new()
+                .prefix("znet-easytier-")
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()?
+        };
+        #[cfg(windows)]
+        let directory = znet_platform::windows::PrivateTempDir::new()?;
+        let temp = Self { directory };
+
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options
+            .open(temp.path())?
+            .write_all(config.to_toml().as_bytes())?;
+        Ok(temp)
+    }
+
+    fn path(&self) -> PathBuf {
+        self.directory.path().join("easytier.toml")
+    }
 }
 
 impl SubprocessEasyTierProvider {
@@ -675,7 +712,7 @@ fn terminate(child: &mut Child, timeout: Duration) -> NetResult<()> {
     }
 
     let _ = child.kill();
-    let _ = child.wait();
+    child.wait()?;
     Ok(())
 }
 

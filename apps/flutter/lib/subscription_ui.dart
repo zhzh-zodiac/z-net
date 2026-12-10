@@ -3,6 +3,13 @@ import 'daemon_client.dart';
 import 'theme.dart';
 import 'target_picker.dart';
 
+String? subscriptionRefreshWarning(Map<String, dynamic> result) {
+  final failures = DaemonProtocol.objects(result['failures'] ?? const []);
+  if (failures.isEmpty) return null;
+  final details = failures.map((failure) => failure['error']).join('；');
+  return '部分订阅刷新失败：$details';
+}
+
 String subscriptionSummary(Map<String, dynamic> sub) =>
     '已导入 ${sub['node_count']} 节点 · ${DaemonProtocol.objects(sub['regions'] ?? []).length} 地区 · 跳过 ${sub['skipped_count']}'
     '${sub['import_rules'] == false ? '' : ' · 规则: 直连 ${sub['direct_rule_count'] ?? 0} / 代理 ${sub['proxy_rule_count'] ?? 0}'}';
@@ -751,9 +758,14 @@ class _SubscriptionDetailState extends State<SubscriptionDetail> {
                 onPressed: busy
                     ? null
                     : () => act(() async {
-                        await widget.client.subscriptionRefresh(
+                        final result = await widget.client.subscriptionRefresh(
                           id: '${sub['id']}',
                         );
+                        if (mounted) {
+                          setState(
+                            () => error = subscriptionRefreshWarning(result),
+                          );
+                        }
                       }),
                 icon: const Icon(Icons.refresh, size: 16),
                 label: const Text('刷新订阅'),

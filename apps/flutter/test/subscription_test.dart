@@ -1,8 +1,20 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:znet_flutter/app.dart';
+import 'package:znet_flutter/daemon_client.dart';
 import 'package:znet_flutter/mock_daemon_client.dart';
 import 'package:znet_flutter/target_picker.dart';
+
+class _PartialRefreshClient extends MockDaemonClient {
+  @override
+  Future<Map<String, dynamic>> subscriptionRefresh({String? id}) async =>
+      DaemonProtocol.object(
+        DaemonProtocol.decode(
+          '{"ok":true,"data":{"refreshed":["healthy"],'
+          '"failures":[{"id":"broken","error":"broken refresh timed out"}]}}',
+        ),
+      );
+}
 
 class _LegacySelectionClient extends MockDaemonClient {
   @override
@@ -30,6 +42,18 @@ void main() {
     await tester.tap(finder);
     await tester.pumpAndSettle();
   }
+
+  testWidgets('decoded partial refresh reports the failed subscription', (
+    tester,
+  ) async {
+    desktop(tester);
+    await tester.pumpWidget(ZnetApp(client: _PartialRefreshClient()));
+    await tester.pumpAndSettle();
+    await tap(tester, find.byKey(const Key('manage-subscription-demo')));
+    await tap(tester, find.text('刷新订阅'));
+
+    expect(find.text('部分订阅刷新失败：broken refresh timed out'), findsOneWidget);
+  });
 
   testWidgets('dashboard aggregates subscription and binds main group', (
     tester,

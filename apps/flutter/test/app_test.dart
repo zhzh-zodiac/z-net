@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:znet_flutter/app.dart';
+import 'package:znet_flutter/daemon_client.dart';
 import 'package:znet_flutter/mock_daemon_client.dart';
 import 'package:znet_flutter/theme.dart';
 
@@ -407,6 +408,20 @@ void main() {
     expect(client.toggles, [false, true]);
     expect(tester.widget<ZnetSwitch>(toggle).value, true);
     expect((await client.status())['peers'], isNotEmpty);
+  });
+
+  testWidgets('pause reports restore failure without a success toast', (
+    tester,
+  ) async {
+    size(tester);
+    await tester.pumpWidget(ZnetApp(client: _RestoreFailureClient()));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('takeover-switch')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('takeover-disable-confirm')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('还原系统网络失败：DNS restore failed'), findsOneWidget);
+    expect(find.text('已暂停接管，路由与 DNS 已还原'), findsNothing);
   });
 
   testWidgets('administrator error installs service and retries takeover', (
@@ -1003,11 +1018,70 @@ void main() {
     await tester.pumpAndSettle();
     expect(fallbackCalled, true);
   });
+  for (final outcome in ['partial', 'failed']) {
+    testWidgets('Settings displays a $outcome reset report', (tester) async {
+      size(tester);
+      var fallbackCalled = false;
+      await tester.pumpWidget(
+        ZnetApp(
+          client: _ResetReportClient(outcome),
+          onEmergencyResetNetwork: () async {
+            fallbackCalled = true;
+            return true;
+          },
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('同步与设置'));
+      await tester.pumpAndSettle();
+      final reset = find.byKey(const Key('reset-network-button'));
+      await tester.ensureVisible(reset);
+      await tester.tap(reset);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('confirm-reset-network')));
+      await tester.pumpAndSettle();
+      final message = outcome == 'partial' ? '网络配置部分还原' : '网络还原未完成';
+      expect(find.text('$message：DNS restore failed'), findsOneWidget);
+      expect(find.text('网络配置已还原，已恢复直连上网'), findsNothing);
+      expect(fallbackCalled, false);
+    });
+  }
 }
 
 class _FailingResetClient extends MockDaemonClient {
   @override
   Future<Map<String, dynamic>> resetNetwork() async {
-    throw Exception('daemon unreachable');
+    throw const DaemonUnavailableException('daemon unreachable');
+  }
+}
+
+class _ResetReportClient extends MockDaemonClient {
+  _ResetReportClient(this.outcome);
+  final String outcome;
+
+  @override
+  Future<Map<String, dynamic>> resetNetwork() async => {
+    ...await super.resetNetwork(),
+    'outcome': outcome,
+    'warnings': ['DNS restore failed'],
+  };
+}
+
+class _RestoreFailureClient extends MockDaemonClient {
+  bool failed = false;
+
+  @override
+  Future<Map<String, dynamic>> status() async => {
+    ...await super.status(),
+    if (failed) ...{
+      'phase': 'restore-failed',
+      'restore_error': 'DNS restore failed',
+    },
+  };
+
+  @override
+  Future<Map<String, dynamic>> setTakeover(bool enabled) async {
+    failed = !enabled;
+    return super.setTakeover(enabled);
   }
 }

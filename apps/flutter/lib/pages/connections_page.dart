@@ -455,7 +455,9 @@ extension _ConnectionsPageExt on _DashboardState {
       ('peer', '按对端'),
     ];
 
-    final breakdown = _metricsBreakdown;
+    final breakdown = _metricsBreakdownFilter == _metricsFilter
+        ? _metricsBreakdown
+        : null;
     final items = breakdown != null && breakdown['items'] is List
         ? DaemonProtocol.objects(breakdown['items'])
         : const <Map<String, dynamic>>[];

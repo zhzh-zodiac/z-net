@@ -8,7 +8,10 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use ipnet::IpNet;
 use tokio::sync::mpsc;
@@ -20,15 +23,15 @@ use znet_platform::macos::{
     check_missing_takeover_routes, cleanup_stale_fake_dns, ensure_ifscope_default_route,
     has_ifscope_default_route, macos_gateway_bypass_pair, macos_ifscope_default_pair,
     parse_netstat_ipv4_prefixes, probe_default_gateway, reapply_route_specs, resolve_dns_service,
-    snapshot_service_dns, utun_address_pair, DnsPlan, RouteKind, RoutePlan, RouteSpec,
-    TakeoverPlan, TunDevice,
+    snapshot_service_dns, utun_address_pair, DnsPlan, RoutePlan, RouteSpec, TakeoverPlan,
+    TunDevice,
 };
 use znet_platform::{
-    ipv4_bypass_cidrs, CommandPair, MacNetworkMonitor, NetworkMonitor, SystemRunner, Takeover,
-    FRAME_HEADER_LEN, MAX_PACKET_LEN,
+    ipv4_bypass_cidrs, CommandPair, MacNetworkMonitor, NetworkMonitor, PlatformError, SystemRunner,
+    Takeover, FRAME_HEADER_LEN, MAX_PACKET_LEN,
 };
 
-use super::tun_common::{FAKE_DNS_IP, PROXY_TUN_IPV4, PROXY_TUN_NET, PROXY_TUN_PREFIX};
+use super::tun_common::{proxy_virtual_routes, FAKE_DNS_IP, PROXY_TUN_IPV4, PROXY_TUN_PREFIX};
 use super::tun_runner::{
     HealthCheck, PacketWriter, PhysicalEndpoint, PlatformBackend, TakeoverSession,
 };
@@ -51,9 +54,104 @@ impl PacketWriter for MacTunWriter {
     }
 }
 
+struct UtunReader {
+    tun: Arc<TunDevice>,
+    stop: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for UtunReader {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
+            let _ = thread.join();
+        }
+    }
+}
+
+fn read_packets(
+    mut read: impl FnMut(&mut [u8]) -> Result<usize, PlatformError>,
+    tx: mpsc::Sender<Result<Vec<u8>, String>>,
+    stop: &AtomicBool,
+    failed: &AtomicBool,
+) {
+    let mut buf = vec![0; FRAME_HEADER_LEN + MAX_PACKET_LEN];
+    while !stop.load(Ordering::Acquire) {
+        let mut packet = match read(&mut buf) {
+            Ok(len) => Ok(buf[FRAME_HEADER_LEN..FRAME_HEADER_LEN + len].to_vec()),
+            Err(PlatformError::Io(err))
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue
+            }
+            Err(PlatformError::Frame(_)) => continue,
+            Err(err) => {
+                failed.store(true, Ordering::Release);
+                let _ = tx.try_send(Err(err.to_string()));
+                break;
+            }
+        };
+        while !stop.load(Ordering::Acquire) {
+            match tx.try_send(packet) {
+                Ok(()) => break,
+                Err(mpsc::error::TrySendError::Closed(_)) => return,
+                Err(mpsc::error::TrySendError::Full(value)) => {
+                    packet = value;
+                    thread::park_timeout(Duration::from_millis(5));
+                }
+            }
+        }
+    }
+}
+
+fn recover_dns() -> Result<(), String> {
+    cleanup_stale_fake_dns(IpAddr::V4(FAKE_DNS_IP))
+        .map_err(|err| format!("macOS DNS recovery: {err}"))
+        .map(|service| {
+            if let Some(service) = service {
+                logging::info("macos-dns", format!("restored DNS snapshot for {service}"));
+            }
+        })
+}
+
+pub(super) fn reset_dns() -> Result<(), String> {
+    recover_dns()?;
+    // Legacy daemons may have left the fake address without a saved snapshot.
+    // Report these services without guessing what their original DNS was.
+    let services = znet_platform::macos::route::run_network_command(
+        "networksetup",
+        &["-listallnetworkservices"],
+    )
+    .map_err(|err| err.to_string())?;
+    let mut warnings = Vec::new();
+    for service in znet_platform::macos::parse_networksetup_services(&services) {
+        match snapshot_service_dns(&service) {
+            Ok(servers) if servers.contains(&IpAddr::V4(FAKE_DNS_IP)) => {
+                warnings.push(format!(
+                    "{service} contains takeover DNS without a recoverable snapshot"
+                ));
+            }
+            Ok(_) => {}
+            Err(err) => warnings.push(format!("{service}: {err}")),
+        }
+    }
+    if warnings.is_empty() {
+        Ok(())
+    } else {
+        Err(warnings.join("; "))
+    }
+}
+
 pub(super) struct MacosBackend {
     startup_physical_device: Option<String>,
-    tun: Mutex<Option<Arc<TunDevice>>>,
+    reader: Mutex<Option<UtunReader>>,
     active_route_specs: RwLock<Vec<RouteSpec>>,
 }
 
@@ -61,9 +159,58 @@ impl MacosBackend {
     pub fn new(startup_physical_device: Option<String>) -> Self {
         Self {
             startup_physical_device,
-            tun: Mutex::new(None),
+            reader: Mutex::new(None),
             active_route_specs: RwLock::new(Vec::new()),
         }
+    }
+    fn ensure_reader(
+        &self,
+        state: &DaemonState,
+        open: impl FnOnce() -> Result<TunDevice, String>,
+    ) -> Result<Option<mpsc::Receiver<Result<Vec<u8>, String>>>, String> {
+        let mut reader = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        if reader.as_ref().is_some_and(|reader| {
+            !reader.failed.load(Ordering::Acquire)
+                && reader
+                    .thread
+                    .as_ref()
+                    .is_some_and(|thread| !thread.is_finished())
+        }) {
+            return Ok(None);
+        }
+        drop(reader.take());
+        state.clear_tun();
+        let tun = Arc::new(open()?);
+        tun.set_read_timeout(Duration::from_millis(100))
+            .map_err(|err| format!("configure utun read timeout: {err}"))?;
+        let (tx, rx) = mpsc::channel(256);
+        let stop = Arc::new(AtomicBool::new(false));
+        let failed = Arc::new(AtomicBool::new(false));
+        let thread = thread::Builder::new()
+            .name("utun-reader".into())
+            .spawn({
+                let tun = Arc::clone(&tun);
+                let stop = Arc::clone(&stop);
+                let failed = Arc::clone(&failed);
+                move || {
+                    read_packets(
+                        |buf| tun.read_frame(buf).map(|(_, len)| len),
+                        tx,
+                        &stop,
+                        &failed,
+                    )
+                }
+            })
+            .map_err(|err| format!("spawn utun reader: {err}"))?;
+        state.set_tun(tun.name());
+        logging::info("macos-tun", format!("opened {}", tun.name()));
+        *reader = Some(UtunReader {
+            tun,
+            stop,
+            failed,
+            thread: Some(thread),
+        });
+        Ok(Some(rx))
     }
 }
 
@@ -84,49 +231,20 @@ impl PlatformBackend for MacosBackend {
         if !znet_platform::tun_available() {
             return Err("real TUN is not available on this platform; use --dry-run".into());
         }
-        let cleaned = cleanup_stale_fake_dns(IpAddr::V4(FAKE_DNS_IP));
-        if !cleaned.is_empty() {
-            logging::warn(
-                "macos-dns",
-                format!(
-                    "cleaned stale 198.18.0.1 DNS on service(s): {}",
-                    cleaned.join(", ")
-                ),
-            );
+        if let Err(err) = recover_dns() {
+            logging::error("macos-dns", &err);
+            state.retain_failed_restore(err, Box::new(recover_dns));
         }
+        self.refresh_persistent_reader(state)
+    }
 
-        let tun = Arc::new(
-            TunDevice::open(None).map_err(|err| format!("open utun (need root): {err}"))?,
-        );
-        state.set_tun(tun.name());
-        println!("tun          {}", tun.name());
-        logging::info("macos-tun", format!("opened {}", tun.name()));
-
-        let (tx, rx) = mpsc::channel::<Result<Vec<u8>, String>>(256);
-        let reader = Arc::clone(&tun);
-        std::thread::spawn(move || {
-            let mut buf = vec![0u8; FRAME_HEADER_LEN + MAX_PACKET_LEN];
-            loop {
-                match reader.read_frame(&mut buf) {
-                    Ok((_, len)) => {
-                        if tx
-                            .blocking_send(Ok(
-                                buf[FRAME_HEADER_LEN..FRAME_HEADER_LEN + len].to_vec(),
-                            ))
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Err(err) => {
-                        let _ = tx.blocking_send(Err(err.to_string()));
-                        break;
-                    }
-                }
-            }
-        });
-        *self.tun.lock().unwrap_or_else(|e| e.into_inner()) = Some(tun);
-        Ok(Some(rx))
+    fn refresh_persistent_reader(
+        &self,
+        state: &DaemonState,
+    ) -> Result<Option<mpsc::Receiver<Result<Vec<u8>, String>>>, String> {
+        self.ensure_reader(state, || {
+            TunDevice::open(None).map_err(|err| format!("open utun (need root): {err}"))
+        })
     }
 
     fn probe_physical(&self) -> Option<PhysicalEndpoint> {
@@ -141,17 +259,23 @@ impl PlatformBackend for MacosBackend {
         })
     }
 
+    fn platform_takeover_config_changed(&self, installed: &ZnetConfig, next: &ZnetConfig) -> bool {
+        next.dns.enabled && installed.daemon.dns_service != next.daemon.dns_service
+    }
+
     fn enter_takeover(
         &self,
+        state: &DaemonState,
         config: &ZnetConfig,
         remote_subnets: &[IpNet],
         physical: Option<&PhysicalEndpoint>,
     ) -> Result<TakeoverSession, String> {
         let tun = self
-            .tun
+            .reader
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .as_ref()
+            .map(|reader| Arc::clone(&reader.tun))
             .ok_or("macOS utun is not initialized")?;
 
         let _ = remote_subnets;
@@ -167,26 +291,26 @@ impl PlatformBackend for MacosBackend {
 
         // 双 TUN 解耦：z-net 代理 TUN 只接管自身链路网段、Fake-IP 网段与互联网 /1；
         // 虚拟网段与对端子网由 EasyTier 原生 TUN 自行维护。
-        let proxy_net: IpNet = PROXY_TUN_NET.parse().expect("valid proxy tun cidr");
-        let mut route_plan = RoutePlan::build(
+        let route_plan = RoutePlan::build(
             tun.name(),
-            [proxy_net],
+            proxy_virtual_routes(&config.dns),
             std::iter::empty::<IpNet>(),
             config.daemon.capture_internet,
         )
         .map_err(|err| format!("route plan: {err}"))?;
-        if config.dns.enabled {
-            let _ = route_plan.push(config.dns.fake_ip_range, RouteKind::Virtual);
-        }
         let route_specs = route_plan.sorted_specs();
 
         let dns_plan = if config.dns.enabled {
             let dns_service =
-                resolve_dns_service(&config.daemon.dns_service, active_dev.as_deref());
+                resolve_dns_service(&config.daemon.dns_service, active_dev.as_deref())
+                    .map_err(|err| format!("resolve DNS service: {err}"))?;
             let previous = snapshot_service_dns(&dns_service)
-                .into_iter()
-                .filter(|ip| *ip != IpAddr::V4(FAKE_DNS_IP))
-                .collect::<Vec<_>>();
+                .map_err(|err| format!("capture original DNS: {err}"))?;
+            if previous.contains(&IpAddr::V4(FAKE_DNS_IP)) {
+                return Err(format!(
+                    "{dns_service} already contains takeover DNS and has no recovery snapshot"
+                ));
+            }
             let prev_text = if previous.is_empty() {
                 "DHCP/Empty".to_owned()
             } else {
@@ -210,7 +334,12 @@ impl PlatformBackend for MacosBackend {
             None
         };
 
-        let mut pairs: Vec<CommandPair> = vec![utun_address_pair(tun.name(), address, mask, 1500)];
+        let mut pairs: Vec<CommandPair> = vec![utun_address_pair(
+            tun.name(),
+            address,
+            mask,
+            u32::from(config.daemon.mtu),
+        )];
         if config.daemon.capture_internet {
             if let (Some(dev), Some(gw)) = (active_dev.as_deref(), active_gw) {
                 if !has_ifscope_default_route(dev) {
@@ -243,6 +372,11 @@ impl PlatformBackend for MacosBackend {
                 );
             }
         }
+        let has_dns = dns_plan.is_some();
+        if let Some(plan) = &dns_plan {
+            plan.persist_snapshot()
+                .map_err(|err| format!("persist original DNS: {err}"))?;
+        }
         pairs.extend(TakeoverPlan::new(route_plan, dns_plan).pairs());
         for pair in &pairs {
             logging::debug(
@@ -252,8 +386,27 @@ impl PlatformBackend for MacosBackend {
         }
 
         let mut runner = SystemRunner;
-        let mut takeover =
-            Takeover::apply(&pairs, &mut runner).map_err(|err| format!("macOS takeover: {err}"))?;
+        let mut takeover = Takeover::default();
+        let apply = takeover.apply_pairs(&pairs, &mut runner);
+        let rollback_pending = !takeover.is_empty();
+        let mut restore = move || {
+            takeover
+                .restore(&mut SystemRunner)
+                .map_err(|err| format!("macOS restore: {err}"))?;
+            if has_dns {
+                recover_dns()?;
+            }
+            Ok(())
+        };
+        if let Err(err) = apply {
+            let message = format!("macOS takeover: {err}");
+            if rollback_pending {
+                state.retain_failed_restore(message.clone(), Box::new(restore));
+            } else if let Err(restore_err) = restore() {
+                state.retain_failed_restore(restore_err, Box::new(restore));
+            }
+            return Err(message);
+        }
 
         let missing_after_apply = check_missing_takeover_routes(
             tun.name(),
@@ -298,12 +451,7 @@ impl PlatformBackend for MacosBackend {
             active_physical,
             None,
             false,
-            move || {
-                let mut runner = SystemRunner;
-                takeover
-                    .restore(&mut runner)
-                    .map_err(|err| format!("macOS restore: {err}"))
-            },
+            restore,
         ))
     }
 
@@ -383,5 +531,106 @@ impl PlatformBackend for MacosBackend {
         } else {
             HealthCheck::Healed(healed_notes.join("; "))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+
+    #[test]
+    fn reader_retries_transient_errors_and_reports_terminal_failure() {
+        let mut attempts = 0;
+        let stop = AtomicBool::new(false);
+        let failed = AtomicBool::new(false);
+        let (tx, mut rx) = mpsc::channel(2);
+        read_packets(
+            |buf| {
+                attempts += 1;
+                match attempts {
+                    1 => Err(io::Error::from(io::ErrorKind::Interrupted).into()),
+                    2 => Err(io::Error::from(io::ErrorKind::WouldBlock).into()),
+                    3 => {
+                        buf[FRAME_HEADER_LEN] = 42;
+                        Ok(1)
+                    }
+                    _ => Err(PlatformError::Tun("device closed".into())),
+                }
+            },
+            tx,
+            &stop,
+            &failed,
+        );
+        assert_eq!(rx.try_recv().unwrap().unwrap(), [42]);
+        assert!(rx
+            .try_recv()
+            .unwrap()
+            .unwrap_err()
+            .contains("device closed"));
+        assert!(failed.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn next_takeover_replaces_terminated_reader_and_receiver() {
+        use std::os::unix::net::UnixDatagram;
+
+        let backend = MacosBackend::new(None);
+        let state = DaemonState::new();
+        let (device, peer) = UnixDatagram::pair().unwrap();
+        let mut rx = backend
+            .ensure_reader(&state, || Ok(TunDevice::from_fd(device.into(), "utun-old")))
+            .unwrap()
+            .unwrap();
+        assert!(backend
+            .ensure_reader(&state, || panic!("reader is healthy"))
+            .unwrap()
+            .is_none());
+
+        peer.send(&[]).unwrap(); // A zero-length read is terminal for utun.
+        assert!(tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err());
+        let (device, _peer) = UnixDatagram::pair().unwrap();
+        let _rx = backend
+            .ensure_reader(&state, || Ok(TunDevice::from_fd(device.into(), "utun-new")))
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.tun().as_deref(), Some("utun-new"));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn reader_stops_while_the_packet_channel_is_full() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, mut rx) = mpsc::channel(1);
+        let (read, packets) = std::sync::mpsc::channel();
+        let thread = thread::spawn({
+            let stop = Arc::clone(&stop);
+            move || {
+                let failed = AtomicBool::new(false);
+                read_packets(
+                    |_| {
+                        read.send(()).unwrap();
+                        Ok(1)
+                    },
+                    tx,
+                    &stop,
+                    &failed,
+                );
+                assert!(!failed.load(Ordering::Acquire));
+            }
+        });
+        packets.recv_timeout(Duration::from_secs(1)).unwrap();
+        packets.recv_timeout(Duration::from_secs(1)).unwrap();
+        stop.store(true, Ordering::Release);
+        thread.thread().unpark();
+        thread.join().unwrap();
+        assert!(rx.try_recv().is_ok());
     }
 }

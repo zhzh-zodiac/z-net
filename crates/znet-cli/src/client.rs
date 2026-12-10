@@ -84,7 +84,7 @@ impl Client {
     /// 发一条原始 JSON Lines 请求，返回原始响应行。
     pub fn exchange(&self, request_line: &str) -> NetResult<String> {
         let endpoint = znet_daemon::server::tcp_endpoint(&self.path).map_err(NetError::Io)?;
-        let mut stream: Box<dyn ControlStream> = if let Some(addr) = endpoint {
+        let stream: Box<dyn ControlStream> = if let Some(addr) = endpoint {
             Box::new(
                 std::net::TcpStream::connect_timeout(&addr, self.timeout).map_err(|err| {
                     NetError::Other(format!(
@@ -120,12 +120,25 @@ impl Client {
             .set_write_timeout(Some(self.timeout))
             .map_err(|err| NetError::Io(err))?;
 
-        stream
-            .write_all(request_line.as_bytes())
-            .map_err(|err| NetError::Io(err))?;
-        stream.flush().map_err(|err| NetError::Io(err))?;
-
         let mut reader = BufReader::new(stream);
+        let token = endpoint.and_then(|_| api::control_token(&self.path.to_string_lossy()));
+        let mut challenge = String::new();
+        let credentials = if let Some(token) = &token {
+            std::io::Read::take(&mut reader, 130).read_line(&mut challenge)?;
+            Some((
+                token.as_str(),
+                api::decode_control_challenge(token, &challenge)?,
+            ))
+        } else {
+            None
+        };
+        let authenticated = credentials
+            .map(|(token, nonce)| api::authenticate_control_request(token, nonce, request_line));
+        reader
+            .get_mut()
+            .write_all(authenticated.as_deref().unwrap_or(request_line).as_bytes())?;
+        reader.get_mut().flush()?;
+
         let mut line = String::new();
         let read = reader.read_line(&mut line).map_err(|err| {
             if err.kind() == std::io::ErrorKind::WouldBlock
@@ -139,6 +152,25 @@ impl Client {
         if read == 0 {
             return Err(NetError::Other(
                 "daemon closed the control connection without a response".into(),
+            ));
+        }
+        if let Some((token, nonce)) = credentials {
+            let payload = api::authenticate_control_response(token, nonce, &line)?;
+            return Ok(format!("{payload}\n"));
+        }
+        if endpoint.is_some()
+            && line
+                .trim_end()
+                .split_once(' ')
+                .is_some_and(|(proof, nonce)| {
+                    [proof, nonce].iter().all(|field| {
+                        field.len() == 64 && field.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    })
+                })
+        {
+            return Err(NetError::Protocol(
+                "TCP daemon requires ZNET_CONTROL_TOKEN or access to the Windows service token"
+                    .into(),
             ));
         }
         Ok(line)

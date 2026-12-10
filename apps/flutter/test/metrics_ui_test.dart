@@ -1,9 +1,45 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:znet_flutter/app.dart';
 import 'package:znet_flutter/metrics_widgets.dart';
 import 'package:znet_flutter/mock_daemon_client.dart';
 import 'package:znet_flutter/theme.dart';
+
+class _DelayedMetricsClient extends MockDaemonClient {
+  final pending = <String, Completer<Map<String, dynamic>>>{};
+
+  @override
+  Future<Map<String, dynamic>> metricsBreakdown({
+    required String dim,
+    String range = 'session',
+    String? origin,
+    int limit = 50,
+    String sort = 'total',
+  }) {
+    if (dim == 'domain' && range != 'session') {
+      return (pending[range] = Completer<Map<String, dynamic>>()).future;
+    }
+    return super.metricsBreakdown(
+      dim: dim,
+      range: range,
+      origin: origin,
+      limit: limit,
+      sort: sort,
+    );
+  }
+
+  Future<void> complete(String range, String key) async {
+    final result = await super.metricsBreakdown(dim: 'domain', range: range);
+    final item = Map<String, dynamic>.of((result['items'] as List).first)
+      ..['key'] = key;
+    pending.remove(range)!.complete({
+      ...result,
+      'items': [item],
+    });
+  }
+}
 
 void main() {
   void setDesktopSize(WidgetTester tester) {
@@ -102,6 +138,33 @@ void main() {
     expect(find.text('104.18.7.192'), findsOneWidget);
     expect(find.text('openai.com'), findsNothing);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('late metrics reply cannot overwrite a newer filter', (
+    tester,
+  ) async {
+    setDesktopSize(tester);
+    final client = _DelayedMetricsClient();
+    await tester.pumpWidget(ZnetApp(client: client));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('监控与连接'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('metrics-tab-domain')));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('metrics-range-today')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('metrics-range-7d')));
+    await tester.pumpAndSettle();
+    expect(client.pending.keys, unorderedEquals(['today', '7d']));
+
+    await client.complete('7d', 'newer.example');
+    await tester.pumpAndSettle();
+    expect(find.text('newer.example'), findsOneWidget);
+    await client.complete('today', 'older.example');
+    await tester.pumpAndSettle();
+    expect(find.text('older.example'), findsNothing);
+    expect(find.text('newer.example'), findsOneWidget);
   });
 
   testWidgets('connections tab toggles active and closed records with bytes', (

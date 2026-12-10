@@ -77,6 +77,8 @@ extension _ConsolePageExt on _DashboardState {
         ? '单 TUN 接管运行中'
         : paused
         ? '已暂停接管（系统直连）'
+        : phase == 'restore-failed'
+        ? '系统网络还原失败'
         : phase == 'degraded'
         ? '仅控制面（空跑）'
         : '未连接';
@@ -1259,7 +1261,7 @@ extension _ConsolePageExt on _DashboardState {
               ? null
               : () => _action(
                   () => _client.subscriptionRefresh(id: '${sub['id']}'),
-                  (_) => '订阅已刷新',
+                  (result) => subscriptionRefreshWarning(result) ?? '订阅已刷新',
                 ),
           icon: const Icon(Icons.refresh, size: 16),
         ),

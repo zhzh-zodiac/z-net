@@ -242,7 +242,8 @@ async fn serve_routed_connection(
     udp: UdpRelay,
     handshake_timeout: Duration,
 ) -> io::Result<()> {
-    let (command, target) = tokio::time::timeout(handshake_timeout, async {
+    let deadline = tokio::time::Instant::now() + handshake_timeout;
+    let (command, target) = tokio::time::timeout_at(deadline, async {
         negotiate_auth(&mut client, &acl.socks5_auth())
             .await
             .map_err(io::Error::other)?;
@@ -254,7 +255,19 @@ async fn serve_routed_connection(
     }
     let dial_started = std::time::Instant::now();
     let router = router.read().unwrap().clone();
-    let upstream = match router.router.dial(Some(&exit.outbound), &target).await {
+    let (id, cancel) = exit
+        .registry
+        .register(exit.connection_record(target.to_string(), peer));
+    let _registration = RegisteredConnection {
+        registry: &exit.registry,
+        id,
+    };
+    let dial = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Ok(()),
+        result = router.router.dial_before(Some(&exit.outbound), &target, deadline) => result,
+    };
+    let upstream = match dial {
         Ok((_, conn)) => conn,
         Err(err) => {
             if let Some(metrics) = exit.registry.metrics() {
@@ -265,14 +278,17 @@ async fn serve_routed_connection(
                     crate::metrics::engine::now_unix_secs(),
                 );
             }
-            reply(&mut client, 5).await?;
-            return Err(io::Error::other(err.to_string()));
+            if err.kind() != io::ErrorKind::TimedOut {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Ok(()),
+                    _ = tokio::time::timeout_at(deadline, reply(&mut client, 5)) => {}
+                }
+            }
+            return Err(err);
         }
     };
     let dial_ms = dial_started.elapsed().as_millis().min(u32::MAX as u128) as u32;
-    let (id, cancel) = exit
-        .registry
-        .register(exit.connection_record(target.to_string(), peer));
     exit.registry.set_dial_latency(id, dial_ms);
     if let Some(metrics) = exit.registry.metrics() {
         metrics.record_dial_result(
@@ -283,14 +299,10 @@ async fn serve_routed_connection(
         );
     }
     let metric_handle = exit.registry.metric_handle(id);
-    let _registration = RegisteredConnection {
-        registry: &exit.registry,
-        id,
-    };
     tokio::select! {
         _ = cancel.cancelled() => Ok(()),
         result = async {
-            reply(&mut client, 0).await?;
+            tokio::time::timeout_at(deadline, reply(&mut client, 0)).await??;
             let (client_read, client_write) =
                 client.into_split().ok_or(io::ErrorKind::Unsupported)?;
             let (upstream_read, upstream_write) =
@@ -1254,6 +1266,69 @@ mod tests {
             matches!(error, znet_core::NetError::Protocol(message) if message.ends_with("code 7"))
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn pending_tcp_setup_is_registered_and_can_be_cancelled_or_timed_out() {
+        for cancel in [false, true] {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let mock = Arc::new(MockTransport::new());
+                let local = Endpoint::loopback(10804);
+                let proxy = Endpoint::loopback(8080);
+                let mut proxy_listener = mock.listen(proxy).await.unwrap();
+                let mut listener = mock.listen(local).await.unwrap();
+                let mut client = mock.dial(local).await.unwrap();
+                let (server, _) = listener.accept().await.unwrap();
+                let registry = Arc::new(ConnectionRegistry::new());
+                let mut router = LineRouter::new();
+                router.insert("http", Line::http(mock.clone(), proxy));
+                let task_registry = registry.clone();
+                let task = tokio::spawn(async move {
+                    serve_routed_connection(
+                        server,
+                        test_router(router),
+                        &RoutedExit {
+                            id: "test".into(),
+                            outbound: "http".into(),
+                            registry: task_registry,
+                            udp_limits: UdpLimits::default(),
+                        },
+                        &ExitAcl::loopback_only(),
+                        local.ip(),
+                        UdpRelay {
+                            transport: mock,
+                            bind: Endpoint::loopback(0),
+                        },
+                        if cancel {
+                            Duration::from_secs(10)
+                        } else {
+                            Duration::from_millis(500)
+                        },
+                    )
+                    .await
+                });
+                client
+                    .write_all(&[5, 1, 0, 5, 1, 0, 1, 192, 0, 2, 1, 0, 80])
+                    .await
+                    .unwrap();
+                let mut upstream = proxy_listener.accept().await.unwrap().0;
+                assert_eq!(registry.snapshot().len(), 1);
+                if cancel {
+                    assert_eq!(registry.converge_all(), 1);
+                    task.await.unwrap().unwrap();
+                } else {
+                    assert_eq!(
+                        task.await.unwrap().unwrap_err().kind(),
+                        io::ErrorKind::TimedOut
+                    );
+                }
+                assert!(registry.snapshot().is_empty());
+                let mut bytes = [0; 256];
+                while upstream.read(&mut bytes).await.unwrap() != 0 {}
+            })
+            .await
+            .unwrap();
+        }
     }
 
     #[tokio::test]

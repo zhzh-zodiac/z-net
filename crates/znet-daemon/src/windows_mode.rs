@@ -26,7 +26,7 @@ use znet_platform::{
     MAX_PACKET_LEN,
 };
 
-use super::tun_common::{FAKE_DNS_IP, PROXY_TUN_IPV4, PROXY_TUN_NET, PROXY_TUN_PREFIX};
+use super::tun_common::{proxy_virtual_routes, FAKE_DNS_IP, PROXY_TUN_IPV4, PROXY_TUN_PREFIX};
 use super::tun_runner::{
     HealthCheck, PacketWriter, PhysicalEndpoint, PlatformBackend, TakeoverSession,
 };
@@ -50,6 +50,24 @@ impl WindowsBackend {
             active_wintun_index: RwLock::new(None),
             active_route_pairs: RwLock::new(Vec::new()),
         }
+    }
+}
+
+fn windows_restore(
+    mut takeover: Takeover,
+    tun: Arc<WintunDevice>,
+) -> impl FnMut() -> Result<(), String> {
+    let mut tun = Some(tun);
+    move || {
+        // Stop the reader, but keep the adapter available for address/route retries.
+        if let Some(tun) = &tun {
+            tun.close();
+        }
+        takeover
+            .restore(&mut SystemRunner)
+            .map_err(|err| format!("Windows restore: {err}"))?;
+        tun.take();
+        Ok(())
     }
 }
 
@@ -97,6 +115,7 @@ impl PlatformBackend for WindowsBackend {
 
     fn enter_takeover(
         &self,
+        state: &DaemonState,
         config: &ZnetConfig,
         remote_subnets: &[IpNet],
         physical: Option<&PhysicalEndpoint>,
@@ -125,24 +144,15 @@ impl PlatformBackend for WindowsBackend {
         let mut pairs: Vec<CommandPair> = vec![
             tun.ipv4_address_pair(address, mask, previous_address)
                 .map_err(|e| e.to_string())?,
-            tun.mtu_pair(1500, previous_mtu)
+            tun.mtu_pair(u32::from(config.daemon.mtu), previous_mtu)
                 .map_err(|e| e.to_string())?,
         ];
 
         // 双 TUN 解耦：z-net 代理 TUN 只接管自身链路网段、Fake-IP 网段与互联网 /1；
         // EasyTier 虚拟网与对端子网由 EasyTier 原生 TUN 自行维护。
-        let mut virtual_nets = vec![PROXY_TUN_NET
-            .parse::<IpNet>()
-            .expect("valid proxy tun cidr")];
-        if config.dns.enabled {
-            let fake_cidr = config.dns.fake_ip_range.trunc();
-            if !virtual_nets.contains(&fake_cidr) {
-                virtual_nets.push(fake_cidr);
-            }
-        }
         let routes = WindowsRoutePlan::build(
             index,
-            virtual_nets,
+            proxy_virtual_routes(&config.dns),
             std::iter::empty::<IpNet>(),
             config.daemon.capture_internet,
         )
@@ -196,14 +206,18 @@ impl PlatformBackend for WindowsBackend {
             }
         });
 
-        let mut takeover = match Takeover::apply(&pairs, &mut runner) {
-            Ok(takeover) => takeover,
-            Err(err) => {
-                tun.close();
-                drop(tun);
-                return Err(format!("Windows takeover: {err}"));
+        let mut takeover = Takeover::default();
+        if let Err(err) = takeover.apply_pairs(&pairs, &mut runner) {
+            tun.close();
+            let message = format!("Windows takeover: {err}");
+            if !takeover.is_empty() {
+                state.retain_failed_restore(
+                    message.clone(),
+                    Box::new(windows_restore(takeover, tun)),
+                );
             }
-        };
+            return Err(message);
+        }
         *self
             .active_wintun_index
             .write()
@@ -214,23 +228,14 @@ impl PlatformBackend for WindowsBackend {
             .unwrap_or_else(|e| e.into_inner()) = route_pairs;
         println!("tun          znet0 (index {index})");
 
-        let restore_tun = Arc::clone(&tun);
+        let restore = windows_restore(takeover, Arc::clone(&tun));
         Ok(TakeoverSession::new(
             "znet0".to_owned(),
             Arc::new(WintunWriter(tun)),
             Some(physical.clone()),
             Some(rx),
             true,
-            move || {
-                // 先通知读线程退出，趁 znet0 适配器仍在时执行路由与 NRPT 还原，最后销毁适配器。
-                restore_tun.close();
-                let mut runner = SystemRunner;
-                let restore = takeover
-                    .restore(&mut runner)
-                    .map_err(|e| format!("Windows restore: {e}"));
-                drop(restore_tun);
-                restore
-            },
+            restore,
         ))
     }
 

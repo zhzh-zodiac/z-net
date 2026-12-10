@@ -169,8 +169,8 @@ impl Drop for TempDir {
 /// 真实进程是否还活着（子进程已被 `wait` 回收时 `ps` 会失败）。
 #[cfg(unix)]
 fn process_alive(pid: u32) -> bool {
-    Command::new("ps")
-        .args(["-p", &pid.to_string()])
+    Command::new("/bin/kill")
+        .args(["-0", &pid.to_string()])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
@@ -266,6 +266,43 @@ fn core_args_omit_optional_flags_by_default() {
 
 #[cfg(unix)]
 #[test]
+fn stop_waits_for_child_created_during_startup() {
+    let dir = TempDir::new("start-stop");
+    let pid_file = dir.path().join("pid");
+    let script = write_script(
+        dir.path(),
+        "core",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$$\" > '{pid}.tmp' && mv '{pid}.tmp' '{pid}'\nexec /bin/sleep 60\n",
+            pid = pid_file.display()
+        ),
+    );
+    let port = free_port();
+    let provider = Arc::new(
+        SubprocessEasyTierProvider::new(script).with_socks5(([127, 0, 0, 1], port).into()),
+    );
+    let starter = provider.clone();
+    let start = std::thread::spawn(move || starter.start(&config(port)));
+    let pid = wait_for(&pid_file, Duration::from_secs(5))
+        .trim()
+        .parse()
+        .unwrap();
+    let (started, ready) = std::sync::mpsc::channel();
+    let stopper = provider.clone();
+    let stop = std::thread::spawn(move || {
+        started.send(()).unwrap();
+        stopper.stop()
+    });
+    ready.recv_timeout(Duration::from_secs(1)).unwrap();
+    let _listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).unwrap();
+    start.join().unwrap().unwrap();
+    stop.join().unwrap().unwrap();
+    assert!(!provider.is_running());
+    assert!(!process_alive(pid));
+}
+
+#[cfg(unix)]
+#[test]
 fn native_tun_mode_spawns_config_file_and_waits_for_rpc_portal() {
     let dir = TempDir::new("native-tun");
     let (rpc_port, _held) = hold_listener();
@@ -279,11 +316,7 @@ fn native_tun_mode_spawns_config_file_and_waits_for_rpc_portal() {
         ),
     );
 
-    let mut cfg = EasyTierConfig::new(
-        "mac-a",
-        "zodiac_net",
-        "10.144.144.10/24".parse().unwrap(),
-    );
+    let mut cfg = EasyTierConfig::new("mac-a", "zodiac_net", "10.144.144.10/24".parse().unwrap());
     cfg.rpc_portal = format!("127.0.0.1:{rpc_port}");
     assert!(!cfg.no_tun, "default must be full native TUN mode");
 
@@ -304,6 +337,16 @@ fn native_tun_mode_spawns_config_file_and_waits_for_rpc_portal() {
         Some(cfg.rpc_portal.as_str()),
         "native TUN mode must pass --rpc-portal on argv: {lines:?}"
     );
+    use std::os::unix::fs::PermissionsExt;
+    let parent = toml_path.parent().unwrap();
+    assert_eq!(
+        std::fs::metadata(parent).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(&toml_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
     let toml = std::fs::read_to_string(&toml_path).unwrap();
     assert!(toml.contains("no_tun = false"), "{toml}");
     assert!(toml.contains("bind_device = true"), "{toml}");
@@ -311,7 +354,42 @@ fn native_tun_mode_spawns_config_file_and_waits_for_rpc_portal() {
 
     provider.stop().unwrap();
     assert!(!provider.is_running());
-    assert!(!toml_path.exists(), "temp toml must be cleaned up on stop");
+    assert!(
+        !parent.exists(),
+        "private config directory must be cleaned up on stop"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn config_directory_is_removed_when_core_exits_without_stop() {
+    let dir = TempDir::new("config-cleanup");
+    let (port, _held) = hold_listener();
+    let core = write_script(
+        dir.path(),
+        "easytier-core",
+        "#!/bin/sh\nwhile [ ! -f stop ]; do sleep 0.05; done\n",
+    );
+    let mut cfg = config(port);
+    cfg.no_tun = false;
+    let provider = SubprocessEasyTierProvider::new(core);
+    provider.start(&cfg).unwrap();
+    let path = provider
+        .lock()
+        .as_ref()
+        .unwrap()
+        .config_file
+        .as_ref()
+        .unwrap()
+        .path();
+    assert!(path.exists());
+    std::fs::write(dir.path().join("stop"), "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while path.parent().unwrap().exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!path.parent().unwrap().exists());
+    assert!(!provider.is_running());
 }
 
 #[cfg(unix)]

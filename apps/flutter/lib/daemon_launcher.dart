@@ -1,5 +1,5 @@
 import 'dart:async';
-import 'dart:convert';
+import 'dart:math';
 import 'dart:io';
 
 import 'daemon_client.dart';
@@ -16,6 +16,7 @@ class DaemonLauncher {
   String endpoint;
   final DaemonCommandRunner _commandRunner;
   Process? _ownedProcess;
+  TcpDaemonClient? _ownedTcpClient;
 
   static const String macosHelperSocket = '/var/run/znetd.sock';
   static const String macosHelperBinary = '/usr/local/libexec/znet/znetd';
@@ -126,8 +127,9 @@ class DaemonLauncher {
   /// Script run by the single elevated shell child process on macOS.
   static String macosHelperInstallScript(
     String daemonPath,
-    String configPath,
-  ) {
+    String configPath, {
+    int? controlUid,
+  }) {
     final daemon = _shQuote(daemonPath);
     final config = _shQuote(configPath);
     return '''
@@ -186,6 +188,7 @@ cat > "\$plist" <<'PLIST'
     <string>--config</string><string>/Library/Application Support/z-net/znet.toml</string>
     <string>--socket</string><string>/var/run/znetd.sock</string>
   </array>
+  ${controlUid == null ? '' : '<key>EnvironmentVariables</key><dict><key>ZNET_CONTROL_UID</key><string>$controlUid</string></dict>'}
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>SoftResourceLimits</key><dict>
@@ -237,7 +240,13 @@ exit 1
       tempDir = await Directory.systemTemp.createTemp('znet-macos-helper-');
       final script = File('${tempDir.path}/install.sh');
       await script.writeAsString(
-        macosHelperInstallScript(daemonPath, configPath),
+        macosHelperInstallScript(
+          daemonPath,
+          configPath,
+          controlUid: int.parse(
+            (await _commandRunner('/usr/bin/id', ['-u'])).stdout.toString().trim(),
+          ),
+        ),
       );
       final escapedPath = _appleScriptQuote(script.path);
       final appleScript =
@@ -283,17 +292,76 @@ exit 1
     final daemon = _psQuote(daemonPath);
     final config = _psQuote(configPath);
     return '''
+param([string]\$ControlUserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
 \$ErrorActionPreference = 'Stop'
-\$targetDir = 'C:\\ProgramData\\z-net'
-\$target = Join-Path \$targetDir 'znet.toml'
+\$sourceDaemon = '$daemon'
+\$DistDir = Split-Path -Parent \$sourceDaemon
 \$source = '$config'
-\$sourceDir = Split-Path -Parent \$source
-New-Item -ItemType Directory -Force -Path \$targetDir | Out-Null
+\$programFiles = [Environment]::GetFolderPath('ProgramFiles')
+\$installRoot = Join-Path \$programFiles 'z-net'
+\$systemSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+\$adminsSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+\$userSid = [Security.Principal.SecurityIdentifier]::new(\$ControlUserSid)
+\$privateAcl = [Security.AccessControl.DirectorySecurity]::new()
+\$privateAcl.SetOwner(\$adminsSid)
+\$privateAcl.SetAccessRuleProtection(\$true, \$false)
+foreach (\$sid in @(\$systemSid, \$adminsSid)) {
+  \$privateAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+    \$sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+}
+# Prevent a split-token administrator from receiving implicit WRITE_DAC as a file owner.
+\$ownerRights = [Security.Principal.SecurityIdentifier]::new('S-1-3-4')
+\$privateAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+  \$ownerRights, 'ReadPermissions', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+\$installAcl = [Security.AccessControl.DirectorySecurity]::new()
+\$installAcl.SetSecurityDescriptorSddlForm(\$privateAcl.GetSecurityDescriptorSddlForm('All'))
+\$installAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+  \$userSid, 'ReadAndExecute', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+
+function Open-ProtectedDirectory(\$path, \$security) {
+  if (-not (Test-Path -LiteralPath \$path)) {
+    [IO.Directory]::CreateDirectory(\$path, \$security) | Out-Null
+  }
+  \$item = Get-Item -LiteralPath \$path -Force
+  \$actual = Get-Acl -LiteralPath \$path
+  \$properties = @('IdentityReference', 'FileSystemRights', 'AccessControlType',
+    'InheritanceFlags', 'PropagationFlags', 'IsInherited')
+  \$expectedRules = \$security.GetAccessRules(\$true, \$true, [Security.Principal.SecurityIdentifier])
+  \$actualRules = \$actual.GetAccessRules(\$true, \$true, [Security.Principal.SecurityIdentifier])
+  if (-not \$item.PSIsContainer -or (\$item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+      \$actual.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin @(\$adminsSid.Value, \$systemSid.Value) -or
+      -not \$actual.AreAccessRulesProtected -or -not \$actualRules.Count -or
+      (Compare-Object \$expectedRules \$actualRules -Property \$properties)) {
+    throw "Unexpected owner, ACL or reparse point at \$path"
+  }
+}
+Open-ProtectedDirectory \$installRoot \$installAcl
+\$configDir = Join-Path \$installRoot 'config'
+Open-ProtectedDirectory \$configDir \$installAcl
+\$target = Join-Path \$configDir 'znet.toml'
+\$binDir = Join-Path \$installRoot ('bin-' + [Guid]::NewGuid().ToString('N'))
+Open-ProtectedDirectory \$binDir \$installAcl
+foreach (\$name in @('znetd.exe', 'znet-cli.exe', 'wintun.dll', 'easytier-core.exe', 'easytier-cli.exe', 'Packet.dll')) {
+  \$inputFile = if (\$name -eq 'znetd.exe') { \$sourceDaemon } else { Join-Path \$DistDir \$name }
+  if (Test-Path -LiteralPath \$inputFile -PathType Leaf) {
+    # Copy bytes into a newly created file so the destination inherits its ACL.
+    [IO.File]::WriteAllBytes((Join-Path \$binDir \$name), [IO.File]::ReadAllBytes(\$inputFile))
+  } elseif (\$name -in @('znetd.exe', 'znet-cli.exe', 'wintun.dll')) {
+    throw "Missing \$inputFile"
+  }
+}
+\$daemon = Join-Path \$binDir 'znetd.exe'
+\$cli = Join-Path \$binDir 'znet-cli.exe'
+\$legacy = 'C:\\ProgramData\\z-net\\znet.toml'
+if (-not (Test-Path -LiteralPath \$target) -and (Test-Path -LiteralPath \$legacy) -and
+    (-not (Test-Path -LiteralPath \$source) -or ((Get-Item -LiteralPath \$legacy).LastWriteTimeUtc -gt (Get-Item -LiteralPath \$source).LastWriteTimeUtc))) {
+  \$source = \$legacy
+}
 if (-not (Test-Path -LiteralPath \$target) -or ((Test-Path -LiteralPath \$source) -and ((Get-Item -LiteralPath \$source).LastWriteTimeUtc -gt (Get-Item -LiteralPath \$target).LastWriteTimeUtc))) {
-  Copy-Item -LiteralPath \$source -Destination \$target -Force
-  \$sourceSubs = Join-Path \$sourceDir 'subscriptions'
+  [IO.File]::WriteAllBytes(\$target, [IO.File]::ReadAllBytes(\$source))
+  \$sourceSubs = Join-Path (Split-Path -Parent \$source) 'subscriptions'
   if (Test-Path -LiteralPath \$sourceSubs) {
-    \$targetSubs = Join-Path \$targetDir 'subscriptions'
+    \$targetSubs = Join-Path \$configDir 'subscriptions'
     New-Item -ItemType Directory -Force -Path \$targetSubs | Out-Null
     Copy-Item -Path (Join-Path \$sourceSubs '*') -Destination \$targetSubs -Recurse -Force -ErrorAction SilentlyContinue
   }
@@ -306,9 +374,20 @@ if (Get-Service -Name ZNetDaemon -ErrorAction SilentlyContinue) {
   for (\$i = 0; \$i -lt 30 -and (Get-Service ZNetDaemon -ErrorAction SilentlyContinue); \$i++) { Start-Sleep -Seconds 1 }
   if (Get-Service ZNetDaemon -ErrorAction SilentlyContinue) { throw 'Service is still pending deletion' }
 }
-\$binPath = '"$daemon" --service --config "C:\\ProgramData\\z-net\\znet.toml" --socket tcp://127.0.0.1:17777'
-sc.exe create ZNetDaemon binPath= \$binPath start= auto obj= LocalSystem | Out-Null
-if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
+\$secret = New-Object byte[] 32
+\$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+try { \$rng.GetBytes(\$secret) } finally { \$rng.Dispose() }
+\$tokenPath = Join-Path \$installRoot 'control.token'
+\$tokenStage = Join-Path \$installRoot ('token-' + [Guid]::NewGuid().ToString('N'))
+[IO.File]::WriteAllText(\$tokenStage, [BitConverter]::ToString(\$secret).Replace('-', '').ToLowerInvariant())
+if (Test-Path -LiteralPath \$tokenPath) {
+  [IO.File]::Replace(\$tokenStage, \$tokenPath, \$null)
+} else {
+  [IO.File]::Move(\$tokenStage, \$tokenPath)
+}
+\$binPath = '"{0}" --service --config "{1}" --socket tcp://127.0.0.1:17777' -f \$daemon, \$target
+# The default SCM account for New-Service is LocalSystem.
+New-Service -Name ZNetDaemon -BinaryPathName \$binPath -DisplayName 'z-net daemon' -StartupType Automatic | Out-Null
 sc.exe failure ZNetDaemon reset= 86400 actions= restart/5000/restart/10000/restart/30000 | Out-Null
 if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
 sc.exe start ZNetDaemon | Out-Null
@@ -337,9 +416,10 @@ if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
       // -File value keeps paths containing spaces intact in Windows PowerShell.
       final scriptArgument = _psQuote('"${script.path}"');
       final command =
+          "\$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; "
           "\$p = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden "
           "-PassThru -Wait -ArgumentList @('-NoProfile','-ExecutionPolicy',"
-          "'Bypass','-File','$scriptArgument'); exit \$p.ExitCode";
+          "'Bypass','-File','$scriptArgument','-ControlUserSid',\$sid); exit \$p.ExitCode";
       final result = await _commandRunner('powershell.exe', [
         '-NoProfile',
         '-Command',
@@ -390,16 +470,21 @@ exit 0
 #!/bin/bash
 set +e
 launchctl bootout system/com.znet.daemon 2>/dev/null || true
-pkill -9 znetd easytier-core 2>/dev/null || true
+pkill -9 -x znetd 2>/dev/null || true
+pkill -9 -x easytier-core 2>/dev/null || true
+for attempt in 1 2 3 4 5; do
+  pgrep -x znetd >/dev/null || break
+  sleep 0.2
+done
+if pgrep -x znetd >/dev/null; then
+  echo "znetd is still running; network reset aborted." >&2
+  exit 1
+fi
 route -n delete -net 0.0.0.0/1 2>/dev/null || true
 route -n delete -net 128.0.0.0/1 2>/dev/null || true
 route -n delete -net 198.18.0.0/15 2>/dev/null || true
 route -n delete -net 10.144.144.0/24 2>/dev/null || true
-networksetup -listallnetworkservices 2>/dev/null | tail -n +2 | grep -v '^\*' | while IFS= read -r s; do
-  if networksetup -getdnsservers "$s" 2>/dev/null | grep -qx '198.18.0.1'; then
-    networksetup -setdnsservers "$s" Empty 2>/dev/null || true
-  fi
-done
+/usr/local/libexec/znet/znetd --restore-macos-dns || exit 1
 dscacheutil -flushcache 2>/dev/null || true
 killall -HUP mDNSResponder 2>/dev/null || true
 exit 0
@@ -558,13 +643,23 @@ auto_takeover = false
       '--socket',
       endpoint,
     ];
+    final tcpClient = client is TcpDaemonClient ? client : null;
+    final random = Random.secure();
+    final runtimeToken = tcpClient == null
+        ? null
+        : Platform.environment['ZNET_CONTROL_TOKEN'] ??
+            List.generate(32, (_) => random.nextInt(256)
+                .toRadixString(16).padLeft(2, '0')).join();
     final process = await Process.start(
       executable,
       args,
       runInShell: false,
+      environment: runtimeToken == null ? null : {'ZNET_CONTROL_TOKEN': runtimeToken},
       mode: ProcessStartMode.normal,
     );
     _ownedProcess = process;
+    _ownedTcpClient = tcpClient;
+    tcpClient?.runtimeToken = runtimeToken;
     unawaited(process.stdout.drain<void>());
     unawaited(process.stderr.drain<void>());
 
@@ -576,6 +671,8 @@ auto_takeover = false
     while (DateTime.now().isBefore(deadline)) {
       if (exitCode != null) {
         _ownedProcess = null;
+        _ownedTcpClient = null;
+        tcpClient?.runtimeToken = null;
         return false;
       }
       if (await _isAlive(client)) return true;
@@ -589,6 +686,8 @@ auto_takeover = false
       await exited;
     }
     _ownedProcess = null;
+    _ownedTcpClient = null;
+    tcpClient?.runtimeToken = null;
     return false;
   }
 
@@ -603,63 +702,31 @@ auto_takeover = false
   /// that ignores the request, are killed.
   Future<void> shutdownGracefully() async {
     final process = _ownedProcess;
+    final tcpClient = _ownedTcpClient;
     _ownedProcess = null;
+    _ownedTcpClient = null;
     if (process == null) {
-      Socket? socket;
       try {
-        final uri = Uri.tryParse(endpoint);
-        socket =
-            uri != null &&
-                uri.scheme == 'tcp' &&
-                uri.host.isNotEmpty &&
-                uri.hasPort
-            ? await Socket.connect(
-                uri.host,
-                uri.port,
-                timeout: const Duration(seconds: 1),
-              )
-            : await Socket.connect(
-                InternetAddress(endpoint, type: InternetAddressType.unix),
-                0,
-                timeout: const Duration(seconds: 1),
-              );
-        final reply = socket
-            .cast<List<int>>()
-            .transform(utf8.decoder)
-            .transform(const LineSplitter())
-            .first
-            .timeout(const Duration(seconds: 2));
-        socket.write('{"cmd":"set-takeover","enabled":false}\n');
-        await socket.flush().timeout(const Duration(seconds: 1));
-        DaemonProtocol.decode(await reply);
+        await createDaemonClient(
+          endpoint,
+          timeout: const Duration(seconds: 2),
+        ).setTakeover(false);
       } catch (_) {
         // The external service may already be stopped.
-      } finally {
-        socket?.destroy();
       }
       return;
     }
-    final uri = Uri.tryParse(endpoint);
-    if (uri?.scheme != 'tcp' || uri!.host.isEmpty || !uri.hasPort) {
+    if (tcpClient == null) {
       process.kill();
       return;
     }
-    Socket? socket;
     try {
-      socket = await Socket.connect(
-        uri.host,
-        uri.port,
-        timeout: const Duration(seconds: 1),
-      );
-      socket.write('{"cmd":"shutdown"}\n');
-      await socket.flush().timeout(const Duration(seconds: 1));
-      socket.destroy();
-      socket = null;
+      await tcpClient.request('shutdown', const {}, const Duration(seconds: 2));
       await process.exitCode.timeout(const Duration(seconds: 6));
     } catch (_) {
       process.kill();
     } finally {
-      socket?.destroy();
+      tcpClient.runtimeToken = null;
     }
   }
 
@@ -727,8 +794,14 @@ auto_takeover = false
     }
     final configFile = File('${dataDir.path}${sep}znet.toml');
     if (Platform.isWindows) {
-      final serviceDir = Directory(r'C:\ProgramData\z-net');
-      final serviceConfig = File(r'C:\ProgramData\z-net\znet.toml');
+      final installed = windowsServiceDirectory();
+      final installedConfig = installed == null
+          ? null
+          : File('$installed${sep}config${sep}znet.toml');
+      final serviceConfig = installedConfig?.existsSync() == true
+          ? installedConfig!
+          : File(r'C:\ProgramData\z-net\znet.toml');
+      final serviceDir = serviceConfig.parent;
       if (serviceConfig.existsSync()) {
         final serviceNewer =
             !configFile.existsSync() ||
