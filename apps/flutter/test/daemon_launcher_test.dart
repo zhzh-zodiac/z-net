@@ -31,6 +31,10 @@ void main() {
     expect(script, contains("'wintun.dll'"));
     expect(script, contains('control.token'));
     expect(script, contains('RandomNumberGenerator'));
+    expect(script, contains(r'Set-Acl -LiteralPath $path -AclObject $security'));
+    expect(script, contains('ErrorLogPath'));
+    expect(script, contains('Get-Process -Name znetd'));
+    expect(script, contains("WaitForStatus('Running'"));
     expect(script, isNot(contains(r'"C:\Portable App\znetd.exe" --service')));
   });
 

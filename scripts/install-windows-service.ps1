@@ -35,16 +35,25 @@ function Open-ProtectedDirectory($path, $security) {
     [IO.Directory]::CreateDirectory($path, $security) | Out-Null
   }
   $item = Get-Item -LiteralPath $path -Force
+  if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    throw "Unexpected owner, ACL or reparse point at $path"
+  }
   $actual = Get-Acl -LiteralPath $path
   $properties = @('IdentityReference', 'FileSystemRights', 'AccessControlType',
     'InheritanceFlags', 'PropagationFlags', 'IsInherited')
   $expectedRules = $security.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
   $actualRules = $actual.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
-  if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-      $actual.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin @($adminsSid.Value, $systemSid.Value) -or
+  if ($actual.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin @($adminsSid.Value, $systemSid.Value) -or
       -not $actual.AreAccessRulesProtected -or -not $actualRules.Count -or
       (Compare-Object $expectedRules $actualRules -Property $properties)) {
-    throw "Unexpected owner, ACL or reparse point at $path"
+    Set-Acl -LiteralPath $path -AclObject $security
+    $actual = Get-Acl -LiteralPath $path
+    $actualRules = $actual.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+    if ($actual.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin @($adminsSid.Value, $systemSid.Value) -or
+        -not $actual.AreAccessRulesProtected -or -not $actualRules.Count -or
+        (Compare-Object $expectedRules $actualRules -Property $properties)) {
+      throw "Unexpected owner, ACL or reparse point at $path"
+    }
   }
 }
 Open-ProtectedDirectory $installRoot $installAcl
@@ -86,6 +95,7 @@ if (Get-Service -Name ZNetDaemon -ErrorAction SilentlyContinue) {
   for ($i = 0; $i -lt 30 -and (Get-Service ZNetDaemon -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Seconds 1 }
   if (Get-Service ZNetDaemon -ErrorAction SilentlyContinue) { throw 'Service is still pending deletion' }
 }
+Get-Process -Name znetd -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 $secret = New-Object byte[] 32
 $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
 try { $rng.GetBytes($secret) } finally { $rng.Dispose() }

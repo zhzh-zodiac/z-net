@@ -292,8 +292,12 @@ exit 1
     final daemon = _psQuote(daemonPath);
     final config = _psQuote(configPath);
     return '''
-param([string]\$ControlUserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+param(
+  [string]\$ControlUserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value,
+  [string]\$ErrorLogPath = ''
+)
 \$ErrorActionPreference = 'Stop'
+try {
 \$sourceDaemon = '$daemon'
 \$DistDir = Split-Path -Parent \$sourceDaemon
 \$source = '$config'
@@ -323,16 +327,25 @@ function Open-ProtectedDirectory(\$path, \$security) {
     [IO.Directory]::CreateDirectory(\$path, \$security) | Out-Null
   }
   \$item = Get-Item -LiteralPath \$path -Force
+  if (-not \$item.PSIsContainer -or (\$item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    throw "Unexpected owner, ACL or reparse point at \$path"
+  }
   \$actual = Get-Acl -LiteralPath \$path
   \$properties = @('IdentityReference', 'FileSystemRights', 'AccessControlType',
     'InheritanceFlags', 'PropagationFlags', 'IsInherited')
   \$expectedRules = \$security.GetAccessRules(\$true, \$true, [Security.Principal.SecurityIdentifier])
   \$actualRules = \$actual.GetAccessRules(\$true, \$true, [Security.Principal.SecurityIdentifier])
-  if (-not \$item.PSIsContainer -or (\$item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-      \$actual.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin @(\$adminsSid.Value, \$systemSid.Value) -or
+  if (\$actual.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin @(\$adminsSid.Value, \$systemSid.Value) -or
       -not \$actual.AreAccessRulesProtected -or -not \$actualRules.Count -or
       (Compare-Object \$expectedRules \$actualRules -Property \$properties)) {
-    throw "Unexpected owner, ACL or reparse point at \$path"
+    Set-Acl -LiteralPath \$path -AclObject \$security
+    \$actual = Get-Acl -LiteralPath \$path
+    \$actualRules = \$actual.GetAccessRules(\$true, \$true, [Security.Principal.SecurityIdentifier])
+    if (\$actual.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin @(\$adminsSid.Value, \$systemSid.Value) -or
+        -not \$actual.AreAccessRulesProtected -or -not \$actualRules.Count -or
+        (Compare-Object \$expectedRules \$actualRules -Property \$properties)) {
+      throw "Unexpected owner, ACL or reparse point at \$path"
+    }
   }
 }
 Open-ProtectedDirectory \$installRoot \$installAcl
@@ -374,6 +387,7 @@ if (Get-Service -Name ZNetDaemon -ErrorAction SilentlyContinue) {
   for (\$i = 0; \$i -lt 30 -and (Get-Service ZNetDaemon -ErrorAction SilentlyContinue); \$i++) { Start-Sleep -Seconds 1 }
   if (Get-Service ZNetDaemon -ErrorAction SilentlyContinue) { throw 'Service is still pending deletion' }
 }
+Get-Process -Name znetd -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 \$secret = New-Object byte[] 32
 \$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
 try { \$rng.GetBytes(\$secret) } finally { \$rng.Dispose() }
@@ -392,6 +406,13 @@ sc.exe failure ZNetDaemon reset= 86400 actions= restart/5000/restart/10000/resta
 if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
 sc.exe start ZNetDaemon | Out-Null
 if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
+(Get-Service ZNetDaemon).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+} catch {
+  if (\$ErrorLogPath) {
+    try { [IO.File]::WriteAllText(\$ErrorLogPath, \$_.Exception.Message) } catch {}
+  }
+  throw
+}
 ''';
   }
 
@@ -404,10 +425,14 @@ if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
     if (_ownedProcess != null) await shutdownGracefully();
 
     Directory? tempDir;
+    String? installError;
     try {
       tempDir = await Directory.systemTemp.createTemp('znet-service-');
       final script = File(
         '${tempDir.path}${Platform.pathSeparator}install.ps1',
+      );
+      final errorLog = File(
+        '${tempDir.path}${Platform.pathSeparator}install-error.txt',
       );
       await script.writeAsString(
         windowsServiceInstallScript(daemonPath, configPath),
@@ -415,21 +440,30 @@ if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
       // Start-Process joins ArgumentList into one command line. Quoting the
       // -File value keeps paths containing spaces intact in Windows PowerShell.
       final scriptArgument = _psQuote('"${script.path}"');
+      final errorLogArgument = _psQuote('"${errorLog.path}"');
       final command =
           "\$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; "
           "\$p = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden "
           "-PassThru -Wait -ArgumentList @('-NoProfile','-ExecutionPolicy',"
-          "'Bypass','-File','$scriptArgument','-ControlUserSid',\$sid); exit \$p.ExitCode";
+          "'Bypass','-File','$scriptArgument','-ControlUserSid',\$sid,'-ErrorLogPath','$errorLogArgument'); exit \$p.ExitCode";
       final result = await _commandRunner('powershell.exe', [
         '-NoProfile',
         '-Command',
         command,
       ]);
       if (result.exitCode == 0) {
-        final deadline = DateTime.now().add(const Duration(seconds: 10));
+        if (client is TcpDaemonClient) {
+          client.runtimeToken = null;
+        }
+        final deadline = DateTime.now().add(const Duration(seconds: 15));
         while (DateTime.now().isBefore(deadline)) {
           if (await _isAlive(client)) return true;
           await Future<void>.delayed(const Duration(milliseconds: 250));
+        }
+      } else if (await errorLog.exists()) {
+        final message = (await errorLog.readAsString()).trim();
+        if (message.isNotEmpty) {
+          installError = message;
         }
       }
     } catch (_) {
@@ -445,6 +479,9 @@ if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
     try {
       await ensureRunning(client);
     } catch (_) {}
+    if (installError != null) {
+      throw DaemonException(installError);
+    }
     return false;
   }
 
