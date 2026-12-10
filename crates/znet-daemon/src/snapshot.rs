@@ -16,6 +16,8 @@ pub struct ConfigSnapshot {
     #[serde(default)]
     pub scene_groups: Vec<SceneGroup>,
     pub fake_ip_filter: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_default_fake_ip_filter: Option<bool>,
     pub bypass: BypassConfig,
     /// Advertised application exits. Credentials and local bridge details are excluded.
     pub shared_lines: Vec<SharedLineMetadata>,
@@ -108,6 +110,8 @@ impl ConfigSnapshot {
             scenes,
             scene_groups,
             fake_ip_filter: config.dns.fake_ip_filter.clone(),
+            include_default_fake_ip_filter: (!config.dns.include_default_fake_ip_filter)
+                .then_some(false),
             bypass: config.bypass.clone(),
             shared_lines,
         }
@@ -179,7 +183,11 @@ impl ConfigSnapshot {
             next.scenes.clear();
             next.scene_groups.retain(SceneGroup::is_subscription);
             next.dns.fake_ip_filter.clear();
+            next.dns.include_default_fake_ip_filter =
+                self.include_default_fake_ip_filter.unwrap_or(true);
             next.bypass = BypassConfig::default();
+        } else if let Some(include_defaults) = self.include_default_fake_ip_filter {
+            next.dns.include_default_fake_ip_filter = include_defaults;
         }
         for outbound in &self.outbounds {
             upsert(&mut next.outbounds, outbound.clone(), |o| {
@@ -357,6 +365,46 @@ cidrs = ["192.168.9.0/24"]
         assert_eq!(snap.scenes[0].rules.len(), 1);
         assert_eq!(snap.fake_ip_filter, ["login.example.com"]);
         assert_eq!(snap.bypass.cidrs.len(), 1);
+    }
+
+    #[test]
+    fn default_fake_ip_filter_setting_is_omitted_from_json_and_toml() {
+        let source = config("old");
+        let snapshot = ConfigSnapshot::export(&source);
+        for serialized in [
+            serde_json::to_string(&source.dns).unwrap(),
+            toml::to_string(&source.dns).unwrap(),
+            serde_json::to_string(&snapshot).unwrap(),
+            toml::to_string(&snapshot).unwrap(),
+        ] {
+            assert!(!serialized.contains("include_default_fake_ip_filter"));
+        }
+    }
+
+    #[test]
+    fn snapshot_preserves_fake_ip_filter_opt_out() {
+        let mut source = config("old");
+        source.dns.include_default_fake_ip_filter = false;
+        let mut json = serde_json::to_value(ConfigSnapshot::export(&source)).unwrap();
+        let snapshot: ConfigSnapshot = serde_json::from_value(json.clone()).unwrap();
+
+        let imported = snapshot
+            .apply(&config("new"), ImportMode::Replace)
+            .unwrap();
+        assert_eq!(
+            imported.dns.effective_fake_ip_filter(),
+            ["login.example.com"]
+        );
+
+        json.as_object_mut()
+            .unwrap()
+            .remove("include_default_fake_ip_filter");
+        let legacy: ConfigSnapshot = serde_json::from_value(json).unwrap();
+        assert_eq!(legacy.include_default_fake_ip_filter, None);
+        let merged = legacy.apply(&source, ImportMode::Merge).unwrap();
+        assert!(!merged.dns.include_default_fake_ip_filter);
+        let replaced = legacy.apply(&source, ImportMode::Replace).unwrap();
+        assert!(replaced.dns.include_default_fake_ip_filter);
     }
 
     #[test]

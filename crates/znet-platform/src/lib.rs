@@ -145,3 +145,86 @@ mod tests {
         assert!(report.warnings.is_empty());
     }
 }
+
+/// IPv4 routes that should use the physical gateway during Internet capture.
+/// Keep RFC1918 first, then DNS and peer hosts in first-seen order.
+pub fn ipv4_bypass_cidrs(
+    dns_upstreams: &[std::net::SocketAddr],
+    peers: &[String],
+) -> Vec<ipnet::Ipv4Net> {
+    use std::net::{IpAddr, SocketAddrV4};
+
+    let mut cidrs: Vec<ipnet::Ipv4Net> = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+        .map(|cidr| cidr.parse().expect("static RFC1918 CIDR"))
+        .into();
+    let fake_ip: ipnet::Ipv4Net = "198.18.0.0/15".parse().expect("static Fake-IP CIDR");
+    let dns_ips = dns_upstreams.iter().filter_map(|addr| match addr.ip() {
+        IpAddr::V4(ip) => Some(ip),
+        IpAddr::V6(_) => None,
+    });
+    let peer_ips = peers.iter().filter_map(|peer| {
+        let peer = peer.trim();
+        let endpoint = peer
+            .split_once("://")
+            .map_or(peer, |(_, endpoint)| endpoint);
+        let addr: SocketAddrV4 = endpoint.parse().ok()?;
+        let ip = *addr.ip();
+        (addr.port() != 0 && !ip.is_private()).then_some(ip)
+    });
+    for ip in dns_ips.chain(peer_ips) {
+        if !ip.is_loopback() && !ip.is_unspecified() && !fake_ip.contains(&ip) {
+            let host = ipnet::Ipv4Net::from(ip);
+            if !cidrs.contains(&host) {
+                cidrs.push(host);
+            }
+        }
+    }
+    cidrs
+}
+
+#[cfg(test)]
+mod bypass_tests {
+    use super::ipv4_bypass_cidrs;
+
+    #[test]
+    fn plans_private_networks_dns_and_literal_peers_in_stable_order() {
+        let dns = [
+            "192.168.1.53:53",
+            "8.8.8.8:53",
+            "8.8.8.8:5353",
+            "127.0.0.2:53",
+            "0.0.0.0:53",
+            "198.18.0.1:53",
+            "198.19.255.255:53",
+            "[::1]:53",
+        ]
+        .map(|addr| addr.parse().unwrap());
+        let peers = [
+            "tcp://42.192.37.88:11010",
+            "udp://42.192.37.88:11010",
+            "tcp://peer.example:11010",
+            "tcp://[::1]:11010",
+            "tcp://127.0.0.1:11010",
+            "udp://0.0.0.0:11010",
+            "tcp://10.144.144.1:11010",
+            "tcp://172.20.0.120:441",
+            "tcp://192.168.1.48:11010",
+            "tcp://8.8.8.8:11010",
+            " 123.249.30.95:11010 ",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            ipv4_bypass_cidrs(&dns, &peers),
+            [
+                "10.0.0.0/8",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "192.168.1.53/32",
+                "8.8.8.8/32",
+                "42.192.37.88/32",
+                "123.249.30.95/32"
+            ]
+            .map(|cidr| cidr.parse::<ipnet::Ipv4Net>().unwrap())
+        );
+    }
+}

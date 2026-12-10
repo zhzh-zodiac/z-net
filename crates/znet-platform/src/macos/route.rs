@@ -14,7 +14,7 @@
 
 use std::net::Ipv4Addr;
 
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv4Net};
 
 use crate::error::PlatformError;
 use crate::restore::{CommandPair, SystemCommand};
@@ -61,7 +61,15 @@ pub fn macos_ifscope_default_pair(gateway: Ipv4Addr, interface: &str) -> Command
     CommandPair::new(
         SystemCommand::new(
             "route",
-            ["-n", "add", "-net", "default", gw.as_str(), "-ifscope", interface],
+            [
+                "-n",
+                "add",
+                "-net",
+                "default",
+                gw.as_str(),
+                "-ifscope",
+                interface,
+            ],
         ),
         SystemCommand::new(
             "route",
@@ -305,6 +313,55 @@ pub fn parse_route_has_ifscope(output: &str, dev: &str) -> bool {
             .any(|line| line.trim().starts_with("flags:") && line.contains("IFSCOPE"))
 }
 
+/// Build a route through the physical gateway and its inverse.
+pub fn macos_gateway_bypass_pair(cidr: Ipv4Net, gateway: Ipv4Addr) -> CommandPair {
+    let (kind, destination) = if cidr.prefix_len() == 32 {
+        ("-host", cidr.addr().to_string())
+    } else {
+        ("-net", cidr.trunc().to_string())
+    };
+    let gateway = gateway.to_string();
+    let command =
+        |action| SystemCommand::new("route", ["-n", action, kind, &destination, &gateway]);
+    CommandPair::new(command("add"), command("delete"))
+}
+
+/// Read exact prefixes from numeric IPv4 netstat output. Darwin omits trailing
+/// zero octets and may omit the prefix length on octet-aligned destinations.
+pub fn parse_netstat_ipv4_prefixes(output: &str) -> std::collections::HashSet<Ipv4Net> {
+    netstat_ipv4_routes(output).map(|(prefix, _)| prefix).collect()
+}
+
+fn netstat_ipv4_routes(output: &str) -> impl Iterator<Item = (Ipv4Net, &str)> {
+    output.lines().filter_map(|line| {
+        let mut fields = line.split_whitespace();
+        let destination = fields.next()?;
+        let flags = fields.nth(1)?;
+        let interface = fields.next()?;
+        if flags.contains('I') || flags.contains('W') {
+            return None;
+        }
+        if destination == "default" {
+            return Some((Ipv4Net::default(), interface));
+        }
+        let (address, explicit_prefix) = match destination.split_once('/') {
+            Some((address, prefix)) => (address, Some(prefix.parse::<u8>().ok()?)),
+            None => (destination, None),
+        };
+        let mut octets = [0; 4];
+        let mut count = 0;
+        for part in address.split('.') {
+            *octets.get_mut(count)? = part.parse::<u8>().ok()?;
+            count += 1;
+        }
+        let prefix = explicit_prefix.unwrap_or(count as u8 * 8);
+        Some((
+            Ipv4Net::new(Ipv4Addr::from(octets), prefix).ok()?.trunc(),
+            interface,
+        ))
+    })
+}
+
 /// Run a network command with a bounded wait, including child cleanup on timeout.
 pub fn run_network_command(program: &str, args: &[&str]) -> Result<String, crate::PlatformError> {
     run_network_command_with_timeout(program, args, std::time::Duration::from_secs(3))
@@ -368,21 +425,33 @@ pub fn check_missing_takeover_routes(
     capture_internet: bool,
 ) -> Vec<(&'static str, Option<String>)> {
     let mut missing = Vec::new();
-    let mut probes: Vec<(&'static str, &'static str)> = Vec::new();
     if dns_enabled {
-        probes.push(("198.18.0.1 (fake-dns)", "198.18.0.1"));
+        let got = route_get_interface("198.18.0.1");
+        if got.as_deref() != Some(tun_name) {
+            missing.push(("198.18.0.1 (fake-dns)", got));
+        }
     }
     if capture_internet {
-        probes.push(("0.0.0.0/1 (via 1.1.1.1)", "1.1.1.1"));
-        probes.push(("128.0.0.0/1 (via 128.1.1.1)", "128.1.1.1"));
-    }
-    for (label, ip) in probes {
-        let got = route_get_interface(ip);
-        if got.as_deref() != Some(tun_name) {
-            missing.push((label, got));
+        if let Ok(output) = run_network_command("netstat", &["-rn", "-f", "inet"]) {
+            missing.extend(missing_capture_routes(&output, tun_name));
         }
     }
     missing
+}
+
+fn missing_capture_routes(output: &str, tun_name: &str) -> Vec<(&'static str, Option<String>)> {
+    let routes: Vec<_> = netstat_ipv4_routes(output).collect();
+    [CAPTURE_ROUTE_A, CAPTURE_ROUTE_B]
+        .into_iter()
+        .filter_map(|label| {
+            let prefix = label.parse().expect("valid capture prefix");
+            if routes.contains(&(prefix, tun_name)) {
+                return None;
+            }
+            let other = routes.iter().find(|(net, _)| *net == prefix);
+            Some((label, other.map(|(_, dev)| (*dev).to_owned())))
+        })
+        .collect()
 }
 
 /// 原地补回缺失或被系统/其他进程覆盖的 `utun` 路由（先 `add`，已存在时 `change`）。
@@ -412,6 +481,80 @@ pub fn reapply_route_specs(specs: &[RouteSpec]) -> (usize, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn netstat_prefixes_distinguish_exact_routes_from_covering_routes() {
+        let output = "\
+Routing tables
+
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            172.20.54.1        UGScg               en8
+10                 172.20.54.1        UGS                 en8
+10.144.144/24      utun0              USc                 utun0
+172.16/12          172.20.54.1        UGS                 en8
+192.168.110        utun0              USc                 utun0
+42.192.37.88       172.20.54.1        UGHS                en8
+123.249.30.95/32   172.20.54.1        UGS                 en8
+192.0.2            link#8             UCS                 en8
+198.51.100         172.20.54.1        UGScIg              en8
+198.51.100.1       aa:bb:cc:dd:ee:ff  UHLSW               en8
+198.51.100.2       aa:bb:cc:dd:ee:ff  UHLWI               en8
+";
+        let prefixes = parse_netstat_ipv4_prefixes(output);
+        for exact in [
+            "0.0.0.0/0",
+            "10.0.0.0/8",
+            "10.144.144.0/24",
+            "172.16.0.0/12",
+            "192.168.110.0/24",
+            "42.192.37.88/32",
+            "123.249.30.95/32",
+            "192.0.2.0/24",
+        ] {
+            assert!(prefixes.contains(&exact.parse().unwrap()), "{exact}");
+        }
+        assert_eq!(prefixes.len(), 8);
+        assert!(!prefixes.contains(&"192.168.0.0/16".parse().unwrap()));
+        assert!(!prefixes.contains(&"10.144.144.1/32".parse().unwrap()));
+    }
+
+    #[test]
+    fn capture_health_ignores_more_specific_host_bypasses() {
+        let output = "\
+0/1             utun7           USc    utun7
+128/1           utun7           USc    utun7
+1.1.1.1         192.0.2.1       UGHS   en8
+128.1.1.1       192.0.2.1       UGHS   en8
+";
+        assert!(missing_capture_routes(output, "utun7").is_empty());
+        assert_eq!(
+            missing_capture_routes(output, "utun8"),
+            vec![
+                ("0.0.0.0/1", Some("utun7".into())),
+                ("128.0.0.0/1", Some("utun7".into())),
+            ]
+        );
+    }
+
+    #[test]
+    fn gateway_bypass_commands_match_host_and_network_routes() {
+        let gw = "172.20.54.1".parse().unwrap();
+        for (cidr, target) in [
+            ("42.192.37.88/32", "-host 42.192.37.88"),
+            ("172.16.0.0/12", "-net 172.16.0.0/12"),
+        ] {
+            let pair = macos_gateway_bypass_pair(cidr.parse().unwrap(), gw);
+            assert_eq!(
+                pair.apply.display_line(),
+                format!("route -n add {target} {gw}")
+            );
+            assert_eq!(
+                pair.restore.unwrap().display_line(),
+                format!("route -n delete {target} {gw}")
+            );
+        }
+    }
 
     #[test]
     fn parse_route_get_interface_extracts_device_name() {

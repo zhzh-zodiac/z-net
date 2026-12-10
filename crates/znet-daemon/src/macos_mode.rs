@@ -18,13 +18,14 @@ use znet_daemon::logging;
 use znet_daemon::state::DaemonState;
 use znet_platform::macos::{
     check_missing_takeover_routes, cleanup_stale_fake_dns, ensure_ifscope_default_route,
-    has_ifscope_default_route, macos_ifscope_default_pair, probe_default_gateway,
-    reapply_route_specs, resolve_dns_service, snapshot_service_dns, utun_address_pair, DnsPlan,
-    RouteKind, RoutePlan, RouteSpec, TakeoverPlan, TunDevice,
+    has_ifscope_default_route, macos_gateway_bypass_pair, macos_ifscope_default_pair,
+    parse_netstat_ipv4_prefixes, probe_default_gateway, reapply_route_specs, resolve_dns_service,
+    snapshot_service_dns, utun_address_pair, DnsPlan, RouteKind, RoutePlan, RouteSpec,
+    TakeoverPlan, TunDevice,
 };
 use znet_platform::{
-    CommandPair, MacNetworkMonitor, NetworkMonitor, SystemRunner, Takeover, FRAME_HEADER_LEN,
-    MAX_PACKET_LEN,
+    ipv4_bypass_cidrs, CommandPair, MacNetworkMonitor, NetworkMonitor, SystemRunner, Takeover,
+    FRAME_HEADER_LEN, MAX_PACKET_LEN,
 };
 
 use super::tun_common::{FAKE_DNS_IP, PROXY_TUN_IPV4, PROXY_TUN_NET, PROXY_TUN_PREFIX};
@@ -219,6 +220,27 @@ impl PlatformBackend for MacosBackend {
                         format!("adding ifscope default route: default via {gw} -ifscope {dev}"),
                     );
                 }
+            }
+            if let Some(gw) = active_gw {
+                let output = znet_platform::macos::route::run_network_command(
+                    "netstat",
+                    &["-rn", "-f", "inet"],
+                )
+                .map_err(|err| format!("snapshot IPv4 routes: {err}"))?;
+                let existing = parse_netstat_ipv4_prefixes(&output);
+                let fallback_dns;
+                let dns_upstreams = if let Some(physical) = physical {
+                    &physical.dns_upstreams
+                } else {
+                    fallback_dns = physical_dns_upstreams();
+                    &fallback_dns
+                };
+                pairs.extend(
+                    ipv4_bypass_cidrs(dns_upstreams, &config.network.peers)
+                        .into_iter()
+                        .filter(|cidr| !existing.contains(cidr))
+                        .map(|cidr| macos_gateway_bypass_pair(cidr, gw)),
+                );
             }
         }
         pairs.extend(TakeoverPlan::new(route_plan, dns_plan).pairs());

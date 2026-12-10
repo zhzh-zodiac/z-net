@@ -49,15 +49,22 @@ pub struct SharedDns {
 }
 
 impl SharedDns {
-    /// 按配置构造：内置默认白名单 + 配置追加项，TTL / 池容量同样来自配置。
+    /// 按配置构造共享 DNS。
     pub fn from_config(config: &DnsConfig) -> Self {
-        Self::with_settings(config.ttl_secs, config.capacity, &config.fake_ip_filter)
+        let patterns = config.effective_fake_ip_filter();
+        let mut filter = FakeIpFilter::empty();
+        filter.extend(patterns.iter().map(String::as_str));
+        Self::with_filter(config.ttl_secs, config.capacity, filter)
     }
 
-    /// 直接指定 TTL / 容量 / 追加白名单（测试与 `reload` 复用）。
+    /// 直接指定 TTL / 容量 / 追加白名单。
     pub fn with_settings(ttl_secs: u8, capacity: usize, patterns: &[String]) -> Self {
         let mut filter = FakeIpFilter::defaults();
         filter.extend(patterns.iter().map(String::as_str));
+        Self::with_filter(ttl_secs, capacity, filter)
+    }
+
+    fn with_filter(ttl_secs: u8, capacity: usize, filter: FakeIpFilter) -> Self {
         let mut dns = FakeIpDns::with_filter(filter, capacity.max(1));
         dns.set_ttl_secs(ttl_secs);
         Self {
@@ -89,6 +96,14 @@ impl SharedDns {
             .expect("fake-ip dns lock poisoned")
             .lookup_ip(domain, now_millis)
             .map(IpAddr::V4)
+    }
+
+    /// 更新白名单并保留现有 Fake-IP 地址池。
+    pub(crate) fn replace_filter(&self, patterns: &[String]) {
+        let mut filter = FakeIpFilter::empty();
+        filter.extend(patterns.iter().map(String::as_str));
+        let mut dns = self.dns.lock().expect("fake-ip dns lock poisoned");
+        *dns.filter_mut() = filter;
     }
 
     /// 追加运行时白名单（例如场景开关打开后该组专属的 `fake_ip_filter`）。

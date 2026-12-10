@@ -16,8 +16,8 @@ use super::pool::normalize_domain;
 
 /// 默认白名单：直接返回真实 IP 的域名。
 ///
-/// 覆盖 `ARCHITECTURE.md` 明确要求排除的四类：`*.local`/`*.lan`、NTP/STUN、
-/// EasyTier 中继/发现、aTrust 认证。
+/// 覆盖局域网、基础网络服务及依赖真实 DNS 的常用应用。
+/// 海外 AI 等代理目标仍使用 Fake-IP，以便代理收到原始域名。
 pub const DEFAULT_PATTERNS: &[&str] = &[
     // 局域网 mDNS / LLMNR / 家庭网关
     "*.local",
@@ -44,6 +44,26 @@ pub const DEFAULT_PATTERNS: &[&str] = &[
     "*.sangfor.com.cn",
     "*.atrust.com",
     "atrust.*",
+    // 微信 / 企业微信 / QQ 及其图片和头像服务
+    "+weixin.qq.com",
+    "+weixinbridge.com",
+    "+wechat.com",
+    "+wx.qq.com",
+    "+qpic.cn",
+    "+qlogo.cn",
+    // 国内即时通信与协作
+    "+dingtalk.com",
+    "+feishu.cn",
+    "+larkoffice.com",
+    // 系统联网探测、强制门户检测和 Apple 推送
+    "+push.apple.com",
+    "captive.apple.com",
+    "connectivitycheck.gstatic.com",
+    "www.msftconnecttest.com",
+    "www.msftncsi.com",
+    // 支付与认证
+    "+alipay.com",
+    "+tenpay.com",
 ];
 
 /// 单条白名单规则。
@@ -227,6 +247,72 @@ mod tests {
         // aTrust 认证
         assert!(filter.matches("login.sangfor.com"));
         assert!(filter.matches("atrust.company.com"));
+    }
+
+    #[test]
+    fn defaults_bypass_common_app_and_connectivity_domains() {
+        let filter = FakeIpFilter::defaults();
+        for host in [
+            "wechat.com",
+            "alipay.com",
+            "tenpay.com",
+            "weixin.qq.com",
+            "dingtalk.com",
+            "feishu.cn",
+            "nested.login.weixin.qq.com",
+            "nested.auth.alipay.com",
+            "login.weixin.qq.com",
+            "work.weixin.qq.com",
+            "res.weixinbridge.com",
+            "web.wechat.com",
+            "wx2.wx.qq.com",
+            "mmbiz.qpic.cn",
+            "thirdwx.qlogo.cn",
+            "login.dingtalk.com",
+            "open.feishu.cn",
+            "login.larkoffice.com",
+            "courier.push.apple.com",
+            "captive.apple.com",
+            "connectivitycheck.gstatic.com",
+            "www.msftconnecttest.com",
+            "www.msftncsi.com",
+            "auth.alipay.com",
+            "pay.tenpay.com",
+        ] {
+            assert!(filter.matches(host), "{host}");
+        }
+    }
+
+    #[test]
+    fn defaults_require_domain_boundaries_and_exact_connectivity_probes() {
+        let filter = FakeIpFilter::defaults();
+        for host in [
+            "evilwechat.com",
+            "notalipay.com",
+            "wechat.com.example.org",
+            "foo.captive.apple.com",
+            "foo.connectivitycheck.gstatic.com",
+            "foo.www.msftconnecttest.com",
+            "foo.www.msftncsi.com",
+        ] {
+            assert!(!filter.matches(host), "{host}");
+        }
+    }
+
+    #[test]
+    fn defaults_keep_overseas_ai_and_proxy_domains_on_fake_ip() {
+        let filter = FakeIpFilter::defaults();
+        for host in [
+            "daily-cloudcode-pa.googleapis.com",
+            "chatgpt.com",
+            "api.openai.com",
+            "api.anthropic.com",
+            "claude.ai",
+            "www.google.com",
+            "api.github.com",
+        ] {
+            assert!(!filter.matches(host), "{host}");
+        }
     }
 
     #[test]

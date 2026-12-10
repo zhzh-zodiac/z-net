@@ -261,7 +261,7 @@ impl Line {
         });
         let proxy_resolver = Arc::new(DirectDnsResolver::new(
             Arc::clone(&transport),
-            build_proxy_dns_upstreams(&[]),
+            build_proxy_dns_upstreams(&[], &[]),
             DEFAULT_TIMEOUT,
         ));
         Self::from_outbound_with_resolvers(transport, outbound, direct_resolver, proxy_resolver)

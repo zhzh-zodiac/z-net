@@ -27,7 +27,7 @@ pub use process::{
     WindowsProcessResolver,
 };
 pub use reset::{emergency_reset, emergency_reset_commands};
-pub use route::WindowsRoutePlan;
+pub use route::{parse_windows_route_prefixes, windows_gateway_bypass_pair, WindowsRoutePlan};
 
 #[cfg(target_os = "windows")]
 pub use network::bind_unicast_if;

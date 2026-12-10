@@ -34,8 +34,20 @@ pub fn build_direct_dns_upstreams(
     servers
 }
 
-pub fn build_proxy_dns_upstreams(configured: &[SocketAddr]) -> Vec<SocketAddr> {
-    build_direct_dns_upstreams(&[], configured)
+pub fn build_proxy_dns_upstreams(
+    configured: &[SocketAddr],
+    physical: &[SocketAddr],
+) -> Vec<SocketAddr> {
+    build_direct_dns_upstreams(configured, physical)
+}
+
+pub(crate) fn build_proxy_dns_tiers(
+    configured: &[SocketAddr],
+    physical: &[SocketAddr],
+) -> (Vec<SocketAddr>, Vec<SocketAddr>) {
+    build_proxy_dns_upstreams(configured, physical)
+        .into_iter()
+        .partition(|server| configured.contains(server))
 }
 
 pub struct SplitDnsResolver {
@@ -87,6 +99,7 @@ type PendingQuery = watch::Receiver<Option<QueryResult>>;
 #[derive(Default)]
 struct ResolverState {
     upstreams: Vec<SocketAddr>,
+    fallback_upstreams: Vec<SocketAddr>,
     cache: HashMap<String, CachedEntry>,
     pending: HashMap<String, PendingQuery>,
 }
@@ -119,9 +132,28 @@ impl DirectDnsResolver {
         self.state.lock().unwrap().upstreams.clone()
     }
 
+    pub fn with_fallback_upstreams(self, fallback: Vec<SocketAddr>) -> Self {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.fallback_upstreams = fallback;
+            self.invalidate(&mut state);
+        }
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fallback_upstreams(&self) -> Vec<SocketAddr> {
+        self.state.lock().unwrap().fallback_upstreams.clone()
+    }
+
     pub fn update_upstreams(&self, servers: Vec<SocketAddr>) {
+        self.update_tiered_upstreams(servers, Vec::new());
+    }
+
+    pub fn update_tiered_upstreams(&self, primary: Vec<SocketAddr>, fallback: Vec<SocketAddr>) {
         let mut state = self.state.lock().unwrap();
-        state.upstreams = servers;
+        state.upstreams = primary;
+        state.fallback_upstreams = fallback;
         self.invalidate(&mut state);
     }
 
@@ -136,24 +168,40 @@ impl DirectDnsResolver {
     }
 
     fn start_query(&self, name: String, state: &mut ResolverState) -> PendingQuery {
-        let upstreams = state.upstreams.clone();
+        let primary = state.upstreams.clone();
+        let fallback = state.fallback_upstreams.clone();
         let transport = Arc::clone(&self.transport);
         let resolver_state = Arc::clone(&self.state);
         let generation = Arc::clone(&self.generation);
         let started_in = generation.load(Ordering::Relaxed);
         let deadline = Instant::now() + self.timeout;
+        // Reserve the final third of the total budget for fallback.
+        let primary_deadline = deadline - self.timeout / 3;
         let (tx, rx) = watch::channel(None);
         state.pending.insert(name.clone(), rx.clone());
         // The lookup lives through individual callers cancelling their waits.
         tokio::spawn(async move {
-            let answer =
-                tokio::time::timeout_at(deadline, hedged_query(transport, &name, upstreams))
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(NetError::Timeout(format!(
-                            "DNS lookup timed out for {name}"
-                        )))
-                    });
+            let query = async {
+                if fallback.is_empty() {
+                    return hedged_query(transport, &name, primary).await;
+                }
+                if !primary.is_empty() {
+                    let primary_query = hedged_query(Arc::clone(&transport), &name, primary);
+                    if let Ok(Ok(answer)) =
+                        tokio::time::timeout_at(primary_deadline, primary_query).await
+                    {
+                        return Ok(answer);
+                    }
+                }
+                hedged_query(transport, &name, fallback).await
+            };
+            let answer = tokio::time::timeout_at(deadline, query)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(NetError::Timeout(format!(
+                        "DNS lookup timed out for {name}"
+                    )))
+                });
             let mut state = resolver_state.lock().unwrap();
             if generation.load(Ordering::Relaxed) == started_in {
                 if let Ok((ip, ttl)) = &answer {
@@ -388,19 +436,30 @@ mod tests {
     }
 
     #[test]
-    fn upstream_policies_preserve_priority_and_isolate_physical_dns() {
+    fn upstream_policies_preserve_priority_and_deduplicate() {
         let dhcp = "192.168.0.1:53".parse().unwrap();
         let first = "1.1.1.1:53".parse().unwrap();
         let second = "8.8.8.8:53".parse().unwrap();
         let configured = [first, second, first];
+        let physical = [dhcp, first, dhcp];
         assert_eq!(
-            build_direct_dns_upstreams(&[dhcp, first, dhcp], &configured),
+            build_direct_dns_upstreams(&physical, &configured),
             [dhcp, first, second]
         );
-        assert_eq!(build_proxy_dns_upstreams(&configured), [first, second]);
+        assert_eq!(
+            build_proxy_dns_tiers(&configured, &physical),
+            (vec![first, second], vec![dhcp])
+        );
         assert_eq!(build_direct_dns_upstreams(&[dhcp], &[]), [dhcp]);
         assert_eq!(build_direct_dns_upstreams(&[], &[]), [DEFAULT_UPSTREAM]);
-        assert_eq!(build_proxy_dns_upstreams(&[]), [DEFAULT_UPSTREAM]);
+        assert_eq!(
+            build_proxy_dns_tiers(&[], &physical),
+            (vec![], vec![dhcp, first])
+        );
+        assert_eq!(
+            build_proxy_dns_tiers(&[], &[]),
+            (vec![], vec![DEFAULT_UPSTREAM])
+        );
     }
 
     #[tokio::test]
@@ -434,6 +493,72 @@ mod tests {
         resolver.resolve("nas.lan").await.unwrap();
         assert_eq!(physical_calls.load(Ordering::SeqCst), 3);
         assert_eq!(proxy_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn slow_primary_success_never_queries_fallback() {
+        let transport: Arc<dyn Transport> = Arc::new(MockTransport::new());
+        let primary: SocketAddr = "192.0.2.54:53".parse().unwrap();
+        let fallback: SocketAddr = "192.0.2.53:53".parse().unwrap();
+        let mut primary_socket = transport.bind_udp(Endpoint::direct(primary)).await.unwrap();
+        let mut fallback_socket = transport
+            .bind_udp(Endpoint::direct(fallback))
+            .await
+            .unwrap();
+        let responder = tokio::spawn(async move {
+            let (query, client) = receive(&mut primary_socket).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            primary_socket
+                .send_to(&answer(&query, 60, [192, 0, 2, 42]), client)
+                .await
+                .unwrap();
+        });
+        let resolver = DirectDnsResolver::new(transport, vec![primary], Duration::from_secs(2))
+            .with_fallback_upstreams(vec![fallback]);
+        assert_eq!(
+            resolver.resolve("public.example").await.unwrap(),
+            IpAddr::from([192, 0, 2, 42])
+        );
+        responder.await.unwrap();
+        let mut buf = [0; 512];
+        assert!(tokio::time::timeout(
+            Duration::from_millis(20),
+            fallback_socket.recv_from(&mut buf)
+        )
+        .await
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn fallback_succeeds_after_primary_failure_or_budget_expiry() {
+        for fails in [true, false] {
+            let transport: Arc<dyn Transport> = Arc::new(MockTransport::new());
+            let primary: SocketAddr = "192.0.2.54:53".parse().unwrap();
+            let fallback: SocketAddr = "192.0.2.53:53".parse().unwrap();
+            let mut primary_socket = transport.bind_udp(Endpoint::direct(primary)).await.unwrap();
+            let fallback_calls = upstream(&transport, "192.0.2.53:53", 60).await;
+            let timeout = Duration::from_millis(900);
+            let resolver = DirectDnsResolver::new(transport, vec![primary], timeout)
+                .with_fallback_upstreams(vec![fallback]);
+            let handle_primary = async {
+                let (query, client) = receive(&mut primary_socket).await;
+                assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
+                if fails {
+                    let mut response = answer(&query, 60, [192, 0, 2, 42]);
+                    response[3] |= 3; // NXDOMAIN
+                    primary_socket.send_to(&response, client).await.unwrap();
+                }
+            };
+            let started = Instant::now();
+            let (result, ()) = tokio::join!(resolver.resolve("public.example"), handle_primary);
+            let elapsed = started.elapsed();
+            assert!(result.is_ok(), "{result:?}");
+            assert!(elapsed < timeout);
+            if !fails {
+                assert!(elapsed >= timeout - timeout / 3);
+            }
+            assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
+        }
     }
 
     #[tokio::test]

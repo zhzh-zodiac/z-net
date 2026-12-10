@@ -1,5 +1,54 @@
 use crate::{CommandPair, PlatformError, RouteKind, SystemCommand};
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv4Net};
+use std::collections::HashSet;
+use std::net::Ipv4Addr;
+
+pub fn windows_gateway_bypass_pair(cidr: Ipv4Net, index: u32, gateway: Ipv4Addr) -> CommandPair {
+    let prefix = format!("prefix={}", cidr.trunc());
+    let interface = format!("interface={index}");
+    let next_hop = format!("nexthop={gateway}");
+    CommandPair::new(
+        SystemCommand::new(
+            "netsh",
+            [
+                "interface",
+                "ipv4",
+                "add",
+                "route",
+                &prefix,
+                &interface,
+                &next_hop,
+                "store=active",
+            ],
+        ),
+        SystemCommand::new(
+            "netsh",
+            [
+                "interface",
+                "ipv4",
+                "delete",
+                "route",
+                &prefix,
+                &interface,
+                &next_hop,
+                "store=active",
+            ],
+        ),
+    )
+}
+
+/// Parse numeric prefixes and interface indices from `netsh interface ipv4 show route`.
+pub fn parse_windows_route_prefixes(output: &str, interface_index: u32) -> HashSet<Ipv4Net> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let prefix = fields.nth(3)?.parse::<Ipv4Net>().ok()?;
+            let index = fields.next()?.parse::<u32>().ok()?;
+            (index == interface_index).then(|| prefix.trunc())
+        })
+        .collect()
+}
 
 /// Windows on-link routes bound to the Wintun interface index. More specific
 /// prefixes win in the Windows forwarding table; ordering also makes rollback safe.
@@ -109,6 +158,47 @@ impl WindowsRoutePlan {
 mod tests {
     use super::*;
     use crate::{DryRun, Takeover};
+    #[test]
+    fn gateway_bypass_uses_physical_interface_and_active_store() {
+        let pair = windows_gateway_bypass_pair(
+            "42.192.37.88/32".parse().unwrap(),
+            12,
+            "172.20.54.1".parse().unwrap(),
+        );
+        assert_eq!(
+            pair.apply.display_line(),
+            "netsh interface ipv4 add route prefix=42.192.37.88/32 interface=12 nexthop=172.20.54.1 store=active"
+        );
+        assert_eq!(
+            pair.restore.unwrap().display_line(),
+            "netsh interface ipv4 delete route prefix=42.192.37.88/32 interface=12 nexthop=172.20.54.1 store=active"
+        );
+    }
+
+    #[test]
+    fn parses_exact_ipv4_prefixes_on_requested_interface() {
+        let output = "\
+Publish Type Met Prefix Idx Gateway/Interface Name
+No Manual 0 0.0.0.0/1 7 z-net TUN
+No Manual 0 128.0.0.0/1 7 z-net TUN
+No Manual 0 1.1.1.1/32 12 192.0.2.1
+No Manual 0 128.1.1.1/32 12 192.0.2.1
+No Manual 0 ::/0 7 z-net TUN
+";
+        for (index, expected) in [
+            (7, ["0.0.0.0/1", "128.0.0.0/1"]),
+            (12, ["1.1.1.1/32", "128.1.1.1/32"]),
+        ] {
+            assert_eq!(
+                parse_windows_route_prefixes(output, index),
+                expected
+                    .into_iter()
+                    .map(|prefix| prefix.parse().unwrap())
+                    .collect()
+            );
+        }
+    }
+
     #[test]
     fn ipv6_virtual_routes_use_ipv6_interface() {
         let p = WindowsRoutePlan::build(9, ["fd42::/64".parse().unwrap()], [] as [IpNet; 0], false)

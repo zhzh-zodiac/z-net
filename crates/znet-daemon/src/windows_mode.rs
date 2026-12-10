@@ -17,11 +17,13 @@ use znet_daemon::config::ZnetConfig;
 use znet_daemon::logging;
 use znet_daemon::state::DaemonState;
 use znet_platform::windows::{
-    cleanup_managed_nrpt, AdapterDnsSnapshot, SystemInterfaceSource, WindowsDnsPlan,
-    WindowsNetworkMonitor, WindowsRoutePlan, WindowsTakeoverPlan, WintunDevice,
+    cleanup_managed_nrpt, parse_windows_route_prefixes, windows_gateway_bypass_pair,
+    AdapterDnsSnapshot, SystemInterfaceSource, WindowsDnsPlan, WindowsNetworkMonitor,
+    WindowsRoutePlan, WindowsTakeoverPlan, WintunDevice,
 };
 use znet_platform::{
-    CommandPair, CommandRunner, NetworkMonitor, SystemRunner, Takeover, MAX_PACKET_LEN,
+    ipv4_bypass_cidrs, CommandPair, CommandRunner, NetworkMonitor, SystemRunner, Takeover,
+    MAX_PACKET_LEN,
 };
 
 use super::tun_common::{FAKE_DNS_IP, PROXY_TUN_IPV4, PROXY_TUN_NET, PROXY_TUN_PREFIX};
@@ -154,6 +156,24 @@ impl PlatformBackend for WindowsBackend {
         } else {
             None
         };
+        if config.daemon.capture_internet {
+            if let Some(physical_index) = physical.index.map(NonZeroU32::get) {
+                if let Some(gateway) = physical
+                    .gateway
+                    .or_else(|| physical_gateway(physical_index))
+                {
+                    let output = windows_ipv4_route_table()
+                        .map_err(|e| format!("read Windows IPv4 route table: {e}"))?;
+                    let existing = parse_windows_route_prefixes(&output, physical_index);
+                    pairs.extend(
+                        ipv4_bypass_cidrs(&physical.dns_upstreams, &config.network.peers)
+                            .into_iter()
+                            .filter(|cidr| !existing.contains(cidr))
+                            .map(|cidr| windows_gateway_bypass_pair(cidr, physical_index, gateway)),
+                    );
+                }
+            }
+        }
         pairs.extend(WindowsTakeoverPlan::new(routes, dns).pairs());
 
         // 先起读线程再下发捕获路由与 DNS，尽量压缩接管瞬间的黑洞窗口。
@@ -269,50 +289,59 @@ impl PlatformBackend for WindowsBackend {
     }
 }
 
-/// 批量探测指定目标 IP 的最佳路由出口索引是否仍指向 `wintun_index`。
+/// Look up the IPv4 default next hop on the selected physical adapter.
+fn physical_gateway(index: u32) -> Option<Ipv4Addr> {
+    let script = format!(
+        "Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -InterfaceIndex {index} -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object {{ $_.NextHop -ne '0.0.0.0' }} | Sort-Object RouteMetric | Select-Object -First 1 -ExpandProperty NextHop"
+    );
+    let output = znet_platform::macos::route::run_network_command_with_timeout(
+        "powershell.exe",
+        &["-NoProfile", "-NonInteractive", "-Command", &script],
+        std::time::Duration::from_secs(15),
+    )
+    .ok()?;
+    output.trim().parse().ok()
+}
+
+fn windows_ipv4_route_table() -> Result<String, znet_platform::PlatformError> {
+    znet_platform::macos::route::run_network_command(
+        "netsh",
+        &["interface", "ipv4", "show", "route", "store=active"],
+    )
+}
+
 fn check_missing_windows_routes(
     wintun_index: u32,
     dns_enabled: bool,
     capture_internet: bool,
 ) -> Vec<&'static str> {
-    let mut probes: Vec<(&'static str, &'static str)> = Vec::new();
-    if dns_enabled {
-        probes.push(("198.18.0.1", "198.18.0.1"));
+    let mut missing = Vec::new();
+    if dns_enabled && fake_dns_route_index().is_some_and(|index| index != i64::from(wintun_index)) {
+        missing.push("198.18.0.1");
     }
     if capture_internet {
-        probes.push(("0.0.0.0/1", "1.1.1.1"));
-        probes.push(("128.0.0.0/1", "128.1.1.1"));
+        if let Ok(output) = windows_ipv4_route_table() {
+            let prefixes = parse_windows_route_prefixes(&output, wintun_index);
+            for prefix in ["0.0.0.0/1", "128.0.0.0/1"] {
+                if !prefixes.contains(&prefix.parse().expect("valid capture prefix")) {
+                    missing.push(prefix);
+                }
+            }
+        }
     }
-    if probes.is_empty() {
-        return Vec::new();
-    }
-    let ips = probes
-        .iter()
-        .map(|(_, ip)| format!("'{ip}'"))
-        .collect::<Vec<_>>()
-        .join(",");
-    let script = format!(
-        "@({ips}) | ForEach-Object {{ $r = Find-NetRoute -RemoteIPAddress $_ -ErrorAction SilentlyContinue | Select-Object -First 1; if ($r) {{ $r.InterfaceIndex }} else {{ -1 }} }}"
-    );
+    missing
+}
+
+fn fake_dns_route_index() -> Option<i64> {
+    let script = "$r = Find-NetRoute -RemoteIPAddress '198.18.0.1' -ErrorAction SilentlyContinue | Select-Object -First 1; if ($r) { $r.InterfaceIndex } else { -1 }";
     let Ok(output) = znet_platform::macos::route::run_network_command_with_timeout(
         "powershell.exe",
-        &["-NoProfile", "-NonInteractive", "-Command", &script],
+        &["-NoProfile", "-NonInteractive", "-Command", script],
         std::time::Duration::from_secs(15),
     ) else {
-        return Vec::new();
+        return None;
     };
-    let indices: Vec<i64> = output
-        .lines()
-        .filter_map(|line| line.trim().parse::<i64>().ok())
-        .collect();
-    if indices.len() != probes.len() {
-        return Vec::new();
-    }
-    probes
-        .into_iter()
-        .zip(indices)
-        .filter_map(|((label, _), idx)| (idx != wintun_index as i64).then_some(label))
-        .collect()
+    output.trim().parse().ok()
 }
 
 /// Capture the values that the platform command pairs must restore via native Win32 IP Helper API.

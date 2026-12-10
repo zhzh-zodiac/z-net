@@ -1368,8 +1368,11 @@ pub struct DnsConfig {
     ///
     /// 命中即返回真实 IP，不分配假 IP——避免假 IP 误伤 EasyTier 中继、
     /// aTrust 登录认证、`.local`、NTP/STUN 等必须拿到真实地址的域名。
-    #[serde(default = "default_fake_ip_filter")]
+    #[serde(default)]
     pub fake_ip_filter: Vec<String>,
+    /// 是否合并内置的 Fake-IP 白名单。
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub include_default_fake_ip_filter: bool,
     /// 上游 DNS（`Bypass` 的查询转发目标）。
     #[serde(default = "default_dns_upstreams")]
     pub upstreams: Vec<String>,
@@ -1388,7 +1391,8 @@ impl Default for DnsConfig {
             listen: default_dns_listen(),
             fake_ip_range: default_fake_ip_range(),
             ttl_secs: default_ttl(),
-            fake_ip_filter: default_fake_ip_filter(),
+            fake_ip_filter: Vec::new(),
+            include_default_fake_ip_filter: true,
             upstreams: default_dns_upstreams(),
             upstream_timeout_millis: default_dns_upstream_timeout(),
             capacity: default_dns_capacity(),
@@ -1397,6 +1401,21 @@ impl Default for DnsConfig {
 }
 
 impl DnsConfig {
+    /// 生效的白名单，默认项在前，去重且保持稳定顺序。
+    pub fn effective_fake_ip_filter(&self) -> Vec<String> {
+        let mut patterns = if self.include_default_fake_ip_filter {
+            default_fake_ip_filter()
+        } else {
+            Vec::new()
+        };
+        for pattern in &self.fake_ip_filter {
+            if !patterns.contains(pattern) {
+                patterns.push(pattern.clone());
+            }
+        }
+        patterns
+    }
+
     /// 监听地址。
     pub fn listen_addr(&self) -> NetResult<SocketAddr> {
         self.listen
@@ -1439,9 +1458,6 @@ impl DnsConfig {
                 "dns.upstream_timeout_millis must be > 0".into(),
             ));
         }
-        // 白名单模式交给 FakeIpFilter 编译，非法模式在启动期就暴露。
-        let mut filter = znet_stack::dns::FakeIpFilter::defaults();
-        filter.extend(self.fake_ip_filter.iter().map(String::as_str));
         Ok(())
     }
 }
@@ -1942,6 +1958,10 @@ fn endpoint_of(kind: TransportKind, addr: &str) -> NetResult<znet_core::ServerAd
     .map_err(|err| NetError::Config(err.to_string()))
 }
 
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
 fn default_true() -> bool {
     true
 }
@@ -1988,7 +2008,11 @@ fn default_fake_ip_filter() -> Vec<String> {
 }
 
 fn default_dns_upstreams() -> Vec<String> {
-    vec!["223.5.5.5:53".to_owned(), "1.1.1.1:53".to_owned()]
+    vec![
+        "223.5.5.5:53".to_owned(),
+        "119.29.29.29:53".to_owned(),
+        "1.1.1.1:53".to_owned(),
+    ]
 }
 
 fn default_dns_upstream_timeout() -> u64 {
@@ -2230,6 +2254,35 @@ port = 10802
             outbound,
             OutboundConfig::PeerExit { port: 7890, .. }
         ));
+    }
+
+    #[test]
+    fn legacy_dns_config_merges_new_filter_defaults() {
+        let config = ZnetConfig::parse(&format!(
+            "{MINIMAL}\n[dns]\nfake_ip_filter = [\"custom.corp\"]"
+        ))
+        .unwrap();
+
+        assert!(config.dns.include_default_fake_ip_filter);
+        let mut expected = default_fake_ip_filter();
+        assert!(expected.iter().any(|pattern| pattern == "+weixin.qq.com"));
+        expected.push("custom.corp".into());
+        assert_eq!(config.dns.effective_fake_ip_filter(), expected);
+    }
+
+    #[test]
+    fn dns_config_can_use_only_explicit_filter_patterns() {
+        let dns: DnsConfig = toml::from_str(
+            r#"
+include_default_fake_ip_filter = false
+fake_ip_filter = ["z.corp", "a.corp", "z.corp"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(dns.effective_fake_ip_filter(), ["z.corp", "a.corp"]);
+
+        let dns: DnsConfig = toml::from_str("include_default_fake_ip_filter = false").unwrap();
+        assert!(dns.effective_fake_ip_filter().is_empty());
     }
 
     const MINIMAL: &str = r#"
