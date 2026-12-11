@@ -236,25 +236,17 @@ exit 1
     final configPath = await _ensureConfigFile();
     if (_ownedProcess != null) await shutdownGracefully();
 
-    Directory? tempDir;
     try {
-      tempDir = await Directory.systemTemp.createTemp('znet-macos-helper-');
-      final script = File('${tempDir.path}/install.sh');
-      await script.writeAsString(
-        macosHelperInstallScript(
-          daemonPath,
-          configPath,
-          controlUid: int.parse(
-            (await _commandRunner('/usr/bin/id', ['-u'])).stdout.toString().trim(),
-          ),
+      final script = macosHelperInstallScript(
+        daemonPath,
+        configPath,
+        controlUid: int.parse(
+          (await _commandRunner('/usr/bin/id', [
+            '-u',
+          ])).stdout.toString().trim(),
         ),
       );
-      final escapedPath = _appleScriptQuote(script.path);
-      final appleScript =
-          'do shell script "/bin/bash " & quoted form of "$escapedPath" '
-          'with administrator privileges';
-      final result = await _commandRunner('osascript', ['-e', appleScript]);
-      if (result.exitCode == 0) {
+      if (await _runMacosElevated(script)) {
         final previousEndpoint = endpoint;
         endpoint = macosHelperSocket;
         if (client is UdsDaemonClient) {
@@ -272,12 +264,6 @@ exit 1
       }
     } catch (_) {
       // Prompt cancellation or osascript errors fall back to the unprivileged daemon.
-    } finally {
-      if (tempDir != null) {
-        try {
-          await tempDir.delete(recursive: true);
-        } catch (_) {}
-      }
     }
     try {
       await ensureRunning(client);
@@ -302,9 +288,7 @@ try {
 \$sourceDaemon = '$daemon'
 \$DistDir = Split-Path -Parent \$sourceDaemon
 \$source = '$config'
-\$programFiles = if (\$env:ProgramW6432) { \$env:ProgramW6432 } else { [Environment]::GetFolderPath('ProgramFiles') }
-\$installRoot = Join-Path \$programFiles 'z-net'
-\$systemSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+${_windowsInstallRoot}\$systemSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
 \$adminsSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
 \$userSid = [Security.Principal.SecurityIdentifier]::new(\$ControlUserSid)
 \$privateAcl = [Security.AccessControl.DirectorySecurity]::new()
@@ -385,21 +369,7 @@ if (-not (Test-Path -LiteralPath \$target) -or ((Test-Path -LiteralPath \$source
     }
   }
 }
-function Invoke-Sc {
-  param([string[]]\$ScArgs)
-  \$prev = \$ErrorActionPreference
-  \$ErrorActionPreference = 'Continue'
-  try {
-    \$out = (& sc.exe @ScArgs 2>&1 | Out-String).Trim()
-    \$code = \$LASTEXITCODE
-  } finally {
-    \$ErrorActionPreference = \$prev
-  }
-  if (\$code -ne 0) {
-    throw "sc.exe \$(\$ScArgs -join ' ') failed (\$code): \$out"
-  }
-}
-if (Get-Service -Name ZNetDaemon -ErrorAction SilentlyContinue) {
+${_windowsInvokeSc}if (Get-Service -Name ZNetDaemon -ErrorAction SilentlyContinue) {
   & sc.exe stop ZNetDaemon | Out-Null
   try { (Get-Service ZNetDaemon).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30)) } catch { throw 'Service did not stop' }
   Invoke-Sc @('delete', 'ZNetDaemon')
@@ -441,12 +411,7 @@ Invoke-Sc @('start', 'ZNetDaemon')
 Get-ChildItem -LiteralPath \$installRoot -Directory -Filter 'bin-*' -ErrorAction SilentlyContinue |
   Where-Object { \$_.FullName -ne \$binDir -and \$_.LastWriteTimeUtc -lt \$cutoff } |
   Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-} catch {
-  if (\$ErrorLogPath) {
-    try { [IO.File]::WriteAllText(\$ErrorLogPath, \$_.Exception.Message) } catch {}
-  }
-  throw
-}
+${_windowsErrorHandler}
 ''';
   }
 
@@ -458,37 +423,12 @@ Get-ChildItem -LiteralPath \$installRoot -Directory -Filter 'bin-*' -ErrorAction
     final configPath = await _ensureConfigFile();
     if (_ownedProcess != null) await shutdownGracefully();
 
-    Directory? tempDir;
-    String? installError;
+    DaemonException? installError;
     try {
-      tempDir = await Directory.systemTemp.createTemp('znet-service-');
-      final script = File(
-        '${tempDir.path}${Platform.pathSeparator}install.ps1',
-      );
-      final errorLog = File(
-        '${tempDir.path}${Platform.pathSeparator}install-error.txt',
-      );
-      await script.writeAsBytes([
-        0xEF,
-        0xBB,
-        0xBF,
-        ...utf8.encode(windowsServiceInstallScript(daemonPath, configPath)),
-      ]);
-      // Start-Process joins ArgumentList into one command line. Quoting the
-      // -File value keeps paths containing spaces intact in Windows PowerShell.
-      final scriptArgument = _psQuote('"${script.path}"');
-      final errorLogArgument = _psQuote('"${errorLog.path}"');
-      final command =
-          "\$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; "
-          "\$p = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden "
-          "-PassThru -Wait -ArgumentList @('-NoProfile','-ExecutionPolicy',"
-          "'Bypass','-File','$scriptArgument','-ControlUserSid',\$sid,'-ErrorLogPath','$errorLogArgument'); exit \$p.ExitCode";
-      final result = await _commandRunner('powershell.exe', [
-        '-NoProfile',
-        '-Command',
-        command,
-      ]);
-      if (result.exitCode == 0) {
+      if (await _runWindowsElevated(
+        windowsServiceInstallScript(daemonPath, configPath),
+        passControlUserSid: true,
+      )) {
         if (client is TcpDaemonClient) {
           client.runtimeToken = null;
         }
@@ -497,29 +437,269 @@ Get-ChildItem -LiteralPath \$installRoot -Directory -Filter 'bin-*' -ErrorAction
           if (await _isAlive(client)) return true;
           await Future<void>.delayed(const Duration(milliseconds: 250));
         }
-      } else if (await errorLog.exists()) {
-        final message = (await errorLog.readAsString()).trim();
-        if (message.isNotEmpty) {
-          installError = message;
-        }
       }
+    } on DaemonException catch (error) {
+      installError = error;
     } catch (_) {
-      // UAC cancellation and PowerShell failures both leave the UI connected
-      // through the original unprivileged daemon.
-    } finally {
-      if (tempDir != null) {
-        try {
-          await tempDir.delete(recursive: true);
-        } catch (_) {}
-      }
+      // Fall back to the unprivileged daemon.
     }
     try {
       await ensureRunning(client);
     } catch (_) {}
     if (installError != null) {
-      throw DaemonException(installError);
+      throw installError;
     }
     return false;
+  }
+
+  static const _windowsInvokeSc = r'''
+function Invoke-Sc {
+  param([string[]]$ScArgs)
+  $prev = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    $out = (& sc.exe @ScArgs 2>&1 | Out-String).Trim()
+    $code = $LASTEXITCODE
+  } finally {
+    $ErrorActionPreference = $prev
+  }
+  if ($code -ne 0) {
+    throw "sc.exe $($ScArgs -join ' ') failed ($code): $out"
+  }
+}
+''';
+
+  static const _windowsErrorHandler = r'''
+} catch {
+  if ($ErrorLogPath) {
+    try { [IO.File]::WriteAllText($ErrorLogPath, $_.Exception.Message) } catch {}
+  }
+  throw
+}
+''';
+
+  static const _windowsInstallRoot = r'''
+$programFiles = if ($env:ProgramW6432) { $env:ProgramW6432 } else { [Environment]::GetFolderPath('ProgramFiles') }
+$installRoot = Join-Path $programFiles 'z-net'
+''';
+
+  static String windowsServiceStopScript() =>
+      _windowsServiceRemovalScript(uninstall: false);
+
+  static String windowsServiceUninstallScript() =>
+      _windowsServiceRemovalScript(uninstall: true);
+
+  static String _windowsServiceRemovalScript({required bool uninstall}) => [
+    r'''
+param([string]$ErrorLogPath = '')
+$ErrorActionPreference = 'Stop'
+try {
+''',
+    _windowsInvokeSc,
+    r'''
+$service = Get-Service -Name ZNetDaemon -ErrorAction SilentlyContinue
+if ($service) {
+  $service.Refresh()
+  if ($service.Status -ne 'Stopped') {
+    if ($service.Status -ne 'StopPending') {
+      Invoke-Sc @('stop', 'ZNetDaemon')
+    }
+    $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
+  }
+  $service.Dispose()
+}
+''',
+    if (uninstall)
+      r'''
+if ($service) {
+  Invoke-Sc @('delete', 'ZNetDaemon')
+  $deadline = [DateTime]::UtcNow.AddSeconds(30)
+  while ((Get-Service -Name ZNetDaemon -ErrorAction SilentlyContinue) -and
+         [DateTime]::UtcNow -lt $deadline) {
+    Start-Sleep -Milliseconds 250
+  }
+  if (Get-Service -Name ZNetDaemon -ErrorAction SilentlyContinue) {
+    throw 'Service is still pending deletion'
+  }
+}
+''',
+    r'''
+Get-Process -Name znetd, easytier-core -ErrorAction SilentlyContinue | ForEach-Object {
+  if (-not $_.HasExited) {
+    $_ | Stop-Process -Force
+    if (-not $_.WaitForExit(5000)) { throw "Process $($_.Id) did not exit" }
+  }
+}
+''',
+    if (uninstall) ...[
+      _windowsInstallRoot,
+      r'''
+Get-NetFirewallRule |
+  Where-Object { $_.DisplayName -in @('z-net daemon (znetd)', 'z-net EasyTier (easytier-core)') } |
+  Remove-NetFirewallRule
+if (Test-Path -LiteralPath $installRoot) {
+  $tokenPath = Join-Path $installRoot 'control.token'
+  if (Test-Path -LiteralPath $tokenPath) {
+    Remove-Item -LiteralPath $tokenPath -Force
+  }
+  Get-ChildItem -LiteralPath $installRoot -Directory -Filter 'bin-*' -Force |
+    Remove-Item -Recurse -Force
+}
+''',
+    ],
+    _windowsErrorHandler,
+  ].join();
+
+  static String macosHelperStopScript() => r'''
+#!/bin/bash
+set -euo pipefail
+launchctl bootout system/com.znet.daemon 2>/dev/null || true
+for ((i=0; i<20; i++)); do
+  launchctl print system/com.znet.daemon >/dev/null 2>&1 || break
+  sleep 0.5
+done
+for name in znetd easytier-core; do
+  pkill -TERM -x "$name" 2>/dev/null || true
+  for ((i=0; i<10; i++)); do
+    pgrep -x "$name" >/dev/null || break
+    sleep 0.2
+  done
+  if pgrep -x "$name" >/dev/null; then
+    pkill -KILL -x "$name" 2>/dev/null || true
+    for ((i=0; i<5; i++)); do
+      pgrep -x "$name" >/dev/null || break
+      sleep 0.2
+    done
+  fi
+  if pgrep -x "$name" >/dev/null; then
+    echo "$name is still running" >&2
+    exit 1
+  fi
+done
+if launchctl print system/com.znet.daemon >/dev/null 2>&1; then
+  echo 'com.znet.daemon is still loaded' >&2
+  exit 1
+fi
+rm -f /var/run/znetd.sock
+''';
+
+  static String macosHelperUninstallScript() =>
+      macosHelperStopScript() +
+      r'''
+rm -f /Library/LaunchDaemons/com.znet.daemon.plist
+rm -rf /usr/local/libexec/znet
+''';
+
+  Future<bool> stopBackgroundService(DaemonClient client) =>
+      _removeBackgroundService(client, uninstall: false);
+
+  Future<bool> uninstallBackgroundService(DaemonClient client) =>
+      _removeBackgroundService(client, uninstall: true);
+
+  Future<bool> _removeBackgroundService(
+    DaemonClient client, {
+    required bool uninstall,
+  }) async {
+    if (!Platform.isWindows && !Platform.isMacOS) return false;
+    if (_ownedProcess != null) {
+      await shutdownGracefully();
+    } else {
+      try {
+        await client.setTakeover(false).timeout(const Duration(seconds: 2));
+      } catch (_) {
+        // The service may already be stopped or unreachable.
+      }
+    }
+    if (Platform.isWindows) {
+      return _runWindowsElevated(
+        uninstall
+            ? windowsServiceUninstallScript()
+            : windowsServiceStopScript(),
+      );
+    }
+    return _runMacosElevated(
+      uninstall ? macosHelperUninstallScript() : macosHelperStopScript(),
+    );
+  }
+
+  Future<bool> _runWindowsElevated(
+    String source, {
+    bool passControlUserSid = false,
+    bool passErrorLog = true,
+  }) async {
+    final tempDir = await Directory.systemTemp.createTemp('znet-service-');
+    try {
+      final script = File('${tempDir.path}\\service.ps1');
+      final errorLog = File('${tempDir.path}\\service-error.txt');
+      await script.writeAsBytes([0xEF, 0xBB, 0xBF, ...utf8.encode(source)]);
+      // Start-Process joins ArgumentList into one command line.
+      final scriptArgument = _psQuote('"${script.path}"');
+      final errorLogArgument = _psQuote('"${errorLog.path}"');
+      final command = [
+        r"$ErrorActionPreference = 'Stop';",
+        if (passControlUserSid)
+          r'$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value;',
+        r'try { $p = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden '
+            r"-PassThru -Wait -ArgumentList @('-NoProfile','-ExecutionPolicy',"
+            "'Bypass','-File','$scriptArgument'",
+        if (passControlUserSid) r",'-ControlUserSid',$sid",
+        if (passErrorLog) ",'-ErrorLogPath','$errorLogArgument'",
+        r'); } catch { '
+            r'for ($e = $_.Exception; $null -ne $e; $e = $e.InnerException) { '
+            r'if ($e -is [ComponentModel.Win32Exception] -and $e.NativeErrorCode -eq 1223) { exit 1223 } '
+            r'}; throw }; exit $p.ExitCode',
+      ].join();
+      final result = await _commandRunner('powershell.exe', [
+        '-NoProfile',
+        '-Command',
+        command,
+      ]);
+      if (result.exitCode == 0) return true;
+      final error = await errorLog.exists()
+          ? (await errorLog.readAsString()).trim()
+          : '';
+      if (error.isNotEmpty) throw DaemonException(error);
+      if (result.exitCode == 1223) return false;
+      final stderr = result.stderr.toString().trim();
+      throw DaemonException(
+        stderr.isEmpty
+            ? 'PowerShell exited with code ${result.exitCode}'
+            : stderr,
+      );
+    } finally {
+      await _deleteElevationDirectory(tempDir);
+    }
+  }
+
+  Future<bool> _runMacosElevated(String source) async {
+    final tempDir = await Directory.systemTemp.createTemp('znet-macos-helper-');
+    try {
+      final script = File('${tempDir.path}/helper.sh');
+      await script.writeAsString(source);
+      final escapedPath = _appleScriptQuote(script.path);
+      final appleScript =
+          'do shell script "/bin/bash " & quoted form of "$escapedPath" '
+          'with administrator privileges';
+      final result = await _commandRunner('osascript', ['-e', appleScript]);
+      if (result.exitCode == 0) return true;
+      final stderr = result.stderr.toString().trim();
+      if (stderr.endsWith('(-128)')) return false;
+      throw DaemonException(
+        stderr.isEmpty
+            ? 'osascript exited with code ${result.exitCode}'
+            : stderr,
+      );
+    } finally {
+      await _deleteElevationDirectory(tempDir);
+    }
+  }
+
+  Future<void> _deleteElevationDirectory(Directory tempDir) async {
+    try {
+      await tempDir.delete(recursive: true);
+    } on FileSystemException {
+      // Temporary file cleanup must not mask the operation result.
+    }
   }
 
   /// Elevated Windows PowerShell script used as an offline fallback when
@@ -568,44 +748,19 @@ exit 0
   /// `znetd` RPC) so the user can recover connectivity even if the daemon is
   /// hung or crashed.
   Future<bool> emergencyResetNetworkElevated() async {
-    if (!Platform.isWindows && !Platform.isMacOS) return false;
-    Directory? tempDir;
     try {
-      tempDir = await Directory.systemTemp.createTemp('znet-net-reset-');
       if (Platform.isWindows) {
-        final script = File(
-          '${tempDir.path}${Platform.pathSeparator}reset-network.ps1',
+        return await _runWindowsElevated(
+          windowsNetworkResetScript(),
+          passErrorLog: false,
         );
-        await script.writeAsString(windowsNetworkResetScript());
-        final scriptArgument = _psQuote('"${script.path}"');
-        final command =
-            "\$p = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden "
-            "-PassThru -Wait -ArgumentList @('-NoProfile','-ExecutionPolicy',"
-            "'Bypass','-File','$scriptArgument'); exit \$p.ExitCode";
-        final result = await _commandRunner('powershell.exe', [
-          '-NoProfile',
-          '-Command',
-          command,
-        ]);
-        return result.exitCode == 0;
-      } else {
-        final script = File('${tempDir.path}/reset-network.sh');
-        await script.writeAsString(macosNetworkResetScript());
-        final escapedPath = _appleScriptQuote(script.path);
-        final appleScript =
-            'do shell script "/bin/bash " & quoted form of "$escapedPath" '
-            'with administrator privileges';
-        final result = await _commandRunner('osascript', ['-e', appleScript]);
-        return result.exitCode == 0;
       }
+      if (Platform.isMacOS) {
+        return await _runMacosElevated(macosNetworkResetScript());
+      }
+      return false;
     } catch (_) {
       return false;
-    } finally {
-      if (tempDir != null) {
-        try {
-          await tempDir.delete(recursive: true);
-        } catch (_) {}
-      }
     }
   }
 

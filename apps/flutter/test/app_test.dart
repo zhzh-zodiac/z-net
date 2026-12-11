@@ -976,6 +976,73 @@ void main() {
     expect(client.submittedEnableExitNode, true);
   });
 
+  testWidgets('Settings stops the background service without restarting it', (
+    tester,
+  ) async {
+    size(tester);
+    var stops = 0;
+    var starts = 0;
+    await tester.pumpWidget(
+      ZnetApp(
+        client: MockDaemonClient(),
+        onEnsureDaemon: () async {
+          starts++;
+        },
+        onStopService: () async {
+          stops++;
+          return true;
+        },
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('同步与设置'));
+    await tester.pumpAndSettle();
+    final stop = find.byKey(const Key('stop-background-service'));
+    await tester.ensureVisible(stop);
+    await tester.tap(stop);
+    await tester.pumpAndSettle();
+    expect(stops, 1);
+    expect(starts, 1);
+    expect(find.text('后台服务已停止'), findsOneWidget);
+  });
+
+  testWidgets(
+    'Settings uninstalls the background service only after confirmation',
+    (tester) async {
+      size(tester);
+      var uninstalls = 0;
+      await tester.pumpWidget(
+        ZnetApp(
+          client: MockDaemonClient(),
+          onUninstallService: () async {
+            uninstalls++;
+            return true;
+          },
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('同步与设置'));
+      await tester.pumpAndSettle();
+      final uninstall = find.byKey(const Key('uninstall-background-service'));
+      await tester.ensureVisible(uninstall);
+      await tester.tap(uninstall);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('移除开机自启'), findsOneWidget);
+      expect(uninstalls, 0);
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(uninstalls, 0);
+      await tester.tap(uninstall);
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const Key('confirm-uninstall-background-service')),
+      );
+      await tester.pumpAndSettle();
+      expect(uninstalls, 1);
+      expect(find.text('后台服务已卸载'), findsOneWidget);
+    },
+  );
+
   testWidgets('Settings reset-network button resets online and falls back when daemon fails', (
     tester,
   ) async {

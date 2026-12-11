@@ -60,6 +60,60 @@ void main() {
     expect(script, contains('<key>ZNET_CONTROL_UID</key><string>501</string>'));
   });
 
+  test('Windows stop waits for the service and stops stray processes', () {
+    final script = DaemonLauncher.windowsServiceStopScript();
+    expect(script, contains("Invoke-Sc @('stop', 'ZNetDaemon')"));
+    expect(
+      script,
+      contains("WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))"),
+    );
+    expect(script, contains(r"$ErrorActionPreference = 'Continue'"));
+    expect(script, contains('Get-Process -Name znetd, easytier-core'));
+    expect(script, contains('ErrorLogPath'));
+    expect(script, isNot(contains("Invoke-Sc @('delete'")));
+    expect(script, isNot(contains('Remove-Item')));
+  });
+
+  test('Windows uninstall removes the service and its runtime files', () {
+    final script = DaemonLauncher.windowsServiceUninstallScript();
+    expect(script, contains("WaitForStatus('Stopped'"));
+    expect(script, contains("Invoke-Sc @('delete', 'ZNetDaemon')"));
+    expect(script, contains('::UtcNow.AddSeconds(30)'));
+    expect(script, contains('Get-Process -Name znetd, easytier-core'));
+    expect(script, contains('Remove-NetFirewallRule'));
+    expect(script, contains('z-net daemon (znetd)'));
+    expect(script, contains('z-net EasyTier (easytier-core)'));
+    expect(script, contains(r'$env:ProgramW6432'));
+    expect(script, contains(r"Join-Path $installRoot 'control.token'"));
+    expect(script, contains("-Filter 'bin-*'"));
+    expect(script, isNot(contains("'config'")));
+    expect(script, isNot(contains(r'Remove-Item -LiteralPath $installRoot')));
+  });
+
+  test('macOS stop unloads the helper and clears its stale socket', () {
+    final script = DaemonLauncher.macosHelperStopScript();
+    expect(
+      script,
+      contains('launchctl bootout system/com.znet.daemon 2>/dev/null || true'),
+    );
+    expect(script, contains('for name in znetd easytier-core'));
+    expect(script, contains('pkill -TERM -x'));
+    expect(script, contains('rm -f /var/run/znetd.sock'));
+    expect(script, isNot(contains('LaunchDaemons')));
+    expect(script, isNot(contains('/usr/local/libexec/znet')));
+  });
+
+  test('macOS uninstall also removes the plist and helper binaries', () {
+    final script = DaemonLauncher.macosHelperUninstallScript();
+    expect(script, startsWith(DaemonLauncher.macosHelperStopScript()));
+    expect(
+      script,
+      contains('rm -f /Library/LaunchDaemons/com.znet.daemon.plist'),
+    );
+    expect(script, contains('rm -rf /usr/local/libexec/znet'));
+    expect(script, isNot(contains('Application Support')));
+  });
+
   test('isMacosHelperOutdatedAt detects missing or stale EasyTier companions', () async {
     final temp = await Directory.systemTemp.createTemp('znet-helper-test-');
     addTearDown(() => temp.delete(recursive: true));

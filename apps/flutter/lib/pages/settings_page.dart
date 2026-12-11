@@ -653,6 +653,20 @@ extension _SettingsPageExt on _DashboardState {
                               : '安装 / 重装后台服务（免 UAC）',
                         ),
                       ),
+                    if (widget.onStopService != null)
+                      OutlinedButton.icon(
+                        key: const Key('stop-background-service'),
+                        onPressed: _busy ? null : _stopService,
+                        icon: const Icon(Icons.stop_circle_outlined, size: 16),
+                        label: const Text('停止后台服务'),
+                      ),
+                    if (widget.onUninstallService != null)
+                      OutlinedButton.icon(
+                        key: const Key('uninstall-background-service'),
+                        onPressed: _busy ? null : _uninstallService,
+                        icon: const Icon(Icons.delete_outline, size: 16),
+                        label: const Text('卸载后台服务'),
+                      ),
                     OutlinedButton.icon(
                       key: const Key('reset-network-button'),
                       onPressed: _busy ? null : _confirmResetNetwork,

@@ -33,6 +33,7 @@ Future<void> main() async {
     }
   }
 
+  final supportsServices = Platform.isWindows || Platform.isMacOS;
   runApp(
     ZnetApp(
       client: client,
@@ -47,6 +48,12 @@ Future<void> main() async {
           ? () => launcher.installWindowsService(client)
           : Platform.isMacOS
           ? () => launcher.installMacosHelper(client)
+          : null,
+      onStopService: launcher != null && supportsServices
+          ? () => launcher.stopBackgroundService(client)
+          : null,
+      onUninstallService: launcher != null && supportsServices
+          ? () => launcher.uninstallBackgroundService(client)
           : null,
       onEmergencyResetNetwork: launcher == null
           ? null

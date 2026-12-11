@@ -29,6 +29,8 @@ class ZnetApp extends StatefulWidget {
     this.launcher,
     this.onEnsureDaemon,
     this.onInstallService,
+    this.onStopService,
+    this.onUninstallService,
     this.onEmergencyResetNetwork,
     this.onDisposeDaemon,
   });
@@ -37,6 +39,8 @@ class ZnetApp extends StatefulWidget {
   final DaemonLauncher? launcher;
   final Future<void> Function()? onEnsureDaemon;
   final Future<bool> Function()? onInstallService;
+  final Future<bool> Function()? onStopService;
+  final Future<bool> Function()? onUninstallService;
   final Future<bool> Function()? onEmergencyResetNetwork;
   final VoidCallback? onDisposeDaemon;
 
@@ -84,6 +88,8 @@ class _ZnetAppState extends State<ZnetApp> {
       launcher: widget.launcher,
       onEnsureDaemon: widget.onEnsureDaemon,
       onInstallService: widget.onInstallService,
+      onStopService: widget.onStopService,
+      onUninstallService: widget.onUninstallService,
       onEmergencyResetNetwork: widget.onEmergencyResetNetwork,
       themeMode: mode,
       onThemeChanged: (next) => setState(() => mode = next),
@@ -99,6 +105,8 @@ class Dashboard extends StatefulWidget {
     this.launcher,
     this.onEnsureDaemon,
     this.onInstallService,
+    this.onStopService,
+    this.onUninstallService,
     this.onEmergencyResetNetwork,
     this.themeMode = ThemeMode.system,
     this.onThemeChanged,
@@ -108,6 +116,8 @@ class Dashboard extends StatefulWidget {
   final DaemonLauncher? launcher;
   final Future<void> Function()? onEnsureDaemon;
   final Future<bool> Function()? onInstallService;
+  final Future<bool> Function()? onStopService;
+  final Future<bool> Function()? onUninstallService;
   final Future<bool> Function()? onEmergencyResetNetwork;
   final ThemeMode themeMode;
   final ValueChanged<ThemeMode>? onThemeChanged;
@@ -588,6 +598,59 @@ class _DashboardState extends State<Dashboard> {
     }
   }
 
+  Future<void> _stopService() => _runServiceRemoval(widget.onStopService, '停止');
+
+  Future<void> _uninstallService() async {
+    if (_busy || widget.onUninstallService == null) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('停止并卸载后台服务'),
+        content: const Text('后台服务将停止并移除开机自启，现有配置会保留。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            key: const Key('confirm-uninstall-background-service'),
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('确认卸载'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || confirmed != true) return;
+    await _runServiceRemoval(widget.onUninstallService, '卸载');
+  }
+
+  Future<void> _runServiceRemoval(
+    Future<bool> Function()? action,
+    String verb,
+  ) async {
+    if (_busy || action == null) return;
+    setState(() => _busy = true);
+    try {
+      final succeeded = await action();
+      if (!mounted) return;
+      if (succeeded && !_demo) {
+        ++_version;
+        setState(() {
+          _status = {};
+          _loading = false;
+          _takeoverPendingTarget = null;
+          _helperOutdated = false;
+          _loadError = '后台服务已$verb';
+        });
+      }
+      _toast(succeeded ? '后台服务已$verb' : '已取消授权');
+    } catch (error) {
+      _toast('后台服务$verb失败：$error');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
   // -------------------------------------------------------------- 派生状态
 
   bool? get _effectiveTakeoverPending {
@@ -747,7 +810,7 @@ class _DashboardState extends State<Dashboard> {
               Expanded(
                 child: _loading && _status.isEmpty
                     ? const Center(child: CircularProgressIndicator())
-                    : _loadError != null && _status.isEmpty
+                    : _loadError != null && _status.isEmpty && _page != 3
                     ? _offline()
                     : SingleChildScrollView(
                         child: Align(
