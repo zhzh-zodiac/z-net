@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math';
 import 'dart:io';
 
@@ -301,7 +302,7 @@ try {
 \$sourceDaemon = '$daemon'
 \$DistDir = Split-Path -Parent \$sourceDaemon
 \$source = '$config'
-\$programFiles = [Environment]::GetFolderPath('ProgramFiles')
+\$programFiles = if (\$env:ProgramW6432) { \$env:ProgramW6432 } else { [Environment]::GetFolderPath('ProgramFiles') }
 \$installRoot = Join-Path \$programFiles 'z-net'
 \$systemSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
 \$adminsSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
@@ -371,19 +372,37 @@ if (-not (Test-Path -LiteralPath \$target) -and (Test-Path -LiteralPath \$legacy
   \$source = \$legacy
 }
 if (-not (Test-Path -LiteralPath \$target) -or ((Test-Path -LiteralPath \$source) -and ((Get-Item -LiteralPath \$source).LastWriteTimeUtc -gt (Get-Item -LiteralPath \$target).LastWriteTimeUtc))) {
+  if (Test-Path -LiteralPath \$target) {
+    Set-ItemProperty -LiteralPath \$target -Name IsReadOnly -Value \$false -ErrorAction SilentlyContinue
+  }
   [IO.File]::WriteAllBytes(\$target, [IO.File]::ReadAllBytes(\$source))
   \$sourceSubs = Join-Path (Split-Path -Parent \$source) 'subscriptions'
   if (Test-Path -LiteralPath \$sourceSubs) {
     \$targetSubs = Join-Path \$configDir 'subscriptions'
     New-Item -ItemType Directory -Force -Path \$targetSubs | Out-Null
-    Copy-Item -Path (Join-Path \$sourceSubs '*') -Destination \$targetSubs -Recurse -Force -ErrorAction SilentlyContinue
+    Get-ChildItem -LiteralPath \$sourceSubs -Force -ErrorAction SilentlyContinue | ForEach-Object {
+      Copy-Item -LiteralPath \$_.FullName -Destination \$targetSubs -Recurse -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+function Invoke-Sc {
+  param([string[]]\$ScArgs)
+  \$prev = \$ErrorActionPreference
+  \$ErrorActionPreference = 'Continue'
+  try {
+    \$out = (& sc.exe @ScArgs 2>&1 | Out-String).Trim()
+    \$code = \$LASTEXITCODE
+  } finally {
+    \$ErrorActionPreference = \$prev
+  }
+  if (\$code -ne 0) {
+    throw "sc.exe \$(\$ScArgs -join ' ') failed (\$code): \$out"
   }
 }
 if (Get-Service -Name ZNetDaemon -ErrorAction SilentlyContinue) {
-  sc.exe stop ZNetDaemon | Out-Null
+  & sc.exe stop ZNetDaemon | Out-Null
   try { (Get-Service ZNetDaemon).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30)) } catch { throw 'Service did not stop' }
-  sc.exe delete ZNetDaemon | Out-Null
-  if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
+  Invoke-Sc @('delete', 'ZNetDaemon')
   for (\$i = 0; \$i -lt 30 -and (Get-Service ZNetDaemon -ErrorAction SilentlyContinue); \$i++) { Start-Sleep -Seconds 1 }
   if (Get-Service ZNetDaemon -ErrorAction SilentlyContinue) { throw 'Service is still pending deletion' }
 }
@@ -395,18 +414,33 @@ try { \$rng.GetBytes(\$secret) } finally { \$rng.Dispose() }
 \$tokenStage = Join-Path \$installRoot ('token-' + [Guid]::NewGuid().ToString('N'))
 [IO.File]::WriteAllText(\$tokenStage, [BitConverter]::ToString(\$secret).Replace('-', '').ToLowerInvariant())
 if (Test-Path -LiteralPath \$tokenPath) {
-  [IO.File]::Replace(\$tokenStage, \$tokenPath, \$null)
-} else {
-  [IO.File]::Move(\$tokenStage, \$tokenPath)
+  Set-ItemProperty -LiteralPath \$tokenPath -Name IsReadOnly -Value \$false -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath \$tokenPath -Force
 }
+[IO.File]::Move(\$tokenStage, \$tokenPath)
 \$binPath = '"{0}" --service --config "{1}" --socket tcp://127.0.0.1:17777' -f \$daemon, \$target
 # The default SCM account for New-Service is LocalSystem.
 New-Service -Name ZNetDaemon -BinaryPathName \$binPath -DisplayName 'z-net daemon' -StartupType Automatic | Out-Null
-sc.exe failure ZNetDaemon reset= 86400 actions= restart/5000/restart/10000/restart/30000 | Out-Null
-if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
-sc.exe start ZNetDaemon | Out-Null
-if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
+Invoke-Sc @('failure', 'ZNetDaemon', 'reset=', '86400', 'actions=', 'restart/5000/restart/10000/restart/30000')
+foreach (\$rule in @(
+  @{ Name = 'z-net daemon (znetd)'; Program = \$daemon },
+  @{ Name = 'z-net EasyTier (easytier-core)'; Program = (Join-Path \$binDir 'easytier-core.exe') }
+)) {
+  if (Test-Path -LiteralPath \$rule.Program) {
+    \$existing = Get-NetFirewallRule -DisplayName \$rule.Name -ErrorAction SilentlyContinue
+    if (\$existing) {
+      \$existing | Set-NetFirewallRule -Program \$rule.Program -Action Allow -Direction Inbound -Profile Any -ErrorAction SilentlyContinue | Out-Null
+    } else {
+      New-NetFirewallRule -DisplayName \$rule.Name -Direction Inbound -Action Allow -Program \$rule.Program -Profile Any -ErrorAction SilentlyContinue | Out-Null
+    }
+  }
+}
+Invoke-Sc @('start', 'ZNetDaemon')
 (Get-Service ZNetDaemon).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+\$cutoff = (Get-Date).ToUniversalTime().AddMinutes(-5)
+Get-ChildItem -LiteralPath \$installRoot -Directory -Filter 'bin-*' -ErrorAction SilentlyContinue |
+  Where-Object { \$_.FullName -ne \$binDir -and \$_.LastWriteTimeUtc -lt \$cutoff } |
+  Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 } catch {
   if (\$ErrorLogPath) {
     try { [IO.File]::WriteAllText(\$ErrorLogPath, \$_.Exception.Message) } catch {}
@@ -434,9 +468,12 @@ if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
       final errorLog = File(
         '${tempDir.path}${Platform.pathSeparator}install-error.txt',
       );
-      await script.writeAsString(
-        windowsServiceInstallScript(daemonPath, configPath),
-      );
+      await script.writeAsBytes([
+        0xEF,
+        0xBB,
+        0xBF,
+        ...utf8.encode(windowsServiceInstallScript(daemonPath, configPath)),
+      ]);
       // Start-Process joins ArgumentList into one command line. Quoting the
       // -File value keeps paths containing spaces intact in Windows PowerShell.
       final scriptArgument = _psQuote('"${script.path}"');

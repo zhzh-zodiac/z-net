@@ -9,7 +9,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $DistDir = (Resolve-Path -LiteralPath $DistDir).Path
-$programFiles = [Environment]::GetFolderPath('ProgramFiles')
+$programFiles = if ($env:ProgramW6432) { $env:ProgramW6432 } else { [Environment]::GetFolderPath('ProgramFiles') }
 $installRoot = Join-Path $programFiles 'z-net'
 $systemSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
 $adminsSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
@@ -103,10 +103,10 @@ $tokenPath = Join-Path $installRoot 'control.token'
 $tokenStage = Join-Path $installRoot ('token-' + [Guid]::NewGuid().ToString('N'))
 [IO.File]::WriteAllText($tokenStage, [BitConverter]::ToString($secret).Replace('-', '').ToLowerInvariant())
 if (Test-Path -LiteralPath $tokenPath) {
-  [IO.File]::Replace($tokenStage, $tokenPath, $null)
-} else {
-  [IO.File]::Move($tokenStage, $tokenPath)
+  Set-ItemProperty -LiteralPath $tokenPath -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $tokenPath -Force -ErrorAction SilentlyContinue
 }
+[IO.File]::Move($tokenStage, $tokenPath)
 $command = '"{0}" --service --config "{1}" --socket tcp://127.0.0.1:17777' -f $daemon, $target
 # The default SCM account for New-Service is LocalSystem.
 New-Service -Name ZNetDaemon -BinaryPathName $command -DisplayName 'z-net daemon' -StartupType Automatic | Out-Null
@@ -133,4 +133,8 @@ for ($i = 0; $i -lt 30; $i++) {
   Start-Sleep -Seconds 1
 }
 if (-not $ready) { throw 'Service started but status request failed' }
+$cutoff = (Get-Date).ToUniversalTime().AddMinutes(-5)
+Get-ChildItem -LiteralPath $installRoot -Directory -Filter 'bin-*' -ErrorAction SilentlyContinue |
+  Where-Object { $_.FullName -ne $binDir -and $_.LastWriteTimeUtc -lt $cutoff } |
+  Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host 'ZNetDaemon installed and ready.'

@@ -31,6 +31,10 @@ void main() {
     expect(script, contains("'wintun.dll'"));
     expect(script, contains('control.token'));
     expect(script, contains('RandomNumberGenerator'));
+    expect(script, contains('ProgramW6432'));
+    expect(script, contains('New-NetFirewallRule'));
+    expect(script, contains(r'[IO.File]::Move($tokenStage, $tokenPath)'));
+    expect(script, isNot(contains('File]::Replace')));
     expect(script, contains(r'Set-Acl -LiteralPath $path -AclObject $security'));
     expect(script, contains('ErrorLogPath'));
     expect(script, contains('Get-Process -Name znetd'));
