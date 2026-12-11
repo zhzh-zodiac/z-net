@@ -582,11 +582,14 @@ async fn run(args: Args) -> Result<(), String> {
     }));
     // 后台覆盖网监督：配置世代变化时热重启 EasyTier，并每 3 秒同步实时对端 / 子网。
     let overlay_reprobe_notify = Arc::new(Notify::new());
+    let supervisor_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let supervisor = spawn_overlay_supervisor(
         Arc::clone(&state),
         provider.clone(),
         Arc::clone(&overlay_reprobe_notify),
+        Arc::clone(&supervisor_stop),
     );
+    let supervisor_notify = Arc::clone(&overlay_reprobe_notify);
     let shutdown_provider = provider;
     #[cfg(windows)]
     let backend: Arc<dyn tun_runner::PlatformBackend> =
@@ -609,7 +612,9 @@ async fn run(args: Args) -> Result<(), String> {
         overlay_reprobe_notify,
     )
     .await;
+    supervisor_stop.store(true, std::sync::atomic::Ordering::Release);
     shutdown_state.set_phase(Phase::Stopping);
+    supervisor_notify.notify_one();
     let supervisor_result = supervisor.await;
     let metrics_state = Arc::clone(&shutdown_state);
     let _ = tokio::task::spawn_blocking(move || {
@@ -713,12 +718,13 @@ fn spawn_overlay_supervisor(
     state: Arc<DaemonState>,
     provider: Option<Arc<dyn EasyTierProvider>>,
     overlay_reprobe_notify: Arc<Notify>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let Some(provider) = provider else {
             return;
         };
-        if let Err(err) = supervise_overlay(state, provider, overlay_reprobe_notify).await {
+        if let Err(err) = supervise_overlay(state, provider, overlay_reprobe_notify, stop).await {
             eprintln!("znetd: warning: overlay supervisor stopped: {err}");
         }
     })
@@ -736,7 +742,11 @@ async fn supervise_overlay(
     state: Arc<DaemonState>,
     provider: Arc<dyn EasyTierProvider>,
     overlay_reprobe_notify: Arc<Notify>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(), String> {
+    let should_stop = || {
+        stop.load(std::sync::atomic::Ordering::Acquire) || state.phase() == Phase::Stopping
+    };
     let overlay_os = Arc::new(OverlayOsTransport::new());
     let mut applied = state.overlay_generation();
     let mut running = state.status().overlay_running;
@@ -758,7 +768,7 @@ async fn supervise_overlay(
             _ = ticker.tick() => false,
             _ = overlay_reprobe_notify.notified() => true,
         };
-        if matches!(state.phase(), Phase::Stopping | Phase::Stopped) {
+        if should_stop() {
             break;
         }
 
@@ -788,13 +798,13 @@ async fn supervise_overlay(
                 last_poll = std::time::Instant::now();
                 continue;
             }
-            if matches!(state.phase(), Phase::Stopping | Phase::Stopped) {
+            if should_stop() {
                 break;
             }
             let easytier = network.to_easytier().map_err(|err| err.to_string())?;
             match start_overlay(&provider, easytier).await {
                 Ok(()) => {
-                    if matches!(state.phase(), Phase::Stopping | Phase::Stopped) {
+                    if should_stop() {
                         break;
                     }
                     running = true;
@@ -1687,5 +1697,32 @@ type = "direct"
         drop(session);
         assert!(!provider.is_running());
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn overlay_supervisor_survives_initial_stopped_phase() {
+        let provider: Arc<dyn EasyTierProvider> =
+            Arc::new(znet_overlay::mock::MockEasyTierProvider::new());
+        let state = Arc::new(DaemonState::new());
+        assert_eq!(state.phase(), Phase::Stopped);
+        let notify = Arc::new(Notify::new());
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handle = spawn_overlay_supervisor(
+            Arc::clone(&state),
+            Some(Arc::clone(&provider)),
+            Arc::clone(&notify),
+            Arc::clone(&stop),
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !handle.is_finished(),
+            "supervisor must not exit while DaemonState is in initial Stopped phase"
+        );
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        notify.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("supervisor should exit when stop is signalled")
+            .unwrap();
     }
 }
