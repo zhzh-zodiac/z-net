@@ -252,6 +252,18 @@ fn core_args_match_upstream_2_7_1_flags() {
 }
 
 #[test]
+fn no_tun_core_args_pass_symmetric_hole_punching_policy() {
+    let mut cfg = config(15888);
+    assert!(core_args(&cfg, 1080)
+        .iter()
+        .any(|arg| arg == "--disable-sym-hole-punching=true"));
+    cfg.disable_sym_hole_punching = false;
+    assert!(core_args(&cfg, 1080)
+        .iter()
+        .any(|arg| arg == "--disable-sym-hole-punching=false"));
+}
+
+#[test]
 fn core_args_omit_optional_flags_by_default() {
     let cfg = config(15888);
     let args = core_args(&cfg, 1080);

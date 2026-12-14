@@ -176,6 +176,8 @@ pub struct StatusReport {
     pub overlay_running: bool,
     #[serde(default = "default_true")]
     pub overlay_enabled: bool,
+    #[serde(default = "default_true")]
+    pub disable_sym_hole_punching: bool,
     #[serde(default)]
     pub enable_exit_node: bool,
     #[serde(default)]
@@ -611,6 +613,12 @@ impl DaemonState {
             inner.outbounds = outbounds;
             inner.scenes = scenes;
             inner.exit = default_exit;
+            if current.as_ref().is_some_and(|runtime| {
+                runtime.config().network.disable_sym_hole_punching
+                    != config.network.disable_sym_hole_punching
+            }) {
+                inner.overlay_generation += 1;
+            }
             inner.epoch += 1;
         }
         Ok(ReloadOutcome {
@@ -1474,6 +1482,9 @@ impl DaemonState {
             overlay_enabled: self
                 .runtime()
                 .is_none_or(|runtime| runtime.config().network.enabled),
+            disable_sym_hole_punching: self
+                .runtime()
+                .is_none_or(|runtime| runtime.config().network.disable_sym_hole_punching),
             enable_exit_node: self
                 .runtime()
                 .is_some_and(|runtime| runtime.config().network.enable_exit_node),

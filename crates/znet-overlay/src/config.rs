@@ -199,6 +199,8 @@ pub struct EasyTierConfig {
     /// 禁用 P2P 打洞，强制走中继。
     #[serde(default)]
     pub disable_p2p: bool,
+    /// Disable symmetric NAT hole punching.
+    pub disable_sym_hole_punching: bool,
     /// 延迟优先路由模式。
     #[serde(default)]
     pub latency_first: bool,
@@ -262,6 +264,7 @@ impl EasyTierConfig {
             mtu: DEFAULT_MTU,
             default_protocol: None,
             disable_p2p: false,
+            disable_sym_hole_punching: true,
             latency_first: false,
             enable_kcp_proxy: false,
             enable_quic_proxy: false,
@@ -361,6 +364,10 @@ impl EasyTierConfig {
             "--mtu".to_owned(),
             self.mtu.to_string(),
         ]);
+        args.push(format!(
+            "--disable-sym-hole-punching={}",
+            self.disable_sym_hole_punching
+        ));
         if self.no_tun {
             args.push("--no-tun".to_owned());
         }
@@ -460,6 +467,10 @@ impl EasyTierConfig {
         }
 
         out.push_str("\n[flags]\n");
+        out.push_str(&format!(
+            "disable_sym_hole_punching = {}\n",
+            self.disable_sym_hole_punching
+        ));
         out.push_str(&format!("no_tun = {}\n", self.no_tun));
         out.push_str(&format!("bind_device = {}\n", self.bind_device));
         out.push_str(&format!("enable_exit_node = {}\n", self.enable_exit_node));
@@ -560,6 +571,19 @@ mod tests {
     }
 
     #[test]
+    fn symmetric_hole_punching_policy_is_explicit_in_toml() {
+        let mut config = sample_cfg();
+        assert!(config.disable_sym_hole_punching);
+        assert!(config
+            .to_toml()
+            .contains("disable_sym_hole_punching = true"));
+        config.disable_sym_hole_punching = false;
+        assert!(config
+            .to_toml()
+            .contains("disable_sym_hole_punching = false"));
+    }
+
+    #[test]
     fn cli_args_carry_no_tun_only_when_requested() {
         let mut cfg = sample_cfg();
         assert!(!cfg.to_cli_args().iter().any(|a| a == "--no-tun"));
@@ -584,6 +608,7 @@ mod tests {
                 "127.0.0.1:15888",
                 "--mtu",
                 "1380",
+                "--disable-sym-hole-punching=true",
                 "--network-secret",
                 "s3cret",
                 "--peers",

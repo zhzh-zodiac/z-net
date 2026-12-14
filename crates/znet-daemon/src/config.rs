@@ -609,6 +609,9 @@ pub struct NetworkConfig {
     /// 禁用 P2P 打洞。
     #[serde(default)]
     pub disable_p2p: bool,
+    /// 禁用 EasyTier 对称 NAT 打洞。
+    #[serde(default = "default_true")]
+    pub disable_sym_hole_punching: bool,
     /// 延迟优先模式。
     #[serde(default)]
     pub latency_first: bool,
@@ -652,6 +655,7 @@ impl Default for NetworkConfig {
             mtu: default_mtu(),
             default_protocol: None,
             disable_p2p: false,
+            disable_sym_hole_punching: true,
             latency_first: false,
             enable_kcp_proxy: false,
             enable_quic_proxy: false,
@@ -715,6 +719,7 @@ impl NetworkConfig {
             mtu: self.mtu,
             default_protocol: self.default_protocol.clone(),
             disable_p2p: self.disable_p2p,
+            disable_sym_hole_punching: self.disable_sym_hole_punching,
             latency_first: self.latency_first,
             enable_kcp_proxy: self.enable_kcp_proxy,
             enable_quic_proxy: self.enable_quic_proxy,
@@ -724,6 +729,13 @@ impl NetworkConfig {
             raw_toml: self.raw_toml.clone(),
             socks5: None,
         })
+    }
+
+    /// Convert to an EasyTier config for the embedded, single-TUN data plane.
+    pub fn to_easytier_no_tun(&self) -> NetResult<EasyTierConfig> {
+        let mut config = self.to_easytier()?;
+        config.no_tun = true;
+        Ok(config)
     }
 
     /// 字段校验；最终仍由 [`EasyTierConfig::validate`] 兜底。
@@ -783,6 +795,7 @@ impl NetworkConfig {
             mtu: self.mtu,
             default_protocol: self.default_protocol.clone(),
             disable_p2p: self.disable_p2p,
+            disable_sym_hole_punching: self.disable_sym_hole_punching,
             latency_first: self.latency_first,
             enable_kcp_proxy: self.enable_kcp_proxy,
             enable_quic_proxy: self.enable_quic_proxy,
@@ -2061,6 +2074,31 @@ impl IpNetParseExt for IpNet {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn symmetric_hole_punching_config_migrates_and_round_trips() {
+        let legacy_toml = r#"
+instance_name = "node"
+network_name = "mesh"
+virtual_ipv4 = "10.144.0.3/24"
+"#;
+        let legacy: NetworkConfig = toml::from_str(legacy_toml).unwrap();
+        assert!(legacy.disable_sym_hole_punching);
+        assert!(legacy.to_easytier().unwrap().disable_sym_hole_punching);
+        let embedded = legacy.to_easytier_no_tun().unwrap();
+        assert!(embedded.no_tun && embedded.disable_sym_hole_punching);
+        let opted_in: NetworkConfig =
+            toml::from_str(&format!("{legacy_toml}disable_sym_hole_punching = false")).unwrap();
+        assert!(!opted_in.to_easytier().unwrap().disable_sym_hole_punching);
+        assert!(
+            !opted_in
+                .to_easytier_no_tun()
+                .unwrap()
+                .disable_sym_hole_punching
+        );
+        let restored: NetworkConfig = toml::from_str(&toml::to_string(&opted_in).unwrap()).unwrap();
+        assert_eq!(opted_in, restored);
+    }
+
     #[test]
     fn sharing_credentials_respect_socks5_byte_limit() {
         let limit = "界".repeat(85);

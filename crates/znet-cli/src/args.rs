@@ -46,6 +46,9 @@ pub enum Command {
         limit: Option<usize>,
         alert_id: Option<String>,
     },
+    SetSymHolePunching {
+        enabled: bool,
+    },
     /// 加入组网。
     NetJoin {
         instance_name: Option<String>,
@@ -233,6 +236,7 @@ znet-cli - z-net 控制与压测工具
                       [--enable-exit-node | --no-enable-exit-node]
                                         加入组网（生效需重启实例）
   znet-cli net routes                   列出覆盖网路由
+  znet-cli net sym-hole-punching <on|off> 设置对称 NAT 打洞
   znet-cli scene-group list [--with-rules]
   znet-cli scene-group toggle <组ID或名称> [--on|--off]
   znet-cli scene-group sub-toggle <组ID> <子场景ID> [--on|--off]
@@ -525,14 +529,22 @@ fn parse_net(rest: &[String]) -> Result<Command, UsageError> {
                 enable_exit_node: flags.toggle("--enable-exit-node", "--no-enable-exit-node")?,
             })
         }
+        Some("sym-hole-punching") => match rest.get(1).map(String::as_str) {
+            Some(mode @ ("on" | "off")) if rest.len() == 2 => Ok(Command::SetSymHolePunching {
+                enabled: mode == "on",
+            }),
+            _ => Err(UsageError::new("net sym-hole-punching requires on or off")),
+        },
         Some("routes") => {
             ensure_only(rest, 1, "net routes takes no arguments")?;
             Ok(Command::NetRoutes)
         }
         Some(other) => Err(UsageError::new(format!(
-            "unknown net subcommand {other:?} (expected join / routes)"
+            "unknown net subcommand {other:?} (expected join / routes / sym-hole-punching)"
         ))),
-        None => Err(UsageError::new("net requires a subcommand (join / routes)")),
+        None => Err(UsageError::new(
+            "net requires a subcommand (join / routes / sym-hole-punching)",
+        )),
     }
 }
 

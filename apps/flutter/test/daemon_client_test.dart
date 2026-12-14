@@ -6,6 +6,51 @@ import 'package:znet_flutter/daemon_client.dart';
 import 'package:znet_flutter/mock_daemon_client.dart';
 
 void main() {
+  test(
+    'symmetric hole punching uses the daemon command and defaults to protected',
+    () async {
+      expect(DaemonStatus.fromJson({}).disableSymHolePunching, isTrue);
+      expect(
+        DaemonStatus.fromJson({
+          'disable_sym_hole_punching': false,
+        }).disableSymHolePunching,
+        isFalse,
+      );
+
+      final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(server.close);
+      final requests = <Map<String, dynamic>>[];
+      final subscription = server.listen((socket) async {
+        final line = await utf8.decoder
+            .bind(socket)
+            .transform(const LineSplitter())
+            .first;
+        final request = DaemonProtocol.object(jsonDecode(line));
+        requests.add(request);
+        socket.writeln(
+          jsonEncode({
+            'ok': true,
+            'data': {'disable_sym_hole_punching': request['enabled'] == false},
+          }),
+        );
+        await socket.flush();
+        socket.destroy();
+      });
+      addTearDown(subscription.cancel);
+      final client = TcpDaemonClient('127.0.0.1', server.port);
+      expect(await client.setSymHolePunching(true), {
+        'disable_sym_hole_punching': false,
+      });
+      expect(await client.setSymHolePunching(false), {
+        'disable_sym_hole_punching': true,
+      });
+      expect(requests, [
+        {'cmd': 'set-sym-hole-punching', 'enabled': true},
+        {'cmd': 'set-sym-hole-punching', 'enabled': false},
+      ]);
+    },
+  );
+
   test('request encoding matches tagged kebab-case JSON Lines', () {
     expect(DaemonProtocol.encode('status'), '{"cmd":"status"}\n');
     expect(

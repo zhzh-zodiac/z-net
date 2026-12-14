@@ -11,6 +11,8 @@ use crate::conns::Cancellation;
 const WINDOW: u64 = 30_000;
 const COOLDOWN: u64 = 300_000;
 const CAPACITY: usize = 256;
+const MAX_SPRAY_REPORTS: usize = 32;
+const MAX_REJECTED_PORT_SAMPLES: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -20,6 +22,7 @@ pub enum AlertCode {
     AdfBlockedInbound,
     RouteOrDnsHijacked,
     DirectOutage,
+    UdpPortSpray,
     FakeIpMappingMissing,
 }
 
@@ -108,9 +111,11 @@ pub enum Counter {
     PermissionExpired,
     RecentlyEvicted,
     SourceIpUnpermitted,
+    UdpPortSprayThrottled,
+    UdpGuardTargetLimit,
 }
 impl Counter {
-    const COUNT: usize = 9;
+    const COUNT: usize = 11;
     const NAMES: [&str; Self::COUNT] = [
         "pending_limit",
         "pool_no_idle",
@@ -121,6 +126,8 @@ impl Counter {
         "permission_expired",
         "recently_evicted",
         "source_ip_unpermitted",
+        "udp_port_spray_throttled",
+        "udp_guard_target_limit",
     ];
 }
 
@@ -227,7 +234,69 @@ impl Observer {
             self.collector.dropped.fetch_add(1, Relaxed);
         }
     }
+    pub fn udp_port_throttled(
+        &self,
+        scope: Arc<str>,
+        target: IpAddr,
+        port: u16,
+        process: Option<Arc<str>>,
+        rejected: u32,
+        port_limit: bool,
+    ) {
+        let collector = &self.collector;
+        if !port_limit {
+            collector
+                .udp_guard_target_limit
+                .fetch_add(u64::from(rejected), Relaxed);
+            return;
+        }
+        collector
+            .udp_port_spray_throttled
+            .fetch_add(u64::from(rejected), Relaxed);
+        let mut pending = collector.spray.lock().unwrap();
+        if self.generation != collector.generation.load(Relaxed) {
+            return;
+        }
+        let now = collector.elapsed();
+        let key = SprayKey {
+            generation: self.generation,
+            window: now / WINDOW,
+            scope,
+            target,
+        };
+        if pending.len() >= MAX_SPRAY_REPORTS && !pending.contains_key(&key) {
+            collector.dropped.fetch_add(1, Relaxed);
+            return;
+        }
+        let window = pending.entry(key).or_default();
+        window.rejected = window.rejected.saturating_add(rejected);
+        if window.ports.len() < MAX_REJECTED_PORT_SAMPLES {
+            window.ports.insert(port);
+        }
+        window.last_seen = now;
+        if process.is_some() {
+            window.process = process;
+        }
+    }
 }
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct SprayKey {
+    generation: u64,
+    window: u64,
+    scope: Arc<str>,
+    target: IpAddr,
+}
+
+#[derive(Default)]
+struct SprayWindow {
+    rejected: u32,
+    ports: std::collections::HashSet<u16>,
+    last_seen: u64,
+    process: Option<Arc<str>>,
+}
+
+type SprayWindows = Mutex<HashMap<SprayKey, SprayWindow>>;
 
 type Event = (u64, u64, Observation);
 
@@ -236,6 +305,9 @@ pub struct DiagnosticsAggregator {
     store: Arc<Mutex<Store>>,
     generation: Arc<AtomicU64>,
     dropped: AtomicU64,
+    udp_port_spray_throttled: AtomicU64,
+    udp_guard_target_limit: AtomicU64,
+    spray: Arc<SprayWindows>,
     started: Instant,
 }
 
@@ -247,23 +319,53 @@ impl Default for DiagnosticsAggregator {
         let generation = Arc::new(AtomicU64::new(0));
         let worker_store = store.clone();
         let worker_generation = generation.clone();
+        let spray = Arc::new(SprayWindows::default());
+        let worker_spray = spray.clone();
         std::thread::Builder::new()
             .name("znet-diagnostics".into())
-            .spawn(move || loop {
-                let event = rx.recv_timeout(Duration::from_millis(250));
-                if matches!(event, Err(mpsc::RecvTimeoutError::Disconnected)) {
-                    break;
-                }
-                let mut store = worker_store.lock().unwrap();
-                let current = worker_generation.load(Relaxed);
-                let now = started.elapsed().as_millis() as u64;
-                store.set_generation(current, now);
-                if let Ok((generation, at, observation)) = event {
-                    if generation == current {
-                        store.ingest(at, observation);
+            .spawn(move || {
+                let mut reported_window = 0;
+                loop {
+                    let event = rx.recv_timeout(Duration::from_millis(250));
+                    if matches!(event, Err(mpsc::RecvTimeoutError::Disconnected)) {
+                        break;
                     }
-                } else {
-                    store.tick(now);
+                    let transitions = {
+                        let mut store = worker_store.lock().unwrap();
+                        let current = worker_generation.load(Relaxed);
+                        let now = started.elapsed().as_millis() as u64;
+                        store.set_generation(current, now);
+                        if now / WINDOW > reported_window {
+                            reported_window = now / WINDOW;
+                            let mut pending = worker_spray.lock().unwrap();
+                            let mut ready = Vec::new();
+                            pending.retain(|key, window| {
+                                if key.generation != current {
+                                    return false;
+                                }
+                                if key.window < now / WINDOW {
+                                    ready.push((key.clone(), std::mem::take(window)));
+                                    return false;
+                                }
+                                true
+                            });
+                            drop(pending);
+                            for (key, window) in ready {
+                                if key.generation == current {
+                                    store.record_spray(key, window);
+                                }
+                            }
+                        }
+                        if let Ok((generation, at, observation)) = event {
+                            if generation == current {
+                                store.ingest(at, observation);
+                            }
+                        } else {
+                            store.tick(now);
+                        }
+                        store.take_transitions()
+                    };
+                    log_transitions(transitions);
                 }
             })
             .expect("start diagnostics collector");
@@ -272,6 +374,9 @@ impl Default for DiagnosticsAggregator {
             store,
             generation,
             dropped: AtomicU64::new(0),
+            udp_port_spray_throttled: AtomicU64::new(0),
+            udp_guard_target_limit: AtomicU64::new(0),
+            spray,
             started,
         }
     }
@@ -299,8 +404,14 @@ impl DiagnosticsAggregator {
 
     fn advance_generation(&self, increment: u64) {
         let mut store = self.store.lock().unwrap();
+        let mut pending = self.spray.lock().unwrap();
         let generation = self.generation.fetch_add(increment, Relaxed) + increment;
+        pending.clear();
+        drop(pending);
         store.set_generation(generation, self.elapsed());
+        let transitions = store.take_transitions();
+        drop(store);
+        log_transitions(transitions);
     }
 
     pub fn summary(&self) -> DiagnosticsSummary {
@@ -324,10 +435,14 @@ impl DiagnosticsAggregator {
         let summary = store.summary(self.elapsed());
         alerts.retain(|a| alert_id.is_none_or(|id| id == a.id));
         alerts.truncate(limit.unwrap_or(50).min(CAPACITY));
+        let mut counters = store.counters;
+        counters[Counter::UdpPortSprayThrottled as usize] =
+            self.udp_port_spray_throttled.load(Relaxed);
+        counters[Counter::UdpGuardTargetLimit as usize] = self.udp_guard_target_limit.load(Relaxed);
         DiagnosticsDetails {
             summary,
             alerts,
-            counters: store.counters,
+            counters,
             counter_names: Counter::NAMES,
             direct_exits: if limit != Some(0) {
                 store.direct_evidence(self.elapsed())
@@ -358,6 +473,8 @@ fn alert_order(a: &AlertSummary, b: &AlertSummary) -> std::cmp::Ordering {
 
 #[derive(Default)]
 struct Rule {
+    transition: Option<&'static str>,
+    spray_scope: Option<Arc<str>>,
     alert: Option<AlertSummary>,
     window: Window,
     window_index: u64,
@@ -395,7 +512,62 @@ struct ClientPaths {
     cone: Option<(u64, Path)>,
 }
 
+#[derive(Debug, Serialize)]
+struct AlertTransition {
+    alert_id: String,
+    code: AlertCode,
+    scope: String,
+    severity: AlertSeverity,
+    state: AlertState,
+    occurrences: u32,
+    generation: u64,
+    transition_reason: &'static str,
+    related_alert_id: Option<String>,
+}
+
+impl AlertTransition {
+    fn new(alert: &AlertSummary, generation: u64, reason: &'static str) -> Self {
+        // The domain in STUN scopes belongs to the user's traffic.
+        let scope = if alert.code == AlertCode::StunPathSplit {
+            alert.scope.split('/').next().unwrap_or_default()
+        } else {
+            &alert.scope
+        };
+        let scope = scope
+            .chars()
+            .take(96)
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || ".:_-[]/".contains(ch) {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        Self {
+            alert_id: alert.id.clone(),
+            code: alert.code,
+            scope,
+            severity: alert.severity,
+            state: alert.state,
+            occurrences: alert.occurrences,
+            generation,
+            transition_reason: reason,
+            related_alert_id: alert.related_alert_id.clone(),
+        }
+    }
+}
+
+fn log_transitions(transitions: Vec<AlertTransition>) {
+    for transition in transitions {
+        if let Ok(line) = serde_json::to_string(&transition) {
+            crate::logging::audit("diag", line);
+        }
+    }
+}
+
 struct Store {
+    transitions: Vec<AlertTransition>,
     wall_start: u64,
     generation: u64,
     stable_at: u64,
@@ -410,6 +582,7 @@ struct Store {
 impl Store {
     fn new(wall_start: u64) -> Self {
         Self {
+            transitions: Vec::new(),
             wall_start,
             generation: 0,
             stable_at: 0,
@@ -488,12 +661,21 @@ impl Store {
         if generation == self.generation {
             return;
         }
+        self.capture_transitions();
+        let previous_generation = self.generation;
         self.generation = generation;
         self.stable_at = now + 6_000;
         let previous = std::mem::take(&mut self.rules);
         for (_, rule) in previous {
             if let Some(mut alert) = rule.alert.filter(|a| a.state != AlertState::Observing) {
-                alert.state = AlertState::Recovered;
+                if alert.state == AlertState::Active {
+                    alert.state = AlertState::Recovered;
+                    self.transitions.push(AlertTransition::new(
+                        &alert,
+                        previous_generation,
+                        "generation_changed",
+                    ));
+                }
                 if self.history.len() == CAPACITY {
                     self.history.pop_front();
                 }
@@ -501,6 +683,55 @@ impl Store {
             }
         }
         self.paths.clear();
+    }
+
+    fn capture_transitions(&mut self) {
+        if !self.rules.values().any(|rule| rule.transition.is_some()) {
+            return;
+        }
+        self.relate();
+        for rule in self.rules.values_mut() {
+            if let (Some(reason), Some(alert)) = (rule.transition.take(), &rule.alert) {
+                self.transitions
+                    .push(AlertTransition::new(alert, self.generation, reason));
+            }
+        }
+    }
+
+    fn take_transitions(&mut self) -> Vec<AlertTransition> {
+        self.capture_transitions();
+        std::mem::take(&mut self.transitions)
+    }
+
+    fn record_spray(&mut self, key: SprayKey, window: SprayWindow) {
+        let scope = format!("{}/{}", key.scope, key.target);
+        let seen = self.wall_start + window.last_seen;
+        let ports = window.ports.len();
+        let suffix = if ports == MAX_REJECTED_PORT_SAMPLES {
+            "+"
+        } else {
+            ""
+        };
+        let process = window.process.as_deref().unwrap_or("unknown");
+        let process: String = process.chars().take(128).collect();
+        let at = window.last_seen.max(self.window_index * WINDOW);
+        self.signal(
+            AlertCode::UdpPortSpray, scope.clone(), at, true, true, None,
+            Some(format!(
+                "Direct UDP to {} from {process}: {} datagrams rejected across {ports}{suffix} destination ports",
+                key.target, window.rejected
+            )),
+        );
+        if let Some(rule) = self.rules.get_mut(&(AlertCode::UdpPortSpray, scope)) {
+            rule.spray_scope = Some(key.scope);
+            if let Some(alert) = &mut rule.alert {
+                alert.occurrences = alert
+                    .occurrences
+                    .saturating_add(window.rejected.saturating_sub(1));
+                alert.first_seen_millis = alert.first_seen_millis.min(seen);
+                alert.last_seen_millis = seen;
+            }
+        }
     }
 
     fn rule(&mut self, code: AlertCode, scope: String, at: u64) -> Option<&mut Rule> {
@@ -760,7 +991,7 @@ impl Store {
         action: Option<SuggestedAction>,
         summary: Option<String>,
     ) {
-        let stable = at >= self.stable_at;
+        let stable = at >= self.stable_at || code == AlertCode::UdpPortSpray;
         let wall = self.wall_start + at;
         self.next_id += 1;
         let id = self.next_id;
@@ -816,6 +1047,11 @@ impl Store {
         let alert = rule.alert.as_mut().unwrap();
         let new = alert.state != AlertState::Active;
         let escalated = severity > alert.severity;
+        if new {
+            rule.transition = Some("activated");
+        } else if escalated {
+            rule.transition = Some("severity_upgraded");
+        }
         if escalated
             || (new
                 && rule
@@ -834,6 +1070,7 @@ impl Store {
         if let Some(alert) = &mut rule.alert {
             if alert.state == AlertState::Active {
                 alert.state = AlertState::Recovered;
+                rule.transition = Some("healthy");
             }
         }
     }
@@ -948,6 +1185,7 @@ impl Store {
             rule.window_index = index;
         }
         self.relate();
+        self.capture_transitions();
     }
 
     fn relate(&mut self) {
@@ -957,6 +1195,7 @@ impl Store {
             .filter_map(|rule| rule.alert.as_ref())
             .filter_map(|alert| match (alert.code, alert.state) {
                 (AlertCode::RouteOrDnsHijacked, AlertState::Active)
+                | (AlertCode::DirectOutage, AlertState::Active)
                 | (AlertCode::ConePoolPressure, AlertState::Active) => Some((
                     (alert.code, alert.scope.clone()),
                     (alert.id.clone(), alert.last_seen_millis),
@@ -968,6 +1207,22 @@ impl Store {
             let Some(alert) = &mut rule.alert else {
                 continue;
             };
+            if alert.state != AlertState::Active {
+                continue;
+            }
+            if alert.code == AlertCode::UdpPortSpray {
+                alert.related_alert_id = rule.spray_scope.as_ref().and_then(|scope| {
+                    roots
+                        .get(&(AlertCode::DirectOutage, scope.to_string()))
+                        .filter(|(_, end)| {
+                            let end = end.saturating_sub(self.wall_start);
+                            let seen = alert.last_seen_millis.saturating_sub(self.wall_start);
+                            end.saturating_sub(1) / WINDOW == seen / WINDOW
+                        })
+                        .map(|(id, _)| id.clone())
+                });
+                continue;
+            }
             let key = match alert.code {
                 AlertCode::DirectOutage => (AlertCode::RouteOrDnsHijacked, alert.scope.clone()),
                 AlertCode::AdfBlockedInbound => (AlertCode::ConePoolPressure, "udp".into()),
@@ -1008,6 +1263,7 @@ fn default_summary(code: AlertCode) -> &'static str {
         }
         AlertCode::RouteOrDnsHijacked => "System route or DNS drift detected",
         AlertCode::DirectOutage => "Widespread TCP timeouts on the physical Direct exit",
+        AlertCode::UdpPortSpray => "Direct UDP destination-port fan-out throttled",
         AlertCode::FakeIpMappingMissing => {
             "Repeated missing Fake-IP mappings; restart the affected app or flush its DNS cache"
         }
@@ -1017,6 +1273,129 @@ fn default_summary(code: AlertCode) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lifecycle_snapshots_distinguish_activation_upgrade_and_recovery() {
+        let mut store = Store::new(0);
+        store.signal(
+            AlertCode::ConePoolPressure,
+            "udp".into(),
+            0,
+            true,
+            true,
+            None,
+            None,
+        );
+        let events = store.take_transitions();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].transition_reason, "activated");
+        assert_eq!(events[0].state, AlertState::Active);
+        let rule = store
+            .rule(AlertCode::ConePoolPressure, "udp".into(), 1)
+            .unwrap();
+        Store::activate(rule, 1, 1, AlertSeverity::Error);
+        let events = store.take_transitions();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].transition_reason, "severity_upgraded");
+        assert_eq!(events[0].severity, AlertSeverity::Error);
+
+        store.tick(WINDOW * 3);
+        let events = store.take_transitions();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].transition_reason, "healthy");
+        assert_eq!(events[0].state, AlertState::Recovered);
+
+        store.signal(
+            AlertCode::ConePoolPressure,
+            "udp".into(),
+            WINDOW * 3,
+            true,
+            true,
+            None,
+            None,
+        );
+        assert_eq!(store.take_transitions().len(), 1);
+        store.set_generation(1, WINDOW * 3 + 1);
+        let events = store.take_transitions();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].transition_reason, "generation_changed");
+        assert_eq!(events[0].generation, 0);
+        assert_eq!(events[0].state, AlertState::Recovered);
+        assert!(store.take_transitions().is_empty());
+    }
+
+    #[test]
+    fn observer_counts_datagrams_and_aggregates_ports_per_generation() {
+        let collector = Arc::new(DiagnosticsAggregator::default());
+        let observer = collector.observer();
+        let ip = "8.8.8.8".parse().unwrap();
+        for (port, count) in [(100, 3), (100, 2), (101, 4)] {
+            observer.udp_port_throttled(Arc::from("en8"), ip, port, None, count, true);
+        }
+        {
+            let pending = collector.spray.lock().unwrap();
+            assert_eq!(pending.len(), 1);
+            let window = pending.values().next().unwrap();
+            assert_eq!(window.rejected, 9);
+            assert_eq!(window.ports.len(), 2);
+        }
+        collector.advance_network();
+        observer.udp_port_throttled(Arc::from("en8"), ip, 200, None, 1, true);
+        assert!(collector.spray.lock().unwrap().is_empty());
+        assert_eq!(
+            collector.details(None, None).counters[Counter::UdpPortSprayThrottled as usize],
+            10
+        );
+    }
+
+    #[test]
+    fn udp_spray_snapshot_relates_only_to_a_concurrent_outage_on_the_same_exit() {
+        let mut store = Store::new(3000);
+        send_dials(&mut store, 6000, 15, 15, 3);
+        send_dials(&mut store, WINDOW + 1000, 15, 15, 3);
+        // Feed both aggregates before closing the shared Direct window.
+        for (scope, target, at) in [
+            ("en8", "8.8.8.8", WINDOW + 2000),
+            ("en9", "8.8.8.8", WINDOW + 2000),
+            ("en8", "9.9.9.9", WINDOW - 1),
+        ] {
+            store.record_spray(
+                SprayKey {
+                    generation: 0,
+                    window: at / WINDOW,
+                    scope: Arc::from(scope),
+                    target: target.parse().unwrap(),
+                },
+                SprayWindow {
+                    rejected: 7,
+                    last_seen: at,
+                    ports: [100, 200].into(),
+                    process: Some(Arc::from("app")),
+                },
+            );
+        }
+        store.tick(WINDOW * 2);
+        let events = store.take_transitions();
+        let matching = events
+            .iter()
+            .find(|event| event.scope == "en8/8.8.8.8")
+            .unwrap();
+        assert_eq!(matching.occurrences, 7);
+        assert_eq!(
+            matching.related_alert_id.as_deref(),
+            Some(alert(&store, AlertCode::DirectOutage).id.as_str())
+        );
+        for scope in ["en9/8.8.8.8", "en8/9.9.9.9"] {
+            assert!(events
+                .iter()
+                .find(|event| event.scope == scope)
+                .unwrap()
+                .related_alert_id
+                .is_none());
+        }
+        store.set_generation(1, WINDOW * 2 + 1);
+        assert!(store.rules.is_empty());
+    }
 
     fn send_dials(store: &mut Store, at: u64, count: u8, timeouts: u8, buckets: u8) {
         for i in 0..count {

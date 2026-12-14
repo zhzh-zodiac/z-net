@@ -640,6 +640,7 @@ async fn data_loop(
             let observer = state.diagnostics.observer();
             tcp.set_diagnostics(observer.clone(), diagnostics_scope.clone(), dns_enabled);
             routed_udp.diagnostics = Some(observer);
+            routed_udp.diagnostics_scope = diagnostics_scope.clone();
             routed_udp.fake_ip_enabled = dns_enabled;
             if publish_network_observer {
                 publish_network_observer = false;

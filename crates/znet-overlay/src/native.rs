@@ -41,6 +41,9 @@ fn quoted(value: &str) -> String {
 
 fn toml_config(config: &EasyTierConfig) -> NetResult<TomlConfig> {
     config.validate()?;
+    if !config.no_tun {
+        return Err(NetError::Config("embedded EasyTier requires no_tun".into()));
+    }
     if !config.ipv4.addr().is_ipv4() {
         return Err(NetError::Config("EasyTier native IPv4 must be IPv4".into()));
     }
@@ -71,8 +74,8 @@ fn toml_config(config: &EasyTierConfig) -> NetResult<TomlConfig> {
         ));
     }
     source.push_str(&format!(
-        "[network_identity]\nnetwork_name = {}\nnetwork_secret = {}\n[flags]\nbind_device = true\nno_tun = true\nuse_smoltcp = true\nenable_exit_node = {}\nproxy_forward_by_system = false\nmtu = {}\n",
-        quoted(&config.network_name), quoted(&config.network_secret), config.enable_exit_node, config.mtu
+        "[network_identity]\nnetwork_name = {}\nnetwork_secret = {}\n[flags]\nbind_device = true\nno_tun = true\nuse_smoltcp = true\ndisable_sym_hole_punching = {}\nenable_exit_node = {}\nproxy_forward_by_system = false\nmtu = {}\n",
+        quoted(&config.network_name), quoted(&config.network_secret), config.disable_sym_hole_punching, config.enable_exit_node, config.mtu
     ));
     // The native manager has no RPC portal; none is opened.
     TomlConfig::new_from_str(&source).map_err(|e| NetError::Config(e.to_string()))
@@ -385,8 +388,28 @@ mod tests {
     use easytier_core::config::toml::ConfigLoader as _;
 
     #[test]
+    fn native_config_round_trips_symmetric_hole_punching_policy() {
+        let mut config = EasyTierConfig::new("node-a", "mesh", "10.144.0.3/24".parse().unwrap());
+        config.no_tun = true;
+        assert!(
+            toml_config(&config)
+                .unwrap()
+                .get_flags()
+                .disable_sym_hole_punching
+        );
+        config.disable_sym_hole_punching = false;
+        assert!(
+            !toml_config(&config)
+                .unwrap()
+                .get_flags()
+                .disable_sym_hole_punching
+        );
+    }
+
+    #[test]
     fn native_config_keeps_no_tun_and_proxy_networks() {
         let mut config = EasyTierConfig::new("node-a", "mesh", "10.144.0.3/24".parse().unwrap());
+        config.no_tun = true;
         config.network_secret = "secret".into();
         config.subnets.push("192.168.5.0/24".parse().unwrap());
         config.enable_exit_node = true;

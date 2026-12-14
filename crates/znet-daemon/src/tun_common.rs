@@ -997,9 +997,97 @@ fn sample_path(last: &mut Option<(Instant, bool)>, now: Instant, stun: bool) -> 
     }
 }
 
+const UDP_PORT_WINDOW: Duration = Duration::from_secs(30);
+const UDP_PORT_LIMIT: usize = 48;
+const UDP_GUARD_TARGET_LIMIT: usize = 4096;
+
+fn normalize_udp_guard_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or(IpAddr::V6(ip), IpAddr::V4),
+        ip => ip,
+    }
+}
+
+fn is_public_udp_guard_ip(ip: IpAddr) -> bool {
+    match normalize_udp_guard_ip(ip) {
+        IpAddr::V4(ip) => {
+            let [a, b, c, _] = ip.octets();
+            !ip.is_private()
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_documentation()
+                && !matches!(
+                    (a, b, c),
+                    (0 | 224..=255, _, _)
+                        | (100, 64..=127, _)
+                        | (192, 0, 0)
+                        | (192, 88, 99)
+                        | (198, 18 | 19, _)
+                )
+        }
+        IpAddr::V6(ip) => {
+            let [a, b, c, ..] = ip.segments();
+            // Global unicast, excluding special-purpose, documentation and deprecated ranges.
+            a & 0xe000 == 0x2000
+                && !matches!(
+                    (a, b, c),
+                    (0x2001, 0..=0x1ff | 0xdb8, _) | (0x2002, _, _) | (0x3fff, 0..=0xfff, _)
+                )
+        }
+    }
+}
+
+#[derive(Default)]
+struct UdpPortGuard {
+    targets: HashMap<IpAddr, Vec<(u16, Instant)>>,
+    last_purge: Option<Instant>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PortAdmission {
+    Allowed,
+    PortLimit,
+    TargetLimit,
+}
+
+impl UdpPortGuard {
+    fn purge(&mut self, now: Instant) {
+        if self
+            .last_purge
+            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(1))
+        {
+            return;
+        }
+        self.last_purge = Some(now);
+        self.targets.retain(|_, ports| {
+            ports.retain(|&(_, seen)| now.duration_since(seen) < UDP_PORT_WINDOW);
+            !ports.is_empty()
+        });
+    }
+
+    fn admit(&mut self, ip: IpAddr, port: u16, now: Instant) -> PortAdmission {
+        self.purge(now);
+        if !self.targets.contains_key(&ip) && self.targets.len() >= UDP_GUARD_TARGET_LIMIT {
+            return PortAdmission::TargetLimit;
+        }
+        let ports = self.targets.entry(ip).or_default();
+        ports.retain(|&(_, seen)| now.duration_since(seen) < UDP_PORT_WINDOW);
+        if let Some((_, seen)) = ports.iter_mut().find(|(existing, _)| *existing == port) {
+            *seen = now;
+        } else if ports.len() == UDP_PORT_LIMIT {
+            return PortAdmission::PortLimit;
+        } else {
+            ports.push((port, now));
+        }
+        PortAdmission::Allowed
+    }
+}
+
 pub(super) struct RoutedUdpTable {
     pub(super) diagnostics: Option<Observer>,
     pub(super) fake_ip_enabled: bool,
+    pub(super) diagnostics_scope: Arc<str>,
+    port_guard: Arc<Mutex<UdpPortGuard>>,
     sessions: HashMap<UdpKey, RoutedUdpSession>,
     cone_pool: DirectConePool,
     router: Arc<LineRouter>,
@@ -1030,6 +1118,8 @@ impl RoutedUdpTable {
         Self {
             diagnostics: None,
             fake_ip_enabled: true,
+            diagnostics_scope: Arc::from("physical"),
+            port_guard: Arc::default(),
             sessions: HashMap::new(),
             cone_pool: DirectConePool::default(),
             router,
@@ -1061,6 +1151,7 @@ impl RoutedUdpTable {
     pub(super) fn clear(&mut self) {
         self.cone_pool.clear();
         self.sessions.clear();
+        self.port_guard = Arc::default();
     }
 
     pub(super) fn purge_finished(&mut self) {
@@ -1068,6 +1159,7 @@ impl RoutedUdpTable {
             !session.io.worker.is_finished() && !session.registration.cancellation.is_cancelled()
         });
         self.cone_pool.purge_finished();
+        self.port_guard.lock().unwrap().purge(Instant::now());
     }
 
     pub(super) fn forward(&mut self, mut packet: UdpDatagram, raw_packet: Vec<u8>) {
@@ -1141,6 +1233,8 @@ impl RoutedUdpTable {
         let pending = Arc::new(());
         let session_pending = Arc::downgrade(&pending);
         let worker = RoutedUdpWorker {
+            port_guard: self.port_guard.clone(),
+            diagnostics_scope: self.diagnostics_scope.clone(),
             diagnostics: self.diagnostics.clone(),
             key,
             generation: self.cone_pool.generation(),
@@ -1179,6 +1273,8 @@ impl RoutedUdpTable {
 }
 
 struct RoutedUdpWorker {
+    port_guard: Arc<Mutex<UdpPortGuard>>,
+    diagnostics_scope: Arc<str>,
     diagnostics: Option<Observer>,
     key: UdpKey,
     generation: u64,
@@ -1236,6 +1332,28 @@ impl RoutedUdpWorker {
                         requested_name,
                         transport,
                     } => {
+                        let ip = normalize_udp_guard_ip(self.key.remote.ip());
+                        if is_public_udp_guard_ip(ip) {
+                            let admission = {
+                                let mut guard = self.port_guard.lock().unwrap();
+                                guard.admit(ip, self.key.remote.port(), Instant::now())
+                            };
+                            if admission != PortAdmission::Allowed {
+                                uplink.close();
+                                let rejected = uplink.len() as u32;
+                                if let Some(observer) = &self.diagnostics {
+                                    observer.udp_port_throttled(
+                                        self.diagnostics_scope.clone(),
+                                        ip,
+                                        self.key.remote.port(),
+                                        process.clone(),
+                                        rejected,
+                                        admission == PortAdmission::PortLimit,
+                                    );
+                                }
+                                return Ok(None);
+                            }
+                        }
                         if !registration.finish_routing(scene, requested_name) {
                             return Ok(None);
                         }
@@ -1871,10 +1989,19 @@ mod tests {
     async fn routed_real_ip_proxy_stays_out_of_cone_pool() {
         tokio::time::timeout(TEST_WAIT, async {
             let transport = Arc::new(MockTransport::new());
-            let dst = "192.0.2.9:443".parse().unwrap();
+            let dst = "8.8.8.8:443".parse().unwrap();
             let src = "10.0.0.1:50000".parse().unwrap();
             let (line, server) = socks_line(&transport, Target::Ip(dst)).await;
-            let (mut table, mut replies) = test_routed_table(line, "IP-CIDR,192.0.2.0/24");
+            let (mut table, mut replies) = test_routed_table(line, "IP-CIDR,8.8.8.8/32");
+            {
+                let mut guard = table.port_guard.lock().unwrap();
+                for port in 1..=48 {
+                    assert_eq!(
+                        guard.admit(dst.ip(), port, Instant::now()),
+                        PortAdmission::Allowed
+                    );
+                }
+            }
             forward_test_packet(&mut table, src, dst);
             assert_cone_reply(&mut replies, dst, src, b"reply").await;
             assert!(table.cone_pool.0.lock().unwrap().sockets.is_empty());
@@ -2018,6 +2145,149 @@ mod tests {
             (reply.src, reply.dst, &reply.payload[..]),
             (source, client, payload)
         );
+    }
+
+    #[test]
+    fn port_guard_classifies_public_unicast_and_mapped_addresses() {
+        for address in ["8.8.8.8", "::ffff:8.8.8.8", "2001:4860::1"] {
+            assert!(
+                is_public_udp_guard_ip(address.parse().unwrap()),
+                "{address}"
+            );
+        }
+        for address in [
+            "0.0.0.1",
+            "10.0.0.1",
+            "100.127.0.1",
+            "127.0.0.1",
+            "169.254.1.2",
+            "172.16.0.1",
+            "192.0.0.1",
+            "192.168.0.1",
+            "192.0.2.1",
+            "198.18.0.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "::ffff:10.0.0.1",
+            "fc00::1",
+            "fe80::1",
+            "ff02::1",
+            "2001:db8::1",
+            "3fff::1",
+        ] {
+            assert!(
+                !is_public_udp_guard_ip(address.parse().unwrap()),
+                "{address}"
+            );
+        }
+    }
+
+    #[test]
+    fn port_guard_slides_by_last_admission_and_bounds_targets() {
+        let mut guard = UdpPortGuard::default();
+        let start = Instant::now();
+        let ip = "8.8.8.8".parse().unwrap();
+        for port in 1..=48 {
+            assert_eq!(guard.admit(ip, port, start), PortAdmission::Allowed);
+        }
+        let mapped = normalize_udp_guard_ip("::ffff:8.8.8.8".parse().unwrap());
+        assert_eq!(
+            guard.admit(mapped, 1, start + Duration::from_secs(1)),
+            PortAdmission::Allowed
+        );
+        assert_eq!(guard.targets[&ip].len(), 48);
+        assert_eq!(
+            guard.admit(ip, 49, start + UDP_PORT_WINDOW - Duration::from_millis(1)),
+            PortAdmission::PortLimit
+        );
+        assert_eq!(
+            guard.admit(ip, 49, start + UDP_PORT_WINDOW),
+            PortAdmission::Allowed
+        );
+        assert_eq!(guard.targets[&ip].len(), 2);
+
+        let now = start + UDP_PORT_WINDOW;
+        for n in 0..UDP_GUARD_TARGET_LIMIT - 1 {
+            assert_eq!(
+                guard.admit(Ipv4Addr::from(0x0900_0000 + n as u32).into(), 1, now),
+                PortAdmission::Allowed
+            );
+        }
+        let extra = "11.0.0.1".parse().unwrap();
+        assert_eq!(guard.admit(extra, 1, now), PortAdmission::TargetLimit);
+        assert_eq!(
+            guard.admit(extra, 1, now + UDP_PORT_WINDOW),
+            PortAdmission::Allowed
+        );
+        assert_eq!(guard.targets.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn direct_port_guard_rejects_before_bind_and_preserves_existing_sessions() {
+        let transport = Arc::new(CountingTransport::new());
+        let (mut table, _) =
+            test_routed_table(Line::direct(transport.clone()), "IP-CIDR,8.8.8.8/32");
+        let diagnostics = Arc::new(diagnostics::DiagnosticsAggregator::default());
+        table.diagnostics = Some(diagnostics.observer());
+        let client = "10.0.0.1:50000".parse().unwrap();
+        let other_client = "10.0.0.1:50001".parse().unwrap();
+        let first: SocketAddr = "8.8.8.8:1".parse().unwrap();
+        let rejected = SocketAddr::new(first.ip(), 49);
+        let mut first_peer = transport
+            .inner
+            .bind_udp(Endpoint::direct(first))
+            .await
+            .unwrap();
+        let mut rejected_peer = transport
+            .inner
+            .bind_udp(Endpoint::direct(rejected))
+            .await
+            .unwrap();
+        forward_test_packet(&mut table, client, first);
+        let mapping = recv_mock(&mut first_peer).await;
+        {
+            let mut guard = table.port_guard.lock().unwrap();
+            let now = Instant::now();
+            for port in 2..=48 {
+                assert_eq!(guard.admit(first.ip(), port, now), PortAdmission::Allowed);
+            }
+        }
+        forward_test_packet(&mut table, other_client, rejected);
+        tokio::time::timeout(
+            TEST_WAIT,
+            &mut table
+                .sessions
+                .get_mut(&UdpKey::new(other_client, rejected))
+                .unwrap()
+                .io
+                .worker,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(transport.binds.load(Ordering::SeqCst), 1);
+        assert_eq!(table.registry.snapshot().len(), 1);
+        assert_eq!(
+            diagnostics.details(None, None).counters[Counter::UdpPortSprayThrottled as usize],
+            1
+        );
+        assert!(tokio::time::timeout(
+            Duration::from_millis(20),
+            rejected_peer.recv_from(&mut [0; 32])
+        )
+        .await
+        .is_err());
+
+        forward_test_packet(&mut table, client, first);
+        assert_eq!(recv_mock(&mut first_peer).await, mapping);
+        forward_test_packet(&mut table, other_client, first);
+        assert_ne!(recv_mock(&mut first_peer).await, mapping);
+        table.clear();
+        forward_test_packet(&mut table, other_client, rejected);
+        recv_mock(&mut rejected_peer).await;
     }
 
     #[tokio::test]

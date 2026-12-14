@@ -602,6 +602,10 @@ pub fn core_args(config: &EasyTierConfig, socks5_port: u16) -> Vec<String> {
         "--no-tun".to_owned(),
     ];
 
+    args.push(format!(
+        "--disable-sym-hole-punching={}",
+        config.disable_sym_hole_punching
+    ));
     if !config.network_secret.is_empty() {
         args.push("--network-secret".to_owned());
         args.push(config.network_secret.clone());

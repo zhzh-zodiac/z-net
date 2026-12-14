@@ -214,6 +214,10 @@ pub enum Request {
     SetOverlay {
         enabled: bool,
     },
+    /// Change symmetric NAT hole punching policy and reconcile EasyTier.
+    SetSymHolePunching {
+        enabled: bool,
+    },
     /// 实时开关详细诊断日志（同时持久化到配置）。
     SetLogging {
         enabled: bool,
@@ -691,6 +695,15 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
                 Err(err) => Response::err(err.to_string()),
             }
         }
+        Request::SetSymHolePunching { enabled } => {
+            match state.update_config(None, |config| {
+                config.network.disable_sym_hole_punching = !enabled;
+                Ok(())
+            }) {
+                Ok(_) => Response::ok(json!({"disable_sym_hole_punching": !enabled})),
+                Err(err) => Response::err(err.to_string()),
+            }
+        }
         Request::SetLogging { enabled } => {
             crate::logging::set_enabled(*enabled);
             if state.runtime().is_some() {
@@ -698,7 +711,11 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
                     config.daemon.debug_logging = *enabled;
                     Ok(())
                 }) {
-                    return Response::err(err.to_string());
+                    return Response {
+                        ok: false,
+                        data: Some(json!({"runtime_changed": true, "persisted": false, "enabled": enabled})),
+                        error: Some(format!("logging switched at runtime but persistence failed: {err}")),
+                    };
                 }
             }
             Response::ok(json!({
@@ -707,14 +724,17 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
             }))
         }
         Request::Logs { limit, clear } => {
-            if *clear {
-                crate::logging::clear();
+            if *clear && !crate::logging::clear() {
+                return Response::err("log writer queue full");
             }
             let lines = crate::logging::recent(*limit);
+            let (dropped, write_failures) = crate::logging::write_counters();
             Response::ok(json!({
                 "enabled": crate::logging::is_enabled(),
                 "log_path": crate::logging::log_path().map(|p| p.display().to_string()),
                 "lines": lines,
+                "dropped": dropped,
+                "write_failures": write_failures,
             }))
         }
         Request::Shutdown => {
@@ -1101,6 +1121,44 @@ async fn reset_network_async(state: std::sync::Arc<DaemonState>) -> Response {
 /// 供 `server` 入口使用：异步命令直接执行，同步命令（含可能持锁写盘/编译规则的配置变更）
 /// 统一调度到 `tokio::task::spawn_blocking`，避免阻塞 Tokio 异步 worker 线程。
 pub async fn handle_async_shared(state: std::sync::Arc<DaemonState>, request: Request) -> Response {
+    handle_with_audit(state, request, |line| crate::logging::audit("audit", line)).await
+}
+
+async fn handle_with_audit(
+    state: std::sync::Arc<DaemonState>,
+    request: Request,
+    write_audit: impl FnOnce(String),
+) -> Response {
+    let Some((cmd, parameter)) = audit_request(&request) else {
+        return dispatch_shared(state, request).await;
+    };
+    let start = std::time::Instant::now();
+    let response = dispatch_shared(state, request).await;
+    let mut event = json!({
+        "cmd": cmd,
+        "result": if response.ok { "ok" } else { "err" },
+        "elapsed_ms": start.elapsed().as_millis() as u64,
+    });
+    if let Some((name, value)) = parameter {
+        event[name] = json!(value);
+    }
+    if !response.ok {
+        let persisted_logging_failed = cmd == "set-logging"
+            && response
+                .data
+                .as_ref()
+                .is_some_and(|data| data["runtime_changed"] == true);
+        event["error_code"] = json!(if persisted_logging_failed {
+            "runtime_changed_persist_failed"
+        } else {
+            "command_failed"
+        });
+    }
+    write_audit(event.to_string());
+    response
+}
+
+async fn dispatch_shared(state: std::sync::Arc<DaemonState>, request: Request) -> Response {
     if matches!(request, Request::ResetNetwork) {
         return reset_network_async(state).await;
     }
@@ -1118,6 +1176,94 @@ pub async fn handle_async_shared(state: std::sync::Arc<DaemonState>, request: Re
     tokio::task::spawn_blocking(move || handle(&state, &request))
         .await
         .unwrap_or_else(|err| Response::err(format!("control command task failed: {err}")))
+}
+
+type AuditParameter = (&'static str, bool);
+
+fn audit_request(request: &Request) -> Option<(&'static str, Option<AuditParameter>)> {
+    match request {
+        Request::ExitSet { .. } => Some(("exit-set", None)),
+        Request::UpsertSceneGroup { .. } => Some(("upsert-scene-group", None)),
+        Request::DeleteSceneGroup { .. } => Some(("delete-scene-group", None)),
+        Request::UpsertScene { .. } => Some(("upsert-scene", None)),
+        Request::DeleteScene { .. } => Some(("delete-scene", None)),
+        Request::AddFakeIpFilter { .. } => Some(("add-fake-ip-filter", None)),
+        Request::UpsertOutbound { .. } => Some(("upsert-outbound", None)),
+        Request::DeleteOutbound { .. } => Some(("delete-outbound", None)),
+        Request::SharingAclSet { keep_password, .. } => {
+            Some(("sharing-acl-set", Some(("keep_password", *keep_password))))
+        }
+        Request::SharedExitUpsert { .. } => Some(("shared-exit-upsert", None)),
+        Request::SharedExitDelete { .. } => Some(("shared-exit-delete", None)),
+        Request::NetJoin {
+            enable_exit_node, ..
+        } => Some((
+            "net-join",
+            enable_exit_node.map(|value| ("enable_exit_node", value)),
+        )),
+        Request::Reload { .. } => Some(("reload", None)),
+        Request::ImportSnapshot { replace, .. } => {
+            Some(("import-snapshot", Some(("replace", *replace))))
+        }
+        Request::ResetNetwork => Some(("reset-network", None)),
+        Request::Shutdown => Some(("shutdown", None)),
+        Request::MetricsReset { .. } => Some(("metrics-reset", None)),
+        Request::SubscriptionUpsert { refresh, .. } => {
+            Some(("subscription-upsert", Some(("refresh", *refresh))))
+        }
+        Request::SubscriptionDelete { .. } => Some(("subscription-delete", None)),
+        Request::SubscriptionRefresh { .. } => Some(("subscription-refresh", None)),
+        Request::SubscriptionSelect { .. } => Some(("subscription-select", None)),
+        Request::SubscriptionImportText { .. } => Some(("subscription-import-text", None)),
+        Request::SetTakeover { enabled, .. } => Some(("set-takeover", Some(("enabled", *enabled)))),
+        Request::SetOverlay { enabled, .. } => Some(("set-overlay", Some(("enabled", *enabled)))),
+        Request::SetLogging { enabled, .. } => Some(("set-logging", Some(("enabled", *enabled)))),
+        Request::SetSymHolePunching { enabled, .. } => {
+            Some(("set-sym-hole-punching", Some(("enabled", *enabled))))
+        }
+        Request::SubscriptionSetImportRules { enabled, .. } => {
+            Some(("subscription-set-import-rules", Some(("enabled", *enabled))))
+        }
+        Request::SceneToggle { enabled, .. } => {
+            Some(("scene-toggle", enabled.map(|value| ("enabled", value))))
+        }
+        Request::SceneGroupToggle { enabled, .. } => Some((
+            "scene-group-toggle",
+            enabled.map(|value| ("enabled", value)),
+        )),
+        Request::SceneGroupSubToggle { enabled, .. } => Some((
+            "scene-group-sub-toggle",
+            enabled.map(|value| ("enabled", value)),
+        )),
+        Request::SceneGroupSubUpdate { enabled, .. } => Some((
+            "scene-group-sub-update",
+            enabled.map(|value| ("enabled", value)),
+        )),
+        Request::MetricsConfigSet { enabled, .. } => Some((
+            "metrics-config-set",
+            enabled.map(|value| ("enabled", value)),
+        )),
+        Request::Logs { clear: true, .. } => Some(("logs-clear", Some(("clear", true)))),
+        Request::Status
+        | Request::Diagnostics { .. }
+        | Request::NetRoutes
+        | Request::SceneList
+        | Request::SceneGroupList { .. }
+        | Request::OutboundList
+        | Request::Conns
+        | Request::ClosedConns { .. }
+        | Request::PeerExitsDiscover { .. }
+        | Request::Bench { .. }
+        | Request::UrlTest { .. }
+        | Request::ExportSnapshot
+        | Request::Ping
+        | Request::MetricsOverview { .. }
+        | Request::MetricsBreakdown { .. }
+        | Request::MetricsHistory { .. }
+        | Request::DiscoverActive
+        | Request::SubscriptionList
+        | Request::Logs { clear: false, .. } => None,
+    }
 }
 
 fn urltest_json(view: &crate::runtime::UrlTestView) -> Value {
@@ -2529,6 +2675,90 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
         assert_eq!(
             encode_request(&Request::SetTakeover { enabled: false }).unwrap(),
             "{\"cmd\":\"set-takeover\",\"enabled\":false}\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn audits_mutations_once_with_safe_fields_and_skips_reads() {
+        let path = std::env::temp_dir().join(format!("znet-audit-api-{}.toml", std::process::id()));
+        let state = std::sync::Arc::new(configured_state(path.clone()));
+        let generation = state.overlay_generation();
+        let requests: [(&str, &str, bool); 4] = [
+            (
+                r#"{"cmd":"set-sym-hole-punching","enabled":true}"#,
+                "set-sym-hole-punching",
+                true,
+            ),
+            (
+                r#"{"cmd":"net-join","network_name":"","network_secret":"audit-test-secret"}"#,
+                "net-join",
+                false,
+            ),
+            (
+                r#"{"cmd":"subscription-refresh","id":"https://example.invalid/audit-test-token"}"#,
+                "subscription-refresh",
+                false,
+            ),
+            (r#"{"cmd":"status"}"#, "status", true),
+        ];
+        for (wire, cmd, ok) in requests {
+            let mut records = Vec::new();
+            let response =
+                handle_with_audit(state.clone(), serde_json::from_str(wire).unwrap(), |line| {
+                    records.push(line)
+                })
+                .await;
+            assert_eq!(response.ok, ok, "{response:?}");
+            if cmd == "status" {
+                assert!(records.is_empty());
+                continue;
+            }
+            assert_eq!(records.len(), 1, "{cmd}");
+            let line = &records[0];
+            assert!(!line.contains("audit-test-secret"));
+            assert!(!line.contains("audit-test-token"));
+            let record: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(record["cmd"], cmd);
+            assert_eq!(record["result"], if ok { "ok" } else { "err" });
+            assert!(record["elapsed_ms"].is_u64());
+        }
+        assert!(!state.status().disable_sym_hole_punching);
+        assert_eq!(state.overlay_generation(), generation + 1);
+        assert!(
+            !ZnetConfig::load_validated(&path)
+                .unwrap()
+                .network
+                .disable_sym_hole_punching
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn set_logging_audits_runtime_change_when_config_persistence_fails() {
+        let _guard = crate::logging::TEST_LOG_STATE.lock().unwrap();
+        let original = crate::logging::is_enabled();
+        let path =
+            std::env::temp_dir().join(format!("znet-audit-logging-{}.toml", std::process::id()));
+        let state = std::sync::Arc::new(configured_state(path.clone()));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+
+        let mut record = None;
+        let response =
+            handle_with_audit(state, Request::SetLogging { enabled: !original }, |line| {
+                record = serde_json::from_str::<Value>(&line).ok();
+            })
+            .await;
+        let active = crate::logging::is_enabled();
+        crate::logging::set_enabled(original);
+        std::fs::remove_dir(path).unwrap();
+
+        assert_ne!(active, original);
+        assert!(!response.ok);
+        assert_eq!(response.data.unwrap()["persisted"], false);
+        assert_eq!(
+            record.unwrap()["error_code"],
+            "runtime_changed_persist_failed"
         );
     }
 

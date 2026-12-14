@@ -3,35 +3,100 @@
 //! 职责：
 //! 1. 通过全局 `AtomicBool` 实时开关详细诊断日志（无需重启 `znetd`）；
 //! 2. 维护内存环形缓冲（默认 600 条），供控制面 `logs` API 与 UI 直接查看；
-//! 3. 开启诊断日志时同步追加写入日志文件（超过 5MB 自动轮转），便于离线排查。
+//! 3. 异步写入操作审计、告警生命周期以及已启用的诊断日志，文件按 5MB 轮转。
 
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_BUFFER_ENTRIES: usize = 600;
 const MAX_LOG_FILE_BYTES: u64 = 5 * 1024 * 1024;
 const DEFAULT_TAIL_LIMIT: usize = 200;
+const QUEUE_LIMIT: usize = 1024;
+const AUDIT_RESERVE: usize = 128;
+
+enum WriteCommand {
+    Append(PathBuf, String),
+    Clear(PathBuf),
+    Flush(mpsc::Sender<()>),
+}
+
+struct LogState {
+    path: Option<PathBuf>,
+    entries: VecDeque<String>,
+}
 
 struct DiagnosticLogger {
     enabled: AtomicBool,
-    log_path: RwLock<Option<PathBuf>>,
-    entries: Mutex<VecDeque<String>>,
-    file_lock: Mutex<()>,
+    state: Mutex<LogState>,
+    writer: mpsc::SyncSender<WriteCommand>,
+    pending_appends: Arc<AtomicUsize>,
+    dropped: AtomicU64,
 }
+
+static WRITE_FAILURES: AtomicU64 = AtomicU64::new(0);
 
 impl DiagnosticLogger {
     fn new() -> Self {
+        let (writer, receiver) = mpsc::sync_channel(QUEUE_LIMIT);
+        let pending_appends = Arc::new(AtomicUsize::new(0));
+        let pending = pending_appends.clone();
+        std::thread::Builder::new()
+            .name("znet-log-writer".into())
+            .spawn(move || {
+                for command in receiver {
+                    let result = match command {
+                        WriteCommand::Append(path, line) => {
+                            pending.fetch_sub(1, Ordering::Relaxed);
+                            append_line(&path, &line)
+                        }
+                        WriteCommand::Clear(path) => clear_files(&path),
+                        WriteCommand::Flush(done) => {
+                            let _ = done.send(());
+                            continue;
+                        }
+                    };
+                    if result.is_err() {
+                        WRITE_FAILURES.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            })
+            .expect("start log writer");
         Self {
             enabled: AtomicBool::new(false),
-            log_path: RwLock::new(None),
-            entries: Mutex::new(VecDeque::with_capacity(MAX_BUFFER_ENTRIES)),
-            file_lock: Mutex::new(()),
+            state: Mutex::new(LogState {
+                path: None,
+                entries: VecDeque::with_capacity(MAX_BUFFER_ENTRIES),
+            }),
+            writer,
+            pending_appends,
+            dropped: AtomicU64::new(0),
         }
+    }
+
+    // LogState serializes appends with clear commands and reserves room for audit traffic.
+    fn enqueue_append(&self, path: PathBuf, line: String, always_on: bool) {
+        if !always_on && self.pending_appends.load(Ordering::Relaxed) >= QUEUE_LIMIT - AUDIT_RESERVE
+        {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        self.pending_appends.fetch_add(1, Ordering::Relaxed);
+        if !self.enqueue(WriteCommand::Append(path, line)) {
+            self.pending_appends.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    fn enqueue(&self, command: WriteCommand) -> bool {
+        if self.writer.try_send(command).is_err() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        true
     }
 }
 
@@ -40,13 +105,39 @@ fn logger() -> &'static DiagnosticLogger {
     LOGGER.get_or_init(DiagnosticLogger::new)
 }
 
+pub fn write_counters() -> (u64, u64) {
+    (
+        logger().dropped.load(Ordering::Relaxed),
+        WRITE_FAILURES.load(Ordering::Relaxed),
+    )
+}
+
+/// Wait for previously accepted commands, with a deadline even if the writer stalls.
+pub fn flush(timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    let (done, completion) = mpsc::channel();
+    let mut command = WriteCommand::Flush(done);
+    loop {
+        match logger().writer.try_send(command) {
+            Ok(()) => {
+                return completion
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .is_ok()
+            }
+            Err(mpsc::TrySendError::Full(pending)) if Instant::now() < deadline => {
+                command = pending;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
 /// 初始化诊断日志开关与落盘路径。
 pub fn init(enabled: bool, path: Option<PathBuf>) {
     let inst = logger();
     inst.enabled.store(enabled, Ordering::Relaxed);
-    if let Ok(mut guard) = inst.log_path.write() {
-        *guard = path;
-    }
+    inst.state.lock().unwrap().path = path;
     if enabled {
         record("INFO", "logging", "diagnostic logging enabled at startup");
     }
@@ -71,30 +162,50 @@ pub fn is_enabled() -> bool {
 
 /// 当前诊断日志文件路径（如已配置）。
 pub fn log_path() -> Option<PathBuf> {
-    logger().log_path.read().ok().and_then(|g| g.clone())
+    logger().state.lock().unwrap().path.clone()
 }
 
 /// 读取最近 `limit` 条日志。
 pub fn recent(limit: Option<usize>) -> Vec<String> {
-    let max = limit.unwrap_or(DEFAULT_TAIL_LIMIT).clamp(1, MAX_BUFFER_ENTRIES);
-    let Ok(guard) = logger().entries.lock() else {
+    let max = limit
+        .unwrap_or(DEFAULT_TAIL_LIMIT)
+        .clamp(1, MAX_BUFFER_ENTRIES);
+    let Ok(guard) = logger().state.lock() else {
         return Vec::new();
     };
-    let start = guard.len().saturating_sub(max);
-    guard.iter().skip(start).cloned().collect()
+    let start = guard.entries.len().saturating_sub(max);
+    guard.entries.iter().skip(start).cloned().collect()
 }
 
-/// 清空内存日志缓冲；若已配置日志文件则同步清空。
-pub fn clear() {
+/// Queue a clear in the same order as appends.
+pub fn clear() -> bool {
     let inst = logger();
-    if let Ok(mut guard) = inst.entries.lock() {
-        guard.clear();
-    }
-    if let Some(path) = log_path() {
-        if let Ok(_lock) = inst.file_lock.lock() {
-            let _ = OpenOptions::new().write(true).truncate(true).open(&path);
+    let mut state = inst.state.lock().unwrap();
+    if let Some(path) = &state.path {
+        if !inst.enqueue(WriteCommand::Clear(path.clone())) {
+            return false;
         }
     }
+    state.entries.clear();
+    true
+}
+
+/// Record an always-on event. Callers construct messages from allowlisted fields.
+pub fn audit(tag: &str, message: impl AsRef<str>) {
+    let (level, tag) = match tag {
+        "diag" => ("diag", "lifecycle"),
+        _ => ("audit", "control"),
+    };
+    let message = message.as_ref();
+    let mut escaped = String::with_capacity(message.len().min(2048));
+    for ch in message.chars().take(2048) {
+        if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+            escaped.extend(ch.escape_unicode());
+        } else {
+            escaped.push(ch);
+        }
+    }
+    push_entry(level, tag, &escaped, true);
 }
 
 /// 仅在诊断日志开启时记录 `DEBUG` 级信息（热路径低开销）。
@@ -111,12 +222,12 @@ pub fn info(tag: &str, message: impl AsRef<str>) {
     }
 }
 
-/// 始终记录 `WARN`（写入内存缓冲，开启诊断日志时同步落盘）。
+/// 始终记录 `WARN`（写入内存缓冲，开启诊断日志时异步落盘）。
 pub fn warn(tag: &str, message: impl AsRef<str>) {
     push_entry("WARN", tag, message.as_ref(), is_enabled());
 }
 
-/// 始终记录 `ERROR`（写入内存缓冲，开启诊断日志时同步落盘）。
+/// 始终记录 `ERROR`（写入内存缓冲，开启诊断日志时异步落盘）。
 pub fn error(tag: &str, message: impl AsRef<str>) {
     push_entry("ERROR", tag, message.as_ref(), is_enabled());
 }
@@ -129,42 +240,47 @@ fn record(level: &str, tag: &str, message: &str) {
 fn push_entry(level: &str, tag: &str, message: &str, write_to_file: bool) {
     let line = format!("{} [{}] [{}] {}", format_timestamp(), level, tag, message);
     let inst = logger();
-    if let Ok(mut guard) = inst.entries.lock() {
-        if guard.len() >= MAX_BUFFER_ENTRIES {
-            guard.pop_front();
-        }
-        guard.push_back(line.clone());
+    let mut state = inst.state.lock().unwrap();
+    if state.entries.len() >= MAX_BUFFER_ENTRIES {
+        state.entries.pop_front();
     }
+    state.entries.push_back(line.clone());
     if write_to_file {
-        if let Some(path) = log_path() {
-            append_line(&inst.file_lock, &path, &line);
-        } else {
-            eprintln!("{line}");
+        if let Some(path) = &state.path {
+            inst.enqueue_append(path.clone(), line, matches!(level, "audit" | "diag"));
         }
     }
 }
 
-fn append_line(lock: &Mutex<()>, path: &Path, line: &str) {
-    let Ok(_guard) = lock.lock() else {
-        return;
-    };
+fn clear_files(path: &Path) -> std::io::Result<()> {
+    match OpenOptions::new().write(true).truncate(true).open(path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    match fs::remove_file(path.with_extension("log.old")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+        fs::create_dir_all(parent)?;
     }
-    if let Ok(meta) = fs::metadata(path) {
-        if meta.len() >= MAX_LOG_FILE_BYTES {
-            let rotated = path.with_extension("log.old");
-            let _ = fs::rename(path, rotated);
-        }
+    if fs::metadata(path)
+        .is_ok_and(|meta| meta.len() > 0 && meta.len() + line.len() as u64 + 1 > MAX_LOG_FILE_BYTES)
+    {
+        fs::rename(path, path.with_extension("log.old"))?;
     }
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(file, "{line}");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o644));
-        }
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o644);
     }
+    writeln!(options.open(path)?, "{line}")
 }
 
 fn format_timestamp() -> String {
@@ -199,11 +315,15 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 }
 
 #[cfg(test)]
+pub(crate) static TEST_LOG_STATE: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn toggle_and_ring_buffer_work() {
+        let _guard = TEST_LOG_STATE.lock().unwrap();
         let dir = std::env::temp_dir().join(format!("znet-log-test-{}", std::process::id()));
         let file = dir.join("znetd.log");
         init(false, Some(file.clone()));
@@ -217,6 +337,7 @@ mod tests {
         debug("test", "visible-line");
         let lines = recent(None);
         assert!(lines.iter().any(|l| l.contains("visible-line")));
+        assert!(flush(Duration::from_secs(2)));
         assert!(fs::read_to_string(&file)
             .unwrap_or_default()
             .contains("visible-line"));
@@ -224,6 +345,33 @@ mod tests {
         clear();
         assert!(!recent(Some(600)).iter().any(|l| l.contains("visible-line")));
         set_enabled(false);
+        audit("audit", "always-on\ninjected");
+        assert!(flush(Duration::from_secs(2)));
+        let contents = fs::read_to_string(&file).unwrap();
+        assert!(contents.contains("[audit] [control] always-on\\u{a}injected"));
+        OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_len(MAX_LOG_FILE_BYTES)
+            .unwrap();
+        audit("diag", "rotate-event");
+        assert!(flush(Duration::from_secs(2)));
+        assert_eq!(
+            fs::metadata(file.with_extension("log.old")).unwrap().len(),
+            MAX_LOG_FILE_BYTES
+        );
+        assert!(fs::read_to_string(&file)
+            .unwrap()
+            .contains("[diag] [lifecycle] rotate-event"));
+        assert!(clear());
+        audit("audit", "after-clear");
+        assert!(flush(Duration::from_secs(2)));
+        let contents = fs::read_to_string(&file).unwrap();
+        assert!(contents.contains("after-clear"));
+        assert!(!contents.contains("rotate-event"));
+        assert!(!file.with_extension("log.old").exists());
+        init(false, None);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -104,6 +104,9 @@ pub fn request_for(command: &Command) -> Option<Request> {
         }),
         Command::ShareDiscover { peer } => Some(Request::PeerExitsDiscover { peer: *peer }),
         Command::NetRoutes => Some(Request::NetRoutes),
+        Command::SetSymHolePunching { enabled } => {
+            Some(Request::SetSymHolePunching { enabled: *enabled })
+        }
         Command::SceneList => Some(Request::SceneList),
         Command::SceneGroupList { include_rules } => Some(Request::SceneGroupList {
             include_rules: *include_rules,
@@ -529,6 +532,17 @@ mod tests {
         }))
         .contains("degraded (1 active)"));
         assert!(!crate::render::render_status(&serde_json::json!({})).contains("diagnostics"));
+    }
+
+    #[test]
+    fn symmetric_hole_punching_cli_maps_both_switch_positions() {
+        for (mode, enabled) in [("on", true), ("off", false)] {
+            let parsed = crate::args::parse_args(["net", "sym-hole-punching", mode]).unwrap();
+            assert_eq!(
+                request_for(&parsed.command),
+                Some(Request::SetSymHolePunching { enabled })
+            );
+        }
     }
 
     #[test]

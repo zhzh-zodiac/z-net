@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:znet_flutter/app.dart';
+import 'package:znet_flutter/daemon_client.dart';
 import 'package:znet_flutter/mock_daemon_client.dart';
 import 'package:znet_flutter/theme.dart';
 
@@ -31,6 +32,29 @@ class TransitionalTakeoverClient extends MockDaemonClient {
   };
 }
 
+class _ProtectionClient extends MockDaemonClient {
+  bool legacy = false;
+  bool reject = false;
+  final requests = <bool>[];
+
+  @override
+  Future<Map<String, dynamic>> status() async {
+    final status = await super.status();
+    if (legacy) {
+      status.remove('disable_sym_hole_punching');
+      status['nat_type'] = 'Unknown';
+    }
+    return status;
+  }
+
+  @override
+  Future<Map<String, dynamic>> setSymHolePunching(bool enabled) async {
+    requests.add(enabled);
+    if (reject) throw const DaemonException('配置写入失败');
+    return super.setSymHolePunching(enabled);
+  }
+}
+
 void main() {
   void size(WidgetTester tester, double width, double height) {
     tester.view.physicalSize = Size(width, height);
@@ -43,6 +67,64 @@ void main() {
     await tester.tap(find.text(title).first);
     await tester.pumpAndSettle();
   }
+
+  testWidgets('mesh protection updates NAT and direct or relay guidance', (
+    tester,
+  ) async {
+    size(tester, 1040, 850);
+    final client = _ProtectionClient();
+    await tester.pumpWidget(ZnetApp(client: client));
+    await tester.pumpAndSettle();
+    await page(tester, '组网与设备');
+
+    final toggle = find.byKey(const Key('sym-hole-punching-protection'));
+    final relayHint = find.textContaining('已启用防扫描保护');
+    expect(tester.widget<ZnetSwitch>(toggle).value, isTrue);
+    expect(find.text('本机 NAT 类型 · 完全锥形 NAT'), findsOneWidget);
+    expect(find.text('对端 NAT 类型 · 对称 NAT'), findsOneWidget);
+    expect(find.text('P2P 直连成功'), findsOneWidget);
+    expect(find.text('中继转发'), findsOneWidget);
+    expect(find.text('UDP'), findsOneWidget);
+    expect(find.text('TCP'), findsOneWidget);
+    expect(find.text('38 ms'), findsOneWidget);
+    expect(relayHint, findsOneWidget);
+
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(client.requests, [true]);
+    expect(tester.widget<ZnetSwitch>(toggle).value, isFalse);
+    expect(relayHint, findsNothing);
+
+    client.reject = true;
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(tester.widget<ZnetSwitch>(toggle).value, isFalse);
+    expect(find.textContaining('配置写入失败'), findsOneWidget);
+
+    client.reject = false;
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(client.requests, [true, false, false]);
+    expect(tester.widget<ZnetSwitch>(toggle).value, isTrue);
+    expect(relayHint, findsOneWidget);
+  });
+
+  testWidgets(
+    'legacy mesh status omits unknown local NAT and disables setting',
+    (tester) async {
+      size(tester, 1040, 850);
+      await tester.pumpWidget(
+        ZnetApp(client: _ProtectionClient()..legacy = true),
+      );
+      await tester.pumpAndSettle();
+      await page(tester, '组网与设备');
+      final toggle = find.byKey(const Key('sym-hole-punching-protection'));
+      expect(tester.widget<ZnetSwitch>(toggle).onChanged, isNull);
+      expect(find.textContaining('本机 NAT 类型'), findsNothing);
+      expect(find.textContaining('已启用防扫描保护'), findsNothing);
+      expect(find.text('中继转发'), findsOneWidget);
+    },
+  );
 
   testWidgets('desktop has four sidebar views, topology and compact table', (
     tester,
@@ -115,7 +197,7 @@ void main() {
       expect(find.text('api.openai.com:443'), findsNothing);
       await page(tester, '组网');
       expect(find.text('P2P 直连'), findsOneWidget);
-      expect(find.text('经中继'), findsOneWidget);
+      expect(find.text('中继转发'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );

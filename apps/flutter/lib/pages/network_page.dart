@@ -829,6 +829,26 @@ extension _NetworkPageExt on _DashboardState {
     );
   }
 
+  String? _meshReportedLabel(Object? value) {
+    if (value is! String) return null;
+    final label = value.trim();
+    return switch (label.toLowerCase()) {
+      '' || '-' || 'unknown' => null,
+      _ => label,
+    };
+  }
+
+  bool _isSymmetricNat(String? type) => type?.toLowerCase() == 'symmetric';
+
+  String _meshNatLabel(String? type) => switch (type?.toLowerCase()) {
+    'symmetric' => '对称 NAT',
+    'fullcone' => '完全锥形 NAT',
+    'restrictedcone' => '地址受限 NAT',
+    'portrestricted' || 'portrestrictedcone' => '端口受限 NAT',
+    null => '未知',
+    _ => type!,
+  };
+
   Widget _network() {
     final palette = ZnetColors.of(context);
     final peers = DaemonProtocol.objects(_status['peers'] ?? []);
@@ -850,6 +870,11 @@ extension _NetworkPageExt on _DashboardState {
         (_status['overlay_running'] == true ||
             _status['overlay_wired'] == true);
     final peersConfig = _stringList(_status['peers_config']);
+    final localNat = _meshReportedLabel(_status['nat_type']);
+    final supportsProtection = _status['disable_sym_hole_punching'] is bool;
+    final protectionEnabled = DaemonStatus.fromJson(
+      _status,
+    ).disableSymHolePunching;
     final overlayLabel = !overlayEnabled
         ? '组网已关闭'
         : overlayRunning
@@ -983,6 +1008,44 @@ extension _NetworkPageExt on _DashboardState {
                     ),
                   ),
                 ],
+                const SizedBox(height: 12),
+                if (localNat != null) ...[
+                  Text('本机 NAT 类型 · ${_meshNatLabel(localNat)}'),
+                  const SizedBox(height: 8),
+                ],
+                Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text('防扫端口保护（禁用对称 NAT 打洞）'),
+                          const SizedBox(height: 3),
+                          Text(
+                            supportsProtection
+                                ? '公司和企业网络建议开启。家庭等宽松网络如需尝试对称 NAT 穿透，可关闭。'
+                                : '当前 daemon 版本未提供此设置。',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: palette.textSecondary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    ZnetSwitch(
+                      key: const Key('sym-hole-punching-protection'),
+                      value: protectionEnabled,
+                      onChanged: _busy || !supportsProtection
+                          ? null
+                          : (protect) => _action(
+                              () => _client.setSymHolePunching(!protect),
+                              (_) => protect ? '已开启防扫端口保护' : '已关闭防扫端口保护',
+                            ),
+                    ),
+                  ],
+                ),
                 ...() {
                   final localVipRaw = '${_status['virtual_ipv4'] ?? ''}'.trim();
                   final localIp = localVipRaw.split('/').first.trim();
@@ -1117,7 +1180,33 @@ extension _NetworkPageExt on _DashboardState {
                     children: devices.asMap().entries.map((entry) {
                       final peer = entry.value;
                       final relay = peer['cost'] == 'relay';
+                      final peerNat = _meshReportedLabel(peer['nat_type']);
+                      final protocol = _meshReportedLabel(peer['tunnel_proto']);
                       final ms = peer['latency_ms'];
+                      final symmetric =
+                          _isSymmetricNat(localNat) || _isSymmetricNat(peerNat);
+                      final direct = peer['cost'] == 'p2p';
+                      final linkLabel = direct
+                          ? 'P2P 直连'
+                          : relay
+                          ? '中继转发'
+                          : '连接方式未知';
+                      final String? result;
+                      if (direct) {
+                        result = 'P2P 直连成功';
+                      } else if (relay &&
+                          symmetric &&
+                          supportsProtection &&
+                          protectionEnabled) {
+                        final router = _isSymmetricNat(localNat) ? '本机' : '对端';
+                        result =
+                            '已启用防扫描保护，对称 NAT 打洞已禁用，当前经中继转发。'
+                            '如需直连，可在$router 的路由器开启 UPnP 或配置端口映射，也可在允许穿透的网络中关闭防扫描保护。';
+                      } else if (relay) {
+                        result = '当前通过中继连接。';
+                      } else {
+                        result = null;
+                      }
                       return Container(
                         padding: const EdgeInsets.fromLTRB(14, 11, 14, 11),
                         decoration: BoxDecoration(
@@ -1158,25 +1247,48 @@ extension _NetworkPageExt on _DashboardState {
                                       color: palette.textMuted,
                                     ),
                                   ),
+                                  const SizedBox(height: 4),
+                                  Wrap(
+                                    spacing: 8,
+                                    runSpacing: 4,
+                                    crossAxisAlignment:
+                                        WrapCrossAlignment.center,
+                                    children: [
+                                      _pill(
+                                        linkLabel,
+                                        relay
+                                            ? palette.amber
+                                            : direct
+                                            ? palette.accent
+                                            : palette.textMuted,
+                                      ),
+                                      Text(
+                                        '对端 NAT 类型 · ${_meshNatLabel(peerNat)}',
+                                      ),
+                                      if (protocol != null)
+                                        Text(protocol.toUpperCase()),
+                                      if (ms != null)
+                                        Text(
+                                          '$ms ms',
+                                          style: monoStyle(
+                                            fontSize: 10.5,
+                                            color: latencyColor(context, ms),
+                                          ),
+                                        ),
+                                    ],
+                                  ),
+                                  if (result != null)
+                                    Padding(
+                                      padding: const EdgeInsets.only(top: 4),
+                                      child: Text(
+                                        result,
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          color: palette.textSecondary,
+                                        ),
+                                      ),
+                                    ),
                                 ],
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            _pill(
-                              relay ? '经中继' : 'P2P 直连',
-                              relay ? palette.amber : palette.accent,
-                            ),
-                            const SizedBox(width: 10),
-                            SizedBox(
-                              width: 54,
-                              child: Text(
-                                ms == null ? '—' : '$ms ms',
-                                textAlign: TextAlign.right,
-                                style: monoStyle(
-                                  fontSize: 10.5,
-                                  fontWeight: FontWeight.w600,
-                                  color: latencyColor(context, ms),
-                                ),
                               ),
                             ),
                           ],

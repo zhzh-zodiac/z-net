@@ -68,12 +68,15 @@ class DaemonProtocol {
 
 class DaemonStatus {
   DaemonStatus.fromJson(Map<String, dynamic> json)
-    : diagnostics = json['diagnostics'] == null
+    : disableSymHolePunching =
+          json['disable_sym_hole_punching'] as bool? ?? true,
+      diagnostics = json['diagnostics'] == null
           ? null
           : DiagnosticsSummary.fromJson(
               DaemonProtocol.object(json['diagnostics']),
             );
 
+  final bool disableSymHolePunching;
   final DiagnosticsSummary? diagnostics;
 }
 
@@ -116,6 +119,8 @@ class AlertSummary {
   final SuggestedAction? suggestedAction;
   final String? relatedAlertId;
   final int? lastNotificationMillis;
+
+  bool get isUdpPortSpray => code == 'udp_port_spray';
 }
 
 class SuggestedAction {
@@ -148,6 +153,13 @@ class DiagnosticsDetail {
   final List<String> counterNames;
   final List<Map<String, dynamic>> directExits;
   final int droppedObservations, takeoverEpoch, networkGeneration;
+
+  static const udpPortSprayCounter = 'udp_port_spray_throttled';
+
+  int? get udpPortSprayThrottled {
+    final index = counterNames.indexOf(udpPortSprayCounter);
+    return index >= 0 && index < counters.length ? counters[index] : null;
+  }
 }
 
 class SubSceneSummary {
@@ -255,6 +267,7 @@ abstract class DaemonClient {
   });
   Future<Map<String, dynamic>> setTakeover(bool enabled);
   Future<Map<String, dynamic>> setOverlay(bool enabled);
+  Future<Map<String, dynamic>> setSymHolePunching(bool enabled);
   Future<Map<String, dynamic>> resetNetwork();
   Future<Map<String, dynamic>> setLogging(bool enabled);
   Future<Map<String, dynamic>> logs({int limit = 200, bool clear = false});
@@ -664,6 +677,12 @@ abstract class _SocketDaemonClient implements DaemonClient {
   }) async => DaemonProtocol.object(
     await request('logs', {'limit': limit, 'clear': clear}),
   );
+
+  @override
+  Future<Map<String, dynamic>> setSymHolePunching(bool enabled) async =>
+      DaemonProtocol.object(
+        await request('set-sym-hole-punching', {'enabled': enabled}),
+      );
 
   @override
   Future<Map<String, dynamic>> netJoin({

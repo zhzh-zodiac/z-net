@@ -269,13 +269,25 @@ extension _ConsolePageExt on _DashboardState {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(alert.summary, style: Theme.of(context).textTheme.titleSmall),
-          Text('范围 ${alert.scope} · ${alert.occurrences} 次'),
+          Text(
+            alert.isUdpPortSpray ? 'UDP 端口扫描防护已触发' : alert.summary,
+            style: Theme.of(context).textTheme.titleSmall,
+          ),
+          if (alert.isUdpPortSpray) ...[
+            Text('同一目标的 UDP 目的端口过多，部分数据报已被限流。'),
+            Text(alert.summary),
+          ],
+          Text(
+            '范围 ${alert.scope} · ${alert.occurrences} ${alert.isUdpPortSpray ? '个数据报' : '次'}',
+          ),
           Text('首次 ${_diagnosticTime(alert.firstSeenMillis)}'),
           Text('最近 ${_diagnosticTime(alert.lastSeenMillis)}'),
           Text('判定依据 · $confidence · ${alert.code}'),
           if (relatedId != null)
-            Text('关联告警 · ${alertsById[relatedId]?.summary ?? relatedId}'),
+            Text(
+              '${alert.isUdpPortSpray ? '同期检测到物理直连出口异常' : '关联告警'}'
+              ' · ${alertsById[relatedId]?.summary ?? relatedId}',
+            ),
           if (pattern != null && action != null) ...[
             Text('Fake-IP 过滤规则 · $pattern'),
             action(pattern),
@@ -293,8 +305,15 @@ extension _ConsolePageExt on _DashboardState {
     tilePadding: EdgeInsets.zero,
     expandedCrossAxisAlignment: CrossAxisAlignment.start,
     children: [
-      for (var i = 0; i < detail.counterNames.length; i++)
-        Text('${detail.counterNames[i]} · ${detail.counters[i]}'),
+      if (detail.udpPortSprayThrottled case final count?)
+        Text('UDP 端口扫描限流 · 已拦截 $count 个数据报'),
+      for (
+        var i = 0;
+        i < detail.counterNames.length && i < detail.counters.length;
+        i++
+      )
+        if (detail.counterNames[i] != DiagnosticsDetail.udpPortSprayCounter)
+          Text('${detail.counterNames[i]} · ${detail.counters[i]}'),
       Text('丢弃观测 · ${detail.droppedObservations}'),
       for (final exit in detail.directExits) ...[
         Text('${exit['interface']} · ${exit['last_line']}'),

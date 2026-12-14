@@ -60,8 +60,11 @@ Map<String, dynamic> _summary(
 Map<String, dynamic> _details(Map<String, dynamic>? alert) => {
   'summary': _summary(alert),
   'alerts': [?alert, _recovered],
-  'counters': [2],
-  'counter_names': ['bind_timeout'],
+  'counters': [2, if (alert?['code'] == 'udp_port_spray') 23],
+  'counter_names': [
+    'bind_timeout',
+    if (alert?['code'] == 'udp_port_spray') 'udp_port_spray_throttled',
+  ],
   'direct_exits': <Object>[],
   'dropped_observations': 1,
   'takeover_epoch': 4,
@@ -75,6 +78,7 @@ class _DiagnosticsClient extends MockDaemonClient {
   bool disconnected = false;
   bool rejectOutboundList = false;
   Completer<void>? pendingFilter;
+  DiagnosticsDetail? detailOverride;
   int detailsCalls = 0;
   int statusCalls = 0;
   int? requestedLimit;
@@ -103,7 +107,7 @@ class _DiagnosticsClient extends MockDaemonClient {
   }) async {
     detailsCalls++;
     requestedLimit = limit;
-    return DiagnosticsDetail.fromJson(_details(alert));
+    return detailOverride ?? DiagnosticsDetail.fromJson(_details(alert));
   }
 
   @override
@@ -158,6 +162,7 @@ void main() {
 
     final detail = DiagnosticsDetail.fromJson(_details(_alert()));
     expect(detail.counters, [2]);
+    expect(detail.udpPortSprayThrottled, isNull);
     expect(detail.counterNames, ['bind_timeout']);
     expect(detail.directExits, isEmpty);
     expect(detail.droppedObservations, 1);
@@ -200,6 +205,48 @@ void main() {
       await subscription.cancel();
       await server.close();
     }
+  });
+
+  testWidgets('shows UDP spray counter, alert details and related outage', (
+    tester,
+  ) async {
+    final spray = {
+      ..._alert(id: 'udp-spray'),
+      'code': 'udp_port_spray',
+      'summary': 'Direct UDP to 192.0.2.1 from Example: 23 datagrams rejected',
+      'suggested_action': null,
+      'related_alert_id': 'direct:outage',
+      'occurrences': 23,
+    };
+    final outage = {
+      ..._recovered,
+      'id': 'direct:outage',
+      'code': 'direct_outage',
+      'summary': 'Physical Direct outage',
+    };
+    final detail = DiagnosticsDetail.fromJson({
+      ..._details(spray),
+      'alerts': [spray, outage],
+    });
+    expect(detail.udpPortSprayThrottled, 23);
+    expect(detail.alerts.first.isUdpPortSpray, isTrue);
+    await _mount(
+      tester,
+      _DiagnosticsClient()
+        ..alert = spray
+        ..detailOverride = detail,
+    );
+    await tester.tap(find.byKey(const Key('diagnostics-summary')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('UDP 端口扫描防护已触发'), findsOneWidget);
+    expect(find.text(spray['summary'] as String), findsOneWidget);
+    expect(find.text('同期检测到物理直连出口异常 · Physical Direct outage'), findsOneWidget);
+    final evidence = find.text('诊断计数与出口观测');
+    await tester.ensureVisible(evidence);
+    await tester.tap(evidence);
+    await tester.pumpAndSettle();
+    expect(find.text('UDP 端口扫描限流 · 已拦截 23 个数据报'), findsOneWidget);
   });
 
   testWidgets('legacy daemon still renders the console', (tester) async {

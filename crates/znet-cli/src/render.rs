@@ -35,6 +35,14 @@ pub fn render(command: &Command, response: &Response) -> String {
             render_reload(response)
         }
         Command::NetRoutes => render_routes(&data),
+        Command::SetSymHolePunching { .. } => format!(
+            "symmetric NAT hole punching  {}",
+            yes_no(
+                data.get("disable_sym_hole_punching")
+                    .and_then(Value::as_bool)
+                    .map(|disabled| !disabled)
+            ),
+        ),
         Command::SceneList => render_scene_list(&data),
         Command::SceneGroupList { .. } => render_scene_groups(&data),
         Command::SceneGroupToggle { .. } | Command::SceneGroupSubToggle { .. } => {
@@ -427,6 +435,15 @@ pub fn render_status(data: &serde_json::Value) -> String {
         }
     };
     out.push_str(&format!("overlay      {overlay_summary}\n"));
+    if let Some(disabled) = data
+        .get("disable_sym_hole_punching")
+        .and_then(Value::as_bool)
+    {
+        out.push_str(&format!(
+            "symmetric NAT hole punching  {}\n",
+            yes_no(Some(!disabled))
+        ));
+    }
 
     if let Some(diagnostics) = data.get("diagnostics").filter(|value| value.is_object()) {
         out.push_str(&format!(

@@ -325,6 +325,8 @@ class MockDaemonClient implements DaemonClient {
       'hostname': 'OpenWrt · 家庭旁路由',
       'vip': '10.144.0.2',
       'cost': 'p2p',
+      'nat_type': 'PortRestricted',
+      'tunnel_proto': 'udp',
       'latency_ms': 9,
       'is_exit_node': true,
       'subnet_routes': ['192.168.31.0/24'],
@@ -334,6 +336,8 @@ class MockDaemonClient implements DaemonClient {
       'hostname': 'MacBook · 远端出口',
       'vip': '10.144.0.3',
       'cost': 'relay',
+      'nat_type': 'Symmetric',
+      'tunnel_proto': 'tcp',
       'latency_ms': 38,
       'is_exit_node': false,
       'subnet_routes': <String>[],
@@ -354,6 +358,7 @@ class MockDaemonClient implements DaemonClient {
   String _virtualIpv4 = '10.144.0.8/24';
   bool _overlayWired = true;
   bool _overlayEnabled = true;
+  bool _disableSymHolePunching = true;
   bool _enableExitNode = false;
   List<String> _peersConfig = ['tcp://router.lan:11010'];
   List<String> _subnetsConfig = ['192.168.31.0/24'];
@@ -538,6 +543,8 @@ class MockDaemonClient implements DaemonClient {
     'overlay_wired': _overlayEnabled && _overlayWired,
     'overlay_running': _overlayEnabled && _peersConfig.isNotEmpty,
     'overlay_enabled': _overlayEnabled,
+    'disable_sym_hole_punching': _disableSymHolePunching,
+    'nat_type': 'FullCone',
     'enable_exit_node': _enableExitNode,
     'sharing_acl': {
       ..._sharingAcl,
@@ -883,6 +890,12 @@ class MockDaemonClient implements DaemonClient {
     _overlayEnabled = enabled;
     _epoch++;
     return {'enabled': enabled};
+  }
+
+  @override
+  Future<Map<String, dynamic>> setSymHolePunching(bool enabled) async {
+    _disableSymHolePunching = !enabled;
+    return {'disable_sym_hole_punching': _disableSymHolePunching};
   }
 
   @override

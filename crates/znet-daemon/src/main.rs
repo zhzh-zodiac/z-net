@@ -128,7 +128,12 @@ fn run_with_runtime(args: Args) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|err| format!("cannot create tokio runtime: {err}"))?;
-    runtime.block_on(run(args))
+    let result = runtime.block_on(run(args));
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    if !znet_daemon::logging::flush(Duration::from_secs(2)) {
+        eprintln!("znetd: log writer drain timed out");
+    }
+    result
 }
 
 fn parse_args<I, S>(args: I) -> Result<Option<Args>, String>
@@ -414,13 +419,14 @@ async fn run(args: Args) -> Result<(), String> {
     let mut overlay_error = None;
     if let Some(provider) = &provider {
         if config.network.enabled {
-            match provider.start(&config.network.to_easytier().map_err(|e| e.to_string())?) {
+            match provider.start(&overlay_config(&config.network).map_err(|e| e.to_string())?) {
                 Ok(()) => overlay_running = true,
                 Err(err) => {
                     eprintln!("znetd: warning: EasyTier unavailable: {err}");
                     overlay_error = Some(err.to_string());
                 }
             }
+            audit_overlay(0, true, overlay_running, true, Some(overlay_running));
         }
     }
     let overlay = if overlay_running {
@@ -754,6 +760,7 @@ async fn supervise_overlay(
         .runtime()
         .map(|runtime| runtime.config().network.clone())
         .filter(|network| running && network.enabled);
+    let mut retry_stop = false;
     let mut live_vip = applied_network
         .as_ref()
         .and_then(|n| (!n.dhcp).then_some(n.virtual_ipv4));
@@ -782,18 +789,31 @@ async fn supervise_overlay(
             exit_servers.stop(&state).await;
             overlay_os.update_interface(None);
             state.set_overlay_transport(None);
-            if running {
-                if let Err(err) = stop_overlay(&provider).await {
+            let stop_ok = if running || retry_stop {
+                let result = stop_overlay(&provider).await;
+                if let Err(err) = &result {
                     eprintln!("znetd: warning: EasyTier stop failed: {err}");
                 }
                 running = false;
-            }
+                result.is_ok()
+            } else {
+                true
+            };
+            retry_stop = !stop_ok;
             live_vip = None;
             let Some(network) = network else {
                 continue;
             };
-            if !network.enabled {
-                state.set_overlay_status(false, None);
+            if !network.enabled || !stop_ok {
+                let still_running = !stop_ok && provider.is_alive();
+                state.set_overlay_status(
+                    still_running,
+                    (!stop_ok).then(|| "EasyTier stop failed".into()),
+                );
+                audit_overlay(generation, network.enabled, still_running, stop_ok, None);
+                if retry_stop {
+                    applied_network = None;
+                }
                 state.update_overlay(Vec::new(), Some(network.virtual_ipv4));
                 last_poll = std::time::Instant::now();
                 continue;
@@ -801,12 +821,13 @@ async fn supervise_overlay(
             if should_stop() {
                 break;
             }
-            let easytier = network.to_easytier().map_err(|err| err.to_string())?;
-            match start_overlay(&provider, easytier).await {
+            let start_result = match overlay_config(&network) {
+                Ok(easytier) => start_overlay(&provider, easytier).await,
+                Err(err) => Err(err.to_string()),
+            };
+            let start_ok = start_result.is_ok();
+            match start_result {
                 Ok(()) => {
-                    if should_stop() {
-                        break;
-                    }
                     running = true;
                     live_vip = (!network.dhcp).then_some(network.virtual_ipv4);
                     state.set_overlay_status(true, None);
@@ -819,9 +840,10 @@ async fn supervise_overlay(
                 }
             }
             last_poll = std::time::Instant::now();
-            if running && !force_reprobe {
+            if running && !force_reprobe && !should_stop() {
                 exit_servers.reconcile(&state, &provider, live_vip).await;
             }
+            audit_overlay(generation, true, running, stop_ok, Some(start_ok));
             if !running || !force_reprobe {
                 continue;
             }
@@ -876,9 +898,44 @@ async fn supervise_overlay(
     exit_servers.stop(&state).await;
     overlay_os.update_interface(None);
     state.set_overlay_transport(None);
-    stop_overlay(&provider).await?;
+    let stopped = stop_overlay(&provider).await;
+    audit_overlay(
+        state.overlay_generation(),
+        false,
+        stopped.is_err() && provider.is_alive(),
+        stopped.is_ok(),
+        None,
+    );
+    stopped?;
     state.set_overlay_status(false, None);
     Ok(())
+}
+
+fn overlay_config(
+    network: &znet_daemon::config::NetworkConfig,
+) -> znet_core::NetResult<znet_overlay::EasyTierConfig> {
+    #[cfg(feature = "easytier-native")]
+    return network.to_easytier_no_tun();
+    #[cfg(not(feature = "easytier-native"))]
+    return network.to_easytier();
+}
+
+fn audit_overlay(
+    generation: u64,
+    enabled: bool,
+    running: bool,
+    stop_ok: bool,
+    start_ok: Option<bool>,
+) {
+    znet_daemon::logging::audit(
+        "audit",
+        serde_json::json!({
+            "cmd": "overlay-reconcile", "generation": generation, "enabled": enabled,
+            "running": running, "stop_ok": stop_ok, "start_ok": start_ok,
+            "result": if stop_ok && start_ok.unwrap_or(true) { "ok" } else { "err" },
+        })
+        .to_string(),
+    );
 }
 
 fn refresh_overlay_transport(
@@ -1697,6 +1754,67 @@ type = "direct"
         drop(session);
         assert!(!provider.is_running());
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn overlay_supervisor_restarts_with_updated_symmetric_hole_punching_policy() {
+        let config = ZnetConfig::parse(
+            r#"
+[network]
+instance_name = "node"
+network_name = "mesh"
+virtual_ipv4 = "10.144.0.3/24"
+[[outbounds]]
+name = "direct"
+type = "direct"
+"#,
+        )
+        .unwrap();
+        let runtime =
+            Runtime::build(config, Arc::new(znet_transport::MockTransport::new())).unwrap();
+        let state = Arc::new(DaemonState::new().with_runtime(Arc::new(runtime)));
+        let provider = Arc::new(znet_overlay::mock::MockEasyTierProvider::new());
+        let notify = Arc::new(Notify::new());
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handle = spawn_overlay_supervisor(
+            state.clone(),
+            Some(provider.clone()),
+            notify.clone(),
+            stop.clone(),
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !state.status().overlay_running {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let initial = provider.started_config().unwrap();
+        assert!(initial.disable_sym_hole_punching);
+        assert_eq!(initial.no_tun, cfg!(feature = "easytier-native"));
+
+        let response = znet_daemon::api::handle(
+            &state,
+            &znet_daemon::api::Request::SetSymHolePunching { enabled: true },
+        );
+        assert!(response.ok, "{response:?}");
+        notify.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while provider.started_config().unwrap().disable_sym_hole_punching {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(provider.start_calls(), 2);
+        assert_eq!(provider.stop_calls(), 1);
+
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        notify.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
