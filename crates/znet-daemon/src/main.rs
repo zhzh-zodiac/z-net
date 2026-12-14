@@ -79,6 +79,10 @@ struct Args {
 }
 
 fn main() {
+    if std::env::args().any(|a| a == "--version" || a == "-V") {
+        println!("znetd {} ({}, {})", znet_updater::VERSION, znet_updater::GIT_SHA, znet_updater::BUILD_TARGET);
+        return;
+    }
     #[cfg(target_os = "macos")]
     if std::env::args()
         .skip(1)

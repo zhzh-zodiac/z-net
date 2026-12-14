@@ -10,6 +10,7 @@ license = "UNLICENSED"
 publish = false
 
 [workspace.dependencies]
+znet-updater = { path = "crates/znet-updater" }
 znet-sub = { path = "crates/znet-sub" }
 znet-core = { path = "crates/znet-core" }
 znet-transport = { path = "crates/znet-transport" }

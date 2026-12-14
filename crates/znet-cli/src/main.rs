@@ -9,6 +9,16 @@
 //! 把「用法错误」与「运行失败」分开，脚本里才能区分「我写错了」和「服务没起来」。
 
 fn main() {
+    if std::env::args().any(|a| a == "--version" || a == "-V") {
+        println!(
+            "{} {} ({}, {})",
+            env!("CARGO_PKG_NAME"),
+            znet_updater::VERSION,
+            znet_updater::GIT_SHA,
+            znet_updater::BUILD_TARGET
+        );
+        return;
+    }
     let parsed = match znet_cli::parse_env() {
         Ok(parsed) => parsed,
         Err(err) => {

@@ -79,7 +79,11 @@ install -m 755 "$repo_root/scripts/install-linux-service.sh" "$out/install-linux
 install -m 755 "$repo_root/scripts/uninstall-linux-service.sh" "$out/uninstall-linux-service.sh"
 
 if [[ $make_tar -eq 1 ]]; then
-  tar -C "$(dirname -- "$out")" -czf "$package_temp/bundle.tar.gz" "$(basename -- "$out")"
+  if tar --version 2>/dev/null | grep -qi 'GNU tar'; then
+    tar --format=ustar -C "$(dirname -- "$out")" -czf "$package_temp/bundle.tar.gz" "$(basename -- "$out")"
+  else
+    COPYFILE_DISABLE=1 tar -C "$(dirname -- "$out")" -czf "$package_temp/bundle.tar.gz" "$(basename -- "$out")"
+  fi
 fi
 
 package_publish

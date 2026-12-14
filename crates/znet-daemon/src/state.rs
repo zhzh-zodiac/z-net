@@ -296,6 +296,7 @@ pub type NetworkResetHook = Arc<dyn Fn() -> znet_platform::NetworkResetReport + 
 
 /// 守护进程共享状态。
 pub struct DaemonState {
+    pub updater: znet_updater::Manager,
     pub diagnostics: Arc<crate::diagnostics::DiagnosticsAggregator>,
     inner: Mutex<Inner>,
     registry: Arc<ConnectionRegistry>,
@@ -367,6 +368,7 @@ impl DaemonState {
             metrics: Mutex::new(metrics),
             runtime: Mutex::new(None),
             overlay_transport: Default::default(),
+            updater: znet_updater::Manager::new(znet_updater::manager::default_staging()),
             config_path: None,
             mutation: Mutex::new(()),
             network_reset_hook: Mutex::new(None),

@@ -424,22 +424,26 @@ void main() {
       contains('DOMAIN-SUFFIX,new.example'),
     );
     await page(tester, '同步与设置');
+    await tester.ensureVisible(find.byKey(const Key('theme-dark')));
     await tester.tap(find.byKey(const Key('theme-dark')));
     await tester.pumpAndSettle();
     expect(
       Theme.of(tester.element(find.byType(Dashboard))).scaffoldBackgroundColor,
       darkCanvas,
     );
+    await tester.ensureVisible(find.byKey(const Key('theme-light')));
     await tester.tap(find.byKey(const Key('theme-light')));
     await tester.pumpAndSettle();
     expect(
       Theme.of(tester.element(find.byType(Dashboard))).scaffoldBackgroundColor,
       lightCanvas,
     );
+    await tester.ensureVisible(find.byKey(const Key('export-snapshot')));
     await tester.tap(find.byKey(const Key('export-snapshot')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('snapshot-json')), findsOneWidget);
     final snapshot = await client.exportSnapshot();
+    await tester.ensureVisible(find.byKey(const Key('import-snapshot')));
     await tester.tap(find.byKey(const Key('import-snapshot')));
     await tester.pumpAndSettle();
     await tester.enterText(
@@ -624,7 +628,10 @@ void main() {
     size(tester, 920, 620);
     await tester.pumpWidget(ZnetApp(client: MockDaemonClient()));
     await tester.pumpAndSettle();
-    expect(tester.widget<MaterialApp>(find.byType(MaterialApp)).themeMode, ThemeMode.system);
+    expect(
+      tester.widget<MaterialApp>(find.byType(MaterialApp)).themeMode,
+      ThemeMode.system,
+    );
     expect(
       Theme.of(tester.element(find.byType(Dashboard))).scaffoldBackgroundColor,
       lightCanvas,

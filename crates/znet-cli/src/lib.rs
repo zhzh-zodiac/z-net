@@ -21,6 +21,7 @@
 pub mod args;
 pub mod client;
 pub mod render;
+pub mod update;
 
 use znet_core::NetResult;
 use znet_daemon::api::Request;
@@ -88,6 +89,7 @@ fn timeout_for(command: &Command) -> Option<std::time::Duration> {
 /// 把子命令映射成控制请求；`Help` 不产生请求。
 pub fn request_for(command: &Command) -> Option<Request> {
     match command {
+        Command::Update { .. } => None,
         Command::Sub { request } => serde_json::from_str(request).ok(),
         Command::SubImportFile { .. } => None,
         Command::Json(command) => request_for(command),
@@ -205,6 +207,48 @@ pub fn request_for(command: &Command) -> Option<Request> {
 /// 连接 / 协议失败返回 `Err`（进程退出码 1）；daemon 语义失败（`ok=false`）
 /// 返回 `Ok(Outcome { success: false })`，文本里带 daemon 的原始错误。
 pub fn run(parsed: &Parsed) -> NetResult<Outcome> {
+    if let Command::Update {
+        action,
+        yes,
+        force,
+        channel,
+        feed_url,
+    } = &parsed.command
+    {
+        return update::run(
+            parsed,
+            action,
+            *yes,
+            *force,
+            channel.as_deref(),
+            feed_url.as_deref(),
+            false,
+        )
+        .map(Outcome::ok)
+        .map_err(znet_core::NetError::Config);
+    }
+    if let Command::Json(inner) = &parsed.command {
+        if let Command::Update {
+            action,
+            yes,
+            force,
+            channel,
+            feed_url,
+        } = inner.as_ref()
+        {
+            return update::run(
+                parsed,
+                action,
+                *yes,
+                *force,
+                channel.as_deref(),
+                feed_url.as_deref(),
+                true,
+            )
+            .map(Outcome::ok)
+            .map_err(znet_core::NetError::Config);
+        }
+    }
     if let Command::Json(command) = &parsed.command {
         if matches!(
             command.as_ref(),

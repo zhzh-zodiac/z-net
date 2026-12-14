@@ -3,6 +3,65 @@ import 'daemon_client.dart';
 
 /// Local demo with the same response shapes as api.rs and state.rs.
 class MockDaemonClient implements DaemonClient {
+  final Map<String, dynamic> _updateConfig = {
+    'enabled': true,
+    'channel': 'stable',
+    'auto_check': true,
+    'check_interval_hours': 24,
+    'feed_url':
+        'https://github.com/Alioth-AI/z-net/releases/latest/download/latest.json',
+    'fallback_urls': <String>[],
+    'ignored_version': null,
+  };
+  String _updateState = 'idle';
+  @override
+  Future<Map<String, dynamic>> updateStatus() async => {
+    'state': _updateState,
+    'current_version': '0.1.0',
+    'manifest': _updateState == 'idle'
+        ? null
+        : {
+            'version': '0.2.0',
+            'notes': '体验改进',
+            'channel': _updateConfig['channel'],
+          },
+    'downloaded': _updateState == 'ready' ? 100 : 0,
+    'total': 100,
+    'last_check': 0,
+    'config': Map<String, dynamic>.from(_updateConfig),
+  };
+  @override
+  Future<Map<String, dynamic>> updateCheck() async {
+    _updateState = 'available';
+    return updateStatus();
+  }
+
+  @override
+  Future<Map<String, dynamic>> updateDownload({String? platform}) async {
+    _updateState = 'ready';
+    return updateStatus();
+  }
+
+  @override
+  Future<Map<String, dynamic>> updateCancel() async {
+    _updateState = 'idle';
+    return updateStatus();
+  }
+
+  @override
+  Future<Map<String, dynamic>> updateIgnore(String? version) async {
+    _updateConfig['ignored_version'] = version;
+    return updateStatus();
+  }
+
+  @override
+  Future<Map<String, dynamic>> updateConfigSet(
+    Map<String, dynamic> config,
+  ) async {
+    _updateConfig.addAll(config);
+    return updateStatus();
+  }
+
   final List<Map<String, dynamic>> _subscriptions = [
     _demoSubscription('demo', 'AnyTLS 订阅'),
   ];
@@ -1050,21 +1109,9 @@ class MockDaemonClient implements DaemonClient {
   int _dbSizeBytes = 2457600;
   bool _historyCleared = false;
   final Map<String, Map<String, int>> _outboundBilling = {
-    'OpenClash-ET': {
-      'up': 18874368,
-      'down': 157286400,
-      'reset_at': 1764300000,
-    },
-    'AnyTLS-URLTest': {
-      'up': 9437184,
-      'down': 83886080,
-      'reset_at': 1764300000,
-    },
-    'docker-atrust': {
-      'up': 6291456,
-      'down': 41943040,
-      'reset_at': 1764300000,
-    },
+    'OpenClash-ET': {'up': 18874368, 'down': 157286400, 'reset_at': 1764300000},
+    'AnyTLS-URLTest': {'up': 9437184, 'down': 83886080, 'reset_at': 1764300000},
+    'docker-atrust': {'up': 6291456, 'down': 41943040, 'reset_at': 1764300000},
     'Direct': {'up': 3145728, 'down': 20971520, 'reset_at': 1764300000},
   };
   final List<Map<String, dynamic>> _closedConns = [
@@ -1622,7 +1669,10 @@ class MockDaemonClient implements DaemonClient {
 
   @override
   Future<List<Map<String, dynamic>>> closedConns({int limit = 200}) async =>
-      _closedConns.take(limit).map((c) => Map<String, dynamic>.from(c)).toList();
+      _closedConns
+          .take(limit)
+          .map((c) => Map<String, dynamic>.from(c))
+          .toList();
 
   @override
   Future<Map<String, dynamic>> discoverActive() async => {

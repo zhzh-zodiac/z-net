@@ -102,7 +102,11 @@ extension _SettingsPageExt on _DashboardState {
       ),
       child: Row(
         children: [
-          Icon(Icons.system_update_alt_rounded, size: 18, color: palette.accent),
+          Icon(
+            Icons.system_update_alt_rounded,
+            size: 18,
+            color: palette.accent,
+          ),
           const SizedBox(width: 10),
           Expanded(
             child: Text(
@@ -503,6 +507,8 @@ extension _SettingsPageExt on _DashboardState {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        _softwareUpdateCard(),
+        const SizedBox(height: 16),
         _section(
           '诊断日志',
           _card(
@@ -603,8 +609,8 @@ extension _SettingsPageExt on _DashboardState {
                     child: SelectableText(
                       logText.isEmpty
                           ? (debugLogging
-                              ? '诊断日志已开启，点击「刷新日志」查看最新记录...'
-                              : '诊断日志未开启。遇到网站打不开或连接异常时可打开上方开关排查。')
+                                ? '诊断日志已开启，点击「刷新日志」查看最新记录...'
+                                : '诊断日志未开启。遇到网站打不开或连接异常时可打开上方开关排查。')
                           : logText,
                       key: const Key('diagnostic-log-view'),
                       style: monoStyle(

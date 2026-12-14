@@ -33,6 +33,19 @@ fn default_rounds() -> u32 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "kebab-case")]
 pub enum Request {
+    UpdateCheck,
+    UpdateStatus,
+    UpdateDownload {
+        #[serde(default)]
+        platform: Option<String>,
+    },
+    UpdateCancel,
+    UpdateIgnore {
+        version: Option<String>,
+    },
+    UpdateConfigSet {
+        config: znet_updater::UpdateConfig,
+    },
     SubscriptionList,
     SubscriptionUpsert {
         subscription: znet_sub::SubscriptionConfig,
@@ -336,7 +349,28 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
         | Request::SubscriptionSelect { .. }
         | Request::SubscriptionSetImportRules { .. }
         | Request::SubscriptionImportText { .. } => crate::subscriptions::handle(state, request),
-        Request::Status => to_response(serde_json::to_value(state.status())),
+        Request::Status => {
+            let mut value = serde_json::to_value(state.status()).unwrap_or_default();
+            value["version"] = json!(znet_updater::VERSION);
+            value["git_sha"] = json!(znet_updater::GIT_SHA);
+            value["build_target"] = json!(znet_updater::BUILD_TARGET);
+            Response::ok(value)
+        },
+        Request::UpdateStatus => update_response(state),
+        Request::UpdateCancel => {state.updater.cancel(); update_response(state)},
+        Request::UpdateIgnore { version } => mutation_response(state.update_config(None, |config| {
+            if let Some(v) = version { v.parse::<znet_updater::Version>().map_err(NetError::Config)?; }
+            config.update.ignored_version = version.clone(); Ok(())
+        })),
+        Request::UpdateConfigSet { config } => {
+            if let Err(e) = config.validate() { return Response::err(e); }
+            match state.updater.configure(|| state.update_config(None, |current| {
+                current.update=config.clone();Ok(())
+            }).map(|_| ()).map_err(|e| e.to_string())) {
+                Ok(()) => update_response(state), Err(e) => Response::err(e)
+            }
+        },
+        Request::UpdateCheck | Request::UpdateDownload {..} => Response::err("update operation requires async dispatch"),
         Request::Diagnostics { limit, alert_id } => to_response(serde_json::to_value(
             state.diagnostics.details(*limit, alert_id.as_deref()),
         )),
@@ -1159,6 +1193,36 @@ async fn handle_with_audit(
 }
 
 async fn dispatch_shared(state: std::sync::Arc<DaemonState>, request: Request) -> Response {
+    if matches!(
+        request,
+        Request::UpdateCheck | Request::UpdateDownload { .. }
+    ) {
+        let config = update_config(&state);
+        if !config.enabled {
+            return Response::err("updates disabled");
+        }
+        if let Request::UpdateDownload {
+            platform: Some(ref key),
+        } = request
+        {
+            if znet_updater::manifest::platform(
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                key.ends_with("installer"),
+            )
+            .ok()
+                != Some(key.as_str())
+            {
+                return Response::err("unsupported platform");
+            }
+        }
+        let result = match request {
+            Request::UpdateCheck => state.updater.start_check(config),
+            Request::UpdateDownload {platform} => state.updater.start_download(platform),
+            _ => unreachable!(),
+        };
+        return match result {Ok(()) => update_response(&state), Err(e) => Response::err(e)};
+    }
     if matches!(request, Request::ResetNetwork) {
         return reset_network_async(state).await;
     }
@@ -1182,6 +1246,11 @@ type AuditParameter = (&'static str, bool);
 
 fn audit_request(request: &Request) -> Option<(&'static str, Option<AuditParameter>)> {
     match request {
+        Request::UpdateCheck | Request::UpdateStatus => None,
+        Request::UpdateDownload { .. } => Some(("update-download", None)),
+        Request::UpdateCancel => Some(("update-cancel", None)),
+        Request::UpdateIgnore { .. } => Some(("update-ignore", None)),
+        Request::UpdateConfigSet { .. } => Some(("update-config-set", None)),
         Request::ExitSet { .. } => Some(("exit-set", None)),
         Request::UpsertSceneGroup { .. } => Some(("upsert-scene-group", None)),
         Request::DeleteSceneGroup { .. } => Some(("delete-scene-group", None)),
@@ -1583,6 +1652,19 @@ pub fn decode_response(line: &str) -> NetResult<Response> {
         .map_err(|err| NetError::Protocol(format!("decode response: {err}")))
 }
 
+
+fn update_config(state: &DaemonState) -> znet_updater::UpdateConfig {
+    state
+        .runtime()
+        .map(|r| r.config().update.clone())
+        .unwrap_or_default()
+}
+fn update_response(state: &DaemonState) -> Response {
+    let mut data = serde_json::to_value(state.updater.snapshot()).unwrap_or_default();
+    data["config"] = json!(update_config(state));
+    Response::ok(data)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1592,6 +1674,26 @@ mod tests {
     use znet_transport::MockTransport;
 
     use znet_core::{DirectOutbound, Endpoint, Outbound, SceneRuleGroup, Socks5Outbound};
+
+    #[test]
+    fn update_controls_persist_and_old_config_defaults() {
+        let path=std::env::temp_dir().join(format!("znet-update-api-{}.toml",std::process::id()));
+        let state=configured_state(path.clone());
+        assert_eq!(state.runtime().unwrap().config().update,znet_updater::UpdateConfig::default());
+        let mut config=znet_updater::UpdateConfig {channel:"beta".into(),auto_check:false,feed_url:"https://mirror.test/beta.json".into(),..Default::default()};
+        let request=Request::UpdateConfigSet {config:config.clone()};
+        assert!(handle(&state,&request).ok);
+        assert_eq!(ZnetConfig::load_validated(&path).unwrap().update,config);
+        assert!(handle(&state,&Request::UpdateIgnore {version:Some("2.0.0".into())}).ok);
+        assert_eq!(handle(&state,&Request::UpdateStatus).data.unwrap()["config"]["ignored_version"],"2.0.0");
+        assert!(handle(&state,&Request::UpdateCancel).ok);
+        config.channel="bad".into();assert!(!handle(&state,&Request::UpdateConfigSet {config}).ok);
+        assert!(!handle(&state,&Request::UpdateIgnore {version:Some("bad".into())}).ok);
+        let status=handle(&state,&Request::Status).data.unwrap();
+        assert_eq!(status["version"],znet_updater::VERSION);assert_eq!(status["git_sha"],znet_updater::GIT_SHA);assert_eq!(status["build_target"],znet_updater::BUILD_TARGET);
+        for raw in [r#"{"cmd":"update-check"}"#,r#"{"cmd":"update-status"}"#,r#"{"cmd":"update-download"}"#,r#"{"cmd":"update-cancel"}"#,r#"{"cmd":"update-ignore","version":null}"#] {assert!(decode_request(raw).is_ok());}
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn scene_list_reports_switches_and_targets() {

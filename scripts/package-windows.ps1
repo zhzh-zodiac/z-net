@@ -110,7 +110,7 @@ try {
     Write-Host '==> flutter build windows --release'
     Push-Location (Join-Path $RepoRoot 'apps\flutter')
     try {
-      flutter build windows --release
+      flutter build windows --release "--dart-define=ZNET_VERSION=$env:ZNET_VERSION"
       if ($LASTEXITCODE -ne 0) { throw 'flutter build failed' }
     }
     finally { Pop-Location }

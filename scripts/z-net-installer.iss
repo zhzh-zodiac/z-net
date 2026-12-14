@@ -34,7 +34,8 @@ Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
-RestartApplications=no
+CloseApplicationsFilter=z-net.exe
+RestartApplications=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -51,4 +52,4 @@ Name: "{group}\Uninstall z-net"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\z-net"; Filename: "{app}\z-net.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\z-net.exe"; Description: "Launch z-net"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\z-net.exe"; Description: "Launch z-net"; Flags: nowait postinstall

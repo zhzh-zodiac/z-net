@@ -2066,9 +2066,11 @@ name = "znet-cli"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "tokio",
  "znet-core",
  "znet-daemon",
  "znet-platform",
+ "znet-updater",
 ]
 
 [[package]]
@@ -2108,6 +2110,7 @@ dependencies = [
  "znet-stack",
  "znet-sub",
  "znet-transport",
+ "znet-updater",
 ]
 
 [[package]]
@@ -2227,4 +2230,22 @@ dependencies = [
  "socket2",
  "tokio",
  "znet-core",
+]
+
+[[package]]
+name = "znet-updater"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "hex",
+ "rcgen",
+ "ring",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-rustls",
+ "url",
 ]

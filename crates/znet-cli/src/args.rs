@@ -31,6 +31,13 @@ use znet_daemon::metrics::{BreakdownSort, MetricDimension, ResetTarget, TimeRang
 /// CLI 子命令。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
+    Update {
+        action: String,
+        yes: bool,
+        force: bool,
+        channel: Option<String>,
+        feed_url: Option<String>,
+    },
     Sub {
         request: String,
     },
@@ -230,6 +237,10 @@ znet-cli - z-net 控制与压测工具
   znet-cli sub list | add <id> <url> [--name <name>] [--ua <ua>] [--policy auto|direct|proxy:<name>] [--no-refresh] [--no-regions]
   znet-cli sub import <id> (--file <path> | --text <content>) [--name <name>]
   znet-cli sub refresh [id] | select <id> [--region <code>] [--auto | --node <node>] | rm <id>
+  znet-cli --version | -V               查看构建版本
+  znet-cli update <check|status|download|apply> [--yes] [--force]
+                 [--channel stable|beta] [--feed-url HTTPS_URL]
+                                        在线检查、下载和 Linux 回滚更新
   znet-cli status                       查看守护进程状态
   znet-cli diagnostics [--limit N] [--alert-id ID]  查看预警详情
   znet-cli net join --network <名称> --ip <虚拟IP/CIDR> [--peer <uri>]...
@@ -350,6 +361,7 @@ fn parse_command(positional: &[String]) -> Result<Command, UsageError> {
     };
 
     match head.as_str() {
+        "update" => parse_update(&positional[1..]),
         "sub" => parse_sub(&positional[1..]),
         "status" => {
             ensure_only(positional, 1, "status takes no arguments")?;
@@ -1518,4 +1530,48 @@ mod subscription_args_tests {
             assert!(parse_args(args).is_err());
         }
     }
+}
+
+fn parse_update(args: &[String]) -> Result<Command, UsageError> {
+    let action=args.first().filter(|a| ["check","status","download","apply"].contains(&a.as_str())).ok_or_else(|| UsageError::new("update <check|status|download|apply> [--yes] [--force] [--channel stable|beta] [--feed-url HTTPS_URL]"))?.clone();
+    let mut yes = false;
+    let mut force = false;
+    let mut channel = None;
+    let mut feed_url = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--yes" if action == "apply" && !yes => yes = true,
+            "--force" if action == "apply" && !force => force = true,
+            "--channel" | "--feed-url" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| UsageError::new("missing update option value"))?
+                    .clone();
+                if args[i] == "--channel" {
+                    if channel.is_some() || !["stable", "beta"].contains(&value.as_str()) {
+                        return Err(UsageError::new("invalid update channel"));
+                    }
+                    channel = Some(value);
+                } else {
+                    if feed_url.is_some() {
+                        return Err(UsageError::new("duplicate feed URL"));
+                    }
+                    let c = znet_updater::UpdateConfig {feed_url: value.clone(), ..Default::default()};
+                    c.validate().map_err(UsageError::new)?;
+                    feed_url = Some(value);
+                }
+                i += 1;
+            }
+            _ => return Err(UsageError::new("invalid update option")),
+        }
+        i += 1;
+    }
+    Ok(Command::Update {
+        action,
+        yes,
+        force,
+        channel,
+        feed_url,
+    })
 }

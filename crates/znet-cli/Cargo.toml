@@ -12,10 +12,12 @@ name = "znet-cli"
 path = "src/main.rs"
 
 [dependencies]
+znet-updater.workspace = true
 znet-core.workspace = true
 znet-daemon.workspace = true
 znet-platform.workspace = true
 serde_json = "1"
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
 
 [lints]
 workspace = true

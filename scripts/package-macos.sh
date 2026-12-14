@@ -2,7 +2,7 @@
 # Build a portable z-net bundle for macOS (z-net.app + bundled znetd/znet-cli).
 #
 # Usage:
-#   ./scripts/package-macos.sh [--out-dir <dir>] [--dmg] [--skip-build]
+#   ./scripts/package-macos.sh [--out-dir <dir>] [--dmg] [--tar] [--skip-build]
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "$0")/.." && pwd -P)"
@@ -10,6 +10,7 @@ source "$repo_root/scripts/package-output.sh"
 arch="$(uname -m)"
 out_dir="dist/z-net-macos-${arch}"
 make_dmg=0
+make_tar=0
 skip_build=0
 
 while [[ $# -gt 0 ]]; do
@@ -18,6 +19,10 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 ]] || { echo "Missing value for --out-dir" >&2; exit 1; }
       out_dir="$2"
       shift 2
+      ;;
+    --tar)
+      make_tar=1
+      shift
       ;;
     --dmg)
       make_dmg=1
@@ -50,6 +55,11 @@ if [[ $make_dmg -eq 1 && ( -d "${package_target}.dmg" || -L "${package_target}.d
 fi
 
 app_src="$repo_root/apps/flutter/build/macos/Build/Products/Release/z-net.app"
+if [[ $make_tar -eq 1 && ( -d "${package_target}.tar.gz" || -L "${package_target}.tar.gz" ) ]]; then
+  echo "Unsafe archive path: ${package_target}.tar.gz" >&2
+  exit 1
+fi
+
 znetd_src="$repo_root/target/release/znetd"
 cli_src="$repo_root/target/release/znet-cli"
 
@@ -58,7 +68,7 @@ if [[ $skip_build -eq 0 ]]; then
   (cd "$repo_root" && cargo build --release -p znet-daemon -p znet-cli)
 
   echo "==> flutter build macos --release"
-  (cd "$repo_root/apps/flutter" && flutter build macos --release)
+  (cd "$repo_root/apps/flutter" && flutter build macos --release --dart-define="ZNET_VERSION=${ZNET_VERSION:-}")
 fi
 
 for f in "$znetd_src" "$cli_src"; do
@@ -106,6 +116,9 @@ if [[ $make_dmg -eq 1 ]]; then
   hdiutil create -volname "z-net" -srcfolder "$dmg_stage" -format UDZO "$package_temp/bundle.dmg" >/dev/null
 fi
 
+if [[ $make_tar -eq 1 ]]; then
+  COPYFILE_DISABLE=1 tar -C "$out" -czf "$package_temp/bundle.tar.gz" z-net.app
+fi
 package_publish
 echo ""
 echo "Output: $out"
@@ -114,4 +127,10 @@ if [[ $make_dmg -eq 1 ]]; then
   dmg_path="${out}.dmg"
   mv -f -- "$package_temp/bundle.dmg" "$dmg_path"
   echo "  DMG:  $dmg_path"
+fi
+
+if [[ $make_tar -eq 1 ]]; then
+  [[ ! -d "${out}.tar.gz" && ! -L "${out}.tar.gz" ]] || { echo "Unsafe tar output" >&2; exit 1; }
+  mv -f -- "$package_temp/bundle.tar.gz" "${out}.tar.gz"
+  echo "  TAR: ${out}.tar.gz"
 fi

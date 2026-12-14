@@ -74,6 +74,8 @@ pub const DEFAULT_NETWORK_PORT: u16 = 11010;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ZnetConfig {
+    #[serde(default)]
+    pub update: znet_updater::UpdateConfig,
     /// EasyTier 组网配置（必填）。
     pub network: NetworkConfig,
     #[serde(default)]
@@ -271,6 +273,7 @@ impl ZnetConfig {
 
     /// 全量校验。任何一条不合格都返回 `NetError::Config`。
     pub fn validate(&self) -> NetResult<()> {
+        self.update.validate().map_err(NetError::Config)?;
         self.network.validate()?;
         let mut sub_ids = std::collections::HashSet::new();
         for sub in &self.subscriptions {

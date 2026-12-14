@@ -7,6 +7,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'browser_tabs.dart';
+import 'updater_applier.dart';
+import 'update_widgets.dart';
 import 'daemon_client.dart';
 import 'daemon_launcher.dart';
 import 'metrics_widgets.dart';
@@ -181,6 +183,133 @@ class _DashboardState extends State<Dashboard> {
   List<String> _draftRules = [];
   final _ruleInput = TextEditingController();
   Timer? _poll;
+  Timer? _updateStartup;
+  Map<String, dynamic> _update = {};
+  bool _updatePolling = false;
+  int _lastAutoCheckAttemptSec = 0;
+  String get _appVersion {
+    const version = String.fromEnvironment('ZNET_VERSION');
+    return version.isNotEmpty ? version : '${_status['version'] ?? '未知'}';
+  }
+
+  Future<void> _pollUpdate({bool startup = false}) async {
+    if (_updatePolling) return;
+    _updatePolling = true;
+    try {
+      final data = await _client.updateStatus();
+      if (!mounted) return;
+      setState(() => _update = data);
+      final config = data['config'] as Map? ?? {};
+      final last = (data['last_check'] as num?)?.toInt() ?? 0;
+      final hours = (config['check_interval_hours'] as num?)?.toInt() ?? 24;
+      final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      final state = data['state'] as String? ?? 'idle';
+      final busy = ['checking', 'downloading', 'verifying'].contains(state);
+      final due = nowSec - last >= hours * 3600;
+      final attemptCooldownOk =
+          startup || nowSec - _lastAutoCheckAttemptSec >= 3600;
+      if (!busy &&
+          config['enabled'] == true &&
+          config['auto_check'] == true &&
+          due &&
+          attemptCooldownOk) {
+        _lastAutoCheckAttemptSec = nowSec;
+        await _client.updateCheck();
+      }
+    } catch (_) {
+      // Older daemons do not expose update commands.
+    } finally {
+      _updatePolling = false;
+    }
+  }
+
+  Future<void> _updateAction(Future<void> Function() action) async {
+    try {
+      await action();
+      await _pollUpdate();
+    } catch (e) {
+      _toast('更新失败：$e');
+    }
+  }
+
+  Future<void> _downloadUpdate() async {
+    String? platform;
+    if (Platform.isWindows) {
+      platform =
+          await File(
+            '${File(Platform.resolvedExecutable).parent.path}\\unins000.exe',
+          ).exists()
+          ? 'windows-x64-installer'
+          : 'windows-x64-portable';
+    }
+    await _updateAction(() => _client.updateDownload(platform: platform));
+  }
+
+  Future<void> _installUpdate() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('重启并安装更新'),
+        content: const Text('应用将退出并安装已下载的更新。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(c, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(c, true),
+            child: const Text('重启并安装'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    await _updateAction(() async {
+      final latest = await _client.updateStatus();
+      if (latest['state'] != 'ready' || latest['path'] is! String) {
+        throw StateError('更新包尚未就绪');
+      }
+      final asset = latest['manifest']['platforms'][latest['platform']] as Map;
+      await UpdaterApplier.apply(
+        latest['path'] as String,
+        expectedPlatform: latest['platform'] as String?,
+        sha256: asset['sha256'] as String,
+        size: asset['size'] as int,
+        beforeExit: () async {
+          await widget.launcher?.shutdownGracefully();
+        },
+      );
+    });
+  }
+
+  void _showUpdateDetails() {
+    showDialog<void>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: Text('新版本 ${_update['manifest']?['version'] ?? ''}'),
+        content: SingleChildScrollView(
+          child: Text('${_update['manifest']?['notes'] ?? ''}'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(c),
+            child: const Text('关闭'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _softwareUpdateCard() => SoftwareUpdateCard(
+    appVersion: _appVersion,
+    daemonVersion: '${_status['version'] ?? '未知'}',
+    status: _update,
+    onCheck: () => _updateAction(() => _client.updateCheck()),
+    onConfig: (config) => _updateAction(() => _client.updateConfigSet(config)),
+    onDownload: _downloadUpdate,
+    onInstall: _installUpdate,
+    onCancel: () => _updateAction(() => _client.updateCancel()),
+  );
 
   static const _titles = ['主控台', '组网与设备', '监控与连接', '同步与设置'];
   static const _shortTitles = ['主控台', '组网', '监控', '设置'];
@@ -196,7 +325,12 @@ class _DashboardState extends State<Dashboard> {
     super.initState();
     _helperOutdated = widget.launcher?.isMacosHelperOutdated() ?? false;
     _refresh();
+    _updateStartup = Timer(
+      const Duration(seconds: 5),
+      () => _pollUpdate(startup: true),
+    );
     _poll = Timer.periodic(const Duration(seconds: 5), (_) {
+      unawaited(_pollUpdate());
       if (!_busy && !_loading) _refresh(silent: true);
     });
   }
@@ -219,6 +353,7 @@ class _DashboardState extends State<Dashboard> {
   @override
   void dispose() {
     _poll?.cancel();
+    _updateStartup?.cancel();
     _ruleInput.dispose();
     _diagnosticsSessionChanges.dispose();
     super.dispose();
@@ -951,6 +1086,21 @@ class _DashboardState extends State<Dashboard> {
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   _pageHeader(palette),
+                                  if (_update['state'] == 'available' &&
+                                      _update['manifest']?['version'] !=
+                                          _update['config']?['ignored_version'])
+                                    UpdateBanner(
+                                      version:
+                                          '${_update['manifest']?['version']}',
+                                      onDetails: _showUpdateDetails,
+                                      onDownload: _downloadUpdate,
+                                      onIgnore: () => _updateAction(
+                                        () => _client.updateIgnore(
+                                          _update['manifest']?['version']
+                                              as String?,
+                                        ),
+                                      ),
+                                    ),
                                   if (_helperOutdated &&
                                       !_demo &&
                                       widget.onInstallService != null) ...[

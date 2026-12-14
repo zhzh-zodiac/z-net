@@ -197,6 +197,12 @@ class SceneGroupSummary {
 }
 
 abstract class DaemonClient {
+  Future<Map<String, dynamic>> updateCheck();
+  Future<Map<String, dynamic>> updateStatus();
+  Future<Map<String, dynamic>> updateDownload({String? platform});
+  Future<Map<String, dynamic>> updateCancel();
+  Future<Map<String, dynamic>> updateIgnore(String? version);
+  Future<Map<String, dynamic>> updateConfigSet(Map<String, dynamic> config);
   Future<List<Map<String, dynamic>>> subscriptionList();
   Future<Map<String, dynamic>> subscriptionUpsert(
     Map<String, dynamic> subscription, {
@@ -325,6 +331,32 @@ bool _controlProofMatches(Hmac mac, String proof, String message) {
 abstract class _SocketDaemonClient implements DaemonClient {
   _SocketDaemonClient({this.timeout = const Duration(seconds: 5)});
   final Duration timeout;
+
+  @override
+  Future<Map<String, dynamic>> updateCheck() async =>
+      DaemonProtocol.object(await request('update-check'));
+  @override
+  Future<Map<String, dynamic>> updateStatus() async =>
+      DaemonProtocol.object(await request('update-status'));
+  @override
+  Future<Map<String, dynamic>> updateDownload({String? platform}) async =>
+      DaemonProtocol.object(
+        await request('update-download', {'platform': ?platform}),
+      );
+  @override
+  Future<Map<String, dynamic>> updateCancel() async =>
+      DaemonProtocol.object(await request('update-cancel'));
+  @override
+  Future<Map<String, dynamic>> updateIgnore(String? version) async =>
+      DaemonProtocol.object(
+        await request('update-ignore', {'version': version}),
+      );
+  @override
+  Future<Map<String, dynamic>> updateConfigSet(
+    Map<String, dynamic> config,
+  ) async => DaemonProtocol.object(
+    await request('update-config-set', {'config': config}),
+  );
 
   Future<Socket> connectSocket();
 
@@ -650,11 +682,9 @@ abstract class _SocketDaemonClient implements DaemonClient {
   @override
   Future<Map<String, dynamic>> setTakeover(bool enabled) async =>
       DaemonProtocol.object(
-        await request(
-          'set-takeover',
-          {'enabled': enabled},
-          const Duration(seconds: 15),
-        ),
+        await request('set-takeover', {
+          'enabled': enabled,
+        }, const Duration(seconds: 15)),
       );
 
   @override
@@ -826,9 +856,12 @@ class TcpDaemonClient extends _SocketDaemonClient {
 
   @override
   String? get controlToken {
-    final configured = runtimeToken ?? Platform.environment['ZNET_CONTROL_TOKEN'];
+    final configured =
+        runtimeToken ?? Platform.environment['ZNET_CONTROL_TOKEN'];
     if (configured != null) return configured;
-    if (!Platform.isWindows || host != '127.0.0.1' || port != 17777) return null;
+    if (!Platform.isWindows || host != '127.0.0.1' || port != 17777) {
+      return null;
+    }
     final serviceDirectory = windowsServiceDirectory();
     if (serviceDirectory == null) return null;
     try {

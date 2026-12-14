@@ -27,6 +27,7 @@ pub fn render(command: &Command, response: &Response) -> String {
     match command {
         Command::Sub { .. } | Command::SubImportFile { .. } => render_subscriptions(response),
         Command::Json(_) => serde_json::to_string_pretty(response).unwrap_or_default(),
+        Command::Update { .. } => crate::update::render(&data),
         Command::Status => render_status(&data),
         Command::Diagnostics { .. } => render_diagnostics(&data),
         Command::ShareList => render_shared_exits(&data),
@@ -394,6 +395,7 @@ pub fn render_status(data: &serde_json::Value) -> String {
     let phase = text(data, "phase");
     let mut out = String::new();
     out.push_str(&format!("phase        {phase}\n"));
+    if let Some(version)=data.get("version").and_then(Value::as_str) {out.push_str(&format!("version      {version}\n"));}
 
     if let Some(tun) = data.get("tun").and_then(|v| v.as_str()) {
         out.push_str(&format!("tun          {tun}\n"));

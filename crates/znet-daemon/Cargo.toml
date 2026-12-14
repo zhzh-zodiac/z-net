@@ -12,6 +12,7 @@ name = "znetd"
 path = "src/main.rs"
 
 [dependencies]
+znet-updater.workspace = true
 znet-sub.workspace = true
 url = "2"
 znet-core.workspace = true

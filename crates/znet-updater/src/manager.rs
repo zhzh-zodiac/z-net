@@ -1,0 +1,565 @@
+use crate::{
+    http::Client,
+    manifest::{platform, Manifest},
+    verify, Result, BETA_FEED, DEFAULT_FEED, PUBLIC_KEY, VERSION,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::{SystemTime, UNIX_EPOCH},
+};
+use url::Url;
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UpdateConfig {
+    pub enabled: bool,
+    pub channel: String,
+    pub auto_check: bool,
+    pub check_interval_hours: u64,
+    pub feed_url: String,
+    pub fallback_urls: Vec<String>,
+    pub ignored_version: Option<String>,
+}
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            channel: "stable".into(),
+            auto_check: true,
+            check_interval_hours: 24,
+            feed_url: DEFAULT_FEED.into(),
+            fallback_urls: Vec::new(),
+            ignored_version: None,
+        }
+    }
+}
+impl UpdateConfig {
+    pub fn validate(&self) -> Result<()> {
+        if !["stable", "beta"].contains(&self.channel.as_str())
+            || self.check_interval_hours == 0
+            || self.check_interval_hours > 8760
+        {
+            return Err("invalid update channel/interval".into());
+        }
+        for raw in std::iter::once(&self.feed_url).chain(&self.fallback_urls) {
+            let u = Url::parse(raw).map_err(|e| e.to_string())?;
+            verify::url(raw, &u)?;
+        }
+        Ok(())
+    }
+    pub fn feed(&self) -> &str {
+        if self.channel == "beta" && self.feed_url == DEFAULT_FEED {
+            BETA_FEED
+        } else {
+            &self.feed_url
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub state: String,
+    pub current_version: String,
+    pub manifest: Option<Manifest>,
+    pub downloaded: u64,
+    pub total: u64,
+    pub path: Option<PathBuf>,
+    pub platform: Option<String>,
+    pub error: Option<String>,
+    pub signature_verified: bool,
+    #[serde(default)]
+    pub signature_present: bool,
+    pub last_check: u64,
+}
+impl Default for Snapshot {
+    fn default() -> Self {
+        Self {
+            state: "idle".into(),
+            current_version: VERSION.into(),
+            manifest: None,
+            downloaded: 0,
+            total: 0,
+            path: None,
+            platform: None,
+            error: None,
+            signature_verified: false,
+            signature_present: false,
+            last_check: 0,
+        }
+    }
+}
+#[derive(Clone)]
+pub struct Manager {
+    inner: Arc<Mutex<Snapshot>>,
+    cancel: Arc<AtomicBool>,
+    busy: Arc<AtomicBool>,
+    directory: PathBuf,
+    feed: Arc<Mutex<Option<Url>>>,
+    client: Option<Client>,
+}
+struct Busy(Arc<AtomicBool>);
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+impl Manager {
+    pub fn new(directory: PathBuf) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Snapshot::default())),
+            cancel: Arc::new(AtomicBool::new(false)),
+            busy: Arc::new(AtomicBool::new(false)),
+            directory,
+            feed: Arc::new(Mutex::new(None)),
+            client: None,
+        }
+    }
+    pub fn with_client(mut self, client: Client) -> Self {
+        self.client = Some(client);
+        self
+    }
+    pub fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::SeqCst)
+    }
+    /// Serialize a persisted configuration change with checking/downloading.
+    pub fn configure(&self, persist: impl FnOnce() -> Result<()>) -> Result<()> {
+        if self.busy.swap(true, Ordering::SeqCst) {
+            return Err("update operation already running".into());
+        }
+        let _busy = Busy(self.busy.clone());
+        persist()?;
+        self.edit(|s| {
+            let last = s.last_check;
+            *s = Snapshot::default();
+            s.last_check = last;
+        });
+        Ok(())
+    }
+    pub fn start_check(&self, config: UpdateConfig) -> Result<()> {
+        let busy = self.begin("checking")?;
+        let manager = self.clone();
+        tokio::spawn(async move {
+            let result = manager.cancellable(manager.check_inner(&config)).await;
+            let _ = manager.failure(result);
+            drop(busy);
+        });
+        Ok(())
+    }
+    pub fn start_download(&self, platform: Option<String>) -> Result<()> {
+        let busy = self.begin("downloading")?;
+        let manager = self.clone();
+        tokio::spawn(async move {
+            let result = manager.download_inner(platform.as_deref()).await;
+            let _ = manager.failure(result);
+            drop(busy);
+        });
+        Ok(())
+    }
+    async fn cancellable<T>(
+        &self,
+        work: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        tokio::pin!(work);
+        loop {
+            tokio::select! {result=&mut work => return result, _=tokio::time::sleep(std::time::Duration::from_millis(100)) => self.cancelled()?,}
+        }
+    }
+    pub fn snapshot(&self) -> Snapshot {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    fn edit(&self, f: impl FnOnce(&mut Snapshot)) {
+        f(&mut self.inner.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+    fn begin(&self, state: &str) -> Result<Busy> {
+        if self.busy.swap(true, Ordering::SeqCst) {
+            return Err("update operation already running".into());
+        }
+        self.cancel.store(false, Ordering::SeqCst);
+        self.edit(|s| {
+            s.state = state.into();
+            s.error = None;
+        });
+        Ok(Busy(self.busy.clone()))
+    }
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+    fn cancelled(&self) -> Result<()> {
+        if self.cancel.load(Ordering::SeqCst) {
+            Err("update cancelled".into())
+        } else {
+            Ok(())
+        }
+    }
+    fn failure<T>(&self, r: Result<T>) -> Result<T> {
+        if let Err(e) = &r {
+            self.edit(|s| {
+                s.state = "failed".into();
+                s.error = Some(e.clone());
+            });
+        }
+        r
+    }
+    pub async fn check(&self, config: &UpdateConfig) -> Result<Snapshot> {
+        let _busy = self.begin("checking")?;
+        let result = self.cancellable(self.check_inner(config)).await;
+        self.failure(result)
+    }
+    async fn check_inner(&self, config: &UpdateConfig) -> Result<Snapshot> {
+        config.validate()?;
+        if !config.enabled {
+            return Err("updates disabled".into());
+        }
+        self.edit(|s| {
+            s.manifest = None;
+            s.path = None;
+            s.platform = None;
+            s.signature_verified = false;
+            s.signature_present = false;
+            s.downloaded = 0;
+            s.total = 0;
+        });
+        let client = self.client.clone().unwrap_or_default();
+        let mut last = "no feed".to_owned();
+        for raw in
+            std::iter::once(config.feed()).chain(config.fallback_urls.iter().map(String::as_str))
+        {
+            self.cancelled()?;
+            let feed = Url::parse(raw).map_err(|e| e.to_string())?;
+            let result = async {
+                let bytes = client.bytes(raw, &feed, 1024 * 1024).await?;
+                let mut signature_url = feed.clone();
+                signature_url.set_path(&format!("{}.sig", feed.path()));
+                let sig = client.bytes(signature_url.as_str(), &feed, 4096).await;
+                let signature_present = sig.is_ok();
+                let sig = sig.as_ref().ok().and_then(|b| std::str::from_utf8(b).ok());
+                let signed = verify::signature(&bytes, sig, PUBLIC_KEY)?;
+                let manifest = Manifest::parse(&bytes)?;
+                if manifest.channel != config.channel {
+                    return Err("manifest channel mismatch".into());
+                }
+                for asset in manifest.platforms.values() {
+                    verify::url(&asset.url, &feed)?;
+                }
+                let newer = verify::newer(&manifest.version, VERSION)?;
+                self.cancelled()?;
+                *self.feed.lock().unwrap_or_else(|e| e.into_inner()) = Some(feed);
+                self.edit(|s| {
+                    s.state = if newer { "available" } else { "up-to-date" }.into();
+                    s.total = platform(std::env::consts::OS, std::env::consts::ARCH, false)
+                        .ok()
+                        .and_then(|key| manifest.platforms.get(key))
+                        .map(|a| a.size)
+                        .unwrap_or(0);
+                    s.manifest = Some(manifest);
+                    s.signature_verified = signed;
+                    s.signature_present = signature_present;
+                    s.last_check = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                });
+                Ok(self.snapshot())
+            }
+            .await;
+            match result {
+                Ok(s) => return Ok(s),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+    pub async fn download(&self, requested: Option<&str>) -> Result<Snapshot> {
+        let _busy = self.begin("downloading")?;
+        let result = self.download_inner(requested).await;
+        self.failure(result)
+    }
+    async fn download_inner(&self, requested: Option<&str>) -> Result<Snapshot> {
+        let snapshot = self.snapshot();
+        let manifest = snapshot.manifest.ok_or("check for updates first")?;
+        if !verify::newer(&manifest.version, VERSION)? {
+            return Err("refusing same version or downgrade".into());
+        }
+        let key = requested.unwrap_or(platform(
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            false,
+        )?);
+        if platform(
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            key.ends_with("installer"),
+        )? != key
+        {
+            return Err("asset platform mismatch".into());
+        }
+        let asset = manifest
+            .platforms
+            .get(key)
+            .ok_or("release has no asset for this platform")?;
+        let feed = self
+            .feed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or("missing verified feed")?;
+        if !self.directory.exists() {
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o755);
+            }
+            builder.create(&self.directory).map_err(|e| e.to_string())?;
+        }
+        if self.directory.is_symlink() {
+            return Err("unsafe staging directory".into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if std::fs::metadata(&self.directory)
+                .map_err(|e| e.to_string())?
+                .permissions()
+                .mode()
+                & 0o022
+                != 0
+            {
+                return Err("staging directory is writable by other users".into());
+            }
+            // Privileged services stage read-only archives for the desktop user.
+            std::fs::set_permissions(&self.directory, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| e.to_string())?;
+        }
+        // Names come only from fixed platform keys, never from a remote URL.
+        let ext = if key.ends_with("installer") {
+            "exe"
+        } else if key.ends_with("portable") {
+            "zip"
+        } else {
+            "tar.gz"
+        };
+        let path = self.directory.join(format!("{}-{key}.{ext}", asset.sha256));
+        self.cancelled()?;
+        if path.exists() && verify::file(&path, &asset.sha256, asset.size).is_ok() {
+            self.cancelled()?;
+            self.edit(|s| {
+                s.path = Some(path);
+                s.state = "ready".into();
+                s.platform = Some(key.into());
+                s.total = asset.size;
+                s.downloaded = asset.size;
+            });
+            return Ok(self.snapshot());
+        }
+        let part = path.with_extension("part");
+        self.edit(|s| {
+            s.path = None;
+            s.total = asset.size;
+            s.downloaded = 0;
+            s.platform = Some(key.into());
+        });
+        let client = self.client.clone().unwrap_or_default();
+        let result = async {
+            let mut out = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&part)
+                .map_err(|e| e.to_string())?;
+            self.cancellable(client.get(&asset.url, &feed, asset.size, &mut out, |n| {
+                self.cancelled()?;
+                self.edit(|s| s.downloaded = n);
+                Ok(())
+            }))
+            .await?;
+            out.sync_all().map_err(|e| e.to_string())?;
+            drop(out);
+            self.cancelled()?;
+            self.edit(|s| s.state = "verifying".into());
+            verify::file(&part, &asset.sha256, asset.size)?;
+            self.cancelled()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o644))
+                    .map_err(|e| e.to_string())?;
+            }
+            std::fs::rename(&part, &path).map_err(|e| e.to_string())?;
+            if let Ok(entries) = std::fs::read_dir(&self.directory) {
+                for entry in entries.flatten() {
+                    let candidate = entry.path();
+                    if candidate != path && candidate.is_file() {
+                        let _ = std::fs::remove_file(candidate);
+                    }
+                }
+            }
+            self.edit(|s| {
+                s.path = Some(path);
+                s.state = "ready".into();
+            });
+            Ok(self.snapshot())
+        }
+        .await;
+        if result.is_err() {
+            let _ = std::fs::remove_file(part);
+        }
+        result
+    }
+}
+pub fn default_staging() -> PathBuf {
+    use ring::rand::SecureRandom;
+    let mut nonce = [0u8; 16];
+    ring::rand::SystemRandom::new()
+        .fill(&mut nonce)
+        .expect("system random source");
+    std::env::temp_dir().join(format!("znet-update-{}", hex::encode(nonce)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::tests::{response, server};
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+    #[tokio::test]
+    async fn staging_cancel_hash_and_reuse() {
+        let Ok(key) = platform(std::env::consts::OS, std::env::consts::ARCH, false) else {
+            return;
+        };
+        let directory = default_staging();
+        let manager = Manager::new(directory.clone());
+        manager.edit(|s| {
+            s.manifest = Some(Manifest {
+                schema_version: 1,
+                version: "999999.0.0".into(),
+                tag: "v999999.0.0".into(),
+                channel: "stable".into(),
+                pub_date: "".into(),
+                notes: "".into(),
+                platforms: BTreeMap::new(),
+            });
+        });
+        let routes = BTreeMap::from([("/asset".into(), response(b"fixture"))]);
+        let (client, feed2, handle) = server(routes).await;
+        let manager = manager.with_client(client);
+        *manager.feed.lock().unwrap() = Some(feed2.clone());
+        manager.edit(|s| {
+            s.manifest.as_mut().unwrap().platforms.insert(
+                key.into(),
+                crate::manifest::Asset {
+                    url: feed2.join("/asset").unwrap().into(),
+                    sha256: hex::encode(Sha256::digest(b"fixture")),
+                    size: 7,
+                },
+            );
+        });
+        let ready = manager.download(None).await.unwrap();
+        assert_eq!(ready.state, "ready");
+        assert_eq!(
+            std::fs::read(ready.path.as_ref().unwrap()).unwrap(),
+            b"fixture"
+        );
+        let again = manager.download(None).await.unwrap();
+        assert_eq!(ready.path, again.path);
+        std::fs::remove_file(ready.path.unwrap()).unwrap();
+        manager.edit(|s| {
+            s.manifest
+                .as_mut()
+                .unwrap()
+                .platforms
+                .get_mut(key)
+                .unwrap()
+                .sha256 = "0".repeat(64);
+        });
+        assert!(manager
+            .download(None)
+            .await
+            .unwrap_err()
+            .contains("SHA-256"));
+        assert_eq!(manager.snapshot().state, "failed");
+        manager.edit(|s| {
+            s.manifest
+                .as_mut()
+                .unwrap()
+                .platforms
+                .get_mut(key)
+                .unwrap()
+                .url = feed2.join("/slow").unwrap().into();
+        });
+        manager.start_download(None).unwrap();
+        assert!(manager.start_download(None).is_err());
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        manager.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while manager.is_busy() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(manager.snapshot().error.unwrap().contains("cancelled"));
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
+        std::fs::remove_dir_all(directory).unwrap();
+        handle.abort();
+    }
+    #[tokio::test]
+    async fn disabled_and_invalid_config() {
+        let manager = Manager::new(default_staging());
+        let config = UpdateConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        assert!(manager
+            .check(&config)
+            .await
+            .unwrap_err()
+            .contains("disabled"));
+        assert!(UpdateConfig {
+            feed_url: "http://bad".into(),
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        assert_eq!(
+            UpdateConfig {
+                channel: "beta".into(),
+                ..Default::default()
+            }
+            .feed(),
+            BETA_FEED
+        );
+    }
+}
+
+#[cfg(test)]
+mod feed_tests {
+    use super::*;
+    use crate::http::tests::{response, server};
+    use std::collections::BTreeMap;
+    #[tokio::test]
+    async fn manifest_check_and_missing_signature_policy() {
+        let bytes=serde_json::to_vec(&serde_json::json!({"schema_version":1,"version":"999999.0.0","tag":"v999999.0.0","channel":"stable","pub_date":"2026-12-14T00:00:00Z","notes":"notes","platforms":{"linux-x86_64":{"url":"https://github.com/Alioth-AI/z-net/asset","size":1,"sha256":"a".repeat(64)}}})).unwrap();
+        let (client, feed, handle) =
+            server(BTreeMap::from([("/latest.json".into(), response(&bytes))])).await;
+        let manager = Manager::new(default_staging()).with_client(client);
+        let result = manager
+            .check(&UpdateConfig {
+                feed_url: feed.into(),
+                ..Default::default()
+            })
+            .await;
+        if PUBLIC_KEY.is_empty() {
+            let snapshot = result.unwrap();
+            assert_eq!(snapshot.state, "available");
+            assert!(!snapshot.signature_verified);
+            assert!(!snapshot.signature_present);
+            assert!(snapshot.last_check > 0);
+        } else {
+            assert!(result.unwrap_err().contains("signature"));
+        }
+        handle.abort();
+    }
+}
