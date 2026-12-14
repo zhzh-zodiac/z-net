@@ -1,46 +1,21 @@
 //! # znet-daemon
 //!
-//! 常驻后台服务（Wave 1 / 任务 A3）。
+//! z-net 常驻后台服务：双 TUN 解耦编排、代理数据面、连接注册表、控制 API、订阅调度与覆盖网托管。
 //!
-//! Wave 1 交付的是**可运行、可测试的编排骨架**：
-//!
-//! | 模块 | 职责 |
-//! | --- | --- |
-//! | [`state`] | 守护进程状态：阶段、TUN、对端/路由、出口、场景、连接计数与配置世代 |
-//! | [`dispatch`] | 目的地址分流：旁路 -> 虚拟网 -> 家庭子网 -> 出口接管 -> 栈 |
-//! | [`packet`] | 从裸 IP 报文取目的地址（分流第一跳） |
-//! | [`dataplane`] | 单 TUN 编排：读帧 -> 判定 -> 投递到 Overlay / Stack |
-//! | [`api`] | 控制面协议：`status` / `net routes` / `exit set` / `scene toggle` / `bench` |
-//! | [`server`] | UDS 服务端（JSON Lines，连接级容错） |
-//!
-//! ## 与 `znet-stack` / `znet-proxy` 的接缝
-//!
-//! 编排层只认 [`znet_transport::Transport`] 与 [`dataplane::PacketSink`]，
-//! 因此 Wave 1 就能在没有协议栈的情况下编译、单测；联调时把真实
-//! `znet-stack` / `znet-proxy` 装进 [`dataplane::TransportSet`] 即可，无需改动编排逻辑。
-//!
-//! ## 尚未实现（如实标注）
-//!
-//! - `serve` 常驻循环的进程入口 / 信号处理（需要真实 TUN 与特权 helper 联调）；
-//! - 系统事件监听（切网 / 休眠唤醒）；
-//! - 配置落盘与跨设备快照同步（Wave 3）。
-//!
-//! 这些都不影响编译与现有单测，也不假装已可用。
+//! - 流量指标与持久化已拆分为独立 crate `znet-metrics`（经 [`metrics`] 重导出）；
+//! - 自发现与健康预警已拆分为独立 crate `znet-diagnostics`（经 [`diagnostics`] 重导出）。
 
 pub mod api;
 pub mod bypass;
 pub mod config;
 pub mod conns;
-pub mod dataplane;
-pub mod diagnostics;
+pub use znet_diagnostics as diagnostics;
 pub mod discover;
-pub mod dispatch;
 pub mod dns_resolver;
 pub mod exit_server;
 pub mod forward;
 pub mod logging;
-pub mod metrics;
-pub mod packet;
+pub use znet_metrics as metrics;
 pub mod pipeline;
 pub mod runtime;
 pub mod server;
@@ -52,14 +27,12 @@ pub mod web_metrics;
 use std::path::PathBuf;
 
 pub use api::{handle, Request, Response};
-pub use bypass::{default_vpn_bypass, BypassList, BypassOrigin, BypassRule};
+pub use bypass::{default_vpn_bypass, BypassList, BypassOrigin, BypassRule, DEFAULT_BYPASS};
 pub use conns::{
     Cancellation, ConnectionId, ConnectionRecord, ConnectionRegistry, ConnectionSnapshot, Converge,
     DnsCachePurge, NoopDnsPurge, RecordingDnsPurge, SystemDnsCachePurge,
     DEFAULT_DNS_FLUSH_DEBOUNCE,
 };
-pub use dataplane::{DataPlane, DataPlaneStats, FrameSource, PacketSink, TransportSet};
-pub use dispatch::{Dispatcher, Egress, DEFAULT_BYPASS};
 pub use forward::{Line, LineRouter, TcpRelay, TcpRelayStats, UdpRelay};
 pub use server::ControlServer;
 pub use sharing::{
@@ -71,10 +44,8 @@ pub use state::{DaemonState, Phase, RouteEntry, SceneToggleOutcome, StatusReport
 /// 环境变量：覆盖本地控制地址。
 pub const SOCKET_ENV: &str = "ZNET_SOCKET";
 
-/// 上游 EasyTier 是否已**进程内**接入。
-///
-/// 当前二进制是否编入 EasyTier 进程内数据面。
-pub const OVERLAY_NATIVE_WIRED: bool = cfg!(feature = "easytier-native");
+/// 上游 EasyTier 是否已进程内静态嵌入（当前固定为 `false`，桌面与 Linux 统一托管官方子进程）。
+pub const OVERLAY_NATIVE_WIRED: bool = false;
 
 /// 默认本地控制地址。
 ///

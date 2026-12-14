@@ -76,6 +76,12 @@ impl Cancellation {
     }
 }
 
+impl znet_diagnostics::FlowLiveness for Cancellation {
+    fn is_live(&self) -> bool {
+        !self.is_cancelled()
+    }
+}
+
 use crate::metrics::engine::{now_unix_secs, ActiveDimCounts, ConnDimMeta};
 use crate::metrics::{
     extract_host_from_target, root_domain_of, ClosedConnectionRecord, ConnTraffic, MetricHandle,

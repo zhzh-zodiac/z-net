@@ -1,0 +1,19 @@
+[package]
+name = "znet-metrics"
+description = "z-net 实时网络监控与流量统计引擎（无锁原子计数 + 内存聚合 + SQLite WAL 分层存储）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+znet-platform.workspace = true
+serde.workspace = true
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

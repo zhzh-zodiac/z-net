@@ -19,7 +19,7 @@ use tokio::time::Instant;
 use znet_core::{Endpoint, NetError, Target};
 use znet_daemon::conns::{Cancellation, ConnectionRegistry};
 use znet_daemon::diagnostics::{self, Counter, Observation, Observer};
-use znet_daemon::dispatch::is_fake_ip;
+use znet_stack::dns::is_fake_ip;
 use znet_daemon::forward::{LineRouter, UdpDialPlan, UdpRegistration};
 use znet_daemon::metrics::MetricHandle;
 use znet_daemon::pipeline::{SceneRoute, SceneRouter, SharedDns};
@@ -799,7 +799,10 @@ impl ConeSocketWorker {
                         if let Some(metric) = &flow.metric {
                             metric.add_up(payload.len() as u64);
                         }
-                        let live = self.diagnostics.as_ref().map(|_| Arc::downgrade(&flow.cancel));
+                        let live = self.diagnostics.as_ref().map(|_| {
+                            Arc::downgrade(&flow.cancel)
+                                as std::sync::Weak<dyn znet_daemon::diagnostics::FlowLiveness>
+                        });
                         permissions.insert(remote, ConePermission { flow, last_send: now });
                         drop(inner);
                         if evicted {
@@ -1460,7 +1463,8 @@ impl RoutedUdpWorker {
                         if sample_path(&mut last_path_sample, Instant::now(), stun) {
                             observer.record(Observation::RoutedSent {
                                 client: self.key.client, domain: domain.clone(), process: process.clone(), stun,
-                                live: Arc::downgrade(&registration.cancellation),
+                                live: Arc::downgrade(&registration.cancellation)
+                                    as std::sync::Weak<dyn znet_daemon::diagnostics::FlowLiveness>,
                             });
                         }
                     }

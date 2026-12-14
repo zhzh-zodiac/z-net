@@ -191,7 +191,7 @@ impl Runtime {
             "direct"
         };
         let mut cidrs = config.bypass.effective_cidrs();
-        for cidr in crate::dispatch::DEFAULT_BYPASS {
+        for cidr in crate::bypass::DEFAULT_BYPASS {
             let cidr = cidr.parse().expect("valid built-in bypass CIDR");
             if !cidrs.contains(&cidr) {
                 cidrs.push(cidr);

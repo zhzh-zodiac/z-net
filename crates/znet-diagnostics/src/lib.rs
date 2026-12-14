@@ -4,9 +4,23 @@ use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{mpsc, Arc, Mutex, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::conns::Cancellation;
+/// 流存活探针抽象：解耦 `znet-diagnostics` 与 `znet-daemon::conns::Cancellation`。
+pub trait FlowLiveness: Send + Sync {
+    /// 流是否仍处于存活（未取消）状态。
+    fn is_live(&self) -> bool;
+}
+
+/// 告警状态迁移审计日志回调。
+pub type AuditSink = Arc<dyn Fn(&str) + Send + Sync>;
+
+fn now_unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
 
 const WINDOW: u64 = 30_000;
 const COOLDOWN: u64 = 300_000;
@@ -183,12 +197,12 @@ pub enum Observation {
         domain: Arc<str>,
         process: Option<Arc<str>>,
         stun: bool,
-        live: Weak<Cancellation>,
+        live: Weak<dyn FlowLiveness>,
     },
     ConeSent {
         client: SocketAddr,
         socket: u64,
-        live: Weak<Cancellation>,
+        live: Weak<dyn FlowLiveness>,
     },
     Health {
         scope: Arc<str>,
@@ -309,18 +323,31 @@ pub struct DiagnosticsAggregator {
     udp_guard_target_limit: AtomicU64,
     spray: Arc<SprayWindows>,
     started: Instant,
+    audit_sink: Option<AuditSink>,
 }
 
 impl Default for DiagnosticsAggregator {
     fn default() -> Self {
+        Self::new_inner(None)
+    }
+}
+
+impl DiagnosticsAggregator {
+    /// 构造带审计日志回调的诊断聚合器。
+    pub fn with_audit_sink(sink: AuditSink) -> Self {
+        Self::new_inner(Some(sink))
+    }
+
+    fn new_inner(audit_sink: Option<AuditSink>) -> Self {
         let (tx, rx) = mpsc::sync_channel(2048);
         let started = Instant::now();
-        let store = Arc::new(Mutex::new(Store::new(crate::pipeline::now_millis() as u64)));
+        let store = Arc::new(Mutex::new(Store::new(now_unix_millis())));
         let generation = Arc::new(AtomicU64::new(0));
         let worker_store = store.clone();
         let worker_generation = generation.clone();
         let spray = Arc::new(SprayWindows::default());
         let worker_spray = spray.clone();
+        let worker_audit = audit_sink.clone();
         std::thread::Builder::new()
             .name("znet-diagnostics".into())
             .spawn(move || {
@@ -365,7 +392,7 @@ impl Default for DiagnosticsAggregator {
                         }
                         store.take_transitions()
                     };
-                    log_transitions(transitions);
+                    log_transitions(worker_audit.as_ref(), transitions);
                 }
             })
             .expect("start diagnostics collector");
@@ -378,6 +405,7 @@ impl Default for DiagnosticsAggregator {
             udp_guard_target_limit: AtomicU64::new(0),
             spray,
             started,
+            audit_sink,
         }
     }
 }
@@ -411,7 +439,7 @@ impl DiagnosticsAggregator {
         store.set_generation(generation, self.elapsed());
         let transitions = store.take_transitions();
         drop(store);
-        log_transitions(transitions);
+        log_transitions(self.audit_sink.as_ref(), transitions);
     }
 
     pub fn summary(&self) -> DiagnosticsSummary {
@@ -497,12 +525,12 @@ struct Window {
 
 struct Path {
     at: u64,
-    live: Weak<Cancellation>,
+    live: Weak<dyn FlowLiveness>,
 }
 impl Path {
     fn active(&self, now: u64) -> bool {
         now.saturating_sub(self.at) < 60_000
-            && self.live.upgrade().is_some_and(|flow| !flow.is_cancelled())
+            && self.live.upgrade().is_some_and(|flow| flow.is_live())
     }
 }
 
@@ -558,10 +586,13 @@ impl AlertTransition {
     }
 }
 
-fn log_transitions(transitions: Vec<AlertTransition>) {
+fn log_transitions(audit_sink: Option<&AuditSink>, transitions: Vec<AlertTransition>) {
+    let Some(sink) = audit_sink else {
+        return;
+    };
     for transition in transitions {
         if let Ok(line) = serde_json::to_string(&transition) {
-            crate::logging::audit("diag", line);
+            sink(&line);
         }
     }
 }
@@ -1626,18 +1657,36 @@ mod tests {
         );
     }
 
+    struct TestFlow(std::sync::atomic::AtomicBool);
+
+    impl TestFlow {
+        fn new() -> Arc<Self> {
+            Arc::new(Self(std::sync::atomic::AtomicBool::new(true)))
+        }
+
+        fn cancel(&self) {
+            self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl FlowLiveness for TestFlow {
+        fn is_live(&self) -> bool {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
     #[test]
     fn ordinary_fake_ip_path_has_no_filter_action_until_it_shows_stun_evidence() {
         let mut store = Store::new(0);
-        let real = Cancellation::new();
-        let fake = Cancellation::new();
+        let real = TestFlow::new();
+        let fake = TestFlow::new();
         let client = "10.0.0.2:9876".parse().unwrap();
         store.ingest(
             1,
             Observation::ConeSent {
                 client,
                 socket: 1,
-                live: Arc::downgrade(&real),
+                live: Arc::downgrade(&real) as Weak<dyn FlowLiveness>,
             },
         );
         let routed = |stun| Observation::RoutedSent {
@@ -1645,7 +1694,7 @@ mod tests {
             domain: Arc::from("business.example"),
             process: None,
             stun,
-            live: Arc::downgrade(&fake),
+            live: Arc::downgrade(&fake) as Weak<dyn FlowLiveness>,
         };
         store.ingest(2, routed(false));
         let split = alert(&store, AlertCode::StunPathSplit);
@@ -1686,8 +1735,8 @@ mod tests {
     #[test]
     fn split_requires_live_sends_from_same_client_and_generation() {
         let mut store = Store::new(0);
-        let real = Cancellation::new();
-        let fake = Cancellation::new();
+        let real = TestFlow::new();
+        let fake = TestFlow::new();
         let client = "10.0.0.2:9876".parse().unwrap();
         let other = "10.0.0.2:9877".parse().unwrap();
         let routed = || Observation::RoutedSent {
@@ -1695,12 +1744,12 @@ mod tests {
             domain: Arc::from("stun.example"),
             process: None,
             stun: false,
-            live: Arc::downgrade(&fake),
+            live: Arc::downgrade(&fake) as Weak<dyn FlowLiveness>,
         };
         let cone = |client| Observation::ConeSent {
             client,
             socket: 1,
-            live: Arc::downgrade(&real),
+            live: Arc::downgrade(&real) as Weak<dyn FlowLiveness>,
         };
         store.ingest(1, routed());
         store.ingest(2, cone(other));

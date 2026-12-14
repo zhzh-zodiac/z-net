@@ -104,7 +104,7 @@ impl SharedDns {
                     if observer.is_some()
                         && domain.is_none()
                         && !(is_udp && remote.port() == 443)
-                        && crate::dispatch::is_fake_ip(remote.ip())
+                        && znet_stack::dns::is_fake_ip(remote.ip())
                         && ip > Ipv4Addr::new(198, 18, 0, 1)
                         && ip < Ipv4Addr::new(198, 19, 255, 255) =>
                 {
@@ -320,7 +320,7 @@ impl SceneRouter {
         remote: SocketAddr,
         observer: &crate::diagnostics::Observer,
     ) {
-        if crate::dispatch::is_fake_ip(remote.ip()) {
+        if znet_stack::dns::is_fake_ip(remote.ip()) {
             self.dns
                 .lookup_flow_domain(client, remote, false, Some(observer));
         }

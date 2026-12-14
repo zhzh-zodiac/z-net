@@ -17,6 +17,8 @@ znet-overlay = { path = "crates/znet-overlay" }
 znet-platform = { path = "crates/znet-platform" }
 znet-stack = { path = "crates/znet-stack" }
 znet-proxy = { path = "crates/znet-proxy" }
+znet-metrics = { path = "crates/znet-metrics" }
+znet-diagnostics = { path = "crates/znet-diagnostics" }
 znet-daemon = { path = "crates/znet-daemon" }
 
 serde = { version = "1", features = ["derive"] }

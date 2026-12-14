@@ -1,6 +1,8 @@
 # z-net 整体实施规划
 
-配套架构见 [ARCHITECTURE.md](./ARCHITECTURE.md)。整体原则：**先跑通最小闭环 → 先在 macOS 上替代你当前的 Clash + `docker-atrust` 日常工作流 → 再扩桌面 GUI / Windows → 并行验证并落地 iOS**。
+> **状态更新（2026-12-14）**：M0–M3（macOS / Windows 桌面端、多协议订阅分流、Flutter UI）及规划外新增的 **Linux Headless 出口节点** 均已落地，并演进为**双 TUN 解耦 + 托管官方 `easytier-core` 子进程 + 11 个 Rust crate**（现行架构以 [ARCHITECTURE.md](./ARCHITECTURE.md) 为准）。**M4（iOS 端）已暂停原“三端同构静态嵌入”路线，后续将独立重新规划 iOS 架构方案。**
+
+配套架构见 [ARCHITECTURE.md](./ARCHITECTURE.md)。整体原则：**先跑通最小闭环 → 先在 macOS 上替代你当前的 Clash + `docker-atrust` 日常工作流 → 再扩桌面 GUI / Windows → 独立规划并落地 iOS**。
 
 ---
 

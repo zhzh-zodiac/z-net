@@ -38,6 +38,12 @@ pub use pool::{
     FAKE_IP_BASE, FAKE_IP_PREFIX_LEN, MAX_TTL_SECS, MIN_TTL_SECS,
 };
 
+/// 判定 IP 是否位于内置 DNS 分配的 Fake-IP 网段（`198.18.0.0/15`）。
+pub fn is_fake_ip(ip: IpAddr) -> bool {
+    let shift = 32 - FAKE_IP_PREFIX_LEN;
+    matches!(ip, IpAddr::V4(v4) if u32::from(v4) >> shift == u32::from(FAKE_IP_BASE) >> shift)
+}
+
 /// 一条查询的处理结论。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DnsDecision {

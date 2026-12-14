@@ -4,7 +4,7 @@
 //! TUN 截获，会形成 `vpnkit` 连接风暴（`ARCHITECTURE.md` §2.3「防环路」）。
 //! 因此这两类地址必须满足两个条件：
 //!
-//! 1. **DIRECT**：不进隧道，直接走物理网卡 / 回环（[`Egress::Stack`]）；
+//! 1. **DIRECT**：不进隧道，直接走物理网卡 / 回环；
 //! 2. **no-resolve**：规则匹配阶段不为此目标发起 DNS 查询——这些地址是裸 IP
 //!    才能连上的隧道网关，查询既无意义又可能被 fake-ip 污染。
 //!
@@ -13,7 +13,16 @@
 
 use ipnet::IpNet;
 
-use crate::dispatch::Egress;
+/// 默认旁路网段：回环、链路本地、组播与 `0.0.0.0/8` 永远直连不进代理隧道。
+pub const DEFAULT_BYPASS: &[&str] = &[
+    "127.0.0.0/8",
+    "::1/128",
+    "169.254.0.0/16",
+    "fe80::/10",
+    "224.0.0.0/4",
+    "ff00::/8",
+    "0.0.0.0/8",
+];
 
 /// Docker Desktop `vpnkit` 的主机侧网段（网关 `192.168.65.1`、DNS `192.168.65.254`）。
 pub const DOCKER_VPNKIT_CIDRS: &[&str] = &["192.168.65.0/24"];
@@ -63,11 +72,6 @@ impl BypassRule {
             no_resolve: true,
             origin,
         }
-    }
-
-    /// 只有当前目标是直连时，`no-resolve` 才有意义。
-    pub fn egress(&self) -> Egress {
-        Egress::Stack
     }
 }
 
@@ -144,7 +148,7 @@ impl BypassList {
         self.lookup(ip).is_some_and(|rule| rule.no_resolve)
     }
 
-    /// 只取 CIDR 列表（喂给 [`crate::dispatch::Dispatcher`]）。
+    /// 只取 CIDR 列表。
     pub fn cidrs(&self) -> Vec<IpNet> {
         self.rules.iter().map(|rule| rule.cidr).collect()
     }
@@ -184,10 +188,6 @@ mod tests {
         assert_eq!(
             list.lookup(ip("100.64.0.1")).map(|rule| rule.origin),
             Some(BypassOrigin::ATrustGateway)
-        );
-        assert_eq!(
-            list.lookup(ip("192.168.65.3")).map(BypassRule::egress),
-            Some(Egress::Stack)
         );
     }
 

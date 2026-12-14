@@ -11,10 +11,6 @@ publish.workspace = true
 name = "znetd"
 path = "src/main.rs"
 
-[features]
-default = []
-easytier-native = ["znet-overlay/easytier-native"]
-
 [dependencies]
 znet-sub.workspace = true
 url = "2"
@@ -24,6 +20,8 @@ znet-overlay.workspace = true
 znet-platform.workspace = true
 znet-stack.workspace = true
 znet-proxy.workspace = true
+znet-metrics.workspace = true
+znet-diagnostics.workspace = true
 ipnet = "2"
 serde.workspace = true
 serde_json = "1"
@@ -34,7 +32,6 @@ hex = "0.4"
 # Wave 2.5：单一 `znet.toml` 配置加载器。
 toml = "0.8"
 encoding_rs = "0.8"
-rusqlite = { version = "0.32", features = ["bundled"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "macros", "time", "signal"] }
 smoltcp = { version = "0.14", default-features = false, features = [
     "std",

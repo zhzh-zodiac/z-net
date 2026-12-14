@@ -42,14 +42,9 @@ use znet_daemon::runtime::Runtime;
 use znet_daemon::server::BoundControlServer;
 use znet_daemon::state::{normalize_virtual_cidr, SharedExitRuntimeStatus};
 use znet_daemon::{ControlServer, DaemonState, Phase};
-#[cfg(feature = "easytier-native")]
-use znet_overlay::NativeEasyTierProvider;
-#[cfg(not(feature = "easytier-native"))]
-use znet_overlay::SubprocessEasyTierProvider;
-#[cfg(all(test, unix, feature = "easytier-native"))]
-use znet_overlay::SubprocessEasyTierProvider;
 use znet_overlay::{
-    EasyTierConfig, EasyTierProvider, OverlayOsTransport, OverlayTransport, PeerInfo, SubnetRoute,
+    EasyTierConfig, EasyTierProvider, OverlayOsTransport, OverlayTransport, PeerInfo,
+    SubprocessEasyTierProvider, SubnetRoute,
 };
 #[cfg(windows)]
 #[cfg(not(target_os = "windows"))]
@@ -379,8 +374,7 @@ async fn run(args: Args) -> Result<(), String> {
         (os, t, dns, dev_name)
     };
 
-    // 真实模式总是构造 provider；是否启动由配置和后台 supervisor 决定。
-    #[cfg(not(feature = "easytier-native"))]
+    // 真实模式总是构造托管子进程 provider；是否启动由配置和后台 supervisor 决定。
     let easytier_bin = if cfg!(windows) && args.service {
         // The SCM installer stages companions beside the protected service executable.
         // Configs migrated from portable installations may point at user-writable binaries.
@@ -390,28 +384,16 @@ async fn run(args: Args) -> Result<(), String> {
     } else {
         config.daemon.resolve_easytier_bin()
     };
-    #[cfg(not(feature = "easytier-native"))]
     println!("easytier     {}", easytier_bin.display());
-    #[cfg(feature = "easytier-native")]
-    println!("easytier     embedded v2.7.1");
     let provider: Option<Arc<dyn EasyTierProvider>> = if args.dry_run {
         None
     } else {
-        #[cfg(feature = "easytier-native")]
-        {
-            Some(Arc::new(NativeEasyTierProvider::new(
-                tokio::runtime::Handle::current(),
-            )))
+        let mut subprocess = SubprocessEasyTierProvider::new(easytier_bin);
+        if let Some(port) = config.daemon.easytier_socks5_port {
+            subprocess =
+                subprocess.with_socks5(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
         }
-        #[cfg(not(feature = "easytier-native"))]
-        {
-            let mut subprocess = SubprocessEasyTierProvider::new(easytier_bin);
-            if let Some(port) = config.daemon.easytier_socks5_port {
-                subprocess =
-                    subprocess.with_socks5(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
-            }
-            Some(Arc::new(subprocess))
-        }
+        Some(Arc::new(subprocess))
     };
 
     // 启动期拉起一次；虚拟 Socket 会在首次绑定时等待数据面就绪。
@@ -914,10 +896,7 @@ async fn supervise_overlay(
 fn overlay_config(
     network: &znet_daemon::config::NetworkConfig,
 ) -> znet_core::NetResult<znet_overlay::EasyTierConfig> {
-    #[cfg(feature = "easytier-native")]
-    return network.to_easytier_no_tun();
-    #[cfg(not(feature = "easytier-native"))]
-    return network.to_easytier();
+    network.to_easytier()
 }
 
 fn audit_overlay(
@@ -1791,7 +1770,7 @@ type = "direct"
         .unwrap();
         let initial = provider.started_config().unwrap();
         assert!(initial.disable_sym_hole_punching);
-        assert_eq!(initial.no_tun, cfg!(feature = "easytier-native"));
+        assert!(!initial.no_tun);
 
         let response = znet_daemon::api::handle(
             &state,

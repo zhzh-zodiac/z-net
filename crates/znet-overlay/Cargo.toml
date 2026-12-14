@@ -7,17 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-[features]
-default = []
-easytier-native = ["dep:easytier", "dep:easytier-core", "dep:easytier-proto", "dep:uuid"]
-
 [dependencies]
 znet-core.workspace = true
 znet-transport.workspace = true
-easytier = { git = "https://github.com/EasyTier/EasyTier.git", rev = "0d9c52b169dc2112687ddefcf571cd01d383193c", default-features = false, features = ["smoltcp", "management", "ring-crypto"], optional = true }
-easytier-core = { git = "https://github.com/EasyTier/EasyTier.git", rev = "0d9c52b169dc2112687ddefcf571cd01d383193c", default-features = false, optional = true }
-easytier-proto = { git = "https://github.com/EasyTier/EasyTier.git", rev = "0d9c52b169dc2112687ddefcf571cd01d383193c", default-features = false, features = ["api", "core"], optional = true }
-uuid = { version = "1", optional = true }
 ipnet = { version = "2", features = ["serde"] }
 serde.workspace = true
 # 子进程模式需要解析 `easytier-cli` 的 JSON 输出（真实 `peer -v` / `node -o json`）。

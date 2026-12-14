@@ -1,0 +1,15 @@
+[package]
+name = "znet-diagnostics"
+description = "z-net 系统接管自发现、异常聚合与健康预警状态机"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json = "1"
+
+[lints]
+workspace = true

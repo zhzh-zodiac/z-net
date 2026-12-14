@@ -330,7 +330,11 @@ impl DaemonState {
         ));
         registry.set_metrics(Arc::clone(&metrics));
         Self {
-            diagnostics: Arc::default(),
+            diagnostics: Arc::new(
+                crate::diagnostics::DiagnosticsAggregator::with_audit_sink(Arc::new(|line| {
+                    crate::logging::audit("diag", line);
+                })),
+            ),
             inner: Mutex::new(Inner {
                 phase: Phase::Stopped,
                 tun: None,

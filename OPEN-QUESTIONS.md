@@ -1,26 +1,30 @@
 # z-net 待办：6 个未决问题
 
-记录时间：2026-12-02。每条格式统一为 **问题 → 已核实事实（带代码/法规证据）→ 判断 → 待办动作**。
+记录时间：2026-12-02（2026-12-14 同步最新状态）。每条格式统一为 **问题 → 已核实事实（带代码/法规证据）→ 判断 → 待办动作**。
 凡标注「需外部确认」的，不要自己拍，找律师或法务出书面意见。
 
 ---
 
-## 优先级（先拍哪个）
+## 优先级与当前状态
 
-| 级别 | 问题 | 为什么先拍 |
-| --- | --- | --- |
-| **P0 立刻** | Q1 分发形态（嵌入 vs 子进程） | 涉及 LGPL 边界，是架构级改动，越晚改越贵 |
-| **P0 立刻** | Q5 iOS 是否争中国区 | 决定 iOS 端要不要做「出口能力」的可裁剪设计 |
-| P1 | Q6 中继边界 | 决定要不要写服务端代码，写错方向就是合规负债 |
-| P1 | Q3 Linux 形态 | 排期与是否做 headless 版本 |
-| P2 | Q4 Docker | 依赖 Q3 |
-| P2 | Q2 免责声明 | 一条 README 就能落，但别做成「抗检测」特性 |
+| 级别 | 问题 | 当前状态 | 说明 |
+| --- | --- | --- | --- |
+| ~~P0~~ | Q1 分发形态（嵌入 vs 子进程） | **已拍板落地** | 桌面端与 Linux 已统一为托管官方 `easytier-core` 子进程（双 TUN 解耦），并已移除 `easytier-native` 静态链接路径 |
+| **P0** | Q5 iOS 是否争中国区 | **待决（随 iOS 重规划）** | 决定后续 iOS 独立架构方案是否做「出口能力」可裁剪设计 |
+| P1 | Q6 中继边界 | **待决（暂不做自建流量中继）** | 保持“用户自建 / 官方公共中继”，不写自建中继服务端 |
+| ~~P1~~ | Q3 Linux 形态 | **已部分落地（B 路线完成）** | 已落地 Linux Headless 出口节点后端 + CLI `top` + 只读 Web 面板与 CI 打包；完整 Linux 客户端 TUN 视需求排期 |
+| P2 | Q4 Docker | **待实施** | 依赖已完成的 Q3-B，可随时补齐 `znet-exit` 镜像 |
+| P2 | Q2 免责声明 | **持续遵守** | 明确不做任何抗检测/混淆特性；README 与首启提示待补齐 |
 
 ---
 
-## Q1 当前 EasyTier 使用方式？后续更新 / bug 修复 / 版本升级怎么做
+## Q1 当前 EasyTier 使用方式？后续更新 / bug 修复 / 版本升级怎么做（已解决）
 
-### 已核实事实
+### 最新结论（2026-12-14）
+- 桌面端与 Linux 已切换为**托管官方 `easytier-core` 子进程（双 TUN 解耦，`no_tun = false`）**，彻底隔离 LGPL-3.0 静态链接边界与上游编译依赖；
+- `easytier-native` feature 与 `crates/znet-overlay/src/native.rs` 已从代码库移除；iOS 端架构后续另行规划。
+
+### 历史事实（2026-12-02 归档）
 
 - `crates/znet-overlay/Cargo.toml` 以 **git rev 锁定** 引入上游：`rev = "0d9c52b169dc2112687ddefcf571cd01d383193c"`，可选依赖 `easytier` / `easytier-core` / `easytier-proto`。
 - feature `easytier-native` 默认开启：`znet-daemon/Cargo.toml` 里 `default = ["easytier-native"]`，`znetd/main.rs` 在 feature 开启时用 `NativeEasyTierProvider`，关闭时才用 `SubprocessEasyTierProvider`。
@@ -67,9 +71,13 @@
 
 ---
 
-## Q3 Linux 支持？服务器能否直接接入虚拟内网（境外服务器 = 直接走服务器访问境外互联网？）
+## Q3 Linux 支持？服务器能否直接接入虚拟内网（B 路线已落地）
 
-### 已核实事实
+### 最新状态（2026-12-14）
+- **B 路线（Linux 无头出口节点）已落地**：`crates/znet-daemon/src/linux_mode.rs`（`LinuxHeadlessBackend`）+ `znet-platform` Linux 网卡/DNS 探测 + CLI `top` + 只读 Web 监控面板 + GitHub Actions Linux headless release 打包均已合入主干；
+- **A 路线（Linux 本地 TUN 接管）** 暂未实现，按需排期。
+
+### 历史事实（2026-12-02 归档）
 
 - **当前无 Linux 平台层**。`znet-platform/tun.rs` 只有 `#[cfg(target_os = "macos")]` 与 `#[cfg(not(target_os = "macos"))]` 的空实现；Windows 单独 `windows/` 目录；`netmon.rs` 仅 macOS 有真实实现，其余走兜底。
 - 所以现在 Linux 上 `znetd` 只能 dry-run，没有 TUN。
