@@ -993,6 +993,9 @@ impl Store {
                         .split(['.', '-'])
                         .any(|label| label.starts_with("stun") || label.starts_with("turn"));
                 let domain = domain.to_string();
+                let scope_owner = process
+                    .as_deref()
+                    .map_or_else(|| client.ip().to_string(), str::to_owned);
                 let owner = process
                     .as_deref()
                     .map_or_else(|| client.to_string(), str::to_owned);
@@ -1001,7 +1004,7 @@ impl Store {
                 );
                 self.signal(
                     AlertCode::StunPathSplit,
-                    format!("{client}/{domain}"),
+                    format!("{scope_owner}/{domain}"),
                     at,
                     true,
                     confirmed,
@@ -1772,6 +1775,64 @@ mod tests {
         store.ingest(12_300, cone(client));
         store.ingest(12_400, routed());
         assert!(store.rules.is_empty());
+    }
+
+    #[test]
+    fn split_aggregates_ephemeral_ports_for_same_owner_and_domain() {
+        let mut store = Store::new(0);
+        let real_a = TestFlow::new();
+        let fake_a = TestFlow::new();
+        let real_b = TestFlow::new();
+        let fake_b = TestFlow::new();
+        let client_a: SocketAddr = "100.127.255.1:50001".parse().unwrap();
+        let client_b: SocketAddr = "100.127.255.1:50002".parse().unwrap();
+
+        store.ingest(
+            1,
+            Observation::ConeSent {
+                client: client_a,
+                socket: 1,
+                live: Arc::downgrade(&real_a) as Weak<dyn FlowLiveness>,
+            },
+        );
+        store.ingest(
+            2,
+            Observation::RoutedSent {
+                client: client_a,
+                domain: Arc::from("stun1.l.google.com"),
+                process: None,
+                stun: true,
+                live: Arc::downgrade(&fake_a) as Weak<dyn FlowLiveness>,
+            },
+        );
+        store.ingest(
+            3,
+            Observation::ConeSent {
+                client: client_b,
+                socket: 2,
+                live: Arc::downgrade(&real_b) as Weak<dyn FlowLiveness>,
+            },
+        );
+        store.ingest(
+            4,
+            Observation::RoutedSent {
+                client: client_b,
+                domain: Arc::from("stun1.l.google.com"),
+                process: None,
+                stun: true,
+                live: Arc::downgrade(&fake_b) as Weak<dyn FlowLiveness>,
+            },
+        );
+
+        let splits: Vec<_> = store
+            .rules
+            .values()
+            .filter_map(|rule| rule.alert.as_ref())
+            .filter(|a| a.code == AlertCode::StunPathSplit)
+            .collect();
+        assert_eq!(splits.len(), 1);
+        assert_eq!(splits[0].scope, "100.127.255.1/stun1.l.google.com");
+        assert_eq!(splits[0].occurrences, 2);
     }
 
     #[test]

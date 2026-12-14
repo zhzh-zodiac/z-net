@@ -32,8 +32,11 @@ pub const DEFAULT_PATTERNS: &[&str] = &[
     "time.*",
     "ntp.*",
     "*.time.apple.com",
-    // STUN：NAT 类型探测必须直达
+    // STUN：NAT 类型探测必须直达（覆盖 stun.xxx、stun1~stun99.xxx 及 *.stun.xxx）
     "stun.*",
+    "stun?.*",
+    "stun??.*",
+    "*.stun.*",
     // EasyTier 中继 / 发现 / MagicDNS
     "*.easytier.cn",
     "*.easytier.top",
@@ -241,6 +244,11 @@ mod tests {
         assert!(filter.matches("pool.ntp.org"));
         // STUN
         assert!(filter.matches("stun.l.google.com"));
+        assert!(filter.matches("stun1.l.google.com"));
+        assert!(filter.matches("stun4.l.google.com"));
+        assert!(filter.matches("stun12.example.com"));
+        assert!(filter.matches("global.stun.twilio.com"));
+        assert!(!filter.matches("stunning.example.com"));
         // EasyTier 中继 / 发现
         assert!(filter.matches("public.easytier.cn"));
         assert!(filter.matches("easytier.top"));

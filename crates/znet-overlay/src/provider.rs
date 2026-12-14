@@ -43,13 +43,15 @@ pub enum PeerCost {
 }
 
 impl PeerCost {
-    /// 由上游标签构造。
+    /// 由上游标签构造（兼容 `easytier-cli` 的 `relay` 与 `relay(2)` 等带跳数格式）。
     pub fn from_label(label: &str) -> Self {
-        match label.to_ascii_lowercase().as_str() {
+        let normalized = label.trim().to_ascii_lowercase();
+        match normalized.as_str() {
             "p2p" => PeerCost::P2p,
             "relay" => PeerCost::Relay,
+            s if s.starts_with("relay(") && s.ends_with(')') => PeerCost::Relay,
             "local" => PeerCost::Local,
-            other => PeerCost::Unknown(other.to_owned()),
+            _ => PeerCost::Unknown(normalized),
         }
     }
 
@@ -231,5 +233,24 @@ pub trait EasyTierProvider: Send + Sync {
     /// 虚拟 Socket 数据面；未运行时或使用原生 OS TUN 模式时返回 `None`。
     fn data_plane(&self) -> Option<Arc<dyn OverlayDataPlane>> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PeerCost;
+
+    #[test]
+    fn peer_cost_parses_relay_with_hop_count() {
+        assert_eq!(PeerCost::from_label("p2p"), PeerCost::P2p);
+        assert_eq!(PeerCost::from_label("P2P"), PeerCost::P2p);
+        assert_eq!(PeerCost::from_label("relay"), PeerCost::Relay);
+        assert_eq!(PeerCost::from_label("relay(2)"), PeerCost::Relay);
+        assert_eq!(PeerCost::from_label("Relay(3)"), PeerCost::Relay);
+        assert_eq!(PeerCost::from_label("Local"), PeerCost::Local);
+        assert_eq!(
+            PeerCost::from_label("custom"),
+            PeerCost::Unknown("custom".to_owned())
+        );
     }
 }
