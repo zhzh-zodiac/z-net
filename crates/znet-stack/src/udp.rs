@@ -9,9 +9,9 @@
 //!
 //! # MTU
 //!
-//! 隧道内 UDP 载荷上限定为 [`UDP_MTU`]（1200 字节，IPv6 最小 MTU 减去隧道开销，
-//! QUIC 的初始数据报也以此为下限）。超限必须**显式报错**：UDP 没有重传，
-//! 静默分片或截断只会表现为「偶发解析失败」。
+//! 隧道内 UDP 载荷上限定为 [`UDP_MTU`]（1472 字节，标准 1500 以太网 MTU 减去 IPv4/UDP 头，
+//! 避免截断 EasyTier / WireGuard / QUIC 等大包 UDP 隧道载荷）。超限必须**显式报错**：
+//! UDP 没有重传，静默分片或截断只会表现为「偶发解析失败」。
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
@@ -21,8 +21,8 @@ use smoltcp::wire::{
 
 use crate::error::StackError;
 
-/// 隧道内单个 UDP 载荷的上限。
-pub const UDP_MTU: usize = 1200;
+/// 隧道内单个 UDP 载荷的上限（1500 - 20 IPv4 - 8 UDP）。
+pub const UDP_MTU: usize = 1472;
 
 /// 从 TUN 收到的一个 UDP 数据报。
 #[derive(Debug, Clone, PartialEq, Eq)]

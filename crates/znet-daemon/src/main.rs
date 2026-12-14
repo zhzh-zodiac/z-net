@@ -401,7 +401,10 @@ async fn run(args: Args) -> Result<(), String> {
     let mut overlay_error = None;
     if let Some(provider) = &provider {
         if config.network.enabled {
-            match provider.start(&overlay_config(&config.network).map_err(|e| e.to_string())?) {
+            match provider.start(
+                &overlay_config(&config.network, config.daemon.mtu)
+                    .map_err(|e| e.to_string())?,
+            ) {
                 Ok(()) => overlay_running = true,
                 Err(err) => {
                     eprintln!("znetd: warning: EasyTier unavailable: {err}");
@@ -803,7 +806,11 @@ async fn supervise_overlay(
             if should_stop() {
                 break;
             }
-            let start_result = match overlay_config(&network) {
+            let daemon_mtu = state
+                .runtime()
+                .map(|runtime| runtime.config().daemon.mtu)
+                .unwrap_or(znet_overlay::DEFAULT_MTU);
+            let start_result = match overlay_config(&network, daemon_mtu) {
                 Ok(easytier) => start_overlay(&provider, easytier).await,
                 Err(err) => Err(err.to_string()),
             };
@@ -893,10 +900,19 @@ async fn supervise_overlay(
     Ok(())
 }
 
+/// 预留给 EasyTier UDP 封装与外层 TUN 头的安全余量，避免动态 UDP 节点经 `z-net` TUN 转发时触发 MTU 黑洞。
+const OVERLAY_UDP_OVERHEAD: u16 = 100;
+
 fn overlay_config(
     network: &znet_daemon::config::NetworkConfig,
+    daemon_mtu: u16,
 ) -> znet_core::NetResult<znet_overlay::EasyTierConfig> {
-    network.to_easytier()
+    let mut cfg = network.to_easytier()?;
+    let safe_mtu = daemon_mtu.saturating_sub(OVERLAY_UDP_OVERHEAD).max(576);
+    if cfg.mtu > safe_mtu {
+        cfg.mtu = safe_mtu;
+    }
+    Ok(cfg)
 }
 
 fn audit_overlay(
@@ -1821,5 +1837,20 @@ type = "direct"
             .await
             .expect("supervisor should exit when stop is signalled")
             .unwrap();
+    }
+
+    #[test]
+    fn overlay_config_clamps_mtu_for_udp_encapsulation_headroom() {
+        let mut network = znet_daemon::config::NetworkConfig::default();
+        network.mtu = 1380;
+        let clamped = overlay_config(&network, 1380).unwrap();
+        assert_eq!(clamped.mtu, 1280);
+
+        let wider = overlay_config(&network, 1500).unwrap();
+        assert_eq!(wider.mtu, 1380);
+
+        network.mtu = 1200;
+        let smaller = overlay_config(&network, 1380).unwrap();
+        assert_eq!(smaller.mtu, 1200);
     }
 }
