@@ -211,7 +211,9 @@ pub fn replace(
                 }
                 let new = lock.join(name);
                 fs::copy(source.join(name), &new).map_err(|e| e.to_string())?;
-                fs::File::open(&new)
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&new)
                     .and_then(|f| f.sync_all())
                     .map_err(|e| e.to_string())?;
                 prepared.push((target, backup, new));
