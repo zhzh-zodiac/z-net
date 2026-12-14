@@ -66,6 +66,7 @@ pub struct FakeIpPool {
     by_ip: HashMap<Ipv4Addr, String>,
     order: VecDeque<(String, u64)>,
     free: Vec<Ipv4Addr>,
+    recently_removed: VecDeque<(Ipv4Addr, i64)>,
     next_index: u32,
     tick: u64,
 }
@@ -86,6 +87,7 @@ impl FakeIpPool {
             by_ip: HashMap::new(),
             order: VecDeque::new(),
             free: Vec::new(),
+            recently_removed: VecDeque::new(),
             next_index: 1,
             tick: 0,
         }
@@ -138,10 +140,10 @@ impl FakeIpPool {
         }
 
         // 过期或从未分配：先清掉旧映射，再用同一域名重建。
-        self.remove_domain(&domain);
+        self.remove_domain(&domain, now_millis);
 
         while self.by_domain.len() >= self.capacity {
-            if !self.evict_lru() {
+            if !self.evict_lru(now_millis) {
                 break;
             }
         }
@@ -202,11 +204,26 @@ impl FakeIpPool {
     /// 主动清空缓存，返回被清理的条目数。
     pub fn clear(&mut self) -> usize {
         let removed = self.by_domain.len();
+        self.recently_removed.clear();
         self.by_domain.clear();
         self.by_ip.clear();
         self.order.clear();
         self.free.clear();
         removed
+    }
+
+    /// Keep a bounded sample of old mappings for diagnostics when flushing the pool.
+    pub fn clear_at(&mut self, now_millis: i64) -> usize {
+        let mut removed = std::mem::take(&mut self.recently_removed);
+        for ip in self.by_ip.keys().take(256) {
+            if removed.len() == 256 {
+                removed.pop_front();
+            }
+            removed.push_back((*ip, now_millis));
+        }
+        let count = self.clear();
+        self.recently_removed = removed;
+        count
     }
 
     /// 回收所有过期条目，返回数量。
@@ -219,7 +236,7 @@ impl FakeIpPool {
             .collect();
         let count = expired.len();
         for domain in expired {
-            self.remove_domain(&domain);
+            self.remove_domain(&domain, now_millis);
         }
         count
     }
@@ -232,15 +249,25 @@ impl FakeIpPool {
             .collect()
     }
 
-    fn remove_domain(&mut self, domain: &str) {
+    pub fn recently_removed(&self, ip: Ipv4Addr, now_millis: i64) -> bool {
+        self.recently_removed.iter().rev().any(|(removed, at)| {
+            *removed == ip && (0..=120_000).contains(&now_millis.saturating_sub(*at))
+        })
+    }
+
+    fn remove_domain(&mut self, domain: &str, now_millis: i64) {
         if let Some(entry) = self.by_domain.remove(domain) {
             self.by_ip.remove(&entry.ip);
             self.free.push(entry.ip);
+            if self.recently_removed.len() == 256 {
+                self.recently_removed.pop_front();
+            }
+            self.recently_removed.push_back((entry.ip, now_millis));
         }
     }
 
     /// 淘汰最久未使用的一条；`order` 中过期的历史记录会被跳过。
-    fn evict_lru(&mut self) -> bool {
+    fn evict_lru(&mut self, now_millis: i64) -> bool {
         while let Some((domain, tick)) = self.order.pop_front() {
             let is_current = self
                 .by_domain
@@ -248,7 +275,7 @@ impl FakeIpPool {
                 .map(|entry| entry.tick == tick)
                 .unwrap_or(false);
             if is_current {
-                self.remove_domain(&domain);
+                self.remove_domain(&domain, now_millis);
                 return true;
             }
         }
@@ -273,6 +300,19 @@ impl Default for FakeIpPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn records_expired_and_flushed_mappings_for_a_bounded_period() {
+        let mut pool = FakeIpPool::with_capacity(2);
+        let expired = pool.allocate("old.example", 100).unwrap();
+        pool.purge_expired(10_000);
+        assert!(pool.recently_removed(expired, 10_001));
+        assert!(!pool.recently_removed(expired, 130_001));
+        let flushed = pool.allocate("flush.example", 11_000).unwrap();
+        pool.clear_at(12_000);
+        assert!(pool.lookup_domain(flushed).is_none());
+        assert!(pool.recently_removed(flushed, 12_001));
+    }
 
     #[test]
     fn first_allocation_is_inside_the_fake_range() {
@@ -379,13 +419,13 @@ mod tests {
         assert_eq!(pool.clear(), 2);
         assert!(pool.is_empty());
         assert_eq!(pool.lookup_domain(ip), None);
-        assert_eq!(pool.allocate("three.example",0).unwrap(),ip_for_index(4));
+        assert_eq!(pool.allocate("three.example", 0).unwrap(), ip_for_index(4));
         pool.clear();
         pool.next_index = FAKE_IP_ADDRESS_COUNT - 1;
-        assert_eq!(pool.allocate("wrap.example",0).unwrap(),ip_for_index(2));
+        assert_eq!(pool.allocate("wrap.example", 0).unwrap(), ip_for_index(2));
         // Wrap around again while 198.18.0.2 is still active: must skip it.
         pool.next_index = FAKE_IP_ADDRESS_COUNT - 1;
-        assert_eq!(pool.allocate("wrap2.example",0).unwrap(),ip_for_index(3));
+        assert_eq!(pool.allocate("wrap2.example", 0).unwrap(), ip_for_index(3));
         assert_eq!(pool.lookup_domain(ip_for_index(2)), Some("wrap.example"));
     }
 

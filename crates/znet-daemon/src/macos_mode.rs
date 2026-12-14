@@ -27,8 +27,8 @@ use znet_platform::macos::{
     TunDevice,
 };
 use znet_platform::{
-    ipv4_bypass_cidrs, CommandPair, MacNetworkMonitor, NetworkMonitor, PlatformError, SystemRunner,
-    Takeover, FRAME_HEADER_LEN, MAX_PACKET_LEN,
+    ipv4_bypass_cidrs, CommandPair, CommandRunner, MacNetworkMonitor, NetworkMonitor,
+    PlatformError, SystemRunner, Takeover, FRAME_HEADER_LEN, MAX_PACKET_LEN,
 };
 
 use super::tun_common::{proxy_virtual_routes, FAKE_DNS_IP, PROXY_TUN_IPV4, PROXY_TUN_PREFIX};
@@ -153,6 +153,7 @@ pub(super) struct MacosBackend {
     startup_physical_device: Option<String>,
     reader: Mutex<Option<UtunReader>>,
     active_route_specs: RwLock<Vec<RouteSpec>>,
+    active_dns: RwLock<Option<DnsPlan>>,
 }
 
 impl MacosBackend {
@@ -161,6 +162,7 @@ impl MacosBackend {
             startup_physical_device,
             reader: Mutex::new(None),
             active_route_specs: RwLock::new(Vec::new()),
+            active_dns: RwLock::new(None),
         }
     }
     fn ensure_reader(
@@ -377,7 +379,7 @@ impl PlatformBackend for MacosBackend {
             plan.persist_snapshot()
                 .map_err(|err| format!("persist original DNS: {err}"))?;
         }
-        pairs.extend(TakeoverPlan::new(route_plan, dns_plan).pairs());
+        pairs.extend(TakeoverPlan::new(route_plan, dns_plan.clone()).pairs());
         for pair in &pairs {
             logging::debug(
                 "macos-takeover",
@@ -434,6 +436,7 @@ impl PlatformBackend for MacosBackend {
             .active_route_specs
             .write()
             .unwrap_or_else(|e| e.into_inner()) = route_specs;
+        *self.active_dns.write().unwrap_or_else(|e| e.into_inner()) = dns_plan;
         println!("takeover     {} command(s) applied", pairs.len());
 
         let active_physical = physical.cloned().or_else(|| {
@@ -476,19 +479,23 @@ impl PlatformBackend for MacosBackend {
         }
 
         let mut healed_notes = Vec::new();
+        let mut mismatches = Vec::new();
+        let mut unverified = None;
         if config.daemon.capture_internet {
             if let Some(prev) = active_physical {
                 if let Some(gw) = prev.gateway {
                     match ensure_ifscope_default_route(gw, &prev.name) {
-                        Ok(true) => healed_notes.push(format!(
-                            "restored ifscope default via {gw} -ifscope {}",
+                        Ok(true) if has_ifscope_default_route(&prev.name) => healed_notes.push(
+                            format!("restored ifscope default via {gw} -ifscope {}", prev.name),
+                        ),
+                        Ok(false) if has_ifscope_default_route(&prev.name) => {}
+                        Ok(_) => mismatches.push(format!(
+                            "ifscope default on {} remains unavailable",
                             prev.name
                         )),
-                        Ok(false) => {}
-                        Err(err) => logging::error(
-                            "macos-route",
-                            format!("failed to restore ifscope default on {}: {err}", prev.name),
-                        ),
+                        Err(err) => {
+                            mismatches.push(format!("ifscope default on {}: {err}", prev.name))
+                        }
                     }
                 }
             }
@@ -511,25 +518,60 @@ impl PlatformBackend for MacosBackend {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             let (restored, errs) = reapply_route_specs(&specs);
-            if errs.is_empty() {
+            let remaining = check_missing_takeover_routes(
+                tun_name,
+                config.dns.enabled,
+                config.daemon.capture_internet,
+            );
+            if remaining.is_empty() {
                 healed_notes.push(format!(
-                    "detected lost route(s) [{summary}]; restored {restored} route(s) onto {tun_name}"
+                    "restored {restored} routes onto {tun_name} after drift [{summary}]"
                 ));
             } else {
-                logging::error(
-                    "macos-route",
-                    format!(
-                        "detected lost route(s) [{summary}]; restored {restored} with errors: {}",
-                        errs.join("; ")
-                    ),
-                );
+                mismatches.push(format!("routes on {tun_name} still mismatched after repair of [{summary}]: {remaining:?}, {errs:?}"));
             }
         }
 
-        if healed_notes.is_empty() {
-            HealthCheck::Healthy
-        } else {
+        let dns = self
+            .active_dns
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(plan) = dns {
+            match snapshot_service_dns(plan.service()) {
+                Ok(actual) if actual != plan.servers() => {
+                    let mut runner = SystemRunner;
+                    let repaired = plan
+                        .pairs()
+                        .iter()
+                        .try_for_each(|pair| runner.run(&pair.apply));
+                    let verified = snapshot_service_dns(plan.service())
+                        .is_ok_and(|servers| servers == plan.servers());
+                    let msg = format!("DNS service {} drifted to {actual:?}", plan.service());
+                    if repaired.is_ok() && verified {
+                        healed_notes.push(msg);
+                    } else {
+                        mismatches.push(format!("{msg}; repair or verification failed"));
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    unverified = Some(format!(
+                        "DNS service {} could not be checked: {err}",
+                        plan.service()
+                    ))
+                }
+            }
+        }
+
+        if !mismatches.is_empty() {
+            HealthCheck::Mismatch(mismatches.join("; "))
+        } else if !healed_notes.is_empty() {
             HealthCheck::Healed(healed_notes.join("; "))
+        } else if let Some(reason) = unverified {
+            HealthCheck::Unverified(reason)
+        } else {
+            HealthCheck::Healthy
         }
     }
 }

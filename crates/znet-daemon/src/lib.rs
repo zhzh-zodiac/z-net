@@ -32,6 +32,7 @@ pub mod bypass;
 pub mod config;
 pub mod conns;
 pub mod dataplane;
+pub mod diagnostics;
 pub mod discover;
 pub mod dispatch;
 pub mod dns_resolver;

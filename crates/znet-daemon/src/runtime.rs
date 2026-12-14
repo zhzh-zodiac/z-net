@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc,RwLock};
+use std::sync::{Arc, RwLock};
 
 use znet_core::{Endpoint, NetError, NetResult, Outbound};
 #[cfg(not(target_os = "windows"))]
@@ -49,6 +49,7 @@ pub struct UrlTestNodeView {
 }
 
 /// 运行期装配结果。
+#[derive(Clone)]
 pub struct Runtime {
     config: ZnetConfig,
     transport: Arc<dyn Transport>,
@@ -65,7 +66,7 @@ pub struct Runtime {
     router: Arc<LineRouter>,
     urltests: HashMap<String, Arc<UrlTest>>,
     sharing: Option<SharingPlan>,
-    subscriptions: HashMap<String, znet_sub::SubscriptionCache>,
+    subscriptions: Arc<HashMap<String, znet_sub::SubscriptionCache>>,
     probe_limit: Arc<tokio::sync::Semaphore>,
 }
 
@@ -180,8 +181,10 @@ impl Runtime {
         let physical_dns_snapshot = physical_dns.read().unwrap().clone();
         let direct_dns = build_direct_dns_upstreams(&physical_dns_snapshot, &configured_dns);
         let direct_key = if config.outbounds.iter().any(|outbound| {
-            outbound.name() == "direct" && !matches!(outbound, crate::config::OutboundConfig::Direct { .. })
-        }) || config.urltest.iter().any(|group| group.name == "direct") {
+            outbound.name() == "direct"
+                && !matches!(outbound, crate::config::OutboundConfig::Direct { .. })
+        }) || config.urltest.iter().any(|group| group.name == "direct")
+        {
             // Keep existing named routes intact when a legacy config uses this name for a proxy.
             "\0bypass-direct"
         } else {
@@ -194,14 +197,25 @@ impl Runtime {
                 cidrs.push(cidr);
             }
         }
-        let mut scenes = vec![znet_core::SceneRuleGroup::enabled("__bypass__", "旁路直连", direct_key)
-            .with_rules(cidrs.iter().map(|cidr| {
-                let kind = if cidr.addr().is_ipv6() { "IP-CIDR6" } else { "IP-CIDR" };
-                format!("{kind},{cidr},no-resolve")
-            }))];
+        let mut scenes =
+            vec![
+                znet_core::SceneRuleGroup::enabled("__bypass__", "旁路直连", direct_key)
+                    .with_rules(cidrs.iter().map(|cidr| {
+                        let kind = if cidr.addr().is_ipv6() {
+                            "IP-CIDR6"
+                        } else {
+                            "IP-CIDR"
+                        };
+                        format!("{kind},{cidr},no-resolve")
+                    })),
+            ];
         scenes.extend(config.scenes());
         for subscription in [false, true] {
-            for group in config.scene_groups.iter().filter(|group| group.is_subscription() == subscription) {
+            for group in config
+                .scene_groups
+                .iter()
+                .filter(|group| group.is_subscription() == subscription)
+            {
                 scenes.extend(group.effective_scenes().map(|scene| {
                     let mut scene = scene.clone();
                     scene.id = format!("{}/{}", group.id, scene.id);
@@ -245,7 +259,10 @@ impl Runtime {
                 )?,
             );
         }
-        if !outbounds.iter().any(|outbound| outbound.name() == direct_key) {
+        if !outbounds
+            .iter()
+            .any(|outbound| outbound.name() == direct_key)
+        {
             router.insert(
                 direct_key.to_owned(),
                 Line::from_outbound_with_resolvers(
@@ -383,7 +400,7 @@ impl Runtime {
             router: Arc::new(router),
             urltests,
             sharing,
-            subscriptions,
+            subscriptions: Arc::new(subscriptions),
             probe_limit,
         })
     }
@@ -443,7 +460,16 @@ impl Runtime {
     }
 
     /// 绕过 TUN 的服务端域名解析器。
-    pub fn transport(&self) -> &Arc<dyn Transport> { &self.transport }
+    pub fn transport(&self) -> &Arc<dyn Transport> {
+        &self.transport
+    }
+
+    pub(crate) fn with_added_fake_ip_filter(&self, pattern: &str) -> Self {
+        let mut runtime = self.clone();
+        runtime.config.dns.fake_ip_filter.push(pattern.to_owned());
+        runtime.dns_filter_patterns.push(pattern.to_owned());
+        runtime
+    }
 
     pub(crate) fn apply_dns_filter(&self) {
         self.dns.replace_filter(&self.dns_filter_patterns);
@@ -682,7 +708,9 @@ impl RoutedTransport {
             Endpoint::Direct { .. } => Ok(self.physical.clone()),
             Endpoint::Overlay { .. } => self
                 .overlay
-                .read().expect("overlay lock poisoned").clone()
+                .read()
+                .expect("overlay lock poisoned")
+                .clone()
                 .ok_or_else(|| NetError::Unsupported("EasyTier overlay is not running".into())),
         }
     }
@@ -1130,7 +1158,10 @@ nodes = ["proxy"]
             ["223.5.5.5:53".parse::<SocketAddr>().unwrap()]
         );
         assert!(fallback.proxy_resolver.upstreams().is_empty());
-        assert_eq!(fallback.direct_dns(), fallback.proxy_resolver.fallback_upstreams());
+        assert_eq!(
+            fallback.direct_dns(),
+            fallback.proxy_resolver.fallback_upstreams()
+        );
     }
 
     /// `rebuild` 必须复用同一个 `SharedDns`：已分配的假 IP 反查不能丢。
@@ -1146,7 +1177,10 @@ nodes = ["proxy"]
             other => panic!("expected a fake-ip answer, got {other:?}"),
         };
         assert_eq!(
-            runtime.dns().lookup_domain(std::net::IpAddr::V4(ip)).as_deref(),
+            runtime
+                .dns()
+                .lookup_domain(std::net::IpAddr::V4(ip))
+                .as_deref(),
             Some("intranet.corp.example")
         );
 
@@ -1161,7 +1195,10 @@ nodes = ["proxy"]
             "reload must not drop the fake-ip reverse table"
         );
         assert_eq!(
-            runtime.dns().lookup_domain(std::net::IpAddr::V4(ip)).as_deref(),
+            runtime
+                .dns()
+                .lookup_domain(std::net::IpAddr::V4(ip))
+                .as_deref(),
             Some("intranet.corp.example")
         );
         assert_eq!(
@@ -1189,7 +1226,10 @@ nodes = ["proxy"]
         );
 
         let rebuilt = runtime.rebuild(config()).unwrap();
-        assert!(Arc::ptr_eq(runtime.latency_cache(), rebuilt.latency_cache()));
+        assert!(Arc::ptr_eq(
+            runtime.latency_cache(),
+            rebuilt.latency_cache()
+        ));
         assert_eq!(
             rebuilt
                 .latency_cache()

@@ -6,7 +6,8 @@ import 'package:crypto/crypto.dart';
 
 String? windowsServiceDirectory() {
   if (!Platform.isWindows) return null;
-  final programFiles = Platform.environment['ProgramW6432'] ??
+  final programFiles =
+      Platform.environment['ProgramW6432'] ??
       Platform.environment['ProgramFiles'];
   return programFiles == null ? null : '$programFiles\\z-net';
 }
@@ -63,6 +64,90 @@ class DaemonProtocol {
   static List<Map<String, dynamic>> objects(Object? value) => value is List
       ? value.map((item) => object(item)).toList()
       : throw const FormatException('Expected list');
+}
+
+class DaemonStatus {
+  DaemonStatus.fromJson(Map<String, dynamic> json)
+    : diagnostics = json['diagnostics'] == null
+          ? null
+          : DiagnosticsSummary.fromJson(
+              DaemonProtocol.object(json['diagnostics']),
+            );
+
+  final DiagnosticsSummary? diagnostics;
+}
+
+class DiagnosticsSummary {
+  DiagnosticsSummary.fromJson(Map<String, dynamic> json)
+    : observedAtMillis = json['observed_at_millis'] as int,
+      health = json['health'] as String,
+      activeCount = json['active_count'] as int,
+      topAlerts = DaemonProtocol.objects(
+        json['top_alerts'],
+      ).map(AlertSummary.fromJson).toList();
+
+  final int observedAtMillis, activeCount;
+  final String health;
+  final List<AlertSummary> topAlerts;
+}
+
+class AlertSummary {
+  AlertSummary.fromJson(Map<String, dynamic> json)
+    : id = json['id'] as String,
+      code = json['code'] as String,
+      severity = json['severity'] as String,
+      confidence = json['confidence'] as String,
+      state = json['state'] as String,
+      scope = json['scope'] as String,
+      occurrences = json['occurrences'] as int,
+      firstSeenMillis = json['first_seen_millis'] as int,
+      lastSeenMillis = json['last_seen_millis'] as int,
+      summary = json['summary'] as String,
+      suggestedAction = json['suggested_action'] == null
+          ? null
+          : SuggestedAction.fromJson(
+              DaemonProtocol.object(json['suggested_action']),
+            ),
+      relatedAlertId = json['related_alert_id'] as String?,
+      lastNotificationMillis = json['last_notification_millis'] as int?;
+
+  final String id, code, severity, confidence, state, scope, summary;
+  final int occurrences, firstSeenMillis, lastSeenMillis;
+  final SuggestedAction? suggestedAction;
+  final String? relatedAlertId;
+  final int? lastNotificationMillis;
+}
+
+class SuggestedAction {
+  SuggestedAction.fromJson(Map<String, dynamic> json)
+    : kind = json['kind'] as String,
+      pattern = json['pattern'] as String?;
+
+  final String kind;
+  final String? pattern;
+}
+
+class DiagnosticsDetail {
+  DiagnosticsDetail.fromJson(Map<String, dynamic> json)
+    : summary = DiagnosticsSummary.fromJson(
+        DaemonProtocol.object(json['summary']),
+      ),
+      alerts = DaemonProtocol.objects(
+        json['alerts'],
+      ).map(AlertSummary.fromJson).toList(),
+      counters = List<int>.from(json['counters']),
+      counterNames = List<String>.from(json['counter_names']),
+      directExits = DaemonProtocol.objects(json['direct_exits']),
+      droppedObservations = json['dropped_observations'] as int,
+      takeoverEpoch = json['takeover_epoch'] as int,
+      networkGeneration = json['network_generation'] as int;
+
+  final DiagnosticsSummary summary;
+  final List<AlertSummary> alerts;
+  final List<int> counters;
+  final List<String> counterNames;
+  final List<Map<String, dynamic>> directExits;
+  final int droppedObservations, takeoverEpoch, networkGeneration;
 }
 
 class SubSceneSummary {
@@ -142,6 +227,8 @@ abstract class DaemonClient {
   });
 
   Future<Map<String, dynamic>> status();
+  Future<DiagnosticsDetail> fetchDiagnostics({int? limit, String? alertId});
+  Future<void> addFakeIpFilter(String pattern);
   Future<List<Map<String, dynamic>>> sceneList();
   Future<List<Map<String, dynamic>>> outboundList();
   Future<Map<String, dynamic>> upsertOutbound(Map<String, dynamic> outbound);
@@ -245,9 +332,10 @@ abstract class _SocketDaemonClient implements DaemonClient {
       rethrow;
     }
     final lines = StreamIterator(
-      socket.cast<List<int>>().transform(utf8.decoder).transform(
-        const LineSplitter(),
-      ),
+      socket
+          .cast<List<int>>()
+          .transform(utf8.decoder)
+          .transform(const LineSplitter()),
     );
     try {
       return await (() async {
@@ -264,9 +352,14 @@ abstract class _SocketDaemonClient implements DaemonClient {
           mac = Hmac(sha256, utf8.encode(token));
           challenge = greeting?.group(2);
           if (challenge == null ||
-              !_controlProofMatches(mac, greeting!.group(1)!,
-                'challenge:$challenge\n$challenge')) {
-            throw const FormatException('Control challenge authentication failed');
+              !_controlProofMatches(
+                mac,
+                greeting!.group(1)!,
+                'challenge:$challenge\n$challenge',
+              )) {
+            throw const FormatException(
+              'Control challenge authentication failed',
+            );
           }
           final proof = mac.convert(
             utf8.encode('request:$challenge\n${request.trimRight()}'),
@@ -285,12 +378,20 @@ abstract class _SocketDaemonClient implements DaemonClient {
         }
         if (mac != null) {
           if (response.length < 65 || response[64] != ' ') {
-            throw const FormatException('Control response authentication failed');
+            throw const FormatException(
+              'Control response authentication failed',
+            );
           }
           final proof = response.substring(0, 64);
           response = response.substring(65);
-          if (!_controlProofMatches(mac, proof, 'response:$challenge\n$response')) {
-            throw const FormatException('Control response authentication failed');
+          if (!_controlProofMatches(
+            mac,
+            proof,
+            'response:$challenge\n$response',
+          )) {
+            throw const FormatException(
+              'Control response authentication failed',
+            );
           }
         }
         return DaemonProtocol.decode(
@@ -425,6 +526,21 @@ abstract class _SocketDaemonClient implements DaemonClient {
   Future<Map<String, dynamic>> status() async {
     final status = DaemonProtocol.object(await request('status'));
     return {...status, 'enable_exit_node': status['enable_exit_node'] == true};
+  }
+
+  @override
+  Future<DiagnosticsDetail> fetchDiagnostics({
+    int? limit,
+    String? alertId,
+  }) async => DiagnosticsDetail.fromJson(
+    DaemonProtocol.object(
+      await request('diagnostics', {'limit': ?limit, 'alert_id': ?alertId}),
+    ),
+  );
+
+  @override
+  Future<void> addFakeIpFilter(String pattern) async {
+    await request('add_fake_ip_filter', {'pattern': pattern});
   }
 
   @override

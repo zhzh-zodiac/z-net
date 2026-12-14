@@ -14,7 +14,6 @@ use ipnet::IpNet;
 use tokio::sync::mpsc;
 
 use znet_daemon::config::ZnetConfig;
-use znet_daemon::logging;
 use znet_daemon::state::DaemonState;
 use znet_platform::windows::{
     cleanup_managed_nrpt, parse_windows_route_prefixes, windows_gateway_bypass_pair,
@@ -42,6 +41,7 @@ impl PacketWriter for WintunWriter {
 pub(super) struct WindowsBackend {
     active_wintun_index: RwLock<Option<u32>>,
     active_route_pairs: RwLock<Vec<CommandPair>>,
+    active_dns: RwLock<Option<WindowsDnsPlan>>,
 }
 
 impl WindowsBackend {
@@ -49,6 +49,7 @@ impl WindowsBackend {
         Self {
             active_wintun_index: RwLock::new(None),
             active_route_pairs: RwLock::new(Vec::new()),
+            active_dns: RwLock::new(None),
         }
     }
 }
@@ -184,7 +185,7 @@ impl PlatformBackend for WindowsBackend {
                 }
             }
         }
-        pairs.extend(WindowsTakeoverPlan::new(routes, dns).pairs());
+        pairs.extend(WindowsTakeoverPlan::new(routes, dns.clone()).pairs());
 
         // 先起读线程再下发捕获路由与 DNS，尽量压缩接管瞬间的黑洞窗口。
         let (tx, rx) = mpsc::channel::<Result<Vec<u8>, String>>(256);
@@ -226,6 +227,7 @@ impl PlatformBackend for WindowsBackend {
             .active_route_pairs
             .write()
             .unwrap_or_else(|e| e.into_inner()) = route_pairs;
+        *self.active_dns.write().unwrap_or_else(|e| e.into_inner()) = dns;
         println!("tun          znet0 (index {index})");
 
         let restore = windows_restore(takeover, Arc::clone(&tun));
@@ -269,29 +271,112 @@ impl PlatformBackend for WindowsBackend {
             config.dns.enabled,
             config.daemon.capture_internet,
         );
-        if missing.is_empty() {
-            return HealthCheck::Healthy;
+        let mut healed = Vec::new();
+        let mut mismatches = Vec::new();
+        let mut unverified = None;
+        if !missing.is_empty() {
+            let pairs = self
+                .active_route_pairs
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            for pair in &pairs {
+                let _ = SystemRunner.run(&pair.apply);
+            }
+            let remaining = check_missing_windows_routes(
+                wintun_index,
+                config.dns.enabled,
+                config.daemon.capture_internet,
+            );
+            if remaining.is_empty() {
+                healed.push(format!(
+                    "restored Windows routes {missing:?} on index {wintun_index}"
+                ));
+            } else {
+                mismatches.push(format!("Windows routes still mismatched after repair on index {wintun_index}: {remaining:?}"));
+            }
         }
-        let pairs = self
-            .active_route_pairs
+        let dns = self
+            .active_dns
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let mut restored = 0usize;
-        for pair in &pairs {
-            let args: Vec<_> = pair.apply.args.iter().map(String::as_str).collect();
-            if znet_platform::macos::route::run_network_command(&pair.apply.program, &args).is_ok()
-            {
-                restored += 1;
+        if let Some(plan) = dns {
+            match windows_dns_health(wintun_index) {
+                Ok((true, true, true)) => {}
+                Ok((nrpt_ok, managed_ok, adapter_ok)) => {
+                    let pairs = plan.pairs();
+                    // Repair only z-net's own rule and adapter. The takeover journal
+                    // already holds the original adapter DNS settings for rollback.
+                    let mut runner = SystemRunner;
+                    if !managed_ok
+                        && pairs[0]
+                            .restore
+                            .as_ref()
+                            .is_some_and(|cmd| runner.run(cmd).is_ok())
+                    {
+                        let _ = runner.run(&pairs[0].apply);
+                    }
+                    if !adapter_ok {
+                        let _ = runner.run(&pairs[1].apply);
+                    }
+                    let msg = format!("Windows DNS drift on index {wintun_index} (effective NRPT .: {nrpt_ok}, z-net rule: {managed_ok}, adapter: {adapter_ok})");
+                    if matches!(windows_dns_health(wintun_index), Ok((true, true, true))) {
+                        healed.push(msg);
+                    } else {
+                        mismatches.push(format!("{msg}; repair could not be verified"));
+                    }
+                }
+                Err(error) => unverified = Some(error),
             }
         }
-        let msg = format!(
-            "detected lost Windows route(s) [{}]; reapplied {restored} route(s) onto index {wintun_index}",
-            missing.join(", ")
-        );
-        logging::warn("windows-route", &msg);
-        HealthCheck::Healed(msg)
+        if !mismatches.is_empty() {
+            HealthCheck::Mismatch(mismatches.join("; "))
+        } else if !healed.is_empty() {
+            HealthCheck::Healed(healed.join("; "))
+        } else if let Some(reason) = unverified {
+            HealthCheck::Unverified(reason)
+        } else {
+            HealthCheck::Healthy
+        }
     }
+}
+
+fn windows_dns_health(index: u32) -> Result<(bool, bool, bool), String> {
+    let adapter = znet_platform::windows::probe_adapter_snapshot(index)
+        .map_err(|error| format!("read Wintun DNS on index {index}: {error}"))?;
+    let script = "$ErrorActionPreference = 'Stop';         $effective = Get-DnsClientNrptPolicy -Effective | Where-Object { $_.Namespace -contains '.' };         $managed = Get-DnsClientNrptRule | Where-Object { $_.Comment -eq 'z-net-managed' -and $_.Namespace -contains '.' };         Write-Output ('effective=' + ($effective.NameServers -join ','));         Write-Output ('managed=' + ($managed.NameServers -join ','));";
+    let output = znet_platform::macos::route::run_network_command_with_timeout(
+        "powershell.exe",
+        &["-NoProfile", "-NonInteractive", "-Command", script],
+        std::time::Duration::from_secs(15),
+    )
+    .map_err(|error| format!("read effective Windows NRPT policy: {error}"))?;
+    let expected_dns = FAKE_DNS_IP.to_string();
+    let matches = |key: &str| {
+        output
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(key))
+            .map(|values| {
+                let mut servers = values
+                    .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+                    .filter(|value| !value.is_empty())
+                    .peekable();
+                servers.peek().is_some() && servers.all(|server| server == expected_dns)
+            })
+            .ok_or_else(|| format!("Windows NRPT output missing {key}"))
+    };
+    let adapter_matches = adapter.dns_servers.contains(&IpAddr::V4(FAKE_DNS_IP))
+        && adapter
+            .dns_servers
+            .iter()
+            .filter(|ip| ip.is_ipv4())
+            .all(|ip| *ip == IpAddr::V4(FAKE_DNS_IP));
+    Ok((
+        matches("effective=")?,
+        matches("managed=")?,
+        adapter_matches,
+    ))
 }
 
 /// Look up the IPv4 default next hop on the selected physical adapter.

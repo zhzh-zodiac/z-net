@@ -42,6 +42,10 @@ pub enum Command {
     Json(Box<Command>),
     /// 状态总览。
     Status,
+    Diagnostics {
+        limit: Option<usize>,
+        alert_id: Option<String>,
+    },
     /// 加入组网。
     NetJoin {
         instance_name: Option<String>,
@@ -67,9 +71,18 @@ pub enum Command {
     },
     /// 场景规则组清单（开关状态 + 目标线路）。
     SceneList,
-    SceneGroupList { include_rules: bool },
-    SceneGroupToggle { id: String, enabled: Option<bool> },
-    SceneGroupSubToggle { group_id: String, scene_id: String, enabled: Option<bool> },
+    SceneGroupList {
+        include_rules: bool,
+    },
+    SceneGroupToggle {
+        id: String,
+        enabled: Option<bool>,
+    },
+    SceneGroupSubToggle {
+        group_id: String,
+        scene_id: String,
+        enabled: Option<bool>,
+    },
     OutboundList,
     UpsertOutbound {
         file: PathBuf,
@@ -215,6 +228,7 @@ znet-cli - z-net 控制与压测工具
   znet-cli sub import <id> (--file <path> | --text <content>) [--name <name>]
   znet-cli sub refresh [id] | select <id> [--region <code>] [--auto | --node <node>] | rm <id>
   znet-cli status                       查看守护进程状态
+  znet-cli diagnostics [--limit N] [--alert-id ID]  查看预警详情
   znet-cli net join --network <名称> --ip <虚拟IP/CIDR> [--peer <uri>]...
                       [--enable-exit-node | --no-enable-exit-node]
                                         加入组网（生效需重启实例）
@@ -337,6 +351,33 @@ fn parse_command(positional: &[String]) -> Result<Command, UsageError> {
             ensure_only(positional, 1, "status takes no arguments")?;
             Ok(Command::Status)
         }
+        "diagnostics" => {
+            let mut limit = None;
+            let mut alert_id = None;
+            let mut options = positional[1..].chunks(2);
+            for option in &mut options {
+                match option {
+                    [flag, value] if flag == "--limit" && limit.is_none() => {
+                        limit = Some(
+                            value
+                                .parse()
+                                .map_err(|_| UsageError::new("invalid diagnostics limit"))?,
+                        );
+                    }
+                    [flag, value]
+                        if flag == "--alert-id" && alert_id.is_none() && !value.is_empty() =>
+                    {
+                        alert_id = Some(value.clone());
+                    }
+                    _ => {
+                        return Err(UsageError::new(
+                            "expected diagnostics [--limit N] [--alert-id ID]",
+                        ))
+                    }
+                }
+            }
+            Ok(Command::Diagnostics { limit, alert_id })
+        }
         "net" => parse_net(&positional[1..]),
         "scene-group" => parse_scene_group(&positional[1..]),
         "scene" => parse_scene(&positional[1..]),
@@ -348,7 +389,11 @@ fn parse_command(positional: &[String]) -> Result<Command, UsageError> {
         "reset-network" => match positional.get(1).map(String::as_str) {
             None => Ok(Command::ResetNetwork { local: false }),
             Some("--local") => {
-                ensure_only(positional, 2, "reset-network --local takes no extra arguments")?;
+                ensure_only(
+                    positional,
+                    2,
+                    "reset-network --local takes no extra arguments",
+                )?;
                 Ok(Command::ResetNetwork { local: true })
             }
             Some(other) => Err(UsageError::new(format!(
@@ -378,12 +423,13 @@ fn parse_command(positional: &[String]) -> Result<Command, UsageError> {
                     &[]
                 };
                 let flags = Flags::parse(rest, &["--lines"])?;
-                let limit = match flags.single("--lines")? {
-                    Some(raw) => Some(raw.parse::<usize>().map_err(|_| {
-                        UsageError::new(format!("invalid --lines value: {raw}"))
-                    })?),
-                    None => None,
-                };
+                let limit =
+                    match flags.single("--lines")? {
+                        Some(raw) => Some(raw.parse::<usize>().map_err(|_| {
+                            UsageError::new(format!("invalid --lines value: {raw}"))
+                        })?),
+                        None => None,
+                    };
                 Ok(Command::LogTail {
                     limit,
                     clear: false,
@@ -584,8 +630,12 @@ fn parse_peer(peer: &str) -> Result<IpAddr, UsageError> {
 fn parse_scene_group(args: &[String]) -> Result<Command, UsageError> {
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
-        ["list"] => Ok(Command::SceneGroupList { include_rules: false }),
-        ["list", "--with-rules"] => Ok(Command::SceneGroupList { include_rules: true }),
+        ["list"] => Ok(Command::SceneGroupList {
+            include_rules: false,
+        }),
+        ["list", "--with-rules"] => Ok(Command::SceneGroupList {
+            include_rules: true,
+        }),
         ["toggle", id, tail @ ..] if !id.starts_with("--") => Ok(Command::SceneGroupToggle {
             id: (*id).into(),
             enabled: scene_group_switch(tail)?,
@@ -599,7 +649,9 @@ fn parse_scene_group(args: &[String]) -> Result<Command, UsageError> {
                 enabled: scene_group_switch(tail)?,
             })
         }
-        _ => Err(UsageError::new("expected scene-group list, toggle <group>, or sub-toggle <group> <scene>")),
+        _ => Err(UsageError::new(
+            "expected scene-group list, toggle <group>, or sub-toggle <group> <scene>",
+        )),
     }
 }
 
@@ -755,9 +807,10 @@ fn parse_metrics(rest: &[String]) -> Result<Command, UsageError> {
         Some("overview") => {
             let flags = Flags::parse(&rest[1..], &["--secs"])?;
             let series_secs = match flags.single("--secs")? {
-                Some(raw) => Some(raw.parse::<usize>().map_err(|_| {
-                    UsageError::new(format!("invalid --secs value: {raw}"))
-                })?),
+                Some(raw) => Some(
+                    raw.parse::<usize>()
+                        .map_err(|_| UsageError::new(format!("invalid --secs value: {raw}")))?,
+                ),
                 None => None,
             };
             Ok(Command::MetricsOverview { series_secs })
@@ -781,9 +834,10 @@ fn parse_metrics(rest: &[String]) -> Result<Command, UsageError> {
                 None => BreakdownSort::Total,
             };
             let limit = match flags.single("--limit")? {
-                Some(raw) => Some(raw.parse::<usize>().map_err(|_| {
-                    UsageError::new(format!("invalid --limit value: {raw}"))
-                })?),
+                Some(raw) => Some(
+                    raw.parse::<usize>()
+                        .map_err(|_| UsageError::new(format!("invalid --limit value: {raw}")))?,
+                ),
                 None => None,
             };
             Ok(Command::MetricsBreakdown {

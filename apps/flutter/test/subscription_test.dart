@@ -83,7 +83,7 @@ void main() {
     expect((await client.status())['exit'], 'sub:demo');
     expect(action, findsNothing);
     expect(
-      find.descendant(of: row, matching: find.text('当前默认')),
+      find.descendant(of: row, matching: find.text('当前默认 · 全部地区')),
       findsOneWidget,
     );
     expect(tester.takeException(), isNull);
@@ -193,11 +193,12 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('subscription shortcut locks node in group and sets default', (
+  testWidgets('subscription shortcut locks node without changing default', (
     tester,
   ) async {
     desktop(tester);
     final client = MockDaemonClient();
+    await client.exitSet('Direct');
     await client.subscriptionUpsert({
       'id': 'second',
       'name': '第二订阅',
@@ -208,11 +209,15 @@ void main() {
     await tester.pumpAndSettle();
     await tap(tester, find.byKey(const Key('pick-subscription-demo')));
     expect(find.text('AnyTLS 订阅 · 选择节点'), findsOneWidget);
+    expect(find.text('策略范围'), findsOneWidget);
+    expect(find.textContaining('当前默认出口为「直连」'), findsOneWidget);
     expect(find.text('第二订阅'), findsNothing);
     expect(find.byKey(const Key('target-option-direct')), findsNothing);
     expect(find.byKey(const Key('target-option-sub:second/hk-01')), findsNothing);
     await tap(tester, find.byKey(const Key('target-option-sub:demo/hk-01')));
-    expect((await client.status())['exit'], 'sub:demo');
+    expect((await client.status())['exit'], 'Direct');
+    expect(find.text('当前默认：直连'), findsOneWidget);
+    expect(find.textContaining('当前默认出口仍为「直连」'), findsOneWidget);
     final demo = (await client.subscriptionList()).firstWhere(
       (s) => s['id'] == 'demo',
     );
@@ -223,7 +228,10 @@ void main() {
       find.descendant(of: row, matching: find.text('已锁定 · 香港 01')),
       findsOneWidget,
     );
+    await tap(tester, find.widgetWithText(SnackBarAction, '设为默认'));
+    expect((await client.status())['exit'], 'sub:demo');
     await tap(tester, find.byKey(const Key('pick-subscription-demo')));
+    expect(find.text('当前默认出口正在使用此范围，切换节点将立即生效'), findsOneWidget);
     final node = find.byKey(const Key('target-option-sub:demo/hk-01'));
     expect(
       find.descendant(of: node, matching: find.byIcon(Icons.check)),
@@ -245,16 +253,64 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('a regional default exit shows its active scope', (tester) async {
+  testWidgets('subscription rows show enabled scene references', (
+    tester,
+  ) async {
     desktop(tester);
     final client = MockDaemonClient();
-    await client.exitSet('sub:demo:sg');
+    await client.upsertScene({
+      'id': 'magic',
+      'name': '魔法世界',
+      'enabled': true,
+      'outbound': 'sub:demo:sg',
+      'rules': ['DOMAIN-SUFFIX,magic.example'],
+    });
+    await client.upsertScene({
+      'id': 'disabled',
+      'name': '停用场景',
+      'enabled': false,
+      'outbound': 'sub:demo',
+      'rules': ['DOMAIN-SUFFIX,disabled.example'],
+    });
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
+
+    final row = find.byKey(const Key('exit-row-sub:demo'));
+    expect(
+      find.descendant(of: row, matching: find.text('被 魔法世界使用')),
+      findsOneWidget,
+    );
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('the region menu sets and shows the default scope', (
+    tester,
+  ) async {
+    desktop(tester);
+    final client = MockDaemonClient();
+    await client.exitSet('Direct');
+    await tester.pumpWidget(ZnetApp(client: client));
+    await tester.pumpAndSettle();
+    final menu = find.byKey(const Key('exit-region-menu-demo'));
+    await tap(tester, menu);
+    await tap(tester, find.text('新加坡'));
+    expect((await client.status())['exit'], 'sub:demo:sg');
+    expect(find.text('当前默认 · 新加坡'), findsOneWidget);
+    expect(find.textContaining('当前默认：AnyTLS 订阅 · 新加坡'), findsOneWidget);
     expect(find.text('新加坡 · 自动选优 · 当前 新加坡 01'), findsOneWidget);
+    await tap(tester, find.byKey(const Key('pick-subscription-demo')));
+    expect(find.text('当前默认出口正在使用此范围，切换节点将立即生效'), findsOneWidget);
+    await tap(tester, find.widgetWithText(ChoiceChip, '全部'));
+    expect(find.textContaining('此处仅调整本订阅节点'), findsOneWidget);
+    await tap(tester, find.text('取消'));
     await tap(tester, find.byKey(const Key('manage-subscription-demo')));
     expect(find.text('✓ 当前默认出口'), findsOneWidget);
     expect(find.text('新加坡 · ⚡ 自动选优（当前最快：新加坡 01 · 46 ms）'), findsOneWidget);
+    await tap(tester, find.byTooltip('关闭详情'));
+    await tap(tester, menu);
+    await tap(tester, find.text('全部地区'));
+    expect((await client.status())['exit'], 'sub:demo');
+    expect(find.text('当前默认 · 全部地区'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
   });
 

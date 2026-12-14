@@ -25,7 +25,7 @@ pub mod render;
 use znet_core::NetResult;
 use znet_daemon::api::Request;
 
-pub use args::{Command, Parsed, USAGE, UsageError, parse_args, parse_env};
+pub use args::{parse_args, parse_env, Command, Parsed, UsageError, USAGE};
 pub use client::{BenchReport, Client};
 pub use render::{
     render, render_bench, render_conns, render_exit, render_join, render_reload, render_routes,
@@ -92,6 +92,10 @@ pub fn request_for(command: &Command) -> Option<Request> {
         Command::SubImportFile { .. } => None,
         Command::Json(command) => request_for(command),
         Command::Status | Command::ShareList => Some(Request::Status),
+        Command::Diagnostics { limit, alert_id } => Some(Request::Diagnostics {
+            limit: *limit,
+            alert_id: alert_id.clone(),
+        }),
         Command::ShareAdd { exit } => Some(Request::SharedExitUpsert { exit: exit.clone() }),
         Command::ShareRemove { id } => Some(Request::SharedExitDelete { id: id.clone() }),
         Command::ShareAcl { acl } => Some(Request::SharingAclSet {
@@ -420,7 +424,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
-    use znet_daemon::{DaemonState, Phase, Response, api};
+    use znet_daemon::{api, DaemonState, Phase, Response};
 
     fn parsed(command: Command) -> Parsed {
         Parsed {
@@ -494,6 +498,37 @@ mod tests {
                 }
             }
         })
+    }
+
+    #[test]
+    fn diagnostics_cli_requests_filtered_details_and_renders_alerts() {
+        let parsed = parse_args(["diagnostics", "--limit", "2", "--alert-id", "health-1"]).unwrap();
+        assert_eq!(
+            request_for(&parsed.command),
+            Some(Request::Diagnostics {
+                limit: Some(2),
+                alert_id: Some("health-1".into()),
+            })
+        );
+        assert!(parse_args(["diagnostics", "--limit", "invalid"]).is_err());
+        let response = znet_daemon::api::Response::ok(serde_json::json!({
+            "summary": {"health": "degraded", "active_count": 1},
+            "alerts": [{
+                "id": "health-1", "code": "stun_path_split", "state": "active",
+                "severity": "warn", "confidence": "confirmed", "summary": "UDP paths overlap",
+                "scope": "example", "occurrences": 3, "related_alert_id": "health-2",
+                "suggested_action": {"kind": "add_fake_ip_filter", "pattern": "stun.example"}
+            }]
+        }));
+        let detail = crate::render::render(&parsed.command, &response);
+        assert!(detail.contains("health-1 stun_path_split [active / warn / confirmed]"));
+        assert!(detail.contains("related alert health-2"));
+        assert!(detail.contains("suggested fake-ip filter stun.example"));
+        assert!(crate::render::render_status(&serde_json::json!({
+            "diagnostics": {"health":"degraded", "active_count":1}
+        }))
+        .contains("degraded (1 active)"));
+        assert!(!crate::render::render_status(&serde_json::json!({})).contains("diagnostics"));
     }
 
     #[test]
@@ -789,11 +824,9 @@ mod tests {
         })
         .unwrap();
         assert!(outcome.success);
-        assert!(
-            outcome
-                .text
-                .contains("accepted network rea-home with 1 peer(s)")
-        );
+        assert!(outcome
+            .text
+            .contains("accepted network rea-home with 1 peer(s)"));
         // daemon 侧已热生效（overlay 世代推进 -> 后台 supervisor 重启 EasyTier），
         // 不再提示用户重启实例。
         assert!(!outcome.text.contains("restart required"));

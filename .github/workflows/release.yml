@@ -223,14 +223,40 @@ jobs:
           $zipPath = "dist\z-net-$ver-windows-x64.zip"
           if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
           Compress-Archive -Path $bundleDir -DestinationPath $zipPath -CompressionLevel Optimal
-          Get-Item $zipPath | Format-Table Name,Length
-          "artifact=$zipPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+          $numericVer = if ($ver -match '^v?(\d+\.\d+\.\d+)') { $Matches[1] } else { '0.0.0' }
+          $iscc = @(
+            'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+            'C:\Program Files\Inno Setup 6\ISCC.exe'
+          ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $iscc = @(
+              'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+              'C:\Program Files\Inno Setup 6\ISCC.exe'
+            ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) { throw 'ISCC.exe not found after Inno Setup install' }
+
+          $setupBase = "z-net-$ver-windows-x64-setup"
+          $setupPath = "dist\$setupBase.exe"
+          if (Test-Path -LiteralPath $setupPath) { Remove-Item -LiteralPath $setupPath -Force }
+          & $iscc "/DAppVersion=$numericVer" "/DSourceDir=$((Resolve-Path $bundleDir).Path)" "/DOutputDir=$((Resolve-Path 'dist').Path)" "/DOutputBaseFilename=$setupBase" 'scripts\z-net-installer.iss'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path -LiteralPath $setupPath)) { throw "Missing installer output: $setupPath" }
+
+          Get-Item $zipPath, $setupPath | Format-Table Name,Length
+          "zip=$zipPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "setup=$setupPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
           name: z-net-windows-x64
-          path: ${{ steps.pkg.outputs.artifact }}
+          path: |
+            ${{ steps.pkg.outputs.zip }}
+            ${{ steps.pkg.outputs.setup }}
           if-no-files-found: error
 
   build-linux:

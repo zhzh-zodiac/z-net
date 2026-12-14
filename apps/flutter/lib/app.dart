@@ -147,6 +147,10 @@ class _DashboardState extends State<Dashboard> {
   String _query = '';
   String _filter = 'all';
   Map<String, dynamic> _status = {};
+  DiagnosticsSummary? _diagnostics;
+  int _diagnosticsSession = 0;
+  final _diagnosticsSessionChanges = ValueNotifier(0);
+  final _diagnosticNotices = <(String, String), (AlertSummary, int, int)>{};
   List<Map<String, dynamic>> _scenes = [];
   List<Map<String, dynamic>> _lines = [];
   List<Map<String, dynamic>> _routes = [];
@@ -198,52 +202,165 @@ class _DashboardState extends State<Dashboard> {
   }
 
   @override
+  void didUpdateWidget(covariant Dashboard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final useDemo = _demo && widget.demoClient != null;
+    final client = useDemo ? widget.demoClient! : widget.client;
+    if (identical(client, _client) && useDemo == _demo) return;
+    ++_version;
+    ++_metricsGeneration;
+    _demo = useDemo;
+    _client = client;
+    _status = {};
+    _resetDiagnostics();
+    unawaited(_refresh());
+  }
+
+  @override
   void dispose() {
     _poll?.cancel();
     _ruleInput.dispose();
+    _diagnosticsSessionChanges.dispose();
     super.dispose();
   }
 
   // ---------------------------------------------------------------- 基础行为
 
-  void _toast(String message) {
+  void _toast(String message, {SnackBarAction? action}) {
     if (!mounted) return;
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(
         SnackBar(
           content: Text(message),
+          action: action,
           duration: const Duration(seconds: 3),
           behavior: SnackBarBehavior.floating,
         ),
       );
   }
 
+  void _resetDiagnostics() {
+    _diagnostics = null;
+    _diagnosticNotices.clear();
+    ++_diagnosticsSession;
+    // A daemon switch can happen during didUpdateWidget while the dialog is
+    // mounted on a separate route. Invalidate callbacks now, then rebuild it.
+    scheduleMicrotask(() {
+      if (mounted) _diagnosticsSessionChanges.value = _diagnosticsSession;
+    });
+  }
+
+  String? _updateDiagnostics(DiagnosticsSummary? next) {
+    if (_demo || next == null) {
+      if (_diagnostics != null) _resetDiagnostics();
+      return null;
+    }
+    final previousObservation = _diagnostics?.observedAtMillis;
+    // The first snapshot after connecting can contain alerts from before this session.
+    final baseline =
+        previousObservation == null ||
+        next.observedAtMillis < previousObservation;
+    if (baseline) _resetDiagnostics();
+    _diagnostics = next;
+    final messages = <String>[];
+    const ranks = {'info': 0, 'warn': 1, 'error': 2};
+    const cooldown = Duration(minutes: 5);
+    const retention = Duration(minutes: 10);
+    const maxNotices = 128;
+    _diagnosticNotices.removeWhere(
+      (_, notice) =>
+          next.observedAtMillis - notice.$3 >= retention.inMilliseconds,
+    );
+    for (final alert in next.topAlerts.where(
+      (alert) => alert.state == 'active',
+    )) {
+      final key = (alert.code, alert.scope);
+      final previous = _diagnosticNotices.remove(key);
+      final escalated =
+          previous != null &&
+          (ranks[alert.severity] ?? 0) > (ranks[previous.$1.severity] ?? 0);
+      final newActivation =
+          previous == null ||
+          previous.$1.id != alert.id ||
+          (alert.lastNotificationMillis != null &&
+              previous.$1.lastNotificationMillis !=
+                  alert.lastNotificationMillis);
+      final cooledDown =
+          previous == null ||
+          next.observedAtMillis - previous.$2 >= cooldown.inMilliseconds;
+      final activationTime =
+          alert.lastNotificationMillis ?? alert.firstSeenMillis;
+      final notify =
+          !baseline &&
+          (escalated ||
+              (newActivation &&
+                  cooledDown &&
+                  activationTime >= previousObservation));
+      _diagnosticNotices[key] = (
+        alert,
+        notify
+            ? next.observedAtMillis
+            : previous?.$2 ??
+                  alert.lastNotificationMillis ??
+                  next.observedAtMillis,
+        next.observedAtMillis,
+      );
+      if (notify) messages.add(alert.summary);
+    }
+    while (_diagnosticNotices.length > maxNotices) {
+      _diagnosticNotices.remove(_diagnosticNotices.keys.first);
+    }
+    return messages.isEmpty ? null : '诊断告警 · ${messages.join('；')}';
+  }
+
+  Future<DiagnosticsDetail> fetchDiagnostics({int? limit, String? alertId}) =>
+      _client.fetchDiagnostics(limit: limit, alertId: alertId);
+
+  Future<void> addFakeIpFilter(String pattern) async {
+    final session = _diagnosticsSession;
+    await _client.addFakeIpFilter(pattern);
+    if (mounted && session == _diagnosticsSession) {
+      unawaited(_refresh(silent: true));
+    }
+  }
+
   Future<void> _refresh({bool silent = false}) async {
     final version = ++_version;
+    final client = _client;
     if (!silent && mounted) setState(() => _loading = true);
     if (!silent && !_demo && _status.isEmpty && widget.onEnsureDaemon != null) {
       try {
         await widget.onEnsureDaemon!();
       } catch (_) {}
     }
+    if (!mounted || version != _version) return;
+    var statusReceived = false;
     try {
-      final result = await Future.wait<Object>([
-        _client.status(),
-        _client.sceneList(),
-        _client.outboundList(),
-        _client.netRoutes(),
-        _client.conns(),
-        _client.subscriptionList(),
+      final status = await client.status();
+      if (!mounted || version != _version) return;
+      final diagnostics = DaemonStatus.fromJson(status).diagnostics;
+      String? notice;
+      setState(() {
+        _status = status;
+        notice = _updateDiagnostics(diagnostics);
+      });
+      statusReceived = true;
+      if (notice != null) _toast(notice!);
+      final result = await Future.wait([
+        client.sceneList(),
+        client.outboundList(),
+        client.netRoutes(),
+        client.conns(),
+        client.subscriptionList(),
       ]);
       if (!mounted || version != _version) return;
       setState(() {
-        _status = result[0] as Map<String, dynamic>;
-        _scenes = result[1] as List<Map<String, dynamic>>;
-        _lines = result[2] as List<Map<String, dynamic>>;
-        _routes = result[3] as List<Map<String, dynamic>>;
-        _conns = result[4] as List<Map<String, dynamic>>;
-        _subscriptions = result[5] as List<Map<String, dynamic>>;
+        _scenes = result[0];
+        _lines = result[1];
+        _routes = result[2];
+        _conns = result[3];
+        _subscriptions = result[4];
         if (_takeoverPendingTarget != null) {
           final expected = _takeoverPendingTarget! ? 'running' : 'paused';
           if (_status['phase'] == expected) {
@@ -257,12 +374,15 @@ class _DashboardState extends State<Dashboard> {
           _logPath = _status['log_path'] as String;
         }
       });
-      if (_page == 3 && (_status['debug_logging'] == true || _logLines.isNotEmpty)) {
+      if (_page == 3 &&
+          (_status['debug_logging'] == true || _logLines.isNotEmpty)) {
         unawaited(_refreshLogs(silent: true));
       }
       await _refreshMetrics();
     } catch (error) {
-      if (!mounted || version != _version || silent) return;
+      if (!mounted || version != _version) return;
+      if (!statusReceived && _diagnostics != null) setState(_resetDiagnostics);
+      if (silent) return;
       setState(() {
         _loadError = error.toString();
         _loading = false;
@@ -353,14 +473,15 @@ class _DashboardState extends State<Dashboard> {
 
   Future<void> _action(
     Future<Map<String, dynamic>> Function() run,
-    String Function(Map<String, dynamic>) success,
-  ) async {
+    String Function(Map<String, dynamic>) success, {
+    SnackBarAction? action,
+  }) async {
     if (_busy) return;
     setState(() => _busy = true);
     try {
       final result = await run();
       if (!mounted) return;
-      _toast(success(result));
+      _toast(success(result), action: action);
       await _refresh(silent: true);
     } catch (error) {
       _toast('操作失败：$error');
@@ -400,6 +521,7 @@ class _DashboardState extends State<Dashboard> {
     setState(() {
       _demo = value;
       _client = value ? widget.demoClient! : widget.client;
+      _resetDiagnostics();
       _status = {};
       _snapshot = null;
       _groups = [];
@@ -641,6 +763,7 @@ class _DashboardState extends State<Dashboard> {
           _takeoverPendingTarget = null;
           _helperOutdated = false;
           _loadError = '后台服务已$verb';
+          _resetDiagnostics();
         });
       }
       _toast(succeeded ? '后台服务已$verb' : '已取消授权');
@@ -1398,7 +1521,6 @@ class _DashboardState extends State<Dashboard> {
       ),
     );
   }
-
 
   void _updateState(VoidCallback fn) => setState(fn);
 }

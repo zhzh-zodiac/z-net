@@ -129,6 +129,8 @@ impl From<&crate::config::ExitAclConfig> for SharingAclStatus {
 /// `status` 报告。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatusReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<crate::diagnostics::DiagnosticsSummary>,
     pub phase: Phase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tun: Option<String>,
@@ -288,11 +290,11 @@ pub fn retry_pending_restore(pending: &Mutex<Option<RestoreAction>>) -> Result<(
 }
 
 /// 无状态强制网络还原回调（由真实模式 `znetd` 注入；`--dry-run` 与单测缺省为 `None`）。
-pub type NetworkResetHook =
-    Arc<dyn Fn() -> znet_platform::NetworkResetReport + Send + Sync>;
+pub type NetworkResetHook = Arc<dyn Fn() -> znet_platform::NetworkResetReport + Send + Sync>;
 
 /// 守护进程共享状态。
 pub struct DaemonState {
+    pub diagnostics: Arc<crate::diagnostics::DiagnosticsAggregator>,
     inner: Mutex<Inner>,
     registry: Arc<ConnectionRegistry>,
     metrics: Mutex<Arc<crate::metrics::MetricsEngine>>,
@@ -326,6 +328,7 @@ impl DaemonState {
         ));
         registry.set_metrics(Arc::clone(&metrics));
         Self {
+            diagnostics: Arc::default(),
             inner: Mutex::new(Inner {
                 phase: Phase::Stopped,
                 tun: None,
@@ -762,6 +765,59 @@ impl DaemonState {
         self.apply_config(&config, true, scene)
     }
 
+    pub fn add_fake_ip_filter(&self, pattern: &str) -> NetResult<(String, bool)> {
+        const MAX_FILTERS: usize = 256;
+        use znet_stack::dns::FilterPattern;
+        let pattern = pattern.trim().to_ascii_lowercase();
+        let parsed = FilterPattern::parse(&pattern)
+            .filter(|_| {
+                pattern.len() <= 253
+                    && pattern.split('.').any(|label| {
+                        !label.contains(['*', '?'])
+                            && label.bytes().any(|byte| byte.is_ascii_alphanumeric())
+                    })
+                    && pattern
+                        .trim_start_matches(['+', '.'])
+                        .trim_end_matches('.')
+                        .split('.')
+                        .all(|label| {
+                            !label.is_empty()
+                                && label.len() <= 63
+                                && label.bytes().all(|byte| {
+                                    byte.is_ascii_alphanumeric() || b"-_*?".contains(&byte)
+                                })
+                        })
+            })
+            .ok_or_else(|| NetError::Config("invalid fake-ip filter pattern".into()))?;
+        let _guard = self.mutation.lock().unwrap();
+        let runtime = self
+            .runtime()
+            .ok_or_else(|| NetError::Config("configuration changes require a runtime".into()))?;
+        let config = runtime.config();
+        if config
+            .dns
+            .fake_ip_filter
+            .iter()
+            .any(|item| FilterPattern::parse(item).as_ref() == Some(&parsed))
+        {
+            return Ok((pattern, false));
+        }
+        if config.dns.fake_ip_filter.len() >= MAX_FILTERS {
+            return Err(NetError::Config(
+                "fake-ip filter limit reached (256)".into(),
+            ));
+        }
+        let updated = Arc::new(runtime.with_added_fake_ip_filter(&pattern));
+        self.persist(updated.config())?;
+        {
+            let mut current = self.runtime.lock().unwrap();
+            updated.dns().extend_filter(std::slice::from_ref(&pattern));
+            *current = Some(updated);
+        }
+        self.registry.flush_dns("fake-ip-filter");
+        Ok((pattern, true))
+    }
+
     /// Serialize cache/config changes with the existing control-plane mutation lock.
     /// Restore the old cache if runtime validation or config persistence fails.
     pub fn update_subscriptions<F>(&self, ids: &[String], edit: F) -> NetResult<ReloadOutcome>
@@ -823,13 +879,19 @@ impl DaemonState {
                 crate::subscriptions::fallback_removed_nodes(&mut config, cache);
             }
             for id in ids {
-                let cache = caches.iter().find(|cache| cache.id == *id)
+                let cache = caches
+                    .iter()
+                    .find(|cache| cache.id == *id)
                     .or_else(|| runtime.subscriptions().get(id));
                 crate::subscriptions::sync_scene_group(&mut config, id, cache)?;
             }
             let scene_groups_changed = config.scene_groups != runtime.config().scene_groups;
             let scope = format!("@subscriptions:{}", ids.join(","));
-            self.apply_config(&config, true, (!scene_groups_changed).then_some(scope.as_str()))
+            self.apply_config(
+                &config,
+                true,
+                (!scene_groups_changed).then_some(scope.as_str()),
+            )
         })();
         if result.is_ok() {
             for id in ids {
@@ -977,7 +1039,11 @@ impl DaemonState {
 
     /// 记录数据面是否已真正接管。
     pub fn set_takeover_active(&self, active: bool) {
-        self.inner.lock().unwrap().takeover_active = active;
+        let mut inner = self.inner.lock().unwrap();
+        if inner.takeover_active != active {
+            self.diagnostics.advance_takeover();
+            inner.takeover_active = active;
+        }
     }
 
     /// 记录最近一次接管失败的原因（成功或重新尝试时传入 `None` 清空）。
@@ -1312,31 +1378,48 @@ impl DaemonState {
         self.inner.lock().unwrap().peers.clone()
     }
 
-    pub fn scene_groups(&self, include_rules: bool, include_samples: bool) -> Vec<serde_json::Value> {
+    pub fn scene_groups(
+        &self,
+        include_rules: bool,
+        include_samples: bool,
+    ) -> Vec<serde_json::Value> {
         let Some(runtime) = self.runtime() else {
             return Vec::new();
         };
-        runtime.config().scene_groups.iter().map(|group| {
-            let scenes: Vec<_> = group.scenes.iter().map(|scene| {
+        runtime
+            .config()
+            .scene_groups
+            .iter()
+            .map(|group| {
+                let scenes: Vec<_> = group
+                    .scenes
+                    .iter()
+                    .map(|scene| {
+                        let mut summary = serde_json::json!({
+                            "id": scene.id, "name": scene.name, "enabled": scene.enabled,
+                            "outbound": scene.outbound, "rule_count": scene.rules.len(),
+                        });
+                        if include_rules {
+                            summary["rules"] = serde_json::json!(scene.rules);
+                        }
+                        summary
+                    })
+                    .collect();
                 let mut summary = serde_json::json!({
-                    "id": scene.id, "name": scene.name, "enabled": scene.enabled,
-                    "outbound": scene.outbound, "rule_count": scene.rules.len(),
+                    "id": group.id, "name": group.name, "enabled": group.enabled,
+                    "source": group.source, "skipped_rule_count": group.skipped_rule_count,
+                    "scenes": scenes,
                 });
-                if include_rules {
-                    summary["rules"] = serde_json::json!(scene.rules);
+                if let Some(cache) = group
+                    .subscription_id()
+                    .filter(|_| include_samples)
+                    .and_then(|id| runtime.subscriptions().get(id))
+                {
+                    summary["skipped_samples"] = serde_json::json!(cache.rules.skipped_samples);
                 }
                 summary
-            }).collect();
-            let mut summary = serde_json::json!({
-                "id": group.id, "name": group.name, "enabled": group.enabled,
-                "source": group.source, "skipped_rule_count": group.skipped_rule_count,
-                "scenes": scenes,
-            });
-            if let Some(cache) = group.subscription_id().filter(|_| include_samples).and_then(|id| runtime.subscriptions().get(id)) {
-                summary["skipped_samples"] = serde_json::json!(cache.rules.skipped_samples);
-            }
-            summary
-        }).collect()
+            })
+            .collect()
     }
 
     pub fn set_shared_exit_status(
@@ -1355,7 +1438,8 @@ impl DaemonState {
     pub fn status(&self) -> StatusReport {
         let connections = self.registry.len();
         let inner = self.inner.lock().unwrap();
-        StatusReport {
+        let mut report = StatusReport {
+            diagnostics: None,
             phase: inner.phase,
             tun: inner.tun.clone(),
             virtual_ipv4: inner.virtual_ipv4.map(|net| net.to_string()),
@@ -1409,7 +1493,10 @@ impl DaemonState {
             debug_logging: crate::logging::is_enabled(),
             log_path: crate::logging::log_path().map(|p| p.display().to_string()),
             daemon_fingerprint: current_daemon_fingerprint(),
-        }
+        };
+        drop(inner);
+        report.diagnostics = Some(self.diagnostics.summary());
+        report
     }
 }
 
@@ -1813,6 +1900,82 @@ type = "direct"
     }
 
     #[test]
+    fn fake_ip_filter_add_is_persisted_without_converging_live_connections() {
+        let path = std::env::temp_dir().join(format!(
+            "znet-fake-ip-filter-{}-{}.toml",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut config = crate::config::ZnetConfig::parse(
+            r#"
+[network]
+instance_name = "test"
+network_name = "net"
+virtual_ipv4 = "10.144.0.3/24"
+[[outbounds]]
+name = "direct"
+type = "direct"
+"#,
+        )
+        .unwrap();
+        config.dns.fake_ip_filter = (0..255).map(|i| format!("host-{i}.example")).collect();
+        let runtime = Arc::new(
+            crate::runtime::Runtime::build(config, Arc::new(znet_transport::MockTransport::new()))
+                .unwrap(),
+        );
+        let purge = Arc::new(crate::conns::RecordingDnsPurge::default());
+        let state = DaemonState::new()
+            .with_runtime(runtime.clone())
+            .with_config_path(path.clone())
+            .with_dns_purge(purge.clone());
+        let (_, cancellation) = state.register_connection(ConnectionRecord::new("unrelated:443"));
+        let epoch = state.epoch();
+        let query = znet_stack::dns::build_a_query(1, "turn.health.example");
+        let old_ip = runtime
+            .dns()
+            .handle_query(&query, 1_000)
+            .unwrap()
+            .fake_ip()
+            .unwrap();
+        for pattern in ["*", "*.*", "+.*", "*.*.*", "??.*", "foo*.bar?"] {
+            assert!(state.add_fake_ip_filter(pattern).is_err(), "{pattern}");
+        }
+        assert!(!path.exists());
+        assert_eq!(
+            state.add_fake_ip_filter(" TURN.Health.Example ").unwrap(),
+            ("turn.health.example".into(), true)
+        );
+        assert_eq!(
+            state.add_fake_ip_filter("turn.health.example").unwrap(),
+            ("turn.health.example".into(), false)
+        );
+        assert!(state.add_fake_ip_filter("extra.example").is_err());
+        assert_eq!(state.epoch(), epoch);
+        assert!(!cancellation.is_cancelled());
+        assert_eq!(state.connections(), 1);
+        assert_eq!(purge.reasons(), ["fake-ip-filter"]);
+        assert!(Arc::ptr_eq(state.runtime().unwrap().dns(), runtime.dns()));
+        assert!(matches!(
+            runtime.dns().handle_query(&query, 1_001).unwrap(),
+            znet_stack::dns::DnsDecision::Bypass
+        ));
+        assert_eq!(
+            runtime.dns().lookup_domain(old_ip.into()).as_deref(),
+            Some("turn.health.example")
+        );
+        let saved = crate::config::ZnetConfig::load(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(saved.dns.fake_ip_filter.len(), 256);
+        assert_eq!(
+            saved.dns.fake_ip_filter.last().unwrap(),
+            "turn.health.example"
+        );
+    }
+
+    #[test]
     fn reload_preserves_fake_ip_pool_and_dns_purge_hook() {
         use crate::config::ZnetConfig;
         use crate::runtime::Runtime;
@@ -1868,7 +2031,12 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
         let toggle = state.toggle_scene_persisted("company", Some(true)).unwrap();
         assert!(toggle.changed);
         assert_eq!(
-            state.runtime().unwrap().dns().lookup_domain(fake_ip).as_deref(),
+            state
+                .runtime()
+                .unwrap()
+                .dns()
+                .lookup_domain(fake_ip)
+                .as_deref(),
             Some("app.example.com"),
             "FakeIpPool reverse mapping must survive scene toggle / reload"
         );
@@ -1878,7 +2046,12 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
         state.reload_config(&config).unwrap();
         assert_eq!(purge.reasons(), vec!["scene:company", "config-change"]);
         assert_eq!(
-            state.runtime().unwrap().dns().lookup_domain(fake_ip).as_deref(),
+            state
+                .runtime()
+                .unwrap()
+                .dns()
+                .lookup_domain(fake_ip)
+                .as_deref(),
             Some("app.example.com")
         );
     }
@@ -1925,15 +2098,15 @@ server = "127.0.0.1:1080"
         let state = DaemonState::new().with_runtime(runtime);
 
         // 加规则前：iplark.com 和 ipv4.iplark.com 走默认出口（direct），baidu.com 也走默认出口。
-        let (_, iplark) = state.registry().register(
-            ConnectionRecord::new("iplark.com:443").with_outbound("direct"),
-        );
-        let (_, ipv4_iplark) = state.registry().register(
-            ConnectionRecord::new("ipv4.iplark.com:443").with_outbound("direct"),
-        );
-        let (_, baidu) = state.registry().register(
-            ConnectionRecord::new("baidu.com:443").with_outbound("direct"),
-        );
+        let (_, iplark) = state
+            .registry()
+            .register(ConnectionRecord::new("iplark.com:443").with_outbound("direct"));
+        let (_, ipv4_iplark) = state
+            .registry()
+            .register(ConnectionRecord::new("ipv4.iplark.com:443").with_outbound("direct"));
+        let (_, baidu) = state
+            .registry()
+            .register(ConnectionRecord::new("baidu.com:443").with_outbound("direct"));
         let (_, shared) = state.registry().register(
             ConnectionRecord::new("udp:10.144.0.3")
                 .with_scene("shared-exit:direct")
@@ -1951,13 +2124,22 @@ server = "127.0.0.1:1080"
             .unwrap();
 
         assert_eq!(outcome.connections_cancelled, 2);
-        assert!(iplark.is_cancelled(), "existing default connection to iplark.com must converge");
+        assert!(
+            iplark.is_cancelled(),
+            "existing default connection to iplark.com must converge"
+        );
         assert!(
             ipv4_iplark.is_cancelled(),
             "existing default connection to ipv4.iplark.com must converge"
         );
-        assert!(!baidu.is_cancelled(), "unrelated default connection must survive");
-        assert!(!shared.is_cancelled(), "shared-exit connection must survive");
+        assert!(
+            !baidu.is_cancelled(),
+            "unrelated default connection must survive"
+        );
+        assert!(
+            !shared.is_cancelled(),
+            "shared-exit connection must survive"
+        );
     }
 
     #[test]
@@ -1998,15 +2180,15 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
             .with_runtime(runtime)
             .with_scenes(config.scenes());
 
-        let (_, corp) = state.registry().register(
-            ConnectionRecord::new("git.corp.example:443").with_outbound("direct"),
-        );
-        let (_, corp_udp) = state.registry().register(
-            ConnectionRecord::new("udp:git.corp.example:443").with_outbound("direct"),
-        );
-        let (_, other) = state.registry().register(
-            ConnectionRecord::new("example.org:443").with_outbound("direct"),
-        );
+        let (_, corp) = state
+            .registry()
+            .register(ConnectionRecord::new("git.corp.example:443").with_outbound("direct"));
+        let (_, corp_udp) = state
+            .registry()
+            .register(ConnectionRecord::new("udp:git.corp.example:443").with_outbound("direct"));
+        let (_, other) = state
+            .registry()
+            .register(ConnectionRecord::new("example.org:443").with_outbound("direct"));
 
         let toggle = state.toggle_scene_persisted("company", Some(true)).unwrap();
         assert!(toggle.changed);
@@ -2067,9 +2249,9 @@ rules = ["DOMAIN-SUFFIX,openai.com"]
                 .with_outbound("proxy"),
         );
         // 该连接走默认出口，开启低优先级 `web-domains` 后会被其接管，应当收敛。
-        let (_, default_conn) = state.registry().register(
-            ConnectionRecord::new("chat.openai.com:443").with_outbound("direct"),
-        );
+        let (_, default_conn) = state
+            .registry()
+            .register(ConnectionRecord::new("chat.openai.com:443").with_outbound("direct"));
 
         let toggle = state
             .toggle_scene_persisted("web-domains", Some(true))

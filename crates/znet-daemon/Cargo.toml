@@ -51,6 +51,7 @@ nix = { version = "0.31", default-features = false, features = ["fs", "user"] }
 workspace = true
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 rcgen = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

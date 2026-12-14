@@ -28,6 +28,7 @@ pub fn render(command: &Command, response: &Response) -> String {
         Command::Sub { .. } | Command::SubImportFile { .. } => render_subscriptions(response),
         Command::Json(_) => serde_json::to_string_pretty(response).unwrap_or_default(),
         Command::Status => render_status(&data),
+        Command::Diagnostics { .. } => render_diagnostics(&data),
         Command::ShareList => render_shared_exits(&data),
         Command::ShareDiscover { .. } => render_discovered_exits(&data),
         Command::ShareAdd { .. } | Command::ShareRemove { .. } | Command::ShareAcl { .. } => {
@@ -309,6 +310,77 @@ pub fn render_reload(response: &Response) -> String {
     )
 }
 
+fn render_diagnostic_alert(alert: &serde_json::Value) -> String {
+    let mut line = format!(
+        "  {} {} [{} / {} / {}] {} ({} observations)\n",
+        text(alert, "id"),
+        text(alert, "code"),
+        text(alert, "state"),
+        text(alert, "severity"),
+        text(alert, "confidence"),
+        text(alert, "summary"),
+        number(alert, "occurrences"),
+    );
+    if let Some(related) = alert["related_alert_id"].as_str() {
+        line.push_str(&format!("    related alert {related}\n"));
+    }
+    if let Some(pattern) = alert["suggested_action"]["pattern"].as_str() {
+        line.push_str(&format!("    suggested fake-ip filter {pattern}\n"));
+    }
+    line
+}
+
+fn render_diagnostics(data: &serde_json::Value) -> String {
+    let mut out = format!(
+        "diagnostics  {} ({} active, {} observations dropped)\n",
+        text(&data["summary"], "health"),
+        number(&data["summary"], "active_count"),
+        number(data, "dropped_observations"),
+    );
+    if let Some(alerts) = data["alerts"].as_array() {
+        for alert in alerts {
+            out.push_str(&render_diagnostic_alert(alert));
+            out.push_str(&format!(
+                "    scope {} | first {} | last {}\n",
+                text(alert, "scope"),
+                number(alert, "first_seen_millis"),
+                number(alert, "last_seen_millis")
+            ));
+        }
+    }
+    if let (Some(names), Some(values)) = (
+        data["counter_names"].as_array(),
+        data["counters"].as_array(),
+    ) {
+        for (name, value) in names.iter().zip(values) {
+            out.push_str(&format!("  {} {}\n", name.as_str().unwrap_or("?"), value));
+        }
+    }
+    if let Some(exits) = data["direct_exits"].as_array() {
+        for exit in exits {
+            out.push_str(&format!(
+                "  Direct {} via {}\n",
+                text(exit, "last_line"),
+                text(exit, "interface")
+            ));
+            for (label, field) in [
+                ("30s", "latest_window"),
+                ("2m", "last_two_minutes"),
+                ("10m", "last_ten_minutes"),
+            ] {
+                let counts = &exit[field];
+                out.push_str(&format!(
+                    "    {label}  {} connected, {} timed out, {} other errors\n",
+                    number(counts, "connected"),
+                    number(counts, "timeouts"),
+                    number(counts, "other_errors")
+                ));
+            }
+        }
+    }
+    out
+}
+
 /// 渲染 `status`。
 pub fn render_status(data: &serde_json::Value) -> String {
     let phase = text(data, "phase");
@@ -355,6 +427,19 @@ pub fn render_status(data: &serde_json::Value) -> String {
         }
     };
     out.push_str(&format!("overlay      {overlay_summary}\n"));
+
+    if let Some(diagnostics) = data.get("diagnostics").filter(|value| value.is_object()) {
+        out.push_str(&format!(
+            "diagnostics  {} ({} active)\n",
+            text(diagnostics, "health"),
+            number(diagnostics, "active_count")
+        ));
+        if let Some(alerts) = diagnostics["top_alerts"].as_array() {
+            for alert in alerts {
+                out.push_str(&render_diagnostic_alert(alert));
+            }
+        }
+    }
 
     let exit = data
         .get("exit")
@@ -690,9 +775,7 @@ mod tests {
         assert!(text.contains("default  默认直连出口  outbound=direct  port=10801  listen_addr=10.144.0.2:10801  running=true"));
         assert!(text.contains("discovery_running: false\ndiscovery_error: discovery bind failed"));
         assert!(text.contains("office  Office  outbound=direct  port=10802  enabled=true  allowed_peers=[]  listen_addr=10.144.0.2:10802  running=true"));
-        assert!(
-            text.contains("listen_addr=10.144.0.2:10803  running=false  error: address in use")
-        );
+        assert!(text.contains("listen_addr=10.144.0.2:10803  running=false  error: address in use"));
         assert!(text.contains("enabled=false  allowed_peers=[]  listen_addr=-  running=false"));
     }
 
@@ -760,10 +843,9 @@ mod tests {
         assert!(text.contains("company-vpn"));
         assert!(text.contains("atrust"));
         // 缺场景 / 线路时用 "-" 占位
-        assert!(
-            text.lines()
-                .any(|line| line.starts_with('2') && line.contains("api.openai.com:443"))
-        );
+        assert!(text
+            .lines()
+            .any(|line| line.starts_with('2') && line.contains("api.openai.com:443")));
         assert!(text.lines().any(|line| line.contains(" -         ")));
 
         let non_array = render(&Command::Conns, &ok(json!({"oops": true})));
@@ -862,10 +944,9 @@ mod tests {
         assert!(text.contains("exit-node"));
         assert!(text.contains("10.144.0.2"));
         // 缺 via_vip 时用 "-" 占位
-        assert!(
-            text.lines()
-                .any(|line| line.contains("0.0.0.0/1") && line.trim_end().ends_with('-'))
-        );
+        assert!(text
+            .lines()
+            .any(|line| line.contains("0.0.0.0/1") && line.trim_end().ends_with('-')));
     }
 
     #[test]
@@ -1083,8 +1164,14 @@ pub fn render_metrics_overview(data: &Value) -> String {
         .get("closed_connections_buffered")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let db_size = data.get("db_size_bytes").and_then(Value::as_u64).unwrap_or(0);
-    let db_max = data.get("db_max_bytes").and_then(Value::as_u64).unwrap_or(0);
+    let db_size = data
+        .get("db_size_bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let db_max = data
+        .get("db_max_bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
 
     let _ = writeln!(
         out,
@@ -1095,10 +1182,26 @@ pub fn render_metrics_overview(data: &Value) -> String {
         format_bytes(db_size),
         format_bytes(db_max)
     );
-    let _ = writeln!(out, "{}", render_layer_line("整机物理网卡", data.get("host_physical")));
-    let _ = writeln!(out, "{}", render_layer_line("EasyTier 隧道", data.get("easytier")));
-    let _ = writeln!(out, "{}", render_layer_line("共享出口代转", data.get("proxy_shared")));
-    let _ = writeln!(out, "{}", render_layer_line("本机代理流量", data.get("proxy_local")));
+    let _ = writeln!(
+        out,
+        "{}",
+        render_layer_line("整机物理网卡", data.get("host_physical"))
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        render_layer_line("EasyTier 隧道", data.get("easytier"))
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        render_layer_line("共享出口代转", data.get("proxy_shared"))
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        render_layer_line("本机代理流量", data.get("proxy_local"))
+    );
 
     let host_wave = render_sparkline(&extract_series_totals(data, "series_host"));
     let et_wave = render_sparkline(&extract_series_totals(data, "series_easytier"));
@@ -1113,8 +1216,14 @@ pub fn render_metrics_overview(data: &Value) -> String {
 pub fn render_metrics_breakdown(data: &Value) -> String {
     let dim = data.get("dim").and_then(Value::as_str).unwrap_or("-");
     let range = data.get("range").and_then(Value::as_str).unwrap_or("-");
-    let total_up = data.get("total_bytes_up").and_then(Value::as_u64).unwrap_or(0);
-    let total_dn = data.get("total_bytes_down").and_then(Value::as_u64).unwrap_or(0);
+    let total_up = data
+        .get("total_bytes_up")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let total_dn = data
+        .get("total_bytes_down")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let mut out = format!(
         "维度: {dim} | 范围: {range} | 总计 ↑ {} / ↓ {}\n",
         format_bytes(total_up),
@@ -1160,7 +1269,10 @@ pub fn render_metrics_breakdown(data: &Value) -> String {
 
 /// 渲染 `metrics history`。
 pub fn render_metrics_history(data: &Value) -> String {
-    let scope = data.get("scope_type").and_then(Value::as_str).unwrap_or("total");
+    let scope = data
+        .get("scope_type")
+        .and_then(Value::as_str)
+        .unwrap_or("total");
     let key = data.get("scope_key").and_then(Value::as_str).unwrap_or("");
     let range = data.get("range").and_then(Value::as_str).unwrap_or("-");
     let bucket_secs = data.get("bucket_secs").and_then(Value::as_u64).unwrap_or(0);
@@ -1174,7 +1286,11 @@ pub fn render_metrics_history(data: &Value) -> String {
     if !key.is_empty() {
         let _ = write!(out, " ({key})");
     }
-    let _ = writeln!(out, " | 范围: {range} | 分桶粒度: {bucket_secs}s | 点数: {}", points.len());
+    let _ = writeln!(
+        out,
+        " | 范围: {range} | 分桶粒度: {bucket_secs}s | 点数: {}",
+        points.len()
+    );
     if points.is_empty() {
         out.push_str("（暂无历史分桶数据）");
         return out;
@@ -1207,8 +1323,14 @@ pub fn render_metrics_history(data: &Value) -> String {
 /// 渲染 `metrics reset`。
 pub fn render_metrics_reset(data: &Value) -> String {
     let target = data.get("target").and_then(Value::as_str).unwrap_or("-");
-    let db_size = data.get("db_size_bytes").and_then(Value::as_u64).unwrap_or(0);
-    format!("监控统计已重置（target={target}，当前 DB 大小 {}）", format_bytes(db_size))
+    let db_size = data
+        .get("db_size_bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    format!(
+        "监控统计已重置（target={target}，当前 DB 大小 {}）",
+        format_bytes(db_size)
+    )
 }
 
 /// 渲染 `metrics top` 单帧终端实时看板。
@@ -1227,7 +1349,10 @@ pub fn render_metrics_top_frame(
     );
     if let Some(st) = status {
         let platform = st.get("platform").and_then(Value::as_str).unwrap_or("-");
-        let vip = st.get("virtual_ipv4").and_then(Value::as_str).unwrap_or("-");
+        let vip = st
+            .get("virtual_ipv4")
+            .and_then(Value::as_str)
+            .unwrap_or("-");
         let overlay_ok = st
             .get("overlay_running")
             .and_then(Value::as_bool)
@@ -1251,11 +1376,17 @@ pub fn render_metrics_top_frame(
             if overlay_ok { "在线" } else { "离线" }
         );
     }
-    let _ = writeln!(out, "------------------------------------------------------------------");
+    let _ = writeln!(
+        out,
+        "------------------------------------------------------------------"
+    );
     if let Some(ov) = overview {
         let _ = writeln!(out, "{}", render_metrics_overview(ov));
     }
-    let _ = writeln!(out, "------------------------------------------------------------------");
+    let _ = writeln!(
+        out,
+        "------------------------------------------------------------------"
+    );
     let _ = writeln!(out, "Top 流量排行 (dim={}):", dim.as_str());
     if let Some(bd) = breakdown {
         let _ = writeln!(out, "{}", render_metrics_breakdown(bd));

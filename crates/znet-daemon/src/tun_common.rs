@@ -7,24 +7,26 @@
 //! - 并发受限的 Bypass DNS 上游异步转发（经物理网卡绑定 `Transport` 防环路）
 //! - ICMP Port Unreachable 构造（让浏览器对 Fake-IP / 代理 QUIC `<1ms` 回退 TCP）
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ipnet::IpNet;
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use znet_core::{Endpoint, NetError, Target};
-use znet_daemon::conns::ConnectionRegistry;
+use znet_daemon::conns::{Cancellation, ConnectionRegistry};
+use znet_daemon::diagnostics::{self, Counter, Observation, Observer};
 use znet_daemon::dispatch::is_fake_ip;
-use znet_daemon::forward::{LineRouter, UdpRegistration};
+use znet_daemon::forward::{LineRouter, UdpDialPlan, UdpRegistration};
+use znet_daemon::metrics::MetricHandle;
 use znet_daemon::pipeline::{SceneRoute, SceneRouter, SharedDns};
 use znet_overlay::OverlayRoutes;
 use znet_platform::SocketProto;
 use znet_stack::{build_udp, UdpDatagram, UdpKey, UDP_MTU};
-use znet_transport::Transport;
+use znet_transport::{BoxDatagram, Transport};
 
 /// z-net 代理 TUN 专用内部链路地址（`100.127.255.1/30`）。
 ///
@@ -451,6 +453,466 @@ const UDP_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 const UDP_PENDING_PACKETS: usize = 16;
 const UDP_PENDING_FLOWS: usize = 64;
 
+const CONE_POOL_CAPACITY: usize = 256;
+const CONE_PENDING_BINDS: usize = 32;
+const CONE_UPLINK_QUEUE: usize = 128;
+const CONE_ALLOWED_IPS_PER_SOCKET: usize = 1024;
+const CONE_SOCKET_IDLE: Duration = Duration::from_secs(120);
+const CONE_PERMISSION_TTL: Duration = Duration::from_secs(120);
+const CONE_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct ConeKey {
+    client: SocketAddr,
+    is_ipv6: bool,
+}
+
+impl ConeKey {
+    fn new(client: SocketAddr, remote: SocketAddr) -> Option<Self> {
+        let mapped = |ip| matches!(ip, IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some());
+        (client.is_ipv4() == remote.is_ipv4() && !mapped(client.ip()) && !mapped(remote.ip()))
+            .then_some(Self {
+                client,
+                is_ipv6: remote.is_ipv6(),
+            })
+    }
+}
+
+#[derive(Clone)]
+struct ConeSocketHandle {
+    uplink: mpsc::Sender<ConeMsg>,
+}
+
+enum ConeMsg {
+    Send {
+        remote: SocketAddr,
+        payload: Vec<u8>,
+        flow: ConeFlow,
+    },
+    RemoveFlow {
+        flow_id: u64,
+        remote: SocketAddr,
+    },
+}
+
+#[derive(Clone)]
+struct ConeFlow {
+    id: u64,
+    metric: Option<MetricHandle>,
+    cancel: Arc<Cancellation>,
+}
+
+struct ConePermission {
+    flow: ConeFlow,
+    last_send: Instant,
+}
+
+impl ConePermission {
+    fn allows_reply(&self, now: Instant) -> bool {
+        !self.flow.cancel.is_cancelled() && now.duration_since(self.last_send) < CONE_PERMISSION_TTL
+    }
+}
+
+enum ConeSocketState {
+    Pending(watch::Receiver<Option<ConeSocketHandle>>),
+    Ready(ConeSocketHandle),
+}
+
+struct ConeSocketEntry {
+    id: u64,
+    cancel: Arc<Cancellation>,
+    state: ConeSocketState,
+}
+
+impl Drop for ConeSocketEntry {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+#[derive(Default)]
+struct DirectConePoolInner {
+    generation: u64,
+    next_socket_id: u64,
+    next_flow_id: u64,
+    rejected_binds: u64,
+    sockets: HashMap<ConeKey, ConeSocketEntry>,
+}
+
+impl DirectConePoolInner {
+    fn purge_finished(&mut self) {
+        self.sockets.retain(|_, entry| match &entry.state {
+            ConeSocketState::Ready(handle) => !handle.uplink.is_closed(),
+            ConeSocketState::Pending(_) => true,
+        });
+    }
+
+    fn remove_socket(&mut self, key: ConeKey, id: u64) {
+        if self.sockets.get(&key).is_some_and(|entry| entry.id == id) {
+            self.sockets.remove(&key);
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct DirectConePool(Arc<Mutex<DirectConePoolInner>>);
+
+impl DirectConePool {
+    fn generation(&self) -> u64 {
+        self.0.lock().unwrap().generation
+    }
+
+    fn clear(&self) {
+        let mut inner = self.0.lock().unwrap();
+        inner.generation += 1;
+        inner.sockets.clear();
+    }
+
+    fn purge_finished(&self) {
+        self.0.lock().unwrap().purge_finished();
+    }
+
+    async fn get_or_bind(
+        &self,
+        key: ConeKey,
+        generation: u64,
+        transport: &Arc<dyn Transport>,
+        replies: &mpsc::Sender<Vec<u8>>,
+        flow_cancel: &Cancellation,
+        diagnostics: Option<&Observer>,
+    ) -> Option<ConeSocketHandle> {
+        let (mut pending, bind) = {
+            let mut inner = self.0.lock().unwrap();
+            if inner.generation != generation || flow_cancel.is_cancelled() {
+                return None;
+            }
+            if let Some(entry) = inner.sockets.get(&key) {
+                if matches!(&entry.state, ConeSocketState::Ready(handle) if handle.uplink.is_closed())
+                {
+                    inner.sockets.remove(&key);
+                }
+            }
+            if let Some(entry) = inner.sockets.get(&key) {
+                match &entry.state {
+                    ConeSocketState::Ready(handle) => return Some(handle.clone()),
+                    ConeSocketState::Pending(rx) => (rx.clone(), None),
+                }
+            } else {
+                let pending_binds = inner
+                    .sockets
+                    .values()
+                    .filter(|entry| matches!(entry.state, ConeSocketState::Pending(_)))
+                    .count();
+                if pending_binds >= CONE_PENDING_BINDS {
+                    inner.rejected_binds += 1;
+                    drop(inner);
+                    record_counter(diagnostics, Counter::PendingLimit);
+                    return None;
+                }
+                if inner.sockets.len() >= CONE_POOL_CAPACITY {
+                    inner.purge_finished();
+                }
+                if inner.sockets.len() >= CONE_POOL_CAPACITY {
+                    let idle = inner
+                        .sockets
+                        .iter()
+                        .find_map(|(key, entry)| match &entry.state {
+                            ConeSocketState::Ready(handle) if handle.uplink.strong_count() == 1 => {
+                                Some(*key)
+                            }
+                            _ => None,
+                        });
+                    let Some(idle) = idle else {
+                        inner.rejected_binds += 1;
+                        drop(inner);
+                        record_counter(diagnostics, Counter::PoolNoIdle);
+                        return None;
+                    };
+                    inner.sockets.remove(&idle);
+                }
+                let id = inner.next_socket_id;
+                inner.next_socket_id += 1;
+                let cancel = Cancellation::new();
+                let (publish, rx) = watch::channel(None);
+                inner.sockets.insert(
+                    key,
+                    ConeSocketEntry {
+                        id,
+                        cancel: Arc::clone(&cancel),
+                        state: ConeSocketState::Pending(rx.clone()),
+                    },
+                );
+                let worker = ConeSocketWorker {
+                    key,
+                    id,
+                    generation,
+                    pool: self.clone(),
+                    cancel,
+                    replies: replies.clone(),
+                    diagnostics: diagnostics.cloned(),
+                };
+                (rx, Some((worker, publish)))
+            }
+        };
+
+        if let Some((worker, publish)) = bind {
+            tokio::spawn(worker.bind_and_run(Arc::clone(transport), publish));
+        }
+
+        tokio::select! {
+            biased;
+            _ = flow_cancel.cancelled() => None,
+            result = tokio::time::timeout(UDP_SETUP_TIMEOUT, pending.wait_for(Option::is_some)) => {
+                let handle = result.ok()?.ok()?.clone()?;
+                (self.generation() == generation).then_some(handle)
+            }
+        }
+    }
+}
+
+fn record_counter(observer: Option<&Observer>, counter: Counter) {
+    if let Some(observer) = observer {
+        observer.record(Observation::Counter(counter));
+    }
+}
+
+struct ConeSocketWorker {
+    diagnostics: Option<Observer>,
+    key: ConeKey,
+    id: u64,
+    generation: u64,
+    pool: DirectConePool,
+    cancel: Arc<Cancellation>,
+    replies: mpsc::Sender<Vec<u8>>,
+}
+
+impl Drop for ConeSocketWorker {
+    fn drop(&mut self) {
+        self.pool.0.lock().unwrap().remove_socket(self.key, self.id);
+    }
+}
+
+impl ConeSocketWorker {
+    async fn bind_and_run(
+        self,
+        transport: Arc<dyn Transport>,
+        publish: watch::Sender<Option<ConeSocketHandle>>,
+    ) {
+        let bind = if self.key.is_ipv6 {
+            Endpoint::direct(SocketAddr::from(([0; 8], 0)))
+        } else {
+            Endpoint::direct(SocketAddr::from(([0; 4], 0)))
+        };
+        let result = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => return,
+            result = tokio::time::timeout(UDP_SETUP_TIMEOUT, async { transport.bind_udp(bind).await }) => result,
+        };
+        let Ok(Ok(socket)) = result else {
+            record_counter(
+                self.diagnostics.as_ref(),
+                if result.is_err() {
+                    Counter::BindTimeout
+                } else {
+                    Counter::BindError
+                },
+            );
+            // Drop the pending entry before notifying waiters so the next flow can retry.
+            drop(self);
+            return;
+        };
+        let (uplink, rx) = mpsc::channel(CONE_UPLINK_QUEUE);
+        {
+            let mut inner = self.pool.0.lock().unwrap();
+            if inner.generation != self.generation {
+                return;
+            }
+            let Some(entry) = inner
+                .sockets
+                .get_mut(&self.key)
+                .filter(|entry| entry.id == self.id)
+            else {
+                return;
+            };
+            let handle = ConeSocketHandle { uplink };
+            entry.state = ConeSocketState::Ready(handle.clone());
+            publish.send_replace(Some(handle));
+        }
+        drop(publish);
+        self.run(socket, rx).await;
+    }
+
+    async fn run(&self, mut socket: BoxDatagram, mut rx: mpsc::Receiver<ConeMsg>) {
+        let mut permissions: HashMap<SocketAddr, ConePermission> = HashMap::new();
+        let mut removed = RemovedPermissions::default();
+        let mut last_path_sample = None;
+        let mut stranger_run = None;
+        let mut deadline = Instant::now() + CONE_SOCKET_IDLE;
+        let mut buf = vec![0; UDP_MTU + 1];
+        loop {
+            tokio::select! {
+                _ = self.cancel.cancelled() => return,
+                _ = tokio::time::sleep_until(deadline) => return,
+                msg = rx.recv() => match msg {
+                    Some(ConeMsg::Send { remote, payload, flow }) => {
+                        let result = tokio::select! {
+                            biased;
+                            _ = self.cancel.cancelled() => return,
+                            _ = flow.cancel.cancelled() => continue,
+                            result = tokio::time::timeout_at(
+                                deadline.min(Instant::now() + CONE_SEND_TIMEOUT),
+                                socket.send_to(&payload, Endpoint::direct(remote)),
+                            ) => result,
+                        };
+                        if !matches!(result, Ok(Ok(_))) || flow.cancel.is_cancelled() {
+                            continue;
+                        }
+                        let inner = self.pool.0.lock().unwrap();
+                        if inner.generation != self.generation || self.cancel.is_cancelled() {
+                            return;
+                        }
+                        let now = Instant::now();
+                        let mut evicted = false;
+                        permissions.retain(|addr, p| {
+                            let current = now.duration_since(p.last_send) < CONE_PERMISSION_TTL;
+                            if !current && self.diagnostics.is_some() {
+                                removed.remember(addr.ip(), now, Counter::PermissionExpired);
+                            }
+                            current
+                        });
+                        if permissions.len() >= CONE_ALLOWED_IPS_PER_SOCKET
+                            && !permissions.contains_key(&remote)
+                        {
+                            let oldest = permissions.iter().min_by_key(|(_, p)| p.last_send)
+                                .map(|(remote, _)| remote.ip());
+                            // Evict the IP together with its exact-port cancellation records.
+                            if let Some(ip) = oldest {
+                                if permissions.iter().any(|(addr, p)| addr.ip() == ip && p.allows_reply(now)) {
+                                    evicted = true;
+                                    if self.diagnostics.is_some() {
+                                        removed.remember(ip, now, Counter::RecentlyEvicted);
+                                    }
+                                }
+                                permissions.retain(|addr, _| addr.ip() != ip);
+                            }
+                        }
+                        if let Some(metric) = &flow.metric {
+                            metric.add_up(payload.len() as u64);
+                        }
+                        let live = self.diagnostics.as_ref().map(|_| Arc::downgrade(&flow.cancel));
+                        permissions.insert(remote, ConePermission { flow, last_send: now });
+                        drop(inner);
+                        if evicted {
+                            record_counter(self.diagnostics.as_ref(), Counter::AllowedIpEvicted);
+                        }
+                        if let (Some(observer), Some(live)) = (&self.diagnostics, live) {
+                            if sample_path(&mut last_path_sample, now, stun_evidence(remote.port(), &payload)) {
+                                observer.record(Observation::ConeSent {
+                                    client: self.key.client, socket: self.id, live,
+                                });
+                            }
+                        }
+                        deadline = now + CONE_SOCKET_IDLE;
+                    }
+                    Some(ConeMsg::RemoveFlow { flow_id, remote }) => {
+                        if let Some(permission) = permissions.get_mut(&remote)
+                            .filter(|p| p.flow.id == flow_id)
+                        {
+                            // Keep the exact endpoint marked cancelled until expiry so
+                            // another flow to the same IP cannot admit its late replies.
+                            permission.flow.cancel.cancel();
+                            permission.flow.metric = None;
+                        }
+                    }
+                    None => return,
+                },
+                result = socket.recv_from(&mut buf) => {
+                    let Ok((len, source)) = result else { return; };
+                    let Endpoint::Direct { addr: source } = source else { continue; };
+                    if len > UDP_MTU || ConeKey::new(self.key.client, source).is_none() {
+                        continue;
+                    }
+                    let now = Instant::now();
+                    let exact = permissions.get(&source);
+                    let allowed = !exact.is_some_and(|p| p.flow.cancel.is_cancelled())
+                        && permissions.iter().any(|(addr, permission)| {
+                            addr.ip() == source.ip() && permission.allows_reply(now)
+                        });
+                    if let Some(observer) = &self.diagnostics {
+                        if allowed {
+                            stranger_run = None;
+                        } else {
+                            let reason = if exact.is_some_and(|p| p.flow.cancel.is_cancelled()) {
+                                Counter::ExactCancelled
+                            } else if permissions.keys().any(|addr| addr.ip() == source.ip()) {
+                                Counter::PermissionExpired
+                            } else {
+                                removed.reason(source.ip(), now).unwrap_or(Counter::SourceIpUnpermitted)
+                            };
+                            record_counter(Some(observer), reason);
+                            if matches!(reason, Counter::SourceIpUnpermitted)
+                                && removed.complete_at(now)
+                                && permissions.values().any(|p| p.allows_reply(now))
+                            {
+                                if unpermitted_burst(&mut stranger_run, source.ip(), now) {
+                                    observer.record(Observation::AdfBurst { client: self.key.client });
+                                }
+                            } else {
+                                stranger_run = None;
+                            }
+                        }
+                    }
+                    if !allowed { continue; }
+                    if let Ok(packet) = build_udp(source, self.key.client, &buf[..len]) {
+                        let inner = self.pool.0.lock().unwrap();
+                        if inner.generation != self.generation || self.cancel.is_cancelled() {
+                            return;
+                        }
+                        if let Some(permission) = exact {
+                            if permission.flow.cancel.is_cancelled() {
+                                continue;
+                            }
+                            if permission.allows_reply(now) {
+                                if let Some(metric) = &permission.flow.metric {
+                                    metric.add_down(len as u64);
+                                }
+                            }
+                        }
+                        let _ = self.replies.try_send(packet);
+                        deadline = now + CONE_SOCKET_IDLE;
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct ConeFlowHandle {
+    socket: ConeSocketHandle,
+    flow: ConeFlow,
+    remote: SocketAddr,
+}
+
+impl Drop for ConeFlowHandle {
+    fn drop(&mut self) {
+        // Cancellation takes effect even if the bounded mailbox cannot accept RemoveFlow.
+        self.flow.cancel.cancel();
+        let _ = self.socket.uplink.try_send(ConeMsg::RemoveFlow {
+            flow_id: self.flow.id,
+            remote: self.remote,
+        });
+    }
+}
+
+enum RoutedUdpSetup {
+    Cone {
+        key: ConeKey,
+        socket: ConeSocketHandle,
+        transport: Arc<dyn Transport>,
+    },
+    Routed(BoxDatagram),
+}
+
 struct RoutedUdpSession {
     io: UdpSession,
     registration: Arc<UdpRegistration>,
@@ -473,8 +935,73 @@ impl Drop for RemoveUdpRegistration {
 }
 
 /// A bounded table of non-DNS UDP flows keyed by their original TUN addresses.
+fn unpermitted_burst(
+    run: &mut Option<(IpAddr, Instant, u8)>,
+    source: IpAddr,
+    now: Instant,
+) -> bool {
+    let current = run.get_or_insert((source, now, 0));
+    if current.0 != source || now.duration_since(current.1) > Duration::from_secs(3) {
+        *current = (source, now, 0);
+    }
+    current.2 += 1;
+    if current.2 == 3 {
+        *run = None;
+        true
+    } else {
+        false
+    }
+}
+
+#[derive(Default)]
+struct RemovedPermissions {
+    entries: VecDeque<(IpAddr, Instant, Counter)>,
+    incomplete_until: Option<Instant>,
+}
+
+impl RemovedPermissions {
+    fn remember(&mut self, ip: IpAddr, now: Instant, reason: Counter) {
+        if self.entries.len() == 128 {
+            if let Some((_, at, _)) = self.entries.pop_front() {
+                self.incomplete_until = Some(at + CONE_PERMISSION_TTL);
+            }
+        }
+        self.entries.push_back((ip, now, reason));
+    }
+
+    fn reason(&self, ip: IpAddr, now: Instant) -> Option<Counter> {
+        self.entries
+            .iter()
+            .rev()
+            .take_while(|(_, at, _)| now.duration_since(*at) < CONE_PERMISSION_TTL)
+            .find_map(|(old, _, reason)| (*old == ip).then_some(*reason))
+    }
+
+    fn complete_at(&self, now: Instant) -> bool {
+        self.incomplete_until.is_none_or(|until| now >= until)
+    }
+}
+
+fn stun_evidence(port: u16, payload: &[u8]) -> bool {
+    matches!(port, 3478 | 5349 | 19302) || diagnostics::stun_packet(payload)
+}
+
+fn sample_path(last: &mut Option<(Instant, bool)>, now: Instant, stun: bool) -> bool {
+    if last.is_none_or(|(at, observed_stun)| {
+        now.duration_since(at) >= Duration::from_secs(1) || stun && !observed_stun
+    }) {
+        *last = Some((now, stun));
+        true
+    } else {
+        false
+    }
+}
+
 pub(super) struct RoutedUdpTable {
+    pub(super) diagnostics: Option<Observer>,
+    pub(super) fake_ip_enabled: bool,
     sessions: HashMap<UdpKey, RoutedUdpSession>,
+    cone_pool: DirectConePool,
     router: Arc<LineRouter>,
     scene_router: Arc<SceneRouter>,
     dns: Arc<SharedDns>,
@@ -486,6 +1013,12 @@ pub(super) struct RoutedUdpTable {
     idle: Duration,
 }
 
+impl Drop for RoutedUdpTable {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
 impl RoutedUdpTable {
     pub(super) fn new(
         router: Arc<LineRouter>,
@@ -495,7 +1028,10 @@ impl RoutedUdpTable {
         replies: mpsc::Sender<Vec<u8>>,
     ) -> Self {
         Self {
+            diagnostics: None,
+            fake_ip_enabled: true,
             sessions: HashMap::new(),
+            cone_pool: DirectConePool::default(),
             router,
             scene_router,
             dns,
@@ -523,6 +1059,7 @@ impl RoutedUdpTable {
     }
 
     pub(super) fn clear(&mut self) {
+        self.cone_pool.clear();
         self.sessions.clear();
     }
 
@@ -530,6 +1067,7 @@ impl RoutedUdpTable {
         self.sessions.retain(|_, session| {
             !session.io.worker.is_finished() && !session.registration.cancellation.is_cancelled()
         });
+        self.cone_pool.purge_finished();
     }
 
     pub(super) fn forward(&mut self, mut packet: UdpDatagram, raw_packet: Vec<u8>) {
@@ -553,7 +1091,12 @@ impl RoutedUdpTable {
 
         let fake_ip = is_fake_ip(packet.dst.ip());
         let target = if fake_ip {
-            let Some(host) = self.dns.lookup_domain(packet.dst.ip()) else {
+            let Some(host) = self.dns.lookup_flow_domain(
+                packet.src,
+                packet.dst,
+                true,
+                self.diagnostics.as_ref().filter(|_| self.fake_ip_enabled),
+            ) else {
                 udp_fallback(
                     &self.replies,
                     &self.last_fallback_log,
@@ -598,7 +1141,10 @@ impl RoutedUdpTable {
         let pending = Arc::new(());
         let session_pending = Arc::downgrade(&pending);
         let worker = RoutedUdpWorker {
+            diagnostics: self.diagnostics.clone(),
             key,
+            generation: self.cone_pool.generation(),
+            cone_pool: self.cone_pool.clone(),
             target,
             route,
             raw_packet,
@@ -633,7 +1179,10 @@ impl RoutedUdpTable {
 }
 
 struct RoutedUdpWorker {
+    diagnostics: Option<Observer>,
     key: UdpKey,
+    generation: u64,
+    cone_pool: DirectConePool,
     target: Target,
     route: Option<Option<SceneRoute>>,
     raw_packet: Vec<u8>,
@@ -647,15 +1196,16 @@ struct RoutedUdpWorker {
 
 impl RoutedUdpWorker {
     async fn run(
-        self,
+        mut self,
         registration: &UdpRegistration,
         mut uplink: mpsc::Receiver<Vec<u8>>,
         pending: Arc<()>,
         permit: tokio::sync::OwnedSemaphorePermit,
     ) {
         let remote = Endpoint::direct(self.key.remote);
+        let mut process = None;
         let setup = async {
-            let route = match self.route {
+            let route = match self.route.take() {
                 Some(route) => route,
                 None => {
                     self.scene_router
@@ -668,20 +1218,66 @@ impl RoutedUdpWorker {
                         .await
                 }
             };
+            if self.diagnostics.is_some() {
+                process = route
+                    .as_ref()
+                    .and_then(|route| route.process.as_deref())
+                    .map(Arc::<str>::from);
+            }
             let outbound = route.as_ref().map(|route| route.outbound.as_str());
+            let scene = route.as_ref().and_then(|route| route.scene.clone());
+            if matches!(self.target, Target::Ip(_)) {
+                let Some(key) = ConeKey::new(self.key.client, self.key.remote) else {
+                    return Ok(None);
+                };
+                let (plan, line) = self.router.plan_udp_dial_with_line(outbound)?;
+                match plan {
+                    UdpDialPlan::Direct {
+                        requested_name,
+                        transport,
+                    } => {
+                        if !registration.finish_routing(scene, requested_name) {
+                            return Ok(None);
+                        }
+                        return Ok(self
+                            .cone_pool
+                            .get_or_bind(
+                                key,
+                                self.generation,
+                                &transport,
+                                &self.replies,
+                                &registration.cancellation,
+                                self.diagnostics.as_ref(),
+                            )
+                            .await
+                            .map(|socket| RoutedUdpSetup::Cone {
+                                key,
+                                socket,
+                                transport,
+                            }));
+                    }
+                    UdpDialPlan::Routed { requested_name } => {
+                        if !registration.finish_routing(scene, requested_name) {
+                            return Ok(None);
+                        }
+                        return line
+                            .connect_udp_target(&self.target, self.key.remote)
+                            .await
+                            .map(|socket| Some(RoutedUdpSetup::Routed(socket)));
+                    }
+                }
+            }
             let name = self.router.requested_name(outbound)?;
-            if !registration
-                .finish_routing(route.as_ref().and_then(|route| route.scene.clone()), name)
-            {
+            if !registration.finish_routing(scene, name) {
                 return Ok(None);
             }
             self.router
                 .dial_udp_target(outbound, &self.target, self.key.remote)
                 .await
-                .map(|(_, socket)| Some(socket))
+                .map(|(_, socket)| Some(RoutedUdpSetup::Routed(socket)))
         };
         let result = tokio::time::timeout(UDP_SETUP_TIMEOUT, setup).await;
-        let mut socket = match result {
+        let socket = match result {
             Ok(Ok(Some(socket))) => socket,
             Ok(Err(NetError::Unsupported(reason)))
                 if self.key.remote.port() == 443 || is_fake_ip(self.key.remote.ip()) =>
@@ -697,13 +1293,32 @@ impl RoutedUdpWorker {
             }
             _ => return,
         };
-        drop(self.raw_packet);
+        drop(std::mem::take(&mut self.raw_packet));
         drop(pending);
         drop(permit);
 
+        let mut socket = match socket {
+            RoutedUdpSetup::Cone {
+                key,
+                socket,
+                transport,
+            } => {
+                self.run_cone(registration, key, socket, transport, uplink)
+                    .await;
+                return;
+            }
+            RoutedUdpSetup::Routed(socket) => socket,
+        };
         let metric_handle = registration.metric_handle();
         // Allocate a full datagram so an oversized UoT reply can be discarded without losing framing.
         let mut buf = vec![0; usize::from(u16::MAX)];
+        let domain = match &self.target {
+            Target::Domain { host, .. } if self.diagnostics.is_some() => {
+                Some(Arc::<str>::from(host.as_str()))
+            }
+            _ => None,
+        };
+        let mut last_path_sample = None;
         loop {
             let deadline = *self.activity.lock().unwrap() + self.idle;
             tokio::select! {
@@ -721,6 +1336,15 @@ impl RoutedUdpWorker {
                         Ok(Ok(_))
                     ) {
                         return;
+                    }
+                    if let (Some(observer), Some(domain)) = (&self.diagnostics, &domain) {
+                        let stun = stun_evidence(self.key.remote.port(), &payload);
+                        if sample_path(&mut last_path_sample, Instant::now(), stun) {
+                            observer.record(Observation::RoutedSent {
+                                client: self.key.client, domain: domain.clone(), process: process.clone(), stun,
+                                live: Arc::downgrade(&registration.cancellation),
+                            });
+                        }
                     }
                     if let Some(m) = &metric_handle {
                         m.add_up(up_len);
@@ -740,6 +1364,73 @@ impl RoutedUdpWorker {
                 }
             }
             *self.activity.lock().unwrap() = Instant::now();
+        }
+    }
+
+    async fn run_cone(
+        &self,
+        registration: &UdpRegistration,
+        key: ConeKey,
+        socket: ConeSocketHandle,
+        transport: Arc<dyn Transport>,
+        mut uplink: mpsc::Receiver<Vec<u8>>,
+    ) {
+        let id = {
+            let mut inner = self.cone_pool.0.lock().unwrap();
+            let id = inner.next_flow_id;
+            inner.next_flow_id += 1;
+            id
+        };
+        let mut handle = ConeFlowHandle {
+            socket,
+            flow: ConeFlow {
+                id,
+                metric: registration.metric_handle(),
+                cancel: Arc::clone(&registration.cancellation),
+            },
+            remote: self.key.remote,
+        };
+        loop {
+            let deadline = *self.activity.lock().unwrap() + self.idle;
+            let payload = tokio::select! {
+                payload = uplink.recv() => {
+                    let Some(payload) = payload else { return; };
+                    payload
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    if self.activity.lock().unwrap().elapsed() >= self.idle {
+                        return;
+                    }
+                    continue;
+                }
+            };
+            let mut message = ConeMsg::Send {
+                remote: handle.remote,
+                payload,
+                flow: handle.flow.clone(),
+            };
+            // Retry the same packet once if the physical worker exited.
+            if let Err(mpsc::error::TrySendError::Closed(returned)) =
+                handle.socket.uplink.try_send(message)
+            {
+                message = returned;
+                let Some(socket) = self
+                    .cone_pool
+                    .get_or_bind(
+                        key,
+                        self.generation,
+                        &transport,
+                        &self.replies,
+                        &handle.flow.cancel,
+                        self.diagnostics.as_ref(),
+                    )
+                    .await
+                else {
+                    return;
+                };
+                handle.socket = socket;
+                let _ = handle.socket.uplink.try_send(message);
+            }
         }
     }
 }
@@ -894,7 +1585,10 @@ mod tests {
         addr
     }
 
-    async fn socks_line(transport: &Arc<MockTransport>) -> (Line, tokio::task::JoinHandle<()>) {
+    async fn socks_line(
+        transport: &Arc<MockTransport>,
+        expected: Target,
+    ) -> (Line, tokio::task::JoinHandle<()>) {
         let proxy = Endpoint::direct("192.0.2.10:1080".parse::<SocketAddr>().unwrap());
         let relay = Endpoint::direct("192.0.2.10:1081".parse::<SocketAddr>().unwrap());
         let mut listener = transport.listen(proxy).await.unwrap();
@@ -915,9 +1609,8 @@ mod tests {
 
             let mut buf = [0u8; 512];
             let (len, from) = udp.recv_from(&mut buf).await.unwrap();
-            assert_eq!(buf[3], 3);
             let (target, payload) = decode_datagram(&buf[..len]).unwrap();
-            assert_eq!(target, Target::domain(TEST_HOST, 443).unwrap());
+            assert_eq!(target, expected);
             assert_eq!(payload, TEST_PAYLOAD);
             for source in [target, Target::Ip("192.0.2.9:443".parse().unwrap())] {
                 udp.send_to(&encode_datagram(&source, b"reply").unwrap(), from)
@@ -942,7 +1635,7 @@ mod tests {
         tokio::time::timeout(TEST_WAIT, async {
             let transport = Arc::new(MockTransport::new());
             let (line, server) = if socks {
-                socks_line(&transport).await
+                socks_line(&transport, Target::domain(TEST_HOST, 443).unwrap()).await
             } else {
                 direct_line(&transport).await
             };
@@ -972,6 +1665,61 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn bounded_adf_history_tracks_expiry_and_eviction_and_detects_lost_evidence() {
+        let now = Instant::now();
+        let mut removed = RemovedPermissions::default();
+        let old = IpAddr::from([192, 0, 2, 1]);
+        let evicted = IpAddr::from([192, 0, 2, 2]);
+        removed.remember(old, now, Counter::PermissionExpired);
+        removed.remember(evicted, now, Counter::RecentlyEvicted);
+        assert!(matches!(
+            removed.reason(old, now),
+            Some(Counter::PermissionExpired)
+        ));
+        assert!(matches!(
+            removed.reason(evicted, now),
+            Some(Counter::RecentlyEvicted)
+        ));
+        for i in 0..128 {
+            removed.remember(
+                IpAddr::from([198, 51, 100, i]),
+                now,
+                Counter::RecentlyEvicted,
+            );
+        }
+        assert!(removed.reason(old, now).is_none());
+        assert!(!removed.complete_at(now));
+        assert!(removed.complete_at(now + CONE_PERMISSION_TTL));
+    }
+
+    #[test]
+    fn adf_bursts_require_three_consecutive_packets_from_one_source() {
+        let mut run = None;
+        let start = Instant::now();
+        let a = "192.0.2.1".parse().unwrap();
+        let b = "192.0.2.2".parse().unwrap();
+        assert!(!unpermitted_burst(&mut run, a, start));
+        assert!(!unpermitted_burst(&mut run, b, start));
+        assert!(!unpermitted_burst(&mut run, a, start));
+        assert!(!unpermitted_burst(
+            &mut run,
+            a,
+            start + Duration::from_secs(4)
+        ));
+        assert!(!unpermitted_burst(
+            &mut run,
+            a,
+            start + Duration::from_secs(5)
+        ));
+        assert!(unpermitted_burst(
+            &mut run,
+            a,
+            start + Duration::from_secs(7)
+        ));
+        assert!(run.is_none());
     }
 
     #[tokio::test]
@@ -1073,7 +1821,7 @@ mod tests {
         tokio::time::timeout(TEST_WAIT, async {
             let transport = Arc::new(MockTransport::new());
             let (line, server) = if socks {
-                socks_line(&transport).await
+                socks_line(&transport, Target::domain(TEST_HOST, 443).unwrap()).await
             } else {
                 direct_line(&transport).await
             };
@@ -1089,6 +1837,7 @@ mod tests {
                 );
             }
 
+            assert!(table.cone_pool.0.lock().unwrap().sockets.is_empty());
             let records = table.registry.snapshot();
             assert_eq!(records.len(), 1);
             assert_eq!(records[0].target, "udp:udp.example.com:443");
@@ -1116,6 +1865,24 @@ mod tests {
     #[tokio::test]
     async fn routed_fake_ip_socks5_rewrites_replies_and_converges() {
         check_routed_fake_ip(true).await;
+    }
+
+    #[tokio::test]
+    async fn routed_real_ip_proxy_stays_out_of_cone_pool() {
+        tokio::time::timeout(TEST_WAIT, async {
+            let transport = Arc::new(MockTransport::new());
+            let dst = "192.0.2.9:443".parse().unwrap();
+            let src = "10.0.0.1:50000".parse().unwrap();
+            let (line, server) = socks_line(&transport, Target::Ip(dst)).await;
+            let (mut table, mut replies) = test_routed_table(line, "IP-CIDR,192.0.2.0/24");
+            forward_test_packet(&mut table, src, dst);
+            assert_cone_reply(&mut replies, dst, src, b"reply").await;
+            assert!(table.cone_pool.0.lock().unwrap().sockets.is_empty());
+            table.clear();
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -1226,10 +1993,396 @@ mod tests {
         assert_eq!(&reply[48..], &packet);
     }
 
+    async fn recv_mock(socket: &mut BoxDatagram) -> Endpoint {
+        let mut buf = [0; 128];
+        let (len, source) = tokio::time::timeout(TEST_WAIT, socket.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..len], TEST_PAYLOAD);
+        source
+    }
+
+    async fn assert_cone_reply(
+        replies: &mut mpsc::Receiver<Vec<u8>>,
+        source: SocketAddr,
+        client: SocketAddr,
+        payload: &[u8],
+    ) {
+        let packet = tokio::time::timeout(TEST_WAIT, replies.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let reply = parse_udp(&packet).unwrap();
+        assert_eq!(
+            (reply.src, reply.dst, &reply.payload[..]),
+            (source, client, payload)
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_cone_reuses_port_and_filters_unsolicited_ips() {
+        let transport = Arc::new(CountingTransport::new());
+        let (mut table, mut replies) =
+            test_routed_table(Line::direct(transport.clone()), "IP-CIDR,192.0.2.0/24");
+        let diagnostics = Arc::new(diagnostics::DiagnosticsAggregator::default());
+        table.diagnostics = Some(diagnostics.observer());
+        let client = "10.0.0.1:50000".parse().unwrap();
+        let first = "192.0.2.10:1000".parse().unwrap();
+        let second = "192.0.2.11:1000".parse().unwrap();
+        let changed = "192.0.2.10:2000".parse().unwrap();
+        let mut first_peer = transport
+            .inner
+            .bind_udp(Endpoint::direct(first))
+            .await
+            .unwrap();
+        let mut second_peer = transport
+            .inner
+            .bind_udp(Endpoint::direct(second))
+            .await
+            .unwrap();
+        let mut changed_peer = transport
+            .inner
+            .bind_udp(Endpoint::direct(changed))
+            .await
+            .unwrap();
+        let mut stranger = transport
+            .inner
+            .bind_udp(Endpoint::direct(
+                "192.0.2.12:1000".parse::<SocketAddr>().unwrap(),
+            ))
+            .await
+            .unwrap();
+
+        forward_test_packet(&mut table, client, first);
+        forward_test_packet(&mut table, client, second);
+        let mapping = recv_mock(&mut first_peer).await;
+        assert_eq!(recv_mock(&mut second_peer).await, mapping);
+        assert_eq!(transport.binds.load(Ordering::SeqCst), 1);
+
+        for _ in 0..3 {
+            stranger.send_to(b"unsolicited", mapping).await.unwrap();
+        }
+        changed_peer.send_to(b"new port", mapping).await.unwrap();
+        assert_cone_reply(&mut replies, changed, client, b"new port").await;
+        tokio::time::timeout(TEST_WAIT, async {
+            loop {
+                let details = diagnostics.details(None, None);
+                if let Some(alert) = details.summary.top_alerts.first() {
+                    assert_eq!(alert.code, diagnostics::AlertCode::AdfBlockedInbound);
+                    assert_eq!(details.counters[Counter::SourceIpUnpermitted as usize], 3);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_cone_send_never_grants_adf_or_counts_bytes() {
+        use znet_daemon::metrics::{AtomicTraffic, ConnTraffic};
+
+        let pool = DirectConePool::default();
+        let (tx, mut replies) = mpsc::channel(8);
+        let transport = Arc::new(MockTransport::new());
+        let outbound: Arc<dyn Transport> = transport.clone();
+        let client = "10.0.0.1:50000".parse().unwrap();
+        let failed = "192.0.2.10:1000".parse().unwrap();
+        let good = "192.0.2.11:1000".parse().unwrap();
+        let mut good_peer = transport.bind_udp(Endpoint::direct(good)).await.unwrap();
+        let cancel = Cancellation::new();
+        let socket = pool
+            .get_or_bind(
+                ConeKey::new(client, good).unwrap(),
+                pool.generation(),
+                &outbound,
+                &tx,
+                &cancel,
+                None,
+            )
+            .await
+            .unwrap();
+        let failed_traffic = ConnTraffic::new();
+        for (id, remote, conn) in [
+            (1, failed, failed_traffic.clone()),
+            (2, good, ConnTraffic::new()),
+        ] {
+            assert!(socket
+                .uplink
+                .try_send(ConeMsg::Send {
+                    remote,
+                    payload: TEST_PAYLOAD.to_vec(),
+                    flow: ConeFlow {
+                        id,
+                        cancel: cancel.clone(),
+                        metric: Some(MetricHandle {
+                            conn,
+                            proxy_total: Arc::default(),
+                            proxy_origin: Arc::<AtomicTraffic>::default(),
+                            outbound: None,
+                            scene: None,
+                        }),
+                    },
+                })
+                .is_ok());
+        }
+        let mapping = recv_mock(&mut good_peer).await;
+        let mut failed_peer = transport.bind_udp(Endpoint::direct(failed)).await.unwrap();
+        failed_peer.send_to(b"failed", mapping).await.unwrap();
+        good_peer.send_to(b"good", mapping).await.unwrap();
+        assert_cone_reply(&mut replies, good, client, b"good").await;
+        assert_eq!(failed_traffic.totals(), (0, 0));
+        pool.clear();
+    }
+
+    #[tokio::test]
+    async fn cone_converge_isolates_late_replies_even_on_same_ip() {
+        let transport = Arc::new(MockTransport::new());
+        let (mut table, mut replies) =
+            test_routed_table(Line::direct(transport.clone()), "IP-CIDR,192.0.2.0/24");
+        let client = "10.0.0.1:50000".parse().unwrap();
+        let first = "192.0.2.10:1000".parse().unwrap();
+        let second = "192.0.2.10:2000".parse().unwrap();
+        let mut first_peer = transport.bind_udp(Endpoint::direct(first)).await.unwrap();
+        let mut second_peer = transport.bind_udp(Endpoint::direct(second)).await.unwrap();
+        forward_test_packet(&mut table, client, first);
+        forward_test_packet(&mut table, client, second);
+        let mapping = recv_mock(&mut first_peer).await;
+        assert_eq!(recv_mock(&mut second_peer).await, mapping);
+        let target = format!("udp:{first}");
+        assert_eq!(
+            table
+                .registry
+                .converge_where("test", |record| record.target == target),
+            1
+        );
+
+        first_peer
+            .send_to(b"late before cleanup", mapping)
+            .await
+            .unwrap();
+        second_peer.send_to(b"active", mapping).await.unwrap();
+        assert_cone_reply(&mut replies, second, client, b"active").await;
+        table.purge_finished();
+        first_peer
+            .send_to(b"late after cleanup", mapping)
+            .await
+            .unwrap();
+        second_peer.send_to(b"still active", mapping).await.unwrap();
+        assert_cone_reply(&mut replies, second, client, b"still active").await;
+        assert_eq!(table.sessions.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cone_bind_singleflight_failure_and_generation_reset() {
+        let transport = Arc::new(CountingTransport {
+            bind_gate: Some(Semaphore::new(0)),
+            ..CountingTransport::new()
+        });
+        let outbound: Arc<dyn Transport> = transport.clone();
+        let pool = DirectConePool::default();
+        let (tx, _replies) = mpsc::channel(8);
+        let generation = pool.generation();
+        let cancel = Cancellation::new();
+        let client = "10.0.0.1:50000".parse().unwrap();
+        let remote = "192.0.2.10:1000".parse().unwrap();
+        let key = ConeKey::new(client, remote).unwrap();
+        let gate = transport.bind_gate.as_ref().unwrap();
+        let bind = |generation| pool.get_or_bind(key, generation, &outbound, &tx, &cancel, None);
+
+        transport.fail_first_bind.store(1, Ordering::SeqCst);
+        gate.add_permits(1);
+        let (one, two) = tokio::join!(bind(generation), bind(generation));
+        assert!(one.is_none() && two.is_none());
+        assert_eq!(transport.binds.load(Ordering::SeqCst), 1);
+
+        gate.add_permits(1);
+        let (one, two) = tokio::join!(bind(generation), bind(generation));
+        let (one, two) = (one.unwrap(), two.unwrap());
+        assert!(one.uplink.same_channel(&two.uplink));
+        assert_eq!(transport.binds.load(Ordering::SeqCst), 2);
+        pool.clear();
+
+        let pending_generation = pool.generation();
+        let (old, new) = tokio::join!(bind(pending_generation), async {
+            tokio::task::yield_now().await;
+            assert_eq!(transport.binds.load(Ordering::SeqCst), 3);
+            pool.clear();
+            assert!(bind(pending_generation).await.is_none());
+            gate.add_permits(1);
+            bind(pool.generation()).await.unwrap()
+        });
+        assert!(old.is_none());
+        assert!(one.uplink.is_closed());
+        assert!(!new.uplink.is_closed());
+        assert_eq!(transport.binds.load(Ordering::SeqCst), 4);
+        assert!(pool.0.lock().unwrap().sockets.contains_key(&key));
+        pool.clear();
+    }
+
+    #[tokio::test]
+    async fn cone_clear_discards_queued_datagrams_from_old_socket() {
+        let transport = Arc::new(MockTransport::new());
+        let (mut table, mut replies) =
+            test_routed_table(Line::direct(transport.clone()), "IP-CIDR,192.0.2.0/24");
+        let client = "10.0.0.1:50000".parse().unwrap();
+        let remote = "192.0.2.10:1000".parse().unwrap();
+        let mut peer = transport.bind_udp(Endpoint::direct(remote)).await.unwrap();
+        forward_test_packet(&mut table, client, remote);
+        let old = recv_mock(&mut peer).await;
+        peer.send_to(b"stale", old).await.unwrap();
+        table.clear();
+
+        forward_test_packet(&mut table, client, remote);
+        let new = recv_mock(&mut peer).await;
+        assert_ne!(old, new);
+        peer.send_to(b"current", new).await.unwrap();
+        assert_cone_reply(&mut replies, remote, client, b"current").await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cone_socket_idle_rebuilds_for_a_surviving_logical_flow() {
+        let transport = Arc::new(CountingTransport::new());
+        let (mut table, mut replies) =
+            test_routed_table(Line::direct(transport.clone()), "IP-CIDR6,2001:db8::/32");
+        // Keep this logical flow alive across the physical deadline to exercise Closed retry.
+        table.idle = CONE_SOCKET_IDLE + ROUTED_UDP_IDLE;
+        let client = "[2001:db8::1]:50000".parse().unwrap();
+        let remote = "[2001:db8::2]:1000".parse().unwrap();
+        let mut peer = transport
+            .inner
+            .bind_udp(Endpoint::direct(remote))
+            .await
+            .unwrap();
+        forward_test_packet(&mut table, client, remote);
+        let old = recv_mock(&mut peer).await;
+        tokio::time::advance(CONE_SOCKET_IDLE).await;
+        tokio::task::yield_now().await;
+        table.purge_finished();
+        assert!(table.cone_pool.0.lock().unwrap().sockets.is_empty());
+        assert_eq!(table.sessions.len(), 1);
+
+        forward_test_packet(&mut table, client, remote);
+        let new = recv_mock(&mut peer).await;
+        assert_ne!(old, new);
+        peer.send_to(b"rebuilt", new).await.unwrap();
+        assert_cone_reply(&mut replies, remote, client, b"rebuilt").await;
+        assert_eq!(transport.binds.load(Ordering::SeqCst), 2);
+        assert_eq!(table.registry.snapshot().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cone_logical_idle_releases_permission_and_preserves_mapping() {
+        let transport = Arc::new(CountingTransport::new());
+        let (mut table, mut replies) =
+            test_routed_table(Line::direct(transport.clone()), "IP-CIDR,192.0.2.0/24");
+        let client = "10.0.0.1:50000".parse().unwrap();
+        let remote = "192.0.2.10:1000".parse().unwrap();
+        let mut peer = transport
+            .inner
+            .bind_udp(Endpoint::direct(remote))
+            .await
+            .unwrap();
+        forward_test_packet(&mut table, client, remote);
+        let mapping = recv_mock(&mut peer).await;
+
+        tokio::time::advance(ROUTED_UDP_IDLE).await;
+        tokio::task::yield_now().await;
+        table.purge_finished();
+        assert!(table.sessions.is_empty());
+        assert!(table.registry.is_empty());
+        assert_eq!(table.cone_pool.0.lock().unwrap().sockets.len(), 1);
+        peer.send_to(b"late", mapping).await.unwrap();
+        assert!(tokio::time::timeout(TEST_WAIT, replies.recv())
+            .await
+            .is_err());
+
+        forward_test_packet(&mut table, client, remote);
+        assert_eq!(recv_mock(&mut peer).await, mapping);
+        assert_eq!(transport.binds.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cone_pool_caps_ready_and_pending_sockets() {
+        let transport = Arc::new(CountingTransport::new());
+        let outbound: Arc<dyn Transport> = transport.clone();
+        let pool = DirectConePool::default();
+        let cancel = Cancellation::new();
+        let (tx, _replies) = mpsc::channel(8);
+        let key = |port| {
+            ConeKey::new(
+                SocketAddr::from(([10, 0, 0, 1], port)),
+                "192.0.2.10:1000".parse().unwrap(),
+            )
+            .unwrap()
+        };
+        let bind = |port| pool.get_or_bind(key(port), 0, &outbound, &tx, &cancel, None);
+        let mut active = Vec::new();
+        for port in 1..=CONE_POOL_CAPACITY as u16 {
+            active.push(bind(port).await.unwrap());
+        }
+        let extra_port = CONE_POOL_CAPACITY as u16 + 1;
+        assert!(bind(extra_port).await.is_none());
+        assert_eq!(transport.binds.load(Ordering::SeqCst), CONE_POOL_CAPACITY);
+        assert_eq!(pool.0.lock().unwrap().rejected_binds, 1);
+        active.pop();
+        assert!(bind(extra_port).await.is_some());
+        assert_eq!(pool.0.lock().unwrap().sockets.len(), CONE_POOL_CAPACITY);
+        pool.clear();
+
+        let hanging = Arc::new(CountingTransport {
+            bind_gate: Some(Semaphore::new(0)),
+            ..CountingTransport::new()
+        });
+        let outbound: Arc<dyn Transport> = hanging.clone();
+        let generation = pool.generation();
+        let mut pending = JoinSet::new();
+        for port in 1..=CONE_PENDING_BINDS as u16 {
+            let (pool, outbound, tx, cancel) =
+                (pool.clone(), outbound.clone(), tx.clone(), cancel.clone());
+            let key = key(port);
+            pending.spawn(async move {
+                pool.get_or_bind(key, generation, &outbound, &tx, &cancel, None)
+                    .await
+            });
+        }
+        while hanging.binds.load(Ordering::SeqCst) < CONE_PENDING_BINDS {
+            tokio::task::yield_now().await;
+        }
+        assert!(pool
+            .get_or_bind(key(extra_port), generation, &outbound, &tx, &cancel, None)
+            .await
+            .is_none());
+        assert_eq!(pool.0.lock().unwrap().sockets.len(), CONE_PENDING_BINDS);
+        assert_eq!(pool.0.lock().unwrap().rejected_binds, 2);
+        while let Some(result) = pending.join_next().await {
+            assert!(result.unwrap().is_none());
+        }
+        // Waiter deadlines start before the spawned bind tasks begin polling.
+        tokio::time::advance(UDP_SETUP_TIMEOUT).await;
+        tokio::task::yield_now().await;
+        assert!(pool.0.lock().unwrap().sockets.is_empty());
+    }
+
+    #[test]
+    fn cone_key_rejects_mixed_families_and_mapped_ipv6() {
+        let v4 = "10.0.0.1:50000".parse().unwrap();
+        let v6 = "[2001:db8::1]:50000".parse().unwrap();
+        let mapped = "[::ffff:10.0.0.1]:50000".parse().unwrap();
+        assert!(!ConeKey::new(v4, v4).unwrap().is_ipv6);
+        assert!(ConeKey::new(v6, v6).unwrap().is_ipv6);
+        for (client, remote) in [(v4, v6), (v6, v4), (v6, mapped), (mapped, v6)] {
+            assert!(ConeKey::new(client, remote).is_none());
+        }
+    }
+
     struct CountingTransport {
         inner: MockTransport,
         binds: AtomicUsize,
         fail_first_bind: AtomicUsize,
+        bind_gate: Option<Semaphore>,
     }
 
     impl CountingTransport {
@@ -1238,6 +2391,7 @@ mod tests {
                 inner: MockTransport::new(),
                 binds: AtomicUsize::new(0),
                 fail_first_bind: AtomicUsize::new(0),
+                bind_gate: None,
             }
         }
     }
@@ -1253,12 +2407,16 @@ mod tests {
             self.inner.listen(local)
         }
         fn bind_udp(&self, local: Endpoint) -> BoxFuture<'_, NetResult<BoxDatagram>> {
-            self.binds.fetch_add(1, Ordering::SeqCst);
-            if self.fail_first_bind.load(Ordering::SeqCst) > 0 {
-                self.fail_first_bind.fetch_sub(1, Ordering::SeqCst);
-                return Box::pin(async { Err(NetError::Io(std::io::Error::other("bind failed"))) });
-            }
-            self.inner.bind_udp(local)
+            Box::pin(async move {
+                self.binds.fetch_add(1, Ordering::SeqCst);
+                if let Some(gate) = &self.bind_gate {
+                    gate.acquire().await.unwrap().forget();
+                }
+                if self.fail_first_bind.swap(0, Ordering::SeqCst) > 0 {
+                    return Err(NetError::Io(std::io::Error::other("bind failed")));
+                }
+                self.inner.bind_udp(local).await
+            })
         }
     }
 

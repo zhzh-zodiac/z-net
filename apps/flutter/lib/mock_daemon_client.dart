@@ -518,6 +518,16 @@ class MockDaemonClient implements DaemonClient {
   }
 
   @override
+  Future<DiagnosticsDetail> fetchDiagnostics({
+    int? limit,
+    String? alertId,
+  }) async => throw const DaemonException('演示模式未提供诊断数据');
+
+  @override
+  Future<void> addFakeIpFilter(String pattern) async =>
+      throw const DaemonException('演示模式无法修改 Fake-IP 过滤');
+
+  @override
   Future<Map<String, dynamic>> status() async => {
     'phase': _takeover ? 'running' : 'paused',
     'takeover': _takeover,

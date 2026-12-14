@@ -58,6 +58,260 @@ extension _ConsolePageExt on _DashboardState {
     ],
   );
 
+  Widget _diagnosticsCard(DiagnosticsSummary diagnostics, ZnetPalette palette) {
+    final (label, color) = switch (diagnostics.health) {
+      'healthy' => ('健康', palette.accent),
+      'degraded' => ('有告警', palette.amber),
+      'unhealthy' => ('异常', Theme.of(context).colorScheme.error),
+      _ => ('未知', palette.textMuted),
+    };
+    return Card(
+      child: ListTile(
+        key: const Key('diagnostics-summary'),
+        leading: Icon(Icons.monitor_heart_outlined, color: color),
+        title: Text('诊断 · $label'),
+        subtitle: diagnostics.activeCount == 0
+            ? null
+            : Text(
+                [
+                  '${diagnostics.activeCount} 条活动告警',
+                  if (diagnostics.topAlerts.isNotEmpty)
+                    diagnostics.topAlerts.first.summary,
+                ].join(' · '),
+              ),
+        trailing: const Icon(Icons.chevron_right),
+        onTap: _showDiagnostics,
+      ),
+    );
+  }
+
+  Future<void> _showDiagnostics() async {
+    final session = _diagnosticsSession;
+    var future = fetchDiagnostics(limit: 256);
+    final applied = <String>{};
+    String? applying;
+    String? feedback;
+    bool failed = false;
+    Future<void> applyFilter(
+      String pattern,
+      BuildContext dialogContext,
+      StateSetter update,
+    ) async {
+      if (!mounted ||
+          !dialogContext.mounted ||
+          session != _diagnosticsSession) {
+        return;
+      }
+      update(() {
+        applying = pattern;
+        feedback = null;
+      });
+      try {
+        await addFakeIpFilter(pattern);
+        if (!mounted ||
+            !dialogContext.mounted ||
+            session != _diagnosticsSession) {
+          return;
+        }
+        update(() {
+          future = fetchDiagnostics(limit: 256);
+          applied.add(pattern);
+          failed = false;
+          feedback = '已加入 Fake-IP 过滤：$pattern';
+          applying = null;
+        });
+      } catch (error) {
+        if (!mounted ||
+            !dialogContext.mounted ||
+            session != _diagnosticsSession) {
+          return;
+        }
+        update(() {
+          failed = true;
+          feedback = '加入过滤失败：$error';
+          applying = null;
+        });
+      }
+    }
+
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => ValueListenableBuilder<int>(
+        valueListenable: _diagnosticsSessionChanges,
+        builder: (context, _, _) => _diagnosticsSession != session
+            ? AlertDialog(
+                title: const Text('诊断详情'),
+                content: const Text('诊断会话已更换，请重新打开详情'),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(dialogContext),
+                    child: const Text('关闭'),
+                  ),
+                ],
+              )
+            : StatefulBuilder(
+                builder: (dialogContext, update) => AlertDialog(
+                  title: const Text('诊断详情'),
+                  scrollable: true,
+                  content: SizedBox(
+                    width: 560,
+                    child: FutureBuilder<DiagnosticsDetail>(
+                      future: future,
+                      builder: (context, snapshot) {
+                        if (snapshot.connectionState ==
+                            ConnectionState.waiting) {
+                          return const Center(
+                            child: CircularProgressIndicator(),
+                          );
+                        }
+                        if (snapshot.hasError) {
+                          return Text('读取诊断失败：${snapshot.error}');
+                        }
+                        final detail = snapshot.data;
+                        if (detail == null) {
+                          return const Center(
+                            child: CircularProgressIndicator(),
+                          );
+                        }
+                        final active = detail.alerts.where(
+                          (alert) => alert.state == 'active',
+                        );
+                        final recovered =
+                            detail.alerts
+                                .where((alert) => alert.state == 'recovered')
+                                .toList()
+                              ..sort(
+                                (a, b) => b.lastSeenMillis.compareTo(
+                                  a.lastSeenMillis,
+                                ),
+                              );
+                        final alertsById = {
+                          for (final alert in detail.alerts) alert.id: alert,
+                        };
+                        return Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text('${detail.summary.activeCount} 条活动告警'),
+                            for (final alert in active)
+                              _diagnosticAlert(
+                                alert,
+                                alertsById,
+                                action: (pattern) => OutlinedButton(
+                                  onPressed:
+                                      applying != null ||
+                                          applied.contains(pattern)
+                                      ? null
+                                      : () => applyFilter(
+                                          pattern,
+                                          dialogContext,
+                                          update,
+                                        ),
+                                  child: Text(
+                                    applying == pattern
+                                        ? '正在加入过滤…'
+                                        : applied.contains(pattern)
+                                        ? '已加入过滤'
+                                        : '一键加入过滤',
+                                  ),
+                                ),
+                              ),
+                            const SizedBox(height: 12),
+                            Text(
+                              '近期恢复记录',
+                              style: Theme.of(context).textTheme.titleSmall,
+                            ),
+                            if (recovered.isEmpty) const Text('暂无恢复记录'),
+                            for (final alert in recovered)
+                              _diagnosticAlert(alert, alertsById),
+                            _diagnosticEvidence(detail),
+                          ],
+                        );
+                      },
+                    ),
+                  ),
+                  actions: [
+                    if (feedback case final message?)
+                      Text(
+                        message,
+                        style: TextStyle(
+                          color: failed
+                              ? Theme.of(dialogContext).colorScheme.error
+                              : null,
+                        ),
+                      ),
+                    TextButton(
+                      onPressed: () => Navigator.pop(dialogContext),
+                      child: const Text('关闭'),
+                    ),
+                  ],
+                ),
+              ),
+      ),
+    );
+  }
+
+  Widget _diagnosticAlert(
+    AlertSummary alert,
+    Map<String, AlertSummary> alertsById, {
+    Widget Function(String pattern)? action,
+  }) {
+    final relatedId = alert.relatedAlertId;
+    final confidence = switch (alert.confidence) {
+      'confirmed' => '已确认',
+      'suspected' => '疑似',
+      _ => alert.confidence,
+    };
+    final pattern = alert.suggestedAction?.kind == 'add_fake_ip_filter'
+        ? alert.suggestedAction?.pattern
+        : null;
+    return Padding(
+      padding: const EdgeInsets.only(top: 10),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(alert.summary, style: Theme.of(context).textTheme.titleSmall),
+          Text('范围 ${alert.scope} · ${alert.occurrences} 次'),
+          Text('首次 ${_diagnosticTime(alert.firstSeenMillis)}'),
+          Text('最近 ${_diagnosticTime(alert.lastSeenMillis)}'),
+          Text('判定依据 · $confidence · ${alert.code}'),
+          if (relatedId != null)
+            Text('关联告警 · ${alertsById[relatedId]?.summary ?? relatedId}'),
+          if (pattern != null && action != null) ...[
+            Text('Fake-IP 过滤规则 · $pattern'),
+            action(pattern),
+          ],
+        ],
+      ),
+    );
+  }
+
+  String _diagnosticTime(int millis) =>
+      DateTime.fromMillisecondsSinceEpoch(millis).toString().split('.').first;
+
+  Widget _diagnosticEvidence(DiagnosticsDetail detail) => ExpansionTile(
+    title: const Text('诊断计数与出口观测'),
+    tilePadding: EdgeInsets.zero,
+    expandedCrossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      for (var i = 0; i < detail.counterNames.length; i++)
+        Text('${detail.counterNames[i]} · ${detail.counters[i]}'),
+      Text('丢弃观测 · ${detail.droppedObservations}'),
+      for (final exit in detail.directExits) ...[
+        Text('${exit['interface']} · ${exit['last_line']}'),
+        for (final (label, field) in const [
+          ('最近窗口', 'latest_window'),
+          ('近 2 分钟', 'last_two_minutes'),
+          ('近 10 分钟', 'last_ten_minutes'),
+        ])
+          if (exit[field] case final Map counts)
+            Text(
+              '$label · 已连接 ${counts['connected']} · '
+              '超时 ${counts['timeouts']} · 其他错误 ${counts['other_errors']}',
+            ),
+      ],
+    ],
+  );
+
   Widget _hero() {
     final palette = ZnetColors.of(context);
     final phase = _status['phase'];
@@ -361,6 +615,10 @@ extension _ConsolePageExt on _DashboardState {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _hero(),
+        if (_diagnostics case final diagnostics?) ...[
+          const SizedBox(height: 8),
+          _diagnosticsCard(diagnostics, palette),
+        ],
         const SizedBox(height: 18),
         if (showExitSuggestion)
           Card(
@@ -845,24 +1103,35 @@ extension _ConsolePageExt on _DashboardState {
     final target = picked.region == null
         ? 'sub:$id'
         : 'sub:$id:${picked.region}';
-    final scope = subscriptionRegionLabel(sub, picked.region);
-    final node = picked.node == null
-        ? null
-        : subscriptionNodes(
-            sub,
-          ).where((n) => n['outbound_name'] == picked.node).firstOrNull;
-    final message = picked.node == null
-        ? '${sub['name']}（$scope）已切回自动选优并设为默认出口'
-        : '${sub['name']} 已锁定「${subscriptionNodeName(picked.node!, node)}」并设为默认出口';
-    return _action(() async {
-      await _client.subscriptionSelect(
+    final currentExit = '${_status['exit'] ?? ''}';
+    final isDefault = currentExit == target;
+    final scope = picked.region == null
+        ? '全部地区'
+        : subscriptionRegionLabel(sub, picked.region);
+    final node = subscriptionNodes(
+      sub,
+    ).where((n) => n['outbound_name'] == picked.node).firstOrNull;
+    final selection = picked.node == null
+        ? '自动选优'
+        : subscriptionNodeName(picked.node!, node);
+    final message = '已将「${sub['name']}（$scope）」切换为「$selection」';
+    return _action(
+      () => _client.subscriptionSelect(
         id: id,
         region: picked.region,
         mode: picked.node == null ? 'auto-urltest' : 'manual-select',
         node: picked.node,
-      );
-      return _client.exitSet(target);
-    }, (_) => message);
+      ),
+      (_) => isDefault
+          ? '$message（当前默认出口已生效）'
+          : '$message，当前默认出口仍为「${_targetLabel(currentExit).title}」',
+      action: isDefault
+          ? null
+          : SnackBarAction(
+              label: '设为默认',
+              onPressed: () => _setDefaultTarget(target),
+            ),
+    );
   }
 
   Widget _subSceneEditorFields(
@@ -1101,7 +1370,10 @@ extension _ConsolePageExt on _DashboardState {
                   Expanded(
                     child: Align(
                       alignment: Alignment.centerLeft,
-                      child: _routePill('→ ${_targetLabel('${scene['outbound']}').title}', palette),
+                      child: _routePill(
+                        '→ ${_targetLabel('${scene['outbound']}').title}',
+                        palette,
+                      ),
                     ),
                   ),
                   const SizedBox(width: 8),
@@ -1183,10 +1455,15 @@ extension _ConsolePageExt on _DashboardState {
 
   // ------------------------------------------------- 一体化默认出口与线路面板
 
-  Widget _defaultExitAction(String target, bool selected, ZnetPalette palette) {
+  Widget _defaultExitAction(
+    String target,
+    bool selected,
+    ZnetPalette palette, {
+    String? scope,
+  }) {
     if (selected) {
       return _microTag(
-        '当前默认',
+        scope == null ? '当前默认' : '当前默认 · $scope',
         palette.accent,
         border: palette.accentBorder,
         fill: palette.accentSoft,
@@ -1201,9 +1478,11 @@ extension _ConsolePageExt on _DashboardState {
 
   Widget _subscriptionRow(Map<String, dynamic> sub) {
     final palette = ZnetColors.of(context);
-    final group = 'sub:${sub['id']}';
+    final id = '${sub['id']}';
+    final group = 'sub:$id';
+    final regions = subscriptionRegions(sub);
     final currentExit = '${_status['exit'] ?? ''}';
-    final selected = targetSubscriptionId(currentExit) == sub['id'];
+    final selected = targetSubscriptionId(currentExit) == id;
     final activeRegion = selected ? targetRegion(currentExit) : null;
     final activeGroup = activeRegion == null ? group : '$group:$activeRegion';
     final locked = currentExit.startsWith('$group/')
@@ -1233,12 +1512,42 @@ extension _ConsolePageExt on _DashboardState {
         if (current != null) '当前 ${current['raw_name']}',
       ],
     ].join(' · ');
+    final sceneNames = [
+      for (final scene in _scenes)
+        if (scene['enabled'] == true &&
+            targetSubscriptionId('${scene['outbound']}') == id)
+          '${scene['name']}',
+    ];
     final ms = current?['latency_ms'] as num?;
     final actions = Wrap(
       alignment: WrapAlignment.end,
       crossAxisAlignment: WrapCrossAlignment.center,
       children: [
-        _defaultExitAction(group, selected, palette),
+        _defaultExitAction(
+          group,
+          selected,
+          palette,
+          scope: activeRegion == null
+              ? '全部地区'
+              : subscriptionRegionLabel(sub, activeRegion),
+        ),
+        if (regions.isNotEmpty)
+          PopupMenuButton<String>(
+            key: Key('exit-region-menu-$id'),
+            tooltip: '选择默认出口地区范围',
+            icon: const Icon(Icons.arrow_drop_down, size: 18),
+            enabled: !_busy,
+            initialValue: selected ? activeGroup : null,
+            onSelected: _setDefaultTarget,
+            itemBuilder: (context) => [
+              PopupMenuItem(value: group, child: const Text('全部地区')),
+              for (final region in regions)
+                PopupMenuItem(
+                  value: '$group:${region['code']}',
+                  child: Text('${region['label']}'),
+                ),
+            ],
+          ),
         TextButton(
           key: Key('pick-subscription-${sub['id']}'),
           onPressed: _busy
@@ -1248,6 +1557,7 @@ extension _ConsolePageExt on _DashboardState {
                     context,
                     subscription: sub,
                     currentExit: currentExit,
+                    currentExitLabel: _targetLabel(currentExit).title,
                   );
                   if (mounted && picked != null) {
                     await _selectSubscriptionNode(sub, picked);
@@ -1284,7 +1594,7 @@ extension _ConsolePageExt on _DashboardState {
       ),
       child: LayoutBuilder(
         builder: (context, constraints) {
-          final wide = constraints.maxWidth >= 420;
+          final wide = constraints.maxWidth >= 480;
           return Column(
             crossAxisAlignment: CrossAxisAlignment.end,
             children: [
@@ -1314,6 +1624,16 @@ extension _ConsolePageExt on _DashboardState {
                             color: palette.textMuted,
                           ),
                         ),
+                        if (sceneNames.isNotEmpty)
+                          Text(
+                            '被 ${sceneNames.first}${sceneNames.length > 1 ? ' 等' : ''}使用',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: monoStyle(
+                              fontSize: 10,
+                              color: palette.textMuted,
+                            ),
+                          ),
                       ],
                     ),
                   ),
@@ -1338,6 +1658,10 @@ extension _ConsolePageExt on _DashboardState {
 
   Widget _outboundPanel() {
     final palette = ZnetColors.of(context);
+    final currentExit = _status['exit'] as String?;
+    final defaultLabel = currentExit == null
+        ? '未设置'
+        : _targetLabel(currentExit).title;
     final rows = _routeRows;
     final latency = _nodeLatency;
     final nodes = _groups
@@ -1348,15 +1672,30 @@ extension _ConsolePageExt on _DashboardState {
       Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Align(
-            alignment: Alignment.centerRight,
-            child: TextButton.icon(
-              key: const Key('import-subscription'),
-              onPressed: () => showSubscriptionImport(context, _client, () {
-                _refresh(silent: true);
-              }),
-              icon: const Icon(Icons.playlist_add, size: 16),
-              label: const Text('导入订阅'),
+          Padding(
+            padding: const EdgeInsets.only(left: 14),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    '当前默认：$defaultLabel',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: palette.textSecondary,
+                    ),
+                  ),
+                ),
+                TextButton.icon(
+                  key: const Key('import-subscription'),
+                  onPressed: () => showSubscriptionImport(context, _client, () {
+                    _refresh(silent: true);
+                  }),
+                  icon: const Icon(Icons.playlist_add, size: 16),
+                  label: const Text('导入订阅'),
+                ),
+              ],
             ),
           ),
           for (final sub in _subscriptions.where((s) => s['enabled'] == true))
@@ -1392,7 +1731,8 @@ extension _ConsolePageExt on _DashboardState {
             final obSpeed =
                 ((obMetric?['up_bps'] as num?) ?? 0) +
                 ((obMetric?['down_bps'] as num?) ?? 0);
-            final hasObTraffic = obMetric != null && (obTotal > 0 || obSpeed > 0);
+            final hasObTraffic =
+                obMetric != null && (obTotal > 0 || obSpeed > 0);
             final obHint = !hasObTraffic
                 ? null
                 : obSpeed > 0

@@ -175,6 +175,10 @@ impl FakeIpDns {
         self.pool.clear()
     }
 
+    pub fn clear_cache_at(&mut self, now_millis: i64) -> usize {
+        self.pool.clear_at(now_millis)
+    }
+
     /// 回收过期条目。
     pub fn purge_expired(&mut self, now_millis: i64) -> usize {
         self.pool.purge_expired(now_millis)

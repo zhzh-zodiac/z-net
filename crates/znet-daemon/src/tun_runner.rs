@@ -28,6 +28,7 @@ use super::tun_common::{
     spawn_magic_dns, DnsJobs, RoutedUdpTable, UdpSessionTable,
 };
 use super::*;
+use znet_daemon::diagnostics::{Observation, Probe};
 
 const NETWORK_MONITOR_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -99,6 +100,10 @@ pub(super) enum HealthCheck {
     Healthy,
     /// 检测到丢失/漂移的路由并已原地补回。
     Healed(String),
+    #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+    Mismatch(String),
+    #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+    Unverified(String),
     /// 物理出口发生变化，无需重建 TUN，只需热更新 `OsTransport` 与上游 DNS（如 Windows）。
     PhysicalRefreshed(PhysicalEndpoint),
     /// 物理网卡或网关变化，需要退出本轮接管并重新下发（如 macOS 切换网卡/网关同步切 DNS）。
@@ -557,6 +562,7 @@ async fn data_loop(
     let mut active_runtime = Arc::clone(&runtime);
     let mut dns = active_runtime.dns_interceptor();
     let mut active_epoch = None;
+    let mut diagnostics_scope: Arc<str> = Arc::from("physical");
     let mut dns_enabled = config.dns.enabled;
     let active_config = Arc::new(RwLock::new(config.clone()));
     let tracked_physical = Arc::new(RwLock::new(initial_physical));
@@ -574,6 +580,7 @@ async fn data_loop(
     let mut dns_generation = 0u64;
     let mut active_network_generation = recovery.network_generation.load(Ordering::Acquire);
     let mut dns_recovering = false;
+    let mut publish_network_observer = false;
     let mut tick = tokio::time::interval(Duration::from_millis(10));
 
     let recovery_interval = config.daemon.recovery_poll().max(Duration::from_secs(2));
@@ -592,14 +599,19 @@ async fn data_loop(
         }
         let next_epoch = state.epoch();
         let network_generation = recovery.network_generation.load(Ordering::Acquire);
-        if Some(next_epoch) != active_epoch || network_generation != active_network_generation {
+        if network_generation != active_network_generation {
+            routed_udp.clear();
+            while reply_rx.try_recv().is_ok() {}
+        }
+        let refresh_runtime = Some(next_epoch) != active_epoch;
+        if refresh_runtime || network_generation != active_network_generation {
             active_network_generation = network_generation;
             dns_generation = dns_generation.wrapping_add(1);
             dns_jobs.abort_all();
             direct_dns_udp.clear();
             (direct_dns_udp, direct_dns_replies) = direct_dns_session(&transport);
         }
-        if Some(next_epoch) != active_epoch {
+        if refresh_runtime {
             if let Some(current) = state.runtime() {
                 if backend.takeover_config_changed(config, current.config()) {
                     return Ok(());
@@ -615,6 +627,24 @@ async fn data_loop(
                 active_runtime = current;
             }
             active_epoch = Some(next_epoch);
+        }
+        if refresh_runtime || publish_network_observer {
+            diagnostics_scope = tracked_physical
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map_or_else(|| Arc::from("physical"), |ep| Arc::from(ep.name.as_str()));
+            if publish_network_observer {
+                state.diagnostics.advance_network();
+            }
+            let observer = state.diagnostics.observer();
+            tcp.set_diagnostics(observer.clone(), diagnostics_scope.clone(), dns_enabled);
+            routed_udp.diagnostics = Some(observer);
+            routed_udp.fake_ip_enabled = dns_enabled;
+            if publish_network_observer {
+                publish_network_observer = false;
+                recovery.overlay_reprobe_notify.notify_one();
+            }
         }
         tokio::select! {
             _ = shutdown_signal() => {
@@ -651,7 +681,9 @@ async fn data_loop(
             }
             reply = reply_rx.recv() => {
                 if let Some(reply) = reply {
-                    writer.write_packet(&reply)?;
+                    if active_network_generation == recovery.network_generation.load(Ordering::Acquire) {
+                        writer.write_packet(&reply)?;
+                    }
                 }
             }
             _ = recovery_tick.tick() => {
@@ -678,12 +710,28 @@ async fn data_loop(
                 let os_transport = Arc::clone(&os_transport);
                 let state = Arc::clone(&state);
                 let runtime = Arc::clone(&runtime);
+                let observer = state.diagnostics.observer();
+                let scope = diagnostics_scope.clone();
                 recovery_jobs.spawn_blocking(move || {
                     let current_phys = tracked.read().unwrap_or_else(|e| e.into_inner()).clone();
                     let health = backend.check_and_heal(&tun_name, &cfg, current_phys.as_ref());
                     let explicitly_refreshed = matches!(health, HealthCheck::PhysicalRefreshed(_));
+                    let probe = match &health {
+                        HealthCheck::Healthy => Some(Probe::Healthy),
+                        HealthCheck::Unverified(_) => Some(Probe::Unverified),
+                        HealthCheck::Healed(reason) => Some(Probe::Healed(reason.clone())),
+                        HealthCheck::Mismatch(reason) => Some(Probe::Mismatch(reason.clone())),
+                        _ => None,
+                    };
+                    if let Some(probe) = probe {
+                        observer.record(Observation::Health { scope, probe });
+                    }
                     let (reapply, endpoint) = match health {
                         HealthCheck::Healthy => (false, None),
+                        HealthCheck::Mismatch(msg) | HealthCheck::Unverified(msg) => {
+                            logging::warn("route-heal", msg);
+                            (false, None)
+                        }
                         HealthCheck::Healed(msg) => {
                             logging::warn("route-heal", msg);
                             (false, None)
@@ -704,7 +752,7 @@ async fn data_loop(
                         apply_physical_endpoint(&ep, &os_transport, &state, &runtime);
                         *tracked.write().unwrap_or_else(|e| e.into_inner()) = Some(ep);
                     }
-                    (reapply, is_wake, physical_refreshed)
+                    (reapply, is_wake, physical_refreshed || interface_changed)
                 });
             }
             result = recovery_jobs.join_next(), if !recovery_jobs.is_empty() => {
@@ -712,22 +760,28 @@ async fn data_loop(
                 recovery_busy.store(false, Ordering::Release);
                 match result {
                     Some(Ok((reapply, is_wake, physical_refreshed))) => {
+                        if physical_refreshed {
+                            recovery.invalidate_dns();
+                        }
                         if is_wake || physical_refreshed || reapply {
                             dns_generation = dns_generation.wrapping_add(1);
                             dns_jobs.abort_all();
                             routed_udp.clear();
+                            while reply_rx.try_recv().is_ok() {}
                             direct_dns_udp.clear();
                             (direct_dns_udp, direct_dns_replies) = direct_dns_session(&transport);
                         }
-                        if is_wake || physical_refreshed {
+                        if is_wake || physical_refreshed || reapply {
                             let cancelled = state.registry().converge_all();
                             if cancelled == 0 {
                                 state.registry().flush_dns(if is_wake { "wake" } else { "interface-change" });
                             }
-                            recovery.overlay_reprobe_notify.notify_one();
-                        }
-                        if reapply {
-                            return Ok(());
+                            if reapply {
+                                state.diagnostics.advance_network();
+                                recovery.overlay_reprobe_notify.notify_one();
+                                return Ok(());
+                            }
+                            publish_network_observer = true;
                         }
                     }
                     Some(Err(err)) => {
@@ -1120,11 +1174,19 @@ mod tests {
             overlay_notify.notified().await;
             runtime.update_physical_dns(Vec::new());
             assert!(!cancellation.is_cancelled());
+            assert_eq!(
+                state.diagnostics.details(Some(0), None).network_generation,
+                0
+            );
             release.send(()).unwrap();
             overlay_notify.notified().await;
             assert_eq!(runtime.direct_dns()[0], dns_server);
             assert!(cancellation.is_cancelled());
             assert!(registry.snapshot().is_empty());
+            assert_eq!(
+                state.diagnostics.details(Some(0), None).network_generation,
+                1
+            );
             assert_eq!(purge.reasons(), ["exit-change"]);
 
             assert_eq!(monitor.emit(NetworkEvent::Wake), 1);

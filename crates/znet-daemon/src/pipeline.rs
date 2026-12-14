@@ -15,7 +15,7 @@
 //! 完整跑通「内网域名 -> fake-ip -> 反查 -> 公司内网场景 -> SOCKS5 ATYP=3」。
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -89,6 +89,42 @@ impl SharedDns {
             .map(str::to_owned)
     }
 
+    pub fn lookup_flow_domain(
+        &self,
+        client: SocketAddr,
+        remote: SocketAddr,
+        is_udp: bool,
+        observer: Option<&crate::diagnostics::Observer>,
+    ) -> Option<String> {
+        let (domain, observation) = {
+            let dns = self.dns.lock().expect("fake-ip dns lock poisoned");
+            let domain = dns.lookup_domain(remote.ip()).map(str::to_owned);
+            let observation = match remote.ip() {
+                IpAddr::V4(ip)
+                    if observer.is_some()
+                        && domain.is_none()
+                        && !(is_udp && remote.port() == 443)
+                        && crate::dispatch::is_fake_ip(remote.ip())
+                        && ip > Ipv4Addr::new(198, 18, 0, 1)
+                        && ip < Ipv4Addr::new(198, 19, 255, 255) =>
+                {
+                    Some(crate::diagnostics::Observation::FakeIpMissing {
+                        client,
+                        port: remote.port(),
+                        is_udp,
+                        recently_removed: dns.pool().recently_removed(ip, now_millis()),
+                    })
+                }
+                _ => None,
+            };
+            (domain, observation)
+        };
+        if let (Some(observer), Some(observation)) = (observer, observation) {
+            observer.record(observation);
+        }
+        domain
+    }
+
     /// 域名 -> 假 IP（诊断 / 测试）。
     pub fn lookup_ip(&self, domain: &str, now_millis: i64) -> Option<IpAddr> {
         self.dns
@@ -117,7 +153,7 @@ impl SharedDns {
         self.dns
             .lock()
             .expect("fake-ip dns lock poisoned")
-            .clear_cache()
+            .clear_cache_at(now_millis())
     }
 
     /// 回收过期条目。
@@ -278,6 +314,18 @@ impl SceneRouter {
         }
     }
 
+    pub fn observe_tcp_fake_ip(
+        &self,
+        client: SocketAddr,
+        remote: SocketAddr,
+        observer: &crate::diagnostics::Observer,
+    ) {
+        if crate::dispatch::is_fake_ip(remote.ip()) {
+            self.dns
+                .lookup_flow_domain(client, remote, false, Some(observer));
+        }
+    }
+
     /// 执行一次分流。
     ///
     /// `client` 是 TUN 侧源地址（进程归属查询用），`remote` 是原始目的地址
@@ -410,11 +458,7 @@ impl SceneRouter {
         }
     }
 
-    fn match_context(
-        &self,
-        target: &Target,
-        remote: SocketAddr,
-    ) -> (Option<String>, MatchContext) {
+    fn match_context(&self, target: &Target, remote: SocketAddr) -> (Option<String>, MatchContext) {
         let ip = match target {
             Target::Ip(addr) => addr.ip(),
             Target::Domain { .. } => remote.ip(),
@@ -727,17 +771,28 @@ mod tests {
     fn inactive_process_rules_skip_resolver() {
         struct Unused;
         impl ProcessResolver for Unused {
-            fn resolve(&self, _: &SocketKey) -> Result<Option<ProcessMatch>, znet_platform::PlatformError> {
+            fn resolve(
+                &self,
+                _: &SocketKey,
+            ) -> Result<Option<ProcessMatch>, znet_platform::PlatformError> {
                 panic!("inactive process rule queried the OS")
             }
         }
-        let groups = [SceneRuleGroup::new("off","off","proxy").with_rules(["PROCESS-PATH-REGEX,browser"]),
-                      SceneRuleGroup::enabled("on","on","direct").with_rules(["DOMAIN,example.test"])];
+        let groups = [
+            SceneRuleGroup::new("off", "off", "proxy").with_rules(["PROCESS-PATH-REGEX,browser"]),
+            SceneRuleGroup::enabled("on", "on", "direct").with_rules(["DOMAIN,example.test"]),
+        ];
         let engine = RuleEngine::new(RuleTable::compile(&groups, Some("direct".into())).unwrap());
         assert!(!engine.has_active_process_rules());
         let router = SceneRouter::new(Arc::new(engine), Arc::new(Unused), Arc::new(dns()));
         let addr = "1.1.1.1:443".parse().unwrap();
-        assert_eq!(router.decide(&Target::Ip(addr),addr,addr,SocketProto::Udp).unwrap().outbound,"direct");
+        assert_eq!(
+            router
+                .decide(&Target::Ip(addr), addr, addr, SocketProto::Udp)
+                .unwrap()
+                .outbound,
+            "direct"
+        );
     }
 
     #[tokio::test]
@@ -770,10 +825,16 @@ mod tests {
         let remote = "192.0.2.1:443".parse().unwrap();
         // Even with every slot held, these decisions must complete immediately.
         let _slots = router.process_slots.acquire_many(4).await.unwrap();
-        for target in [Target::domain("early.test", 443).unwrap(), Target::Ip(remote)] {
+        for target in [
+            Target::domain("early.test", 443).unwrap(),
+            Target::Ip(remote),
+        ] {
             let fast = router.decide_without_process(&target, remote).unwrap();
             assert_eq!(fast.as_ref().unwrap().outbound, "direct");
-            assert_eq!(router.decide(&target, client, remote, SocketProto::Udp), fast);
+            assert_eq!(
+                router.decide(&target, client, remote, SocketProto::Udp),
+                fast
+            );
             let route = tokio::time::timeout(
                 Duration::from_secs(1),
                 router.decide_async(&target, client, remote, SocketProto::Udp),
@@ -802,9 +863,8 @@ mod tests {
             }
         }
 
-        let groups = [
-            SceneRuleGroup::enabled("app", "App", "proxy").with_rules(["PROCESS-NAME,Browser"]),
-        ];
+        let groups =
+            [SceneRuleGroup::enabled("app", "App", "proxy").with_rules(["PROCESS-NAME,Browser"])];
         let table = RuleTable::compile(&groups, Some("direct".into())).unwrap();
         let resolver = Arc::new(CountingResolver::default());
         let router = SceneRouter::new(

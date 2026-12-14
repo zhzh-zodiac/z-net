@@ -288,7 +288,7 @@ try {
 \$sourceDaemon = '$daemon'
 \$DistDir = Split-Path -Parent \$sourceDaemon
 \$source = '$config'
-${_windowsInstallRoot}\$systemSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+$_windowsInstallRoot\$systemSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
 \$adminsSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
 \$userSid = [Security.Principal.SecurityIdentifier]::new(\$ControlUserSid)
 \$privateAcl = [Security.AccessControl.DirectorySecurity]::new()
@@ -411,7 +411,7 @@ Invoke-Sc @('start', 'ZNetDaemon')
 Get-ChildItem -LiteralPath \$installRoot -Directory -Filter 'bin-*' -ErrorAction SilentlyContinue |
   Where-Object { \$_.FullName -ne \$binDir -and \$_.LastWriteTimeUtc -lt \$cutoff } |
   Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-${_windowsErrorHandler}
+$_windowsErrorHandler
 ''';
   }
 

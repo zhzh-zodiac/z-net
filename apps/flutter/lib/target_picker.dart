@@ -164,11 +164,13 @@ Future<SubscriptionNodeSelection?> showSubscriptionNodePicker(
   BuildContext context, {
   required Map<String, dynamic> subscription,
   required String currentExit,
+  required String currentExitLabel,
 }) => showDialog<SubscriptionNodeSelection>(
   context: context,
   builder: (context) => _SubscriptionNodePicker(
     subscription: subscription,
     currentExit: currentExit,
+    currentExitLabel: currentExitLabel,
   ),
 );
 
@@ -176,10 +178,12 @@ class _SubscriptionNodePicker extends StatefulWidget {
   const _SubscriptionNodePicker({
     required this.subscription,
     required this.currentExit,
+    required this.currentExitLabel,
   });
 
   final Map<String, dynamic> subscription;
   final String currentExit;
+  final String currentExitLabel;
 
   @override
   State<_SubscriptionNodePicker> createState() =>
@@ -233,6 +237,8 @@ class _SubscriptionNodePickerState extends State<_SubscriptionNodePicker> {
         .toList();
     final autoMatches = matches([target, scope, '自动选优', 'auto']);
 
+    final usesScope = current == target;
+
     return AlertDialog(
       title: Text('$name · 选择节点'),
       content: SizedBox(
@@ -241,18 +247,25 @@ class _SubscriptionNodePickerState extends State<_SubscriptionNodePicker> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            TextField(
-              key: const Key('target-search'),
-              decoration: const InputDecoration(
-                hintText: '搜索节点名称、地区或协议',
-                prefixIcon: Icon(Icons.search),
+            Container(
+              padding: const EdgeInsets.all(8),
+              decoration: BoxDecoration(
+                color: usesScope ? palette.accentSoft : palette.surfaceHover,
+                borderRadius: BorderRadius.circular(8),
               ),
-              onChanged: (value) => setState(() {
-                query = value.trim().toLowerCase();
-              }),
+              child: Text(
+                usesScope
+                    ? '当前默认出口正在使用此范围，切换节点将立即生效'
+                    : '当前默认出口为「${widget.currentExitLabel}」，此处仅调整本订阅节点，不会改变默认出口',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: usesScope ? palette.accent : palette.textSecondary,
+                ),
+              ),
             ),
             if (scopes.isNotEmpty) ...[
               const SizedBox(height: 10),
+              const Text('策略范围', style: TextStyle(fontSize: 12)),
               Wrap(
                 spacing: 8,
                 runSpacing: 6,
@@ -272,6 +285,17 @@ class _SubscriptionNodePickerState extends State<_SubscriptionNodePicker> {
                 ],
               ),
             ],
+            const SizedBox(height: 8),
+            TextField(
+              key: const Key('target-search'),
+              decoration: const InputDecoration(
+                hintText: '搜索节点名称、地区或协议',
+                prefixIcon: Icon(Icons.search),
+              ),
+              onChanged: (value) => setState(() {
+                query = value.trim().toLowerCase();
+              }),
+            ),
             const SizedBox(height: 8),
             Expanded(
               child: CustomScrollView(

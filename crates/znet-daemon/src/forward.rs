@@ -152,6 +152,47 @@ pub enum Line {
     },
 }
 
+struct DirectDiagnostics {
+    observer: crate::diagnostics::Observer,
+    physical: Arc<str>,
+    deadline: tokio::time::Instant,
+}
+
+async fn dial_direct(
+    transport: &dyn Transport,
+    addr: SocketAddr,
+    diagnostics: Option<(&DirectDiagnostics, &str)>,
+) -> NetResult<BoxStreamConn> {
+    let dial = transport.dial(Endpoint::direct(addr));
+    let Some((diagnostics, line)) = diagnostics else {
+        return dial.await;
+    };
+    let outcome = match tokio::time::timeout_at(diagnostics.deadline, dial).await {
+        Ok(outcome) => outcome,
+        Err(_) => Err(NetError::Timeout(
+            "Direct TCP dial deadline exceeded".into(),
+        )),
+    };
+    use crate::diagnostics::{DirectResult, Observation};
+    let result = match &outcome {
+        Ok(_) => DirectResult::Connected,
+        Err(error)
+            if error.is_timeout()
+                || matches!(error, NetError::Io(error) if error.kind() == io::ErrorKind::TimedOut) =>
+        {
+            DirectResult::TimedOut
+        }
+        Err(_) => DirectResult::OtherError,
+    };
+    diagnostics.observer.record(Observation::DirectDial {
+        scope: diagnostics.physical.clone(),
+        line: Arc::from(line),
+        target: addr.ip(),
+        result,
+    });
+    outcome
+}
+
 impl Line {
     pub fn overlay_direct(transport: Arc<dyn Transport>) -> Self {
         Self::OverlayDirect { transport }
@@ -391,6 +432,14 @@ impl Line {
 
     /// 建立一条到 `target` 的连接。
     pub async fn connect(&self, target: &Target) -> NetResult<BoxStreamConn> {
+        self.connect_observed(target, None).await
+    }
+
+    async fn connect_observed(
+        &self,
+        target: &Target,
+        diagnostics: Option<(&DirectDiagnostics, &str)>,
+    ) -> NetResult<BoxStreamConn> {
         match self {
             Line::OverlayDirect { transport } => match target {
                 Target::Ip(addr) => {
@@ -406,7 +455,7 @@ impl Line {
                 transport,
                 resolver,
             } => match target {
-                Target::Ip(addr) => transport.dial(Endpoint::direct(*addr)).await,
+                Target::Ip(addr) => dial_direct(transport.as_ref(), *addr, diagnostics).await,
                 Target::Domain { host, port } => {
                     let resolver = resolver.as_ref().ok_or_else(|| {
                         NetError::Unsupported(format!(
@@ -414,9 +463,7 @@ impl Line {
                         ))
                     })?;
                     let ip = resolver.resolve(host).await?;
-                    transport
-                        .dial(Endpoint::direct(SocketAddr::new(ip, *port)))
-                        .await
+                    dial_direct(transport.as_ref(), SocketAddr::new(ip, *port), diagnostics).await
                 }
             },
             Line::Socks5 {
@@ -1127,6 +1174,17 @@ struct SelectLine {
     selected: Arc<RwLock<String>>,
 }
 
+/// The UDP route selected for a new logical flow.
+pub enum UdpDialPlan {
+    Direct {
+        requested_name: String,
+        transport: Arc<dyn Transport>,
+    },
+    Routed {
+        requested_name: String,
+    },
+}
+
 /// 命名线路表（含 `URLTest` 节点组）。
 #[derive(Default, Clone)]
 pub struct LineRouter {
@@ -1329,9 +1387,23 @@ impl LineRouter {
         name: Option<&str>,
         target: &Target,
     ) -> NetResult<(String, BoxStreamConn)> {
+        self.dial_observed(name, target, None).await
+    }
+
+    async fn dial_observed(
+        &self,
+        name: Option<&str>,
+        target: &Target,
+        diagnostics: Option<&DirectDiagnostics>,
+    ) -> NetResult<(String, BoxStreamConn)> {
         let requested = self.requested_name(name)?;
         if let Some(line) = self.lines.get(&requested) {
-            let conn = line.connect(target).await?;
+            let conn = line
+                .connect_observed(
+                    target,
+                    diagnostics.map(|context| (context, requested.as_str())),
+                )
+                .await?;
             return Ok((requested, conn));
         }
         if let Some(group) = self.urltest.get(&requested) {
@@ -1349,7 +1421,10 @@ impl LineRouter {
                 let Some(line) = self.lines.get(node) else {
                     continue;
                 };
-                match line.connect(target).await {
+                match line
+                    .connect_observed(target, diagnostics.map(|context| (context, node.as_str())))
+                    .await
+                {
                     Ok(conn) => return Ok((requested, conn)),
                     Err(err) => {
                         group.test.report_failure(node);
@@ -1372,7 +1447,9 @@ impl LineRouter {
         let line = self.lines.get(&node).ok_or_else(|| {
             NetError::Config(format!("urltest node {node:?} is not a registered line"))
         })?;
-        let conn = line.connect(target).await?;
+        let conn = line
+            .connect_observed(target, diagnostics.map(|context| (context, node.as_str())))
+            .await?;
         Ok((requested, conn))
     }
 
@@ -1389,6 +1466,23 @@ impl LineRouter {
     pub fn supports_udp(&self, name: Option<&str>) -> bool {
         self.udp_line(name)
             .is_ok_and(|(_, line)| line.supports_udp())
+    }
+
+    pub fn plan_udp_dial(&self, name: Option<&str>) -> NetResult<UdpDialPlan> {
+        self.plan_udp_dial_with_line(name).map(|(plan, _)| plan)
+    }
+
+    /// Also return the selected line so routed callers can dial without reselecting a group.
+    pub fn plan_udp_dial_with_line(&self, name: Option<&str>) -> NetResult<(UdpDialPlan, &Line)> {
+        let (requested_name, line) = self.udp_line(name)?;
+        let plan = match line {
+            Line::Direct { transport, .. } => UdpDialPlan::Direct {
+                requested_name,
+                transport: Arc::clone(transport),
+            },
+            _ => UdpDialPlan::Routed { requested_name },
+        };
+        Ok((plan, line))
     }
 
     pub async fn dial_udp_target(
@@ -1485,6 +1579,7 @@ struct Session {
 
 /// TCP 侧数据面：`TcpTerminator` + 线路拨号 + 双向转发。
 pub struct TcpRelay {
+    diagnostics: Option<(crate::diagnostics::Observer, Arc<str>, bool)>,
     terminator: TcpTerminator,
     router: Arc<LineRouter>,
     registry: Arc<ConnectionRegistry>,
@@ -1515,6 +1610,7 @@ impl TcpRelay {
     /// 构造。
     pub fn new(router: Arc<LineRouter>, registry: Arc<ConnectionRegistry>) -> Self {
         Self {
+            diagnostics: None,
             terminator: TcpTerminator::new(),
             router,
             registry,
@@ -1665,6 +1761,15 @@ impl TcpRelay {
         self.last_syn_limit_warn = Some((Instant::now(), drops));
     }
 
+    pub fn set_diagnostics(
+        &mut self,
+        observer: crate::diagnostics::Observer,
+        physical: Arc<str>,
+        fake_ip_enabled: bool,
+    ) {
+        self.diagnostics = Some((observer, physical, fake_ip_enabled));
+    }
+
     /// 登记连接并异步拨号，避免阻塞 TUN 报文循环。
     fn establish(&mut self, handle: SocketHandle, tuple: znet_stack::FourTuple) {
         let (upstream_tx, upstream_rx) = mpsc::channel::<Vec<u8>>(256);
@@ -1702,6 +1807,7 @@ impl TcpRelay {
         let registry = Arc::clone(&self.registry);
         let scene_router = self.scene_router.clone();
         let process_lookup_timeout = self.process_lookup_timeout;
+        let diagnostics = self.diagnostics.clone();
         let mut scene = self.scene.clone();
         let mut line = self.line.clone();
         let established = Arc::clone(&self.established);
@@ -1710,6 +1816,9 @@ impl TcpRelay {
             let remote = Target::Ip(tuple.server);
             let mut target = remote.clone();
             if let Some(scene_router) = scene_router {
+                if let Some((observer, _, true)) = &diagnostics {
+                    scene_router.observe_tcp_fake_ip(tuple.client, tuple.server, observer);
+                }
                 let route = match scene_router.decide_without_process(&remote, tuple.server) {
                     Some(route) => route,
                     None => tokio::select! {
@@ -1768,9 +1877,15 @@ impl TcpRelay {
             }
 
             let dial_started = Instant::now();
-            let dial = tokio::time::timeout(
-                Duration::from_secs(10),
-                router.dial(line.as_deref(), &target),
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            let diagnostics = diagnostics.map(|(observer, physical, _)| DirectDiagnostics {
+                observer,
+                physical,
+                deadline,
+            });
+            let dial = tokio::time::timeout_at(
+                deadline,
+                router.dial_observed(line.as_deref(), &target, diagnostics.as_ref()),
             );
             let requested_line = line.clone();
             let target_display = target.to_string();
@@ -2109,6 +2224,43 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn direct_dial_records_physical_exit_and_classifies_socket_timeout() {
+        let registry = Arc::new(crate::diagnostics::DiagnosticsAggregator::default());
+        let slow = "192.0.2.1:80".parse().unwrap();
+        let transport = Arc::new(HangingDialTransport {
+            inner: MockTransport::new(),
+            slow,
+            entered: Arc::new(tokio::sync::Notify::new()),
+        });
+        let mut router = LineRouter::new();
+        router.insert("direct-test", Line::direct(transport));
+        let diagnostics = DirectDiagnostics {
+            observer: registry.observer(),
+            physical: Arc::from("en8"),
+            deadline: tokio::time::Instant::now() + Duration::from_millis(20),
+        };
+        let result = router
+            .dial_observed(Some("direct-test"), &Target::Ip(slow), Some(&diagnostics))
+            .await;
+        assert!(matches!(result, Err(NetError::Timeout(_))));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let details = registry.details(None, None);
+                if let Some(exit) = details.direct_exits.first() {
+                    assert_eq!(exit.interface, "en8");
+                    assert_eq!(exit.last_line, "direct-test");
+                    assert_eq!(exit.last_ten_minutes.timeouts, 1);
+                    assert_eq!(exit.last_ten_minutes.connected, 0);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     #[test]
     fn select_switches_and_falls_back_to_first_registered_member() {
         let transport = transport();
@@ -2133,6 +2285,61 @@ mod tests {
         assert_eq!(router.resolve_node("select").as_deref(), Some("b"));
         router.insert_select("empty", vec![], "missing");
         assert_eq!(router.resolve_node("empty"), None);
+    }
+
+    #[tokio::test]
+    async fn udp_dial_plan_resolves_direct_proxy_and_groups() {
+        use znet_proxy::urltest::{Prober, UrlTestConfig};
+
+        struct PreferProxy;
+        impl Prober for PreferProxy {
+            fn probe<'a>(&'a self, node: &'a str) -> BoxFuture<'a, NetResult<Duration>> {
+                Box::pin(
+                    async move { Ok(Duration::from_millis(if node == "proxy" { 1 } else { 2 })) },
+                )
+            }
+        }
+
+        let transport = transport();
+        let mut router = LineRouter::new();
+        router.insert("direct", Line::direct(Arc::clone(&transport)));
+        router.insert(
+            "proxy",
+            Line::socks5(Arc::clone(&transport), Endpoint::loopback(1080)),
+        );
+        let nodes = vec!["direct".into(), "proxy".into()];
+        let test = Arc::new(UrlTest::new(
+            nodes.clone(),
+            Arc::new(PreferProxy),
+            UrlTestConfig::default(),
+        ));
+        router.insert_urltest("auto", nodes.clone(), Arc::clone(&test));
+        router.insert_select("manual", nodes, "direct");
+        router.set_default("auto");
+
+        for name in ["direct", "auto", "manual"] {
+            assert!(matches!(
+                router.plan_udp_dial(Some(name)),
+                Ok(UdpDialPlan::Direct { requested_name, transport: selected })
+                    if requested_name == name && Arc::ptr_eq(&selected, &transport)
+            ));
+        }
+        test.run_once().await;
+        router.select_member("manual", "proxy").unwrap();
+        for name in ["proxy", "auto", "manual"] {
+            assert!(matches!(
+                router.plan_udp_dial(Some(name)),
+                Ok(UdpDialPlan::Routed { requested_name }) if requested_name == name
+            ));
+        }
+        assert!(matches!(
+            router.plan_udp_dial(None),
+            Ok(UdpDialPlan::Routed { requested_name }) if requested_name == "auto"
+        ));
+        assert!(matches!(
+            router.plan_udp_dial(Some("missing")),
+            Err(NetError::Config(_))
+        ));
     }
 
     /// 测速组的首选节点建连失败时，必须换下一个成员并回报失败。

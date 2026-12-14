@@ -68,6 +68,16 @@ pub enum Request {
     },
     /// 状态总览。
     Status,
+    Diagnostics {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alert_id: Option<String>,
+    },
+    #[serde(rename = "add_fake_ip_filter")]
+    AddFakeIpFilter {
+        pattern: String,
+    },
     /// 覆盖网路由清单。
     NetRoutes,
     /// 场景规则组清单（含开关状态与目标线路）。
@@ -323,6 +333,13 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
         | Request::SubscriptionSetImportRules { .. }
         | Request::SubscriptionImportText { .. } => crate::subscriptions::handle(state, request),
         Request::Status => to_response(serde_json::to_value(state.status())),
+        Request::Diagnostics { limit, alert_id } => to_response(serde_json::to_value(
+            state.diagnostics.details(*limit, alert_id.as_deref()),
+        )),
+        Request::AddFakeIpFilter { pattern } => match state.add_fake_ip_filter(pattern) {
+            Ok((pattern, added)) => to_response(Ok(serde_json::json!({"pattern": pattern, "added": added}))),
+            Err(error) => Response::err(error.to_string()),
+        },
         Request::NetRoutes => to_response(serde_json::to_value(state.route_entries())),
         Request::SceneList => to_response(serde_json::to_value(state.scenes())),
         Request::SceneGroupList { include_rules } => to_response(serde_json::to_value(state.scene_groups(*include_rules, true))),
@@ -1291,10 +1308,12 @@ pub fn control_token(endpoint: &str) -> Option<String> {
     }
     #[cfg(windows)]
     if endpoint == "tcp://127.0.0.1:17777" {
-        let program_files = std::env::var_os("ProgramW6432")
-            .or_else(|| std::env::var_os("ProgramFiles"))?;
+        let program_files =
+            std::env::var_os("ProgramW6432").or_else(|| std::env::var_os("ProgramFiles"))?;
         return std::fs::read_to_string(
-            std::path::PathBuf::from(program_files).join("z-net").join("control.token"),
+            std::path::PathBuf::from(program_files)
+                .join("z-net")
+                .join("control.token"),
         )
         .ok()
         .map(|token| token.trim().to_owned());
@@ -1303,7 +1322,12 @@ pub fn control_token(endpoint: &str) -> Option<String> {
     None
 }
 
-fn control_mac(token: &str, domain: &str, challenge: &str, payload: &str) -> hmac::Hmac<sha2::Sha256> {
+fn control_mac(
+    token: &str,
+    domain: &str,
+    challenge: &str,
+    payload: &str,
+) -> hmac::Hmac<sha2::Sha256> {
     use hmac::Mac;
     let mut mac = hmac::Hmac::new_from_slice(token.as_bytes()).expect("HMAC accepts any key size");
     mac.update(domain.as_bytes());
@@ -1323,7 +1347,9 @@ pub fn decode_control_challenge<'a>(token: &str, line: &'a str) -> NetResult<&'a
             return Ok(nonce);
         }
     }
-    Err(NetError::Protocol("control challenge authentication failed".into()))
+    Err(NetError::Protocol(
+        "control challenge authentication failed".into(),
+    ))
 }
 
 pub fn authenticate_control_request(token: &str, nonce: &str, request: &str) -> String {
@@ -1333,21 +1359,39 @@ pub fn authenticate_control_request(token: &str, nonce: &str, request: &str) -> 
 pub(crate) fn sign_control_line(token: &str, domain: &str, challenge: &str, line: &str) -> String {
     use hmac::Mac;
     let payload = line.trim_end_matches(['\r', '\n']);
-    let proof = control_mac(token, domain, challenge, payload).finalize().into_bytes();
+    let proof = control_mac(token, domain, challenge, payload)
+        .finalize()
+        .into_bytes();
     format!("{} {payload}\n", hex::encode(proof))
 }
 
-pub fn authenticate_control_response<'a>(token: &str, challenge: &str, line: &'a str) -> NetResult<&'a str> {
-    verify_control_line(token, "response:", challenge, line.trim_end_matches(['\r', '\n']))
-        .ok_or_else(|| NetError::Protocol("control response authentication failed".into()))
+pub fn authenticate_control_response<'a>(
+    token: &str,
+    challenge: &str,
+    line: &'a str,
+) -> NetResult<&'a str> {
+    verify_control_line(
+        token,
+        "response:",
+        challenge,
+        line.trim_end_matches(['\r', '\n']),
+    )
+    .ok_or_else(|| NetError::Protocol("control response authentication failed".into()))
 }
 
-pub(crate) fn verify_control_line<'a>(token: &str, domain: &str, challenge: &str, line: &'a str) -> Option<&'a str> {
+pub(crate) fn verify_control_line<'a>(
+    token: &str,
+    domain: &str,
+    challenge: &str,
+    line: &'a str,
+) -> Option<&'a str> {
     use hmac::Mac;
     let (proof, request) = line.split_once(' ')?;
     let mut bytes = [0; 32];
     hex::decode_to_slice(proof, &mut bytes).ok()?;
-    control_mac(token, domain, challenge, request).verify_slice(&bytes).ok()?;
+    control_mac(token, domain, challenge, request)
+        .verify_slice(&bytes)
+        .ok()?;
     Some(request)
 }
 
@@ -1509,6 +1553,66 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
             .with_config_path(path)
             .with_outbounds(config.outbounds().unwrap())
             .with_scenes(config.scenes())
+    }
+
+    #[test]
+    fn diagnostics_request_and_fake_ip_fix_round_trip() {
+        let path =
+            std::env::temp_dir().join(format!("znet-fake-ip-fix-{}.toml", std::process::id()));
+        let state = configured_state(path.clone());
+        let request =
+            decode_request(r#"{"cmd":"diagnostics","limit":1,"alert_id":"unknown"}"#).unwrap();
+        let details = handle(&state, &request).data.unwrap();
+        assert_eq!(details["summary"]["health"], "healthy");
+        assert_eq!(details["alerts"], json!([]));
+        assert!(state.status().diagnostics.is_some());
+
+        for pattern in [" ", "contains spaces", "bad..example", "example.com/path"] {
+            assert!(!handle(
+                &state,
+                &Request::AddFakeIpFilter {
+                    pattern: pattern.into()
+                }
+            )
+            .is_ok());
+        }
+        let request =
+            decode_request(r#"{"cmd":"add_fake_ip_filter","pattern":" TURN.Health.Example "}"#)
+                .unwrap();
+        let runtime = state.runtime().unwrap();
+        let query = znet_stack::dns::build_a_query(123, "turn.health.example");
+        assert!(matches!(
+            runtime.dns().handle_query(&query, 1000).unwrap(),
+            znet_stack::dns::DnsDecision::FakeIp { .. }
+        ));
+        let epoch = state.epoch();
+        let added = handle(&state, &request).data.unwrap();
+        assert_eq!(
+            added,
+            json!({"pattern": "turn.health.example", "added": true})
+        );
+        let duplicate = handle(&state, &request).data.unwrap();
+        assert_eq!(
+            duplicate,
+            json!({"pattern": "turn.health.example", "added": false})
+        );
+        assert_eq!(state.epoch(), epoch);
+        let runtime = state.runtime().unwrap();
+        assert!(matches!(
+            runtime.dns().handle_query(&query, 1001).unwrap(),
+            znet_stack::dns::DnsDecision::Bypass
+        ));
+        let persisted = ZnetConfig::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            persisted
+                .dns
+                .fake_ip_filter
+                .iter()
+                .filter(|item| *item == "turn.health.example")
+                .count(),
+            1
+        );
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -1728,10 +1832,8 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
     fn delete_outbound_reports_scene_group_reference() {
         use znet_core::{SceneGroup, SceneGroupSource};
 
-        let path = std::env::temp_dir().join(format!(
-            "znet-api-group-refs-{}.toml",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("znet-api-group-refs-{}.toml", std::process::id()));
         let state = configured_state(path.clone());
         assert!(handle(&state, &Request::DeleteScene { id: "work".into() }).is_ok());
         let response = handle(
@@ -1753,7 +1855,9 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
 
         let response = handle(
             &state,
-            &Request::DeleteOutbound { name: "proxy".into() },
+            &Request::DeleteOutbound {
+                name: "proxy".into(),
+            },
         );
         let error = response.error.unwrap();
         assert!(
@@ -1791,11 +1895,18 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
         };
         import("HK");
         let runtime = state.runtime().unwrap();
-        let node = runtime.subscriptions()["feed"].nodes[0].outbound_name.clone();
+        let node = runtime.subscriptions()["feed"].nodes[0]
+            .outbound_name
+            .clone();
         let group = "sub:feed";
         let missing = "sub:feed/missing";
 
-        let response = handle(&state, &Request::ExitSet { outbound: missing.into() });
+        let response = handle(
+            &state,
+            &Request::ExitSet {
+                outbound: missing.into(),
+            },
+        );
         assert!(!response.is_ok());
         let mut invalid = runtime.config().clone();
         invalid.scenes[0].outbound = missing.into();
@@ -1804,25 +1915,38 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
         invalid.scene_groups[0].scenes[0].outbound = missing.into();
         assert!(invalid.validate().is_err());
 
-        state.update_config(None, |config| {
-            config.scenes[0].outbound.clone_from(&node);
-            config.scene_groups[0].scenes[0].outbound.clone_from(&node);
-            config.scene_groups[0].enabled = true;
-            Ok(())
-        }).unwrap();
-        let response = handle(&state, &Request::ExitSet { outbound: node.clone() });
+        state
+            .update_config(None, |config| {
+                config.scenes[0].outbound.clone_from(&node);
+                config.scene_groups[0].scenes[0].outbound.clone_from(&node);
+                config.scene_groups[0].enabled = true;
+                Ok(())
+            })
+            .unwrap();
+        let response = handle(
+            &state,
+            &Request::ExitSet {
+                outbound: node.clone(),
+            },
+        );
         assert!(response.is_ok(), "{:?}", response.error);
         let rebuilt = Runtime::build(
             ZnetConfig::load_validated(&path).unwrap(),
             Arc::new(MockTransport::new()),
-        ).unwrap();
-        assert_eq!(rebuilt.config().default_exit().as_deref(), Some(node.as_str()));
+        )
+        .unwrap();
+        assert_eq!(
+            rebuilt.config().default_exit().as_deref(),
+            Some(node.as_str())
+        );
         assert_eq!(rebuilt.router().kind_of(&node), Some("socks5"));
         assert_eq!(rebuilt.router().resolve_node(&node), Some(node.clone()));
 
         // Both remote refresh and text import apply the cache through update_subscriptions.
         let refresh = |cache: znet_sub::SubscriptionCache| {
-            state.update_subscriptions(&["feed".into()], |_| Ok(vec![cache])).unwrap();
+            state
+                .update_subscriptions(&["feed".into()], |_| Ok(vec![cache]))
+                .unwrap();
         };
         refresh(runtime.subscriptions()["feed"].clone());
         let retained = ZnetConfig::load_validated(&path).unwrap();
@@ -1836,11 +1960,13 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
         assert_eq!(state.exit().as_deref(), Some(group));
         assert!(!state.runtime().unwrap().router().names().contains(&node));
 
-        state.update_config(None, |config| {
-            config.subscriptions[0].region_groups = true;
-            config.scene_groups[0].scenes[0].outbound = "sub:feed:hk".into();
-            Ok(())
-        }).unwrap();
+        state
+            .update_config(None, |config| {
+                config.subscriptions[0].region_groups = true;
+                config.scene_groups[0].scenes[0].outbound = "sub:feed:hk".into();
+                Ok(())
+            })
+            .unwrap();
         import("HK");
         let retained = ZnetConfig::load_validated(&path).unwrap();
         assert_eq!(retained.scene_groups[0].scenes[0].outbound, "sub:feed:hk");
@@ -2512,7 +2638,12 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
             Some("existing takeover failure")
         );
         state.update_config(None, |_| Ok(())).unwrap();
-        assert!(!ZnetConfig::load_validated(&path).unwrap().daemon.auto_takeover);
+        assert!(
+            !ZnetConfig::load_validated(&path)
+                .unwrap()
+                .daemon
+                .auto_takeover
+        );
         std::fs::remove_file(&path).unwrap();
     }
 
@@ -2534,7 +2665,10 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
             }
         });
         assert_eq!(
-            ZnetConfig::load_validated(&path).unwrap().daemon.auto_takeover,
+            ZnetConfig::load_validated(&path)
+                .unwrap()
+                .daemon
+                .auto_takeover,
             state.takeover_desired()
         );
         std::fs::remove_file(path).unwrap();
@@ -2685,10 +2819,8 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
 
     #[test]
     fn net_join_rejects_virtual_ip_conflicting_with_online_peer() {
-        let path = std::env::temp_dir().join(format!(
-            "znet-api-vip-conflict-{}.toml",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("znet-api-vip-conflict-{}.toml", std::process::id()));
         let state = configured_state(path.clone());
         let net_name = state
             .runtime()
