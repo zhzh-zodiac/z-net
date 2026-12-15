@@ -77,12 +77,45 @@ impl Client {
     /// 直接给 `Connection refused` 对使用者没有信息量。
     pub fn call(&self, request: &Request) -> NetResult<Response> {
         let encode = api::encode_request(request)?;
-        let line = self.exchange(&encode)?;
-        api::decode_response(&line)
+        let speedtest_timeout = match request {
+            Request::NetSpeedtest {
+                mode,
+                duration_secs,
+                ..
+            } => Some(
+                znet_daemon::speedtest::deadline_for(*mode, *duration_secs)
+                    + Duration::from_secs(5),
+            ),
+            _ => None,
+        };
+        let line = self.exchange_with_read_timeout(&encode, speedtest_timeout)?;
+        let response = api::decode_response(&line)?;
+        if speedtest_timeout.is_some()
+            && !response.is_ok()
+            && response.error.as_deref().is_some_and(|error| {
+                let error = error.to_ascii_lowercase();
+                error.contains("unknown command")
+                    || (error.starts_with("protocol error: decode request:")
+                        || error.starts_with("decode request:"))
+                        && error.contains("unknown variant")
+                        && error.contains("net-speedtest")
+            })
+        {
+            return Ok(Response::err("当前 znetd 版本不支持内置测速，请升级服务"));
+        }
+        Ok(response)
     }
 
     /// 发一条原始 JSON Lines 请求，返回原始响应行。
     pub fn exchange(&self, request_line: &str) -> NetResult<String> {
+        self.exchange_with_read_timeout(request_line, None)
+    }
+
+    fn exchange_with_read_timeout(
+        &self,
+        request_line: &str,
+        response_timeout: Option<Duration>,
+    ) -> NetResult<String> {
         let endpoint = znet_daemon::server::tcp_endpoint(&self.path).map_err(NetError::Io)?;
         let stream: Box<dyn ControlStream> = if let Some(addr) = endpoint {
             Box::new(
@@ -113,12 +146,8 @@ impl Client {
             }
         };
 
-        stream
-            .set_read_timeout(Some(self.timeout))
-            .map_err(|err| NetError::Io(err))?;
-        stream
-            .set_write_timeout(Some(self.timeout))
-            .map_err(|err| NetError::Io(err))?;
+        stream.set_read_timeout(Some(self.timeout))?;
+        stream.set_write_timeout(Some(self.timeout))?;
 
         let mut reader = BufReader::new(stream);
         let token = endpoint.and_then(|_| api::control_token(&self.path.to_string_lossy()));
@@ -139,12 +168,18 @@ impl Client {
             .write_all(authenticated.as_deref().unwrap_or(request_line).as_bytes())?;
         reader.get_mut().flush()?;
 
+        if let Some(timeout) = response_timeout {
+            reader.get_mut().set_read_timeout(Some(timeout))?;
+        }
         let mut line = String::new();
         let read = reader.read_line(&mut line).map_err(|err| {
             if err.kind() == std::io::ErrorKind::WouldBlock
                 || err.kind() == std::io::ErrorKind::TimedOut
             {
-                NetError::Timeout(format!("daemon did not respond within {:?}", self.timeout))
+                NetError::Timeout(format!(
+                    "daemon did not respond within {:?}",
+                    response_timeout.unwrap_or(self.timeout)
+                ))
             } else {
                 NetError::Io(err)
             }

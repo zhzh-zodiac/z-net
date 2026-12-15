@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:znet_flutter/app.dart';
@@ -532,6 +534,30 @@ void main() {
     expect(find.textContaining('当前为空跑模式'), findsOneWidget);
   });
 
+  test('mock rejects the speedtest port for new and changed exits', () async {
+    final client = MockDaemonClient();
+    final exit = {
+      'id': 'office',
+      'name': 'Office',
+      'outbound': 'Direct',
+      'port': DaemonProtocol.speedtestPort,
+      'enabled': true,
+    };
+    await expectLater(
+      client.sharedExitUpsert(exit),
+      throwsA(isA<DaemonException>()),
+    );
+    await client.sharedExitUpsert({...exit, 'port': 10802});
+    await expectLater(
+      client.sharedExitUpsert(exit),
+      throwsA(isA<DaemonException>()),
+    );
+    expect(
+      ((await client.status())['shared_exits'] as List).single['port'],
+      10802,
+    );
+  });
+
   testWidgets('adds, toggles and deletes a local shared exit', (tester) async {
     size(tester);
     final client = MockDaemonClient();
@@ -549,6 +575,13 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('docker-atrust').last);
     await tester.pumpAndSettle();
+    final port = find.byKey(const Key('shared-exit-port'));
+    await tester.enterText(port, DaemonProtocol.speedtestPort.toString());
+    await tester.tap(find.byKey(const Key('save-shared-exit')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('shared-exit-dialog')), findsOneWidget);
+    expect((await client.status())['shared_exits'], isEmpty);
+    await tester.enterText(port, '10802');
     await tester.tap(find.byKey(const Key('save-shared-exit')));
     await tester.pumpAndSettle();
     expect((await client.status())['shared_exits'], isNotEmpty);
@@ -1113,6 +1146,106 @@ void main() {
       expect(fallbackCalled, false);
     });
   }
+
+  testWidgets(
+    'network page runs peer speedtest and shows loading then throughput',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+      final client = MockDaemonClient();
+      final completer = Completer<Map<String, dynamic>>();
+      client.onNetSpeedtest = (
+        target, {
+        int durationSecs = 3,
+        int streams = 4,
+        String mode = 'both',
+      }) {
+        expect(target, '10.144.0.2');
+        return completer.future;
+      };
+      await tester.pumpWidget(ZnetApp(client: client));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('组网与设备'));
+      await tester.pumpAndSettle();
+
+      final button = find.byKey(const Key('peer-speedtest-10.144.0.2'));
+      await tester.ensureVisible(button);
+      await tester.tap(button);
+      await tester.pump();
+
+      expect(find.text('测速中'), findsOneWidget);
+      final otherButton = tester.widget<TextButton>(
+        find.byKey(const Key('peer-speedtest-10.144.0.3')),
+      );
+      expect(otherButton.onPressed, isNull);
+
+      completer.complete({
+        'target_vip': '10.144.0.2',
+        'hostname': 'OpenWrt · 家庭旁路由',
+        'topology_snapshot': {'route_cost': 'p2p', 'tunnel_proto': 'udp'},
+        'mode': 'both',
+        'duration_secs': 3,
+        'streams': 4,
+        'rtt': {
+          'samples': 10,
+          'min_ms': 8.2,
+          'avg_ms': 9.6,
+          'max_ms': 10.7,
+          'jitter_ms': 0.4,
+        },
+        'upload': {'bytes': 45000000, 'elapsed_ms': 3000, 'mbps': 121.3},
+        'download': {'bytes': 52000000, 'elapsed_ms': 3000, 'mbps': 139.2},
+      });
+      await tester.pumpAndSettle();
+
+      final summary = find.byKey(const Key('peer-speedtest-result-10.144.0.2'));
+      expect(summary, findsOneWidget);
+      expect(
+        find.descendant(
+          of: summary,
+          matching: find.text('↑ 121.3 Mbps · ↓ 139.2 Mbps · RTT 9.6 ms (±0.4)'),
+        ),
+        findsOneWidget,
+      );
+    },
+  );
+
+  testWidgets('network page shows peer speedtest error inline', (tester) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+    final client = MockDaemonClient();
+    client.onNetSpeedtest = (
+      target, {
+      int durationSecs = 3,
+      int streams = 4,
+      String mode = 'both',
+    }) async {
+      throw const DaemonException('连接对端测速端口失败');
+    };
+    await tester.pumpWidget(ZnetApp(client: client));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('组网与设备'));
+    await tester.pumpAndSettle();
+
+    final button = find.byKey(const Key('peer-speedtest-10.144.0.2'));
+    await tester.ensureVisible(button);
+    await tester.tap(button);
+    await tester.pumpAndSettle();
+
+    final summary = find.byKey(const Key('peer-speedtest-result-10.144.0.2'));
+    expect(summary, findsOneWidget);
+    expect(
+      find.descendant(
+        of: summary,
+        matching: find.text('测速失败：连接对端测速端口失败'),
+      ),
+      findsOneWidget,
+    );
+  });
 }
 
 class _FailingResetClient extends MockDaemonClient {

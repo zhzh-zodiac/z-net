@@ -14,12 +14,14 @@
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use znet_core::{NetError, NetResult};
+use znet_core::{NetError, NetResult, DEFAULT_SPEEDTEST_PORT};
 use znet_overlay::{EasyTierConfig, PeerUri};
 
 use crate::config::{OutboundConfig, SharedExitConfig};
-use crate::state::DaemonState;
+use crate::speedtest::{self, SpeedtestMode, SpeedtestOptions, SpeedtestReport, TopologySnapshot};
+use crate::state::{DaemonState, StatusReport};
 use std::net::IpAddr;
+use std::sync::Arc;
 use znet_core::SceneRuleGroup as SceneConfig;
 
 /// `bench` 的默认轮数。
@@ -27,6 +29,29 @@ pub const DEFAULT_BENCH_ROUNDS: u32 = 10;
 
 fn default_rounds() -> u32 {
     DEFAULT_BENCH_ROUNDS
+}
+
+fn default_speedtest_duration() -> u8 {
+    SpeedtestOptions::default().duration_secs
+}
+
+fn default_speedtest_streams() -> u8 {
+    SpeedtestOptions::default().streams
+}
+
+const SPEEDTEST_DURATION_ERROR: &str = "测速时长须为 1–15 秒";
+const SPEEDTEST_STREAMS_ERROR: &str = "并发流数须为 1–8";
+
+fn deserialize_speedtest_duration<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u8, D::Error> {
+    u8::deserialize(deserializer).map_err(|_| serde::de::Error::custom(SPEEDTEST_DURATION_ERROR))
+}
+
+fn deserialize_speedtest_streams<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u8, D::Error> {
+    u8::deserialize(deserializer).map_err(|_| serde::de::Error::custom(SPEEDTEST_STREAMS_ERROR))
 }
 
 /// 控制请求。
@@ -93,6 +118,21 @@ pub enum Request {
     },
     /// 覆盖网路由清单。
     NetRoutes,
+    NetSpeedtest {
+        target: String,
+        #[serde(
+            default = "default_speedtest_duration",
+            deserialize_with = "deserialize_speedtest_duration"
+        )]
+        duration_secs: u8,
+        #[serde(
+            default = "default_speedtest_streams",
+            deserialize_with = "deserialize_speedtest_streams"
+        )]
+        streams: u8,
+        #[serde(default)]
+        mode: SpeedtestMode,
+    },
     /// 场景规则组清单（含开关状态与目标线路）。
     SceneList,
     OutboundList,
@@ -378,6 +418,7 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
             Ok((pattern, added)) => to_response(Ok(serde_json::json!({"pattern": pattern, "added": added}))),
             Err(error) => Response::err(error.to_string()),
         },
+        Request::NetSpeedtest { .. } => Response::err("测速需要异步控制接口"),
         Request::NetRoutes => to_response(serde_json::to_value(state.route_entries())),
         Request::SceneList => to_response(serde_json::to_value(state.scenes())),
         Request::SceneGroupList { include_rules } => to_response(serde_json::to_value(state.scene_groups(*include_rules, true))),
@@ -480,12 +521,19 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
         }
         Request::SharedExitUpsert { exit } => {
             mutation_response(state.update_config(None, |config| {
-                if let Some(existing) = config
+                let existing = config
                     .daemon
                     .shared_exits
                     .iter_mut()
-                    .find(|item| item.id == exit.id)
+                    .find(|item| item.id == exit.id);
+                if exit.port == DEFAULT_SPEEDTEST_PORT
+                    && existing.as_ref().is_none_or(|item| item.port != exit.port)
                 {
+                    return Err(NetError::Config(format!(
+                        "端口 {DEFAULT_SPEEDTEST_PORT} 保留用于组网测速"
+                    )));
+                }
+                if let Some(existing) = existing {
                     *existing = exit.clone();
                 } else {
                     config.daemon.shared_exits.push(exit.clone());
@@ -1078,10 +1126,130 @@ fn outbound_view(outbound: &OutboundConfig) -> Value {
     }
 }
 
+#[derive(Serialize)]
+struct SpeedtestResponse {
+    target_vip: IpAddr,
+    hostname: Option<String>,
+    mode: SpeedtestMode,
+    duration_secs: u8,
+    streams: u8,
+    #[serde(flatten)]
+    report: SpeedtestReport,
+}
+
+fn speedtest_target<'a>(
+    status: &'a StatusReport,
+    target: &str,
+) -> Result<(IpAddr, Option<&'a znet_overlay::PeerInfo>), &'static str> {
+    let (vip, peer) = if let Ok(vip) = target.parse::<IpAddr>() {
+        (vip, status.peers.iter().find(|peer| peer.vip == Some(vip)))
+    } else {
+        let mut matches = status
+            .peers
+            .iter()
+            .filter(|peer| peer.hostname.eq_ignore_ascii_case(target));
+        let peer = matches.next().ok_or("未找到在线节点")?;
+        if matches.next().is_some() {
+            return Err("找到多个同名节点，请传入具体虚拟 IP");
+        }
+        (peer.vip.ok_or("在线节点没有虚拟 IP")?, Some(peer))
+    };
+    let local = status.virtual_ipv4.as_deref().and_then(|value| {
+        value
+            .parse::<IpNet>()
+            .ok()
+            .map(|net| net.addr())
+            .or_else(|| value.parse().ok())
+    });
+    if local == Some(vip) {
+        return Err("不能对本机执行测速");
+    }
+    Ok((vip, peer))
+}
+
+pub async fn dispatch_speedtest(state: Arc<DaemonState>, request: Request) -> Response {
+    handle_speedtest(&state, &request).await
+}
+
+async fn handle_speedtest(state: &DaemonState, request: &Request) -> Response {
+    let Request::NetSpeedtest {
+        target,
+        duration_secs,
+        streams,
+        mode,
+    } = request
+    else {
+        return Response::err("需要 net-speedtest 请求");
+    };
+    let Ok(_permit) = state.speedtest_lock().try_acquire_owned() else {
+        return Response::err("本机已有测速正在进行中，请稍候");
+    };
+    let target = target.trim();
+    if target.is_empty() {
+        return Response::err("测速目标不能为空，请传入虚拟 IP 或节点名");
+    }
+    if !(1..=15).contains(duration_secs) {
+        return Response::err(SPEEDTEST_DURATION_ERROR);
+    }
+    if !(1..=8).contains(streams) {
+        return Response::err(SPEEDTEST_STREAMS_ERROR);
+    }
+
+    let status = state.status();
+    let (target_vip, peer) = match speedtest_target(&status, target) {
+        Ok(target) => target,
+        Err(err) => return Response::err(err),
+    };
+    if !status.overlay_running {
+        return Response::err("组网尚未启动，无法测速");
+    }
+    let Some(transport) = state.overlay_transport() else {
+        return Response::err("组网传输尚未就绪，无法测速");
+    };
+    let topology_snapshot = peer.map_or_else(TopologySnapshot::default, |peer| TopologySnapshot {
+        route_cost: Some(peer.cost.as_str().to_owned()),
+        next_hop: peer
+            .next_hop_hostname
+            .clone()
+            .or_else(|| peer.next_hop_peer_id.map(|id| id.to_string())),
+        tunnel_proto: peer.tunnel_proto.clone(),
+    });
+    let options = SpeedtestOptions {
+        mode: *mode,
+        duration_secs: *duration_secs,
+        streams: *streams,
+    };
+    // run_speedtest applies deadline_for to the complete network operation.
+    match speedtest::run_speedtest(
+        transport.as_ref(),
+        target_vip,
+        DEFAULT_SPEEDTEST_PORT,
+        options,
+    )
+    .await
+    {
+        Ok(mut report) => {
+            report.topology_snapshot = topology_snapshot;
+            to_response(serde_json::to_value(SpeedtestResponse {
+                target_vip,
+                hostname: peer.map(|peer| peer.hostname.clone()),
+                mode: *mode,
+                duration_secs: *duration_secs,
+                streams: *streams,
+                report,
+            }))
+        }
+        Err(err) => Response::err(err),
+    }
+}
+
 /// 异步处理一条请求：`urlTest` 会真正触发并发探测。
 ///
 /// `server` 用这个入口；其它命令仍然走同步的 [`handle`]，保持既有行为不变。
 pub async fn handle_async(state: &DaemonState, request: &Request) -> Response {
+    if matches!(request, Request::NetSpeedtest { .. }) {
+        return handle_speedtest(state, request).await;
+    }
     if matches!(
         request,
         Request::SubscriptionRefresh { .. } | Request::SubscriptionUpsert { refresh: true, .. }
@@ -1227,6 +1395,10 @@ async fn dispatch_shared(state: std::sync::Arc<DaemonState>, request: Request) -
         return reset_network_async(state).await;
     }
 
+    if matches!(request, Request::NetSpeedtest { .. }) {
+        return dispatch_speedtest(state, request).await;
+    }
+
     let is_async_cmd = matches!(
         request,
         Request::SubscriptionRefresh { .. }
@@ -1316,6 +1488,7 @@ fn audit_request(request: &Request) -> Option<(&'static str, Option<AuditParamet
         Request::Status
         | Request::Diagnostics { .. }
         | Request::NetRoutes
+        | Request::NetSpeedtest { .. }
         | Request::SceneList
         | Request::SceneGroupList { .. }
         | Request::OutboundList
@@ -1676,6 +1849,90 @@ mod tests {
     use znet_core::{DirectOutbound, Endpoint, Outbound, SceneRuleGroup, Socks5Outbound};
 
     #[test]
+    fn speedtest_resolves_vips_and_hostnames() {
+        let mut status = DaemonState::new().status();
+        status.virtual_ipv4 = Some("10.0.0.1/24".into());
+        let mut peer = znet_overlay::PeerInfo::new(2, "Remote");
+        peer.vip = Some("10.0.0.2".parse().unwrap());
+        let mut local = znet_overlay::PeerInfo::new(1, "Local");
+        local.vip = Some("10.0.0.1".parse().unwrap());
+        status.peers = vec![peer.clone(), local];
+
+        for target in ["10.0.0.1", "local"] {
+            assert_eq!(speedtest_target(&status, target), Err("不能对本机执行测速"));
+        }
+        assert_eq!(speedtest_target(&status, "missing"), Err("未找到在线节点"));
+        for target in ["10.0.0.2", "REMOTE"] {
+            assert_eq!(
+                speedtest_target(&status, target),
+                Ok((peer.vip.unwrap(), Some(&peer)))
+            );
+        }
+        assert_eq!(
+            speedtest_target(&status, "10.0.0.9"),
+            Ok(("10.0.0.9".parse().unwrap(), None))
+        );
+
+        peer.peer_id = 3;
+        peer.vip = Some("10.0.0.3".parse().unwrap());
+        status.peers.push(peer);
+        assert_eq!(
+            speedtest_target(&status, "remote"),
+            Err("找到多个同名节点，请传入具体虚拟 IP")
+        );
+    }
+
+    #[tokio::test]
+    async fn speedtest_validates_parameters_and_overlay() {
+        let state = Arc::new(DaemonState::new());
+        assert_eq!(
+            decode_request(r#"{"cmd":"net-speedtest","target":"10.0.0.2"}"#).unwrap(),
+            Request::NetSpeedtest {
+                target: "10.0.0.2".into(),
+                duration_secs: 3,
+                streams: 4,
+                mode: SpeedtestMode::Both,
+            },
+        );
+        for (field, value, error) in [
+            ("duration_secs", -1, SPEEDTEST_DURATION_ERROR),
+            ("duration_secs", 256, SPEEDTEST_DURATION_ERROR),
+            ("streams", -1, SPEEDTEST_STREAMS_ERROR),
+            ("streams", 256, SPEEDTEST_STREAMS_ERROR),
+        ] {
+            let line = format!(
+                r#"{{"cmd":"net-speedtest","target":"10.0.0.2","{field}":{value}}}"#,
+            );
+            assert!(decode_request(&line).unwrap_err().to_string().contains(error));
+        }
+        for (target, duration_secs, streams, error) in [
+            (" ", 3, 4, "不能为空"),
+            ("10.0.0.2", 0, 4, "1–15"),
+            ("10.0.0.2", 16, 4, "1–15"),
+            ("10.0.0.2", 3, 0, "1–8"),
+            ("10.0.0.2", 3, 9, "1–8"),
+            ("10.0.0.2", 1, 1, "尚未启动"),
+            ("10.0.0.2", 15, 8, "尚未启动"),
+        ] {
+            let response = dispatch_speedtest(
+                Arc::clone(&state),
+                Request::NetSpeedtest {
+                    target: target.into(),
+                    duration_secs,
+                    streams,
+                    mode: SpeedtestMode::Ping,
+                },
+            )
+            .await;
+            assert!(response.error.unwrap().contains(error));
+        }
+        state.set_overlay_status(true, None);
+        let request = decode_request(r#"{"cmd":"net-speedtest","target":"10.0.0.2"}"#).unwrap();
+        let response = handle_async_shared(state, request).await;
+        assert!(response.error.unwrap().contains("传输尚未就绪"));
+    }
+
+    #[test]
     fn update_controls_persist_and_old_config_defaults() {
         let path=std::env::temp_dir().join(format!("znet-update-api-{}.toml",std::process::id()));
         let state=configured_state(path.clone());
@@ -1921,6 +2178,56 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
             .acl
             .password
             .is_none());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn shared_exit_speedtest_port_preserves_legacy_entries() {
+        let path = std::env::temp_dir().join(format!(
+            "znet-shared-exit-speedtest-{}.toml",
+            std::process::id()
+        ));
+        let state = configured_state(path.clone());
+        let mut exit = SharedExitConfig {
+            id: "office".into(),
+            name: "Office".into(),
+            outbound: "proxy".into(),
+            port: DEFAULT_SPEEDTEST_PORT,
+            enabled: true,
+            allowed_peers: Vec::new(),
+        };
+        let upsert = |exit: &SharedExitConfig| {
+            handle(&state, &Request::SharedExitUpsert { exit: exit.clone() }).is_ok()
+        };
+        assert!(!upsert(&exit));
+        exit.port = 10802;
+        assert!(upsert(&exit));
+        exit.port = DEFAULT_SPEEDTEST_PORT;
+        assert!(!upsert(&exit));
+        assert_eq!(state.status().shared_exits[0].port, 10802);
+
+        state
+            .update_config(None, |config| {
+                config.daemon.shared_exits[0].port = DEFAULT_SPEEDTEST_PORT;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            ZnetConfig::load_validated(&path)
+                .unwrap()
+                .daemon
+                .shared_exits[0]
+                .port,
+            DEFAULT_SPEEDTEST_PORT
+        );
+        exit.name = "Legacy office".into();
+        exit.enabled = false;
+        assert!(upsert(&exit));
+        exit.enabled = true;
+        assert!(upsert(&exit));
+        assert_eq!(state.status().shared_exits, vec![exit.clone()]);
+        exit.port = 10802;
+        assert!(upsert(&exit));
         std::fs::remove_file(path).unwrap();
     }
 

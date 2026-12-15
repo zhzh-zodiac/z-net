@@ -137,6 +137,9 @@ class _DashboardState extends State<Dashboard> {
   bool _busy = false;
   bool? _takeoverPendingTarget;
   bool _testing = false;
+  String? _speedtestRunningKey;
+  int _speedtestSeq = 0;
+  final Map<String, Map<String, dynamic>> _speedtestResults = {};
   bool _topologyExpanded = true;
   bool _helperOutdated = false;
   bool _loadingLogs = false;
@@ -343,8 +346,11 @@ class _DashboardState extends State<Dashboard> {
     if (identical(client, _client) && useDemo == _demo) return;
     ++_version;
     ++_metricsGeneration;
+    ++_speedtestSeq;
     _demo = useDemo;
     _client = client;
+    _speedtestRunningKey = null;
+    _speedtestResults.clear();
     _status = {};
     _resetDiagnostics();
     unawaited(_refresh());
@@ -653,9 +659,12 @@ class _DashboardState extends State<Dashboard> {
     if (value && widget.demoClient == null) return;
     ++_version;
     ++_metricsGeneration;
+    ++_speedtestSeq;
     setState(() {
       _demo = value;
       _client = value ? widget.demoClient! : widget.client;
+      _speedtestRunningKey = null;
+      _speedtestResults.clear();
       _resetDiagnostics();
       _status = {};
       _snapshot = null;

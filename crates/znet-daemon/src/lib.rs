@@ -21,6 +21,7 @@ pub mod runtime;
 pub mod server;
 pub mod sharing;
 pub mod snapshot;
+pub mod speedtest;
 pub mod state;
 pub mod web_metrics;
 

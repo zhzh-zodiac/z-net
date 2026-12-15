@@ -527,7 +527,8 @@ extension _NetworkPageExt on _DashboardState {
     var name = '${existing?['name'] ?? outbound}';
     final used = DaemonProtocol.objects(_status['shared_exits'] ?? []);
     var nextPort = 10802;
-    while (used.any((item) => item['port'] == nextPort)) {
+    while (nextPort == DaemonProtocol.speedtestPort ||
+        used.any((item) => item['port'] == nextPort)) {
       nextPort++;
     }
     var port = '${existing?['port'] ?? nextPort}';
@@ -618,6 +619,8 @@ extension _NetworkPageExt on _DashboardState {
                     selectedPort == null ||
                     selectedPort < 1 ||
                     selectedPort > 65535 ||
+                    (selectedPort == DaemonProtocol.speedtestPort &&
+                        selectedPort != existing?['port']) ||
                     selectedPort == 10800 ||
                     selectedPort == 10801 ||
                     peers.any(
@@ -825,6 +828,117 @@ extension _NetworkPageExt on _DashboardState {
         onPressed: _busy ? null : _openSharedExitDialog,
         icon: const Icon(Icons.add, size: 16),
         label: const Text('新增共享出口'),
+      ),
+    );
+  }
+
+  String _peerSpeedtestKey(Map<String, dynamic> peer) =>
+      '${peer['peer_id'] ?? ''}|${peer['vip'] ?? ''}';
+
+  Future<void> _runPeerSpeedtest(Map<String, dynamic> peer) async {
+    final vip = '${peer['vip'] ?? ''}'.trim();
+    if (vip.isEmpty || _speedtestRunningKey != null) return;
+    final key = _peerSpeedtestKey(peer);
+    final client = _client;
+    final seq = ++_speedtestSeq;
+    _updateState(() => _speedtestRunningKey = key);
+    try {
+      final result = await client.netSpeedtest(vip);
+      if (!mounted || seq != _speedtestSeq || !identical(client, _client)) {
+        return;
+      }
+      _updateState(() {
+        _speedtestRunningKey = null;
+        _speedtestResults[key] = {'data': result};
+      });
+    } catch (error) {
+      if (!mounted || seq != _speedtestSeq || !identical(client, _client)) {
+        return;
+      }
+      final message = error is DaemonException ? error.message : '$error';
+      _updateState(() {
+        _speedtestRunningKey = null;
+        _speedtestResults[key] = {'error': message};
+      });
+    }
+  }
+
+  Widget _peerSpeedtestSummary(
+    ZnetPalette palette,
+    String peerKey,
+    String vip,
+    Map<String, dynamic> entry,
+  ) {
+    final error = entry['error'] as String?;
+    final data = entry['data'] as Map<String, dynamic>?;
+    final errorColor = Theme.of(context).colorScheme.error;
+    final String summary;
+    if (error != null) {
+      summary = '测速失败：$error';
+    } else if (data != null) {
+      final parts = <String>[];
+      final up = (data['upload'] as Map?)?['mbps'];
+      final down = (data['download'] as Map?)?['mbps'];
+      final rtt = data['rtt'] as Map?;
+      if (up is num) parts.add('↑ ${up.toStringAsFixed(1)} Mbps');
+      if (down is num) parts.add('↓ ${down.toStringAsFixed(1)} Mbps');
+      if (rtt is Map && rtt['avg_ms'] is num) {
+        final avg = (rtt['avg_ms'] as num).toStringAsFixed(1);
+        final jitter = rtt['jitter_ms'] is num
+            ? ' (±${(rtt['jitter_ms'] as num).toStringAsFixed(1)})'
+            : '';
+        parts.add('RTT $avg ms$jitter');
+      }
+      summary = parts.isEmpty ? '测速完成' : parts.join(' · ');
+    } else {
+      return const SizedBox.shrink();
+    }
+    final isError = error != null;
+    return Container(
+      key: Key('peer-speedtest-result-$vip'),
+      margin: const EdgeInsets.only(top: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+      decoration: BoxDecoration(
+        color: isError
+            ? errorColor.withValues(alpha: 0.1)
+            : palette.accentSoft,
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(
+          color: isError
+              ? errorColor.withValues(alpha: 0.35)
+              : palette.accentBorder,
+        ),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            isError ? Icons.error_outline_rounded : Icons.speed_rounded,
+            size: 13,
+            color: isError ? errorColor : palette.accent,
+          ),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(
+              summary,
+              style: monoStyle(
+                fontSize: 10.5,
+                color: isError ? errorColor : palette.textPrimary,
+              ),
+            ),
+          ),
+          InkWell(
+            onTap: () => _updateState(() => _speedtestResults.remove(peerKey)),
+            borderRadius: BorderRadius.circular(4),
+            child: Padding(
+              padding: const EdgeInsets.all(2),
+              child: Icon(
+                Icons.close_rounded,
+                size: 13,
+                color: palette.textMuted,
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -1288,9 +1402,55 @@ extension _NetworkPageExt on _DashboardState {
                                         ),
                                       ),
                                     ),
+                                  if (_speedtestResults[
+                                          _peerSpeedtestKey(peer)] !=
+                                      null)
+                                    _peerSpeedtestSummary(
+                                      palette,
+                                      _peerSpeedtestKey(peer),
+                                      '${peer['vip'] ?? ''}'.trim(),
+                                      _speedtestResults[
+                                          _peerSpeedtestKey(peer)]!,
+                                    ),
                                 ],
                               ),
                             ),
+                            if ('${peer['vip'] ?? ''}'.trim().isNotEmpty) ...[
+                              const SizedBox(width: 8),
+                              Builder(
+                                builder: (_) {
+                                  final vip = '${peer['vip'] ?? ''}'.trim();
+                                  final peerKey = _peerSpeedtestKey(peer);
+                                  final isThisRunning =
+                                      _speedtestRunningKey == peerKey;
+                                  final anyRunning =
+                                      _speedtestRunningKey != null;
+                                  return TextButton.icon(
+                                    key: Key('peer-speedtest-$vip'),
+                                    onPressed: (!overlayRunning || anyRunning)
+                                        ? null
+                                        : () => _runPeerSpeedtest(peer),
+                                    icon: isThisRunning
+                                        ? SizedBox(
+                                            width: 12,
+                                            height: 12,
+                                            child: CircularProgressIndicator(
+                                              strokeWidth: 1.8,
+                                              color: palette.accent,
+                                            ),
+                                          )
+                                        : const Icon(
+                                            Icons.speed_rounded,
+                                            size: 15,
+                                          ),
+                                    label: Text(
+                                      isThisRunning ? '测速中' : '测速',
+                                      style: const TextStyle(fontSize: 11.5),
+                                    ),
+                                  );
+                                },
+                              ),
+                            ],
                           ],
                         ),
                       );

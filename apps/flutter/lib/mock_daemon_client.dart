@@ -706,8 +706,11 @@ class MockDaemonClient implements DaemonClient {
     Map<String, dynamic> exit,
   ) async {
     final port = exit['port'];
+    final index = _sharedExits.indexWhere((item) => item['id'] == exit['id']);
     if (port is! int ||
         port < 1 ||
+        (port == DaemonProtocol.speedtestPort &&
+            (index < 0 || _sharedExits[index]['port'] != port)) ||
         port == 10800 ||
         port == 10801 ||
         _sharedExits.any(
@@ -717,7 +720,6 @@ class MockDaemonClient implements DaemonClient {
             _isSubscriptionGroup(exit['outbound']))) {
       throw DaemonException('invalid shared exit');
     }
-    final index = _sharedExits.indexWhere((item) => item['id'] == exit['id']);
     if (index < 0) {
       _sharedExits.add(Map<String, dynamic>.from(exit));
     } else {
@@ -1748,4 +1750,88 @@ class MockDaemonClient implements DaemonClient {
       },
     ],
   };
+
+  Future<Map<String, dynamic>> Function(
+    String target, {
+    int durationSecs,
+    int streams,
+    String mode,
+  })?
+  onNetSpeedtest;
+
+  @override
+  Future<Map<String, dynamic>> netSpeedtest(
+    String target, {
+    int durationSecs = 3,
+    int streams = 4,
+    String mode = 'both',
+  }) async {
+    if (onNetSpeedtest != null) {
+      return onNetSpeedtest!(
+        target,
+        durationSecs: durationSecs,
+        streams: streams,
+        mode: mode,
+      );
+    }
+    if (!_overlayEnabled) {
+      throw const DaemonException('组网尚未启动，无法测速');
+    }
+    final normalized = target.trim();
+    if (normalized.isEmpty) {
+      throw const DaemonException('测速目标不能为空，请传入虚拟 IP 或节点名');
+    }
+    final localVip = _virtualIpv4.split('/').first;
+    if (normalized == localVip) {
+      throw const DaemonException('不能对本机执行测速');
+    }
+    final peer = _peers.cast<Map<String, dynamic>?>().firstWhere(
+      (item) =>
+          item != null &&
+          (item['vip'] == normalized ||
+              '${item['hostname'] ?? ''}'.toLowerCase() ==
+                  normalized.toLowerCase()),
+      orElse: () => null,
+    );
+    if (peer == null) {
+      throw const DaemonException('未找到在线节点');
+    }
+    final isRelay = peer['cost'] == 'relay';
+    final baseRtt = (peer['latency_ms'] as num?)?.toDouble() ??
+        (isRelay ? 68.0 : 9.6);
+    final upMbps = isRelay ? 28.4 : 124.6;
+    final downMbps = isRelay ? 34.8 : 142.3;
+    final elapsedMs = durationSecs * 1000 + 18;
+    return <String, dynamic>{
+      'target_vip': '${peer['vip'] ?? normalized}',
+      'hostname': peer['hostname'],
+      'topology_snapshot': {
+        'route_cost': peer['cost'] ?? 'p2p',
+        'next_hop': peer['next_hop_hostname'],
+        'tunnel_proto': peer['tunnel_proto'] ?? 'udp',
+      },
+      'mode': mode,
+      'duration_secs': durationSecs,
+      'streams': streams,
+      'rtt': {
+        'samples': 10,
+        'min_ms': (baseRtt * 0.92).clamp(0.5, 9999.0),
+        'avg_ms': baseRtt,
+        'max_ms': baseRtt * 1.14,
+        'jitter_ms': isRelay ? 4.2 : 0.4,
+      },
+      if (mode == 'both' || mode == 'upload')
+        'upload': {
+          'bytes': ((upMbps * 1000000 / 8) * durationSecs).round(),
+          'elapsed_ms': elapsedMs,
+          'mbps': upMbps,
+        },
+      if (mode == 'both' || mode == 'download')
+        'download': {
+          'bytes': ((downMbps * 1000000 / 8) * durationSecs).round(),
+          'elapsed_ms': elapsedMs,
+          'mbps': downMbps,
+        },
+    };
+  }
 }

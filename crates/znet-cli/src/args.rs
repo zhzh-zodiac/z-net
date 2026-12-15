@@ -24,7 +24,7 @@ use std::fmt;
 use std::net::IpAddr;
 use std::path::PathBuf;
 
-use znet_core::{DEFAULT_EXIT_DISCOVERY_PORT, DEFAULT_PEER_EXIT_PORT};
+use znet_core::{DEFAULT_EXIT_DISCOVERY_PORT, DEFAULT_PEER_EXIT_PORT, DEFAULT_SPEEDTEST_PORT};
 use znet_daemon::config::{ExitAclConfig, SharedExitConfig};
 use znet_daemon::metrics::{BreakdownSort, MetricDimension, ResetTarget, TimeRange};
 
@@ -65,6 +65,12 @@ pub enum Command {
         enable_exit_node: Option<bool>,
     },
     /// 覆盖网路由清单。
+    NetSpeedtest {
+        target: String,
+        duration_secs: u8,
+        streams: u8,
+        mode: znet_daemon::speedtest::SpeedtestMode,
+    },
     NetRoutes,
     ShareList,
     ShareAdd {
@@ -247,6 +253,9 @@ znet-cli - z-net 控制与压测工具
                       [--enable-exit-node | --no-enable-exit-node]
                                         加入组网（生效需重启实例）
   znet-cli net routes                   列出覆盖网路由
+  znet-cli net speedtest <vip|hostname> [--duration <1-15>] [--streams <1-8>]
+                        [--mode both|upload|download|ping] [--json]
+                                        测量组网节点延迟与吞吐（默认 3 秒、4 流、both）
   znet-cli net sym-hole-punching <on|off> 设置对称 NAT 打洞
   znet-cli scene-group list [--with-rules]
   znet-cli scene-group toggle <组ID或名称> [--on|--off]
@@ -547,15 +556,43 @@ fn parse_net(rest: &[String]) -> Result<Command, UsageError> {
             }),
             _ => Err(UsageError::new("net sym-hole-punching requires on or off")),
         },
+        Some("speedtest") => {
+            use znet_daemon::speedtest::{SpeedtestMode, SpeedtestOptions};
+
+            let target = rest.get(1)
+                .filter(|target| !target.trim().is_empty() && !target.starts_with('-'))
+                .ok_or_else(|| UsageError::new("net speedtest requires <vip|hostname>"))?;
+            let flags = Flags::parse(&rest[2..], &["--duration", "--streams", "--mode"])?;
+            let defaults = SpeedtestOptions::default();
+            let bounded = |flag, default, max| {
+                flags.single(flag)?.map_or(Ok(default), |value| {
+                    value.parse::<u8>().ok().filter(|n| (1..=max).contains(n))
+                        .ok_or_else(|| UsageError::new(format!("{flag} requires a value in 1..={max}")))
+                })
+            };
+            let mode = match flags.single("--mode")?.as_deref() {
+                None | Some("both") => SpeedtestMode::Both,
+                Some("upload") => SpeedtestMode::Upload,
+                Some("download") => SpeedtestMode::Download,
+                Some("ping") => SpeedtestMode::Ping,
+                _ => return Err(UsageError::new("--mode requires both, upload, download or ping")),
+            };
+            Ok(Command::NetSpeedtest {
+                target: target.clone(),
+                duration_secs: bounded("--duration", defaults.duration_secs, 15)?,
+                streams: bounded("--streams", defaults.streams, 8)?,
+                mode,
+            })
+        }
         Some("routes") => {
             ensure_only(rest, 1, "net routes takes no arguments")?;
             Ok(Command::NetRoutes)
         }
         Some(other) => Err(UsageError::new(format!(
-            "unknown net subcommand {other:?} (expected join / routes / sym-hole-punching)"
+            "unknown net subcommand {other:?} (expected join / routes / speedtest / sym-hole-punching)"
         ))),
         None => Err(UsageError::new(
-            "net requires a subcommand (join / routes / sym-hole-punching)",
+            "net requires a subcommand (join / routes / speedtest / sym-hole-punching)",
         )),
     }
 }
@@ -582,7 +619,9 @@ fn parse_share(rest: &[String]) -> Result<Command, UsageError> {
                 .filter(|port| {
                     !matches!(
                         *port,
-                        0 | DEFAULT_EXIT_DISCOVERY_PORT | DEFAULT_PEER_EXIT_PORT
+                        0 | DEFAULT_EXIT_DISCOVERY_PORT
+                            | DEFAULT_PEER_EXIT_PORT
+                            | DEFAULT_SPEEDTEST_PORT
                     )
                 })
                 .ok_or_else(|| UsageError::new("--port requires a valid, non-reserved port"))?;
@@ -1069,8 +1108,82 @@ impl Flags {
 mod tests {
     use super::*;
 
+    #[test]
+    fn parses_net_speedtest_defaults_and_options() {
+        use znet_daemon::speedtest::SpeedtestMode;
+
+        assert_eq!(
+            parse(&["net", "speedtest", "peer"]).unwrap().command,
+            Command::NetSpeedtest {
+                target: "peer".into(),
+                duration_secs: 3,
+                streams: 4,
+                mode: SpeedtestMode::Both,
+            },
+        );
+        for (mode, expected) in [
+            ("both", SpeedtestMode::Both),
+            ("upload", SpeedtestMode::Upload),
+            ("download", SpeedtestMode::Download),
+            ("ping", SpeedtestMode::Ping),
+        ] {
+            assert_eq!(
+                parse(&[
+                    "net",
+                    "speedtest",
+                    "10.0.0.2",
+                    "--duration",
+                    "15",
+                    "--streams",
+                    "1",
+                    "--mode",
+                    mode,
+                    "--json"
+                ])
+                .unwrap()
+                .command,
+                Command::Json(Box::new(Command::NetSpeedtest {
+                    target: "10.0.0.2".into(),
+                    duration_secs: 15,
+                    streams: 1,
+                    mode: expected,
+                })),
+            );
+        }
+        assert!(parse(&["net", "speedtest"]).is_err());
+        for (flag, value) in [
+            ("--duration", "0"),
+            ("--duration", "16"),
+            ("--streams", "0"),
+            ("--streams", "9"),
+            ("--mode", "invalid"),
+        ] {
+            assert!(parse(&["net", "speedtest", "peer", flag, value]).is_err());
+        }
+    }
+
     fn parse(args: &[&str]) -> Result<Parsed, UsageError> {
         parse_args(args.iter().copied())
+    }
+
+    #[test]
+    fn shared_exit_port_rejects_speedtest_port() {
+        let check = |port: &str| {
+            parse(&[
+                "share",
+                "add",
+                "--id",
+                "office",
+                "--name",
+                "Office",
+                "--outbound",
+                "direct",
+                "--port",
+                port,
+            ])
+        };
+        assert!(check(&DEFAULT_SPEEDTEST_PORT.to_string()).is_err());
+        assert!(check("10802").is_ok());
     }
 
     #[test]

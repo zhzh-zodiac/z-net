@@ -380,7 +380,12 @@ async fn serve_tcp(
         )
     });
     let response = match verified {
-        Some(request) => dispatch(&state, request).await,
+        Some(request) => {
+            let Some(response) = dispatch(&state, request, &mut reader, &COMMANDS).await else {
+                return Ok(());
+            };
+            response
+        }
         None => Response::err("control authentication failed"),
     };
     let mut encoded = api::encode_response(&response).map_err(std::io::Error::other)?;
@@ -390,15 +395,34 @@ async fn serve_tcp(
     write_line(&mut writer, &encoded).await
 }
 
-async fn dispatch(state: &Arc<DaemonState>, request: &str) -> Response {
-    let _permit = COMMANDS
+async fn dispatch(
+    state: &Arc<DaemonState>,
+    line: &str,
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    commands: &Semaphore,
+) -> Option<Response> {
+    let request = match api::decode_request(line) {
+        Ok(request) => request,
+        Err(err) => return Some(Response::err(err.to_string())),
+    };
+    if matches!(request, api::Request::NetSpeedtest { .. }) {
+        let speedtest = api::dispatch_speedtest(Arc::clone(state), request);
+        tokio::pin!(speedtest);
+        return tokio::select! {
+            biased;
+            incoming = reader.fill_buf() => match incoming {
+                // Keep the next request buffered for read_request.
+                Ok(bytes) if !bytes.is_empty() => Some(speedtest.await),
+                _ => None,
+            },
+            response = &mut speedtest => Some(response),
+        };
+    }
+    let _permit = commands
         .acquire()
         .await
         .expect("command semaphore stays open");
-    match api::decode_request(request) {
-        Ok(request) => api::handle_async_shared(Arc::clone(state), request).await,
-        Err(err) => Response::err(err.to_string()),
-    }
+    Some(api::handle_async_shared(Arc::clone(state), request).await)
 }
 
 /// Serve JSON Lines on a peer-authenticated Unix connection.
@@ -414,7 +438,9 @@ where
         if line.trim().is_empty() {
             continue;
         }
-        let response = dispatch(&state, &line).await;
+        let Some(response) = dispatch(&state, &line, &mut reader, &COMMANDS).await else {
+            break;
+        };
         let encoded = api::encode_response(&response).map_err(std::io::Error::other)?;
         write_line(&mut writer, &encoded).await?;
     }
@@ -424,6 +450,141 @@ where
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use znet_core::{Endpoint, NetResult, DEFAULT_SPEEDTEST_PORT};
+    use znet_transport::{
+        BoxFuture, BoxStreamAcceptor, BoxStreamConn, Datagram, MockTransport, Transport,
+    };
+
+    const SPEEDTEST: &str = "{\"cmd\":\"net-speedtest\",\"target\":\"remote\",\"mode\":\"ping\"}\n";
+
+    struct MockOverlay(MockTransport);
+
+    impl Transport for MockOverlay {
+        fn name(&self) -> &str {
+            "mock-overlay"
+        }
+
+        fn dial(&self, dst: Endpoint) -> BoxFuture<'_, NetResult<BoxStreamConn>> {
+            assert!(dst.is_overlay());
+            self.0.dial_addr((dst.ip(), dst.port()).into())
+        }
+
+        fn listen(&self, local: Endpoint) -> BoxFuture<'_, NetResult<BoxStreamAcceptor>> {
+            self.0.listen(local)
+        }
+
+        fn bind_udp(&self, local: Endpoint) -> BoxFuture<'_, NetResult<Box<dyn Datagram>>> {
+            self.0.bind_udp(local)
+        }
+    }
+
+    async fn speedtest_state() -> (Arc<DaemonState>, BoxStreamAcceptor) {
+        let state = Arc::new(DaemonState::new());
+        let mut peer = znet_overlay::PeerInfo::new(2, "remote");
+        let vip = "10.0.0.2".parse().unwrap();
+        peer.vip = Some(vip);
+        peer.tunnel_proto = Some("udp".into());
+        state.update_overlay(vec![peer], Some("10.0.0.1/24".parse().unwrap()));
+        state.set_overlay_status(true, None);
+        let transport = MockTransport::new();
+        let listener = transport
+            .listen_addr((vip, DEFAULT_SPEEDTEST_PORT).into())
+            .await
+            .unwrap();
+        state.set_overlay_transport(Some(Arc::new(MockOverlay(transport))));
+        (state, listener)
+    }
+
+    #[tokio::test]
+    async fn speedtest_bypasses_full_commands_and_disconnect_releases_lock_and_stream() {
+        let (state, mut listener) = speedtest_state().await;
+        let commands = Arc::new(Semaphore::new(4));
+        let _all_slots = commands.try_acquire_many(4).unwrap();
+        let (client, stream) = tokio::io::duplex(256);
+        let running = tokio::spawn({
+            let state = Arc::clone(&state);
+            let commands = Arc::clone(&commands);
+            async move { dispatch(&state, SPEEDTEST, &mut BufReader::new(stream), &commands).await }
+        });
+        let (mut peer, _) = tokio::time::timeout(Duration::from_secs(1), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.speedtest_lock().available_permits(), 0);
+
+        let (_other_client, other_stream) = tokio::io::duplex(256);
+        let mut other_reader = BufReader::new(other_stream);
+        let response = tokio::time::timeout(
+            Duration::from_secs(1),
+            dispatch(&state, SPEEDTEST, &mut other_reader, &commands),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            response.error.as_deref(),
+            Some("本机已有测速正在进行中，请稍候")
+        );
+        assert_eq!(commands.available_permits(), 0);
+
+        drop(client);
+        assert!(tokio::time::timeout(Duration::from_secs(1), running)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none());
+        assert!(state.speedtest_lock().try_acquire_owned().is_ok());
+        tokio::time::timeout(Duration::from_secs(1), async {
+            let mut buffer = [0; 64];
+            while peer.read(&mut buffer).await.unwrap() != 0 {}
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn speedtest_preserves_pipelined_request_and_reports_topology() {
+        let (state, listener) = speedtest_state().await;
+        let peer = tokio::spawn(crate::speedtest::serve_speedtest(
+            listener,
+            Arc::new(|_| true),
+        ));
+        let (client, stream) = tokio::io::duplex(1024);
+        let server = tokio::spawn(serve_connection(stream, state));
+        let mut client = BufReader::new(client);
+        client
+            .write_all(format!("{SPEEDTEST}{{\"cmd\":\"ping\"}}\n").as_bytes())
+            .await
+            .unwrap();
+
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(2), client.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        let response = api::decode_response(&line).unwrap();
+        assert!(response.is_ok(), "{response:?}");
+        let data = response.data.unwrap();
+        assert_eq!(data["target_vip"], "10.0.0.2");
+        assert_eq!(data["hostname"], "remote");
+        assert_eq!(data["mode"], "ping");
+        assert_eq!(data["topology_snapshot"]["route_cost"], "p2p");
+        assert_eq!(data["topology_snapshot"]["tunnel_proto"], "udp");
+        assert!(data["rtt"]["avg_ms"].is_number());
+        assert!(data.get("upload").is_none());
+        assert!(data.get("download").is_none());
+
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(1), client.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(api::decode_response(&line).unwrap().is_ok());
+        drop(client);
+        server.await.unwrap().unwrap();
+        peer.abort();
+    }
+
     use tokio::net::UnixStream;
 
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

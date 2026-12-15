@@ -30,7 +30,7 @@ mod windows_service;
 use std::time::Duration;
 
 use tokio::sync::Notify;
-use znet_core::{DEFAULT_EXIT_DISCOVERY_PORT, DEFAULT_PEER_EXIT_PORT};
+use znet_core::{DEFAULT_EXIT_DISCOVERY_PORT, DEFAULT_PEER_EXIT_PORT, DEFAULT_SPEEDTEST_PORT};
 use znet_daemon::config::ZnetConfig;
 use znet_daemon::conns::{ConnectionRegistry, DnsCachePurge, NoopDnsPurge, SystemDnsCachePurge};
 use znet_daemon::exit_server::{
@@ -757,6 +757,8 @@ async fn supervise_overlay(
         refresh_overlay_transport(&state, &provider, &overlay_os, live_vip);
     }
     let mut exit_servers = ExitServerManager::default();
+    let mut speedtest = SpeedtestServerManager::default();
+    let mut speedtest_vip = live_vip;
     let mut last_poll = std::time::Instant::now();
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     loop {
@@ -775,6 +777,7 @@ async fn supervise_overlay(
         if generation != applied || network != applied_network {
             applied = generation;
             applied_network = network.clone();
+            speedtest.stop().await;
             exit_servers.stop(&state).await;
             overlay_os.update_interface(None);
             state.set_overlay_transport(None);
@@ -790,6 +793,7 @@ async fn supervise_overlay(
             };
             retry_stop = !stop_ok;
             live_vip = None;
+            speedtest_vip = None;
             let Some(network) = network else {
                 continue;
             };
@@ -823,6 +827,7 @@ async fn supervise_overlay(
                 Ok(()) => {
                     running = true;
                     live_vip = (!network.dhcp).then_some(network.virtual_ipv4);
+                    speedtest_vip = live_vip;
                     state.set_overlay_status(true, None);
                     refresh_overlay_transport(&state, &provider, &overlay_os, live_vip);
                 }
@@ -834,6 +839,7 @@ async fn supervise_overlay(
             }
             last_poll = std::time::Instant::now();
             if running && !force_reprobe && !should_stop() {
+                speedtest.reconcile(&state, speedtest_vip).await;
                 exit_servers.reconcile(&state, &provider, live_vip).await;
             }
             audit_overlay(generation, true, running, stop_ok, Some(start_ok));
@@ -844,12 +850,14 @@ async fn supervise_overlay(
 
         if running && !provider.is_alive() {
             eprintln!("znetd: warning: easytier-core exited unexpectedly; restarting");
+            speedtest.stop().await;
             exit_servers.stop(&state).await;
             overlay_os.update_interface(None);
             state.set_overlay_transport(None);
             let _ = stop_overlay(&provider).await;
             running = false;
             live_vip = None;
+            speedtest_vip = None;
             state.set_overlay_status(
                 false,
                 Some("easytier-core exited unexpectedly; restarting".into()),
@@ -866,9 +874,19 @@ async fn supervise_overlay(
             last_poll = std::time::Instant::now();
             match refresh_overlay_snapshot(&provider).await {
                 Ok((peers, routes, node_vip)) => {
-                    if let Some(vip) = node_vip {
-                        live_vip = Some(vip);
-                        state.set_live_virtual_ipv4(vip);
+                    match node_vip {
+                        Ok(vip) => {
+                            speedtest_vip = vip.or_else(|| {
+                                applied_network.as_ref().and_then(|network| {
+                                    (!network.dhcp).then_some(network.virtual_ipv4)
+                                })
+                            });
+                            if let Some(vip) = vip {
+                                live_vip = Some(vip);
+                                state.set_live_virtual_ipv4(vip);
+                            }
+                        }
+                        Err(err) => eprintln!("znetd: warning: EasyTier VIP query failed: {err}"),
                     }
                     refresh_overlay_transport(&state, &provider, &overlay_os, live_vip);
                     state.update_overlay_snapshot(peers, routes);
@@ -883,11 +901,16 @@ async fn supervise_overlay(
                 }
             }
         }
+        if should_stop() {
+            break;
+        }
         if running {
+            speedtest.reconcile(&state, speedtest_vip).await;
             exit_servers.reconcile(&state, &provider, live_vip).await;
         }
     }
 
+    speedtest.stop().await;
     exit_servers.stop(&state).await;
     overlay_os.update_interface(None);
     state.set_overlay_transport(None);
@@ -1012,6 +1035,72 @@ impl ExitListener {
                     .await
             }
         }
+    }
+}
+
+#[derive(Default)]
+struct SpeedtestServerManager {
+    bound_vip: Option<IpAddr>,
+    task: Option<ExitServerTask>,
+    port_occupied: bool,
+}
+
+impl SpeedtestServerManager {
+    async fn stop(&mut self) {
+        self.bound_vip = None;
+        if let Some(mut task) = self.task.take() {
+            task.0.abort();
+            let _ = (&mut task.0).await;
+        }
+    }
+
+    async fn reconcile(&mut self, state: &Arc<DaemonState>, live_vip: Option<ipnet::IpNet>) {
+        let port_occupied = state.runtime().is_some_and(|runtime| {
+            runtime
+                .config()
+                .daemon
+                .shared_exits
+                .iter()
+                .any(|exit| exit.enabled && exit.port == DEFAULT_SPEEDTEST_PORT)
+        });
+        if port_occupied && !self.port_occupied {
+            eprintln!("znetd: warning: speedtest port {DEFAULT_SPEEDTEST_PORT} is reserved by an enabled shared exit");
+        }
+        self.port_occupied = port_occupied;
+        let vip = live_vip
+            .map(|net| net.addr())
+            .filter(|ip| !ip.is_unspecified());
+        let Some(vip) = vip.filter(|_| !port_occupied) else {
+            self.stop().await;
+            return;
+        };
+        if self.bound_vip == Some(vip)
+            && self.task.as_ref().is_some_and(|task| !task.0.is_finished())
+        {
+            return;
+        }
+
+        self.stop().await;
+        let addr = SocketAddr::new(vip, DEFAULT_SPEEDTEST_PORT);
+        let listener = match OsTransport::new()
+            .listen(znet_core::Endpoint::direct(addr))
+            .await
+        {
+            Ok(listener) => listener,
+            Err(err) => {
+                eprintln!("znetd: warning: cannot bind speedtest listener at {addr}: {err}");
+                return;
+            }
+        };
+        let state = Arc::clone(state);
+        let validator =
+            Arc::new(move |ip| state.status().peers.iter().any(|peer| peer.vip == Some(ip)));
+        self.task = Some(ExitServerTask(tokio::spawn(async move {
+            if let Err(err) = znet_daemon::speedtest::serve_speedtest(listener, validator).await {
+                eprintln!("znetd: warning: speedtest listener at {addr} exited: {err}");
+            }
+        })));
+        self.bound_vip = Some(vip);
     }
 }
 
@@ -1287,7 +1376,11 @@ async fn stop_overlay(provider: &Arc<dyn EasyTierProvider>) -> Result<(), String
         .map_err(|err| format!("overlay stop task failed: {err}"))?
 }
 
-type OverlaySnapshot = (Vec<PeerInfo>, Vec<SubnetRoute>, Option<ipnet::IpNet>);
+type OverlaySnapshot = (
+    Vec<PeerInfo>,
+    Vec<SubnetRoute>,
+    znet_core::NetResult<Option<ipnet::IpNet>>,
+);
 
 /// 拉一次实时对端、子网路由与本机 VIP（`easytier-cli` 是阻塞调用，必须挪出 async 上下文）。
 async fn refresh_overlay_snapshot(
@@ -1299,9 +1392,7 @@ async fn refresh_overlay_snapshot(
         let routes = provider.subnet_routes().map_err(|err| err.to_string())?;
         let node_vip = provider
             .local_node()
-            .ok()
-            .flatten()
-            .and_then(|node| node.vip);
+            .map(|node| node.and_then(|node| node.vip));
         Ok((peers, routes, node_vip))
     })
     .await
@@ -1438,6 +1529,60 @@ fn default_log_path(config_path: &std::path::Path, service: bool) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn speedtest_manager_rebinds_restarts_and_yields_to_shared_exit() {
+        let state_with_exit = |enabled| {
+            let mut config =
+                ZnetConfig::parse(include_str!("../../../examples/znet.example.toml")).unwrap();
+            config.daemon.shared_exits[0].port = DEFAULT_SPEEDTEST_PORT;
+            config.daemon.shared_exits[0].enabled = enabled;
+            let runtime = Runtime::build(config, Arc::new(OsTransport::new())).unwrap();
+            Arc::new(DaemonState::new().with_runtime(Arc::new(runtime)))
+        };
+        let state = state_with_exit(false);
+        let conflict = state_with_exit(true);
+        let vip = "127.0.0.1/32".parse::<ipnet::IpNet>().unwrap();
+        let addr = SocketAddr::new(vip.addr(), DEFAULT_SPEEDTEST_PORT);
+        let mut manager = SpeedtestServerManager::default();
+
+        manager.reconcile(&conflict, Some(vip)).await;
+        assert!(manager.task.is_none());
+        manager.reconcile(&state, Some(vip)).await;
+        assert_eq!(manager.bound_vip, Some(vip.addr()));
+        let initial = manager.task.as_ref().unwrap().0.id();
+        manager.reconcile(&state, Some(vip)).await;
+        assert_eq!(manager.task.as_ref().unwrap().0.id(), initial);
+
+        let task = &manager.task.as_ref().unwrap().0;
+        task.abort();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !task.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        manager.reconcile(&state, Some(vip)).await;
+        assert_ne!(manager.task.as_ref().unwrap().0.id(), initial);
+
+        let next_vip = "::1/128".parse::<ipnet::IpNet>().unwrap();
+        manager.reconcile(&state, Some(next_vip)).await;
+        assert_eq!(manager.bound_vip, Some(next_vip.addr()));
+        assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+
+        manager.reconcile(&state, None).await;
+        assert!(manager.task.is_none());
+        manager.reconcile(&state, Some(vip)).await;
+        assert!(tokio::net::TcpStream::connect(addr).await.is_ok());
+        manager.reconcile(&conflict, Some(vip)).await;
+        assert!(manager.task.is_none());
+        let shared = tokio::net::TcpListener::bind(addr).await.unwrap();
+        drop(shared);
+        manager.reconcile(&state, Some(vip)).await;
+        manager.stop().await;
+        assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+    }
 
     #[test]
     fn shared_exit_catalog_reports_configured_capabilities() {

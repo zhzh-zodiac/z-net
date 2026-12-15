@@ -37,6 +37,8 @@ class DaemonUnavailableException extends DaemonException {
 }
 
 class DaemonProtocol {
+  static const speedtestPort = 10799;
+
   static String encode(
     String command, [
     Map<String, Object?> fields = const {},
@@ -314,6 +316,12 @@ abstract class DaemonClient {
   });
   Future<List<Map<String, dynamic>>> closedConns({int limit = 200});
   Future<Map<String, dynamic>> discoverActive();
+  Future<Map<String, dynamic>> netSpeedtest(
+    String target, {
+    int durationSecs = 3,
+    int streams = 4,
+    String mode = 'both',
+  });
 }
 
 final _controlChallenge = RegExp(r'^([a-fA-F0-9]{64}) ([a-fA-F0-9]{64})$');
@@ -810,6 +818,46 @@ abstract class _SocketDaemonClient implements DaemonClient {
   Future<Map<String, dynamic>> discoverActive() async => DaemonProtocol.object(
     await request('discover-active', const {}, const Duration(seconds: 10)),
   );
+
+  static Duration _speedtestTimeout(String mode, int durationSecs) {
+    final daemonSecs = switch (mode) {
+      'ping' => 10,
+      'upload' || 'download' => durationSecs + 12,
+      _ => durationSecs * 2 + 16,
+    };
+    return Duration(seconds: daemonSecs + 5);
+  }
+
+  @override
+  Future<Map<String, dynamic>> netSpeedtest(
+    String target, {
+    int durationSecs = 3,
+    int streams = 4,
+    String mode = 'both',
+  }) async {
+    try {
+      return DaemonProtocol.object(
+        await request(
+          'net-speedtest',
+          {
+            'target': target,
+            'duration_secs': durationSecs,
+            'streams': streams,
+            'mode': mode,
+          },
+          _speedtestTimeout(mode, durationSecs),
+        ),
+      );
+    } on DaemonException catch (err) {
+      final lower = err.message.toLowerCase();
+      if (lower.contains('unknown command') ||
+          (lower.contains('unknown variant') &&
+              lower.contains('net-speedtest'))) {
+        throw const DaemonException('当前 znetd 版本不支持内置测速，请升级服务');
+      }
+      rethrow;
+    }
+  }
 }
 
 /// One JSON request and one JSON response per Unix socket connection.

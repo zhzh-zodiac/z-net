@@ -35,6 +35,7 @@ pub fn render(command: &Command, response: &Response) -> String {
         Command::ShareAdd { .. } | Command::ShareRemove { .. } | Command::ShareAcl { .. } => {
             render_reload(response)
         }
+        Command::NetSpeedtest { .. } => render_speedtest(&data),
         Command::NetRoutes => render_routes(&data),
         Command::SetSymHolePunching { .. } => format!(
             "symmetric NAT hole punching  {}",
@@ -142,6 +143,47 @@ pub fn render(command: &Command, response: &Response) -> String {
         Command::MetricsTop { .. } => "metrics top: interactive live mode".to_owned(),
         Command::Help => crate::args::USAGE.to_owned(),
     }
+}
+
+fn render_speedtest(data: &Value) -> String {
+    use std::fmt::Write as _;
+    use znet_daemon::speedtest::SpeedtestReport;
+
+    let vip = text(data, "target_vip");
+    let node = match data["hostname"].as_str().filter(|name| !name.is_empty()) {
+        Some(name) => format!("{name} ({vip})"),
+        None => vip,
+    };
+    let Ok(report) = serde_json::from_value::<SpeedtestReport>(data.clone()) else {
+        return format!("{node}  测速结果格式无效");
+    };
+    let topology = report.topology_snapshot;
+    let route = match topology.route_cost.as_deref() {
+        Some("relay") => match topology.next_hop {
+            Some(hop) => format!("relay · 经 {hop}"),
+            None => "relay".to_owned(),
+        },
+        Some(cost) => match topology.tunnel_proto {
+            Some(proto) => format!("{cost} · {proto}"),
+            None => cost.to_owned(),
+        },
+        None => "拓扑未知".to_owned(),
+    };
+    let rtt = report.rtt;
+    let mut output = format!(
+        "{node} [{route}]\nRTT min/avg/max/jitter  {:.2}/{:.2}/{:.2}/{:.2} ms",
+        rtt.min_ms, rtt.avg_ms, rtt.max_ms, rtt.jitter_ms
+    );
+    for (label, stats) in [("上行", report.upload), ("下行", report.download)] {
+        if let Some(stats) = stats {
+            let _ = write!(
+                output,
+                "\n{label}  {:.2} Mbps  ({} bytes / {:.2} ms)",
+                stats.mbps, stats.total_bytes, stats.elapsed_ms
+            );
+        }
+    }
+    output
 }
 
 /// 渲染 `urltest`。
@@ -761,6 +803,20 @@ mod tests {
 
     fn ok(data: serde_json::Value) -> Response {
         Response::ok(data)
+    }
+
+    #[test]
+    fn speedtest_renders_relay_rtt_and_requested_throughput() {
+        let rendered = render_speedtest(&json!({
+            "hostname": "remote", "target_vip": "10.0.0.2",
+            "topology_snapshot": {"route_cost": "relay", "next_hop": "gateway", "tunnel_proto": "udp"},
+            "rtt": {"min_ms": 1.0, "avg_ms": 2.0, "max_ms": 3.0, "jitter_ms": 0.5},
+            "download": {"total_bytes": 1000000, "elapsed_ms": 1000.0, "mbps": 8.0}
+        }));
+        assert!(rendered.contains("remote (10.0.0.2) [relay · 经 gateway]"));
+        assert!(rendered.contains("1.00/2.00/3.00/0.50 ms"));
+        assert!(rendered.contains("下行  8.00 Mbps  (1000000 bytes / 1000.00 ms)"));
+        assert!(!rendered.contains("上行"));
     }
 
     #[test]

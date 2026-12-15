@@ -50,6 +50,8 @@ struct PeerRow {
     #[serde(default)]
     nat_type: String,
     #[serde(default)]
+    tunnel_proto: String,
+    #[serde(default)]
     id: String,
     #[serde(default)]
     version: String,
@@ -153,6 +155,7 @@ fn peer_from_row(row: PeerRow) -> Option<PeerInfo> {
     let mut peer = PeerInfo::new(peer_id, row.hostname);
     peer.vip = vip;
     peer.cost = cost;
+    peer.tunnel_proto = opt_string(&row.tunnel_proto);
     peer.latency_ms = parse_latency_ms(&row.lat_ms);
     peer.loss_rate = parse_loss_rate(&row.loss_rate);
     peer.nat_type = opt_string(&row.nat_type);
@@ -420,6 +423,7 @@ mod tests {
         assert_eq!(peers[0].hostname, "router");
         assert_eq!(peers[0].vip, Some("10.144.0.2".parse().unwrap()));
         assert_eq!(peers[0].cost, PeerCost::P2p);
+        assert_eq!(peers[0].tunnel_proto.as_deref(), Some("udp"));
         assert_eq!(peers[0].latency_ms, Some(3));
         assert_eq!(peers[0].loss_rate, Some(0.0));
         assert_eq!(peers[0].nat_type.as_deref(), Some("PortRestricted"));

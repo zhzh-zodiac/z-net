@@ -105,6 +105,17 @@ pub fn request_for(command: &Command) -> Option<Request> {
             keep_password: false,
         }),
         Command::ShareDiscover { peer } => Some(Request::PeerExitsDiscover { peer: *peer }),
+        Command::NetSpeedtest {
+            target,
+            duration_secs,
+            streams,
+            mode,
+        } => Some(Request::NetSpeedtest {
+            target: target.clone(),
+            duration_secs: *duration_secs,
+            streams: *streams,
+            mode: *mode,
+        }),
         Command::NetRoutes => Some(Request::NetRoutes),
         Command::SetSymHolePunching { enabled } => {
             Some(Request::SetSymHolePunching { enabled: *enabled })
@@ -545,6 +556,58 @@ mod tests {
                 }
             }
         })
+    }
+
+    #[test]
+    fn net_speedtest_end_to_end_text_json_and_old_daemon() {
+        let path = socket_path("speedtest");
+        let listener = bind_daemon(&path);
+        let data = serde_json::json!({
+            "hostname": "remote", "target_vip": "10.0.0.2", "mode": "ping",
+            "duration_secs": 3, "streams": 4,
+            "topology_snapshot": {"route_cost": "p2p", "tunnel_proto": "udp"},
+            "rtt": {"min_ms": 1.0, "avg_ms": 2.0, "max_ms": 3.0, "jitter_ms": 0.5}
+        });
+        let worker = std::thread::spawn({
+            let data = data.clone();
+            move || {
+                for response in [
+                    Response::ok(data.clone()),
+                    Response::ok(data),
+                    Response::err("protocol error: decode request: unknown variant `net-speedtest`, expected `ping`"),
+                ] {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut line = String::new();
+                    BufReader::new(&mut stream).read_line(&mut line).unwrap();
+                    assert_eq!(api::decode_request(&line).unwrap(), Request::NetSpeedtest {
+                        target: "remote".into(), duration_secs: 3, streams: 4,
+                        mode: znet_daemon::speedtest::SpeedtestMode::Ping,
+                    });
+                    stream.write_all(api::encode_response(&response).unwrap().as_bytes()).unwrap();
+                }
+            }
+        });
+        let args = ["net", "speedtest", "remote", "--mode", "ping"];
+        let mut parsed = args::parse_args(args).unwrap();
+        parsed.socket = Some(path.clone());
+        let text = run(&parsed).unwrap();
+        assert!(text.success);
+        assert!(text.text.contains("remote (10.0.0.2) [p2p · udp]"));
+
+        let mut json = args::parse_args(args.into_iter().chain(["--json"])).unwrap();
+        json.socket = Some(path.clone());
+        let output = run(&json).unwrap();
+        assert!(output.success);
+        let response: serde_json::Value = serde_json::from_str(&output.text).unwrap();
+        assert_eq!(response["data"], data);
+
+        let legacy = run(&parsed).unwrap();
+        assert!(!legacy.success);
+        assert!(legacy
+            .text
+            .contains("当前 znetd 版本不支持内置测速，请升级服务"));
+        worker.join().unwrap();
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

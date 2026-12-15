@@ -79,6 +79,8 @@ pub struct PeerInfo {
     pub vip: Option<IpAddr>,
     /// 链路代价类型。
     pub cost: PeerCost,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel_proto: Option<String>,
     /// 下一跳对端 ID。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_hop_peer_id: Option<PeerId>,
@@ -113,6 +115,7 @@ impl PeerInfo {
             hostname: hostname.into(),
             vip: None,
             cost: PeerCost::P2p,
+            tunnel_proto: None,
             next_hop_peer_id: None,
             next_hop_hostname: None,
             latency_ms: None,

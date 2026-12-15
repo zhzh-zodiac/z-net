@@ -484,10 +484,7 @@ impl EasyTierProvider for SubprocessEasyTierProvider {
             };
             (running.rpc_portal, running.virtual_ipv4)
         };
-        let mut info = match self.cli.node_json(&rpc) {
-            Ok(raw) if !raw.trim().is_empty() => parse_node_info(&raw).unwrap_or_default(),
-            _ => LocalNodeInfo::default(),
-        };
+        let mut info = parse_node_info(&self.cli.node_json(&rpc)?)?;
         if info.vip.is_none() {
             info.vip = fallback_vip;
         }

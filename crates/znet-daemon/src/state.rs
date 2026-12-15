@@ -304,6 +304,7 @@ pub struct DaemonState {
     /// 运行期装配（规则引擎 / 线路 / URLTest / 共享）；`--dry-run` 也会挂一个。
     runtime: Mutex<Option<Arc<crate::runtime::Runtime>>>,
     overlay_transport: crate::runtime::OverlaySlot,
+    speedtest_lock: Arc<tokio::sync::Semaphore>,
     config_path: Option<PathBuf>,
     mutation: Mutex<()>,
     network_reset_hook: Mutex<Option<NetworkResetHook>>,
@@ -368,6 +369,7 @@ impl DaemonState {
             metrics: Mutex::new(metrics),
             runtime: Mutex::new(None),
             overlay_transport: Default::default(),
+            speedtest_lock: Arc::new(tokio::sync::Semaphore::new(1)),
             updater: znet_updater::Manager::new(znet_updater::manager::default_staging()),
             config_path: None,
             mutation: Mutex::new(()),
@@ -449,6 +451,10 @@ impl DaemonState {
 
     pub fn set_overlay_transport(&self, transport: Option<Arc<dyn znet_transport::Transport>>) {
         *self.overlay_transport.write().unwrap() = transport;
+    }
+
+    pub fn speedtest_lock(&self) -> Arc<tokio::sync::Semaphore> {
+        Arc::clone(&self.speedtest_lock)
     }
 
     pub fn overlay_transport(&self) -> Option<Arc<dyn znet_transport::Transport>> {
