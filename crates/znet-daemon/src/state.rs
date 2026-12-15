@@ -291,6 +291,116 @@ pub fn retry_pending_restore(pending: &Mutex<Option<RestoreAction>>) -> Result<(
     Ok(())
 }
 
+struct UpdaterStreamBridge {
+    inner: tokio::io::DuplexStream,
+    pumps: [tokio::task::JoinHandle<()>; 2],
+}
+
+impl Drop for UpdaterStreamBridge {
+    fn drop(&mut self) {
+        for handle in &self.pumps {
+            handle.abort();
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for UpdaterStreamBridge {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for UpdaterStreamBridge {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+struct UpdaterProxyDialer(Arc<Mutex<Option<Arc<crate::runtime::Runtime>>>>);
+
+impl znet_updater::http::Dialer for UpdaterProxyDialer {
+    fn dial<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = znet_updater::Result<znet_updater::http::BoxStream>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let runtime = self
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .ok_or_else(|| "no active proxy runtime".to_owned())?;
+            let conn = runtime
+                .dial_proxy(host, port)
+                .await
+                .map_err(|e| e.to_string())?;
+            let (mut read, mut write) = conn
+                .split_conn()
+                .ok_or_else(|| "proxy stream does not support split_conn".to_owned())?;
+            let (inner, bridge) = tokio::io::duplex(64 * 1024);
+            let (mut rx, mut tx) = tokio::io::split(bridge);
+            let download = tokio::spawn(async move {
+                let mut buffer = vec![0; 16 * 1024];
+                loop {
+                    match read.read(&mut buffer).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if tx.write_all(&buffer[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = tx.shutdown().await;
+            });
+            let upload = tokio::spawn(async move {
+                let mut buffer = vec![0; 16 * 1024];
+                loop {
+                    match rx.read(&mut buffer).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if write.write_all(&buffer[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = write.shutdown().await;
+            });
+            Ok(Box::new(UpdaterStreamBridge {
+                inner,
+                pumps: [download, upload],
+            }) as znet_updater::http::BoxStream)
+        })
+    }
+}
+
 /// 无状态强制网络还原回调（由真实模式 `znetd` 注入；`--dry-run` 与单测缺省为 `None`）。
 pub type NetworkResetHook = Arc<dyn Fn() -> znet_platform::NetworkResetReport + Send + Sync>;
 
@@ -302,7 +412,7 @@ pub struct DaemonState {
     registry: Arc<ConnectionRegistry>,
     metrics: Mutex<Arc<crate::metrics::MetricsEngine>>,
     /// 运行期装配（规则引擎 / 线路 / URLTest / 共享）；`--dry-run` 也会挂一个。
-    runtime: Mutex<Option<Arc<crate::runtime::Runtime>>>,
+    runtime: Arc<Mutex<Option<Arc<crate::runtime::Runtime>>>>,
     overlay_transport: crate::runtime::OverlaySlot,
     speedtest_lock: Arc<tokio::sync::Semaphore>,
     config_path: Option<PathBuf>,
@@ -331,6 +441,11 @@ impl DaemonState {
             None,
         ));
         registry.set_metrics(Arc::clone(&metrics));
+        let runtime: Arc<Mutex<Option<Arc<crate::runtime::Runtime>>>> = Arc::new(Mutex::new(None));
+        let updater_client = znet_updater::http::Client::default()
+            .with_fallback_dialer(Arc::new(UpdaterProxyDialer(Arc::clone(&runtime))));
+        let updater = znet_updater::Manager::new(znet_updater::manager::default_staging())
+            .with_client(updater_client);
         Self {
             diagnostics: Arc::new(
                 crate::diagnostics::DiagnosticsAggregator::with_audit_sink(Arc::new(|line| {
@@ -367,10 +482,10 @@ impl DaemonState {
             }),
             registry,
             metrics: Mutex::new(metrics),
-            runtime: Mutex::new(None),
+            runtime,
             overlay_transport: Default::default(),
             speedtest_lock: Arc::new(tokio::sync::Semaphore::new(1)),
-            updater: znet_updater::Manager::new(znet_updater::manager::default_staging()),
+            updater,
             config_path: None,
             mutation: Mutex::new(()),
             network_reset_hook: Mutex::new(None),

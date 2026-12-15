@@ -1,11 +1,39 @@
 //! Small bounded HTTP/1.1 HTTPS streaming client. Every redirect is revalidated.
 use crate::{verify, Result};
-use std::{io::Write, sync::Arc, time::Duration};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use base64::Engine;
+use std::{
+    collections::HashSet,
+    future::Future,
+    io::Write,
+    net::SocketAddr,
+    pin::Pin,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use url::Url;
+
+const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const DIRECT_CONNECT_WITH_FALLBACK_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
+pub type BoxStream = Box<dyn AsyncStream>;
+
+/// Optional fallback dialer (for example, the daemon's active proxy router).
+pub trait Dialer: Send + Sync {
+    fn dial<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+    ) -> Pin<Box<dyn Future<Output = Result<BoxStream>> + Send + 'a>>;
+}
+
 #[derive(Clone)]
 pub struct Client {
     tls: Arc<rustls::ClientConfig>,
+    fallback_dialer: Option<Arc<dyn Dialer>>,
 }
 impl Default for Client {
     fn default() -> Self {
@@ -20,17 +48,28 @@ impl Client {
             let _ = roots.add(cert);
         }
         let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let tls = rustls::ClientConfig::builder_with_provider(provider)
+        let mut tls = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .expect("TLS versions")
             .with_root_certificates(roots)
             .with_no_client_auth();
-        Self { tls: Arc::new(tls) }
+        tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Self {
+            tls: Arc::new(tls),
+            fallback_dialer: None,
+        }
     }
 }
 impl Client {
     pub fn with_tls(tls: rustls::ClientConfig) -> Self {
-        Self { tls: Arc::new(tls) }
+        Self {
+            tls: Arc::new(tls),
+            fallback_dialer: None,
+        }
+    }
+    pub fn with_fallback_dialer(mut self, dialer: Arc<dyn Dialer>) -> Self {
+        self.fallback_dialer = Some(dialer);
+        self
     }
     pub async fn bytes(&self, raw: &str, feed: &Url, limit: u64) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
@@ -52,6 +91,44 @@ impl Client {
         .await
         .map_err(|_| "update transfer timed out".to_owned())?
     }
+    async fn connect_tls(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<tokio_rustls::client::TlsStream<BoxStream>> {
+        let name =
+            rustls::pki_types::ServerName::try_from(host.to_owned()).map_err(|e| e.to_string())?;
+        let direct_timeout = if self.fallback_dialer.is_some() {
+            DIRECT_CONNECT_WITH_FALLBACK_TIMEOUT
+        } else {
+            CONNECT_TIMEOUT
+        };
+        let primary = async {
+            let stream: BoxStream = if let Some(proxy) = env_proxy_for_host(host) {
+                Box::new(connect_via_http_proxy(&proxy, host, port, direct_timeout).await?)
+            } else {
+                Box::new(connect_direct(host, port, direct_timeout).await?)
+            };
+            tls_handshake(self.tls.clone(), name.clone(), stream).await
+        }
+        .await;
+        match primary {
+            Ok(stream) => Ok(stream),
+            Err(primary_err) => {
+                let Some(dialer) = &self.fallback_dialer else {
+                    return Err(primary_err);
+                };
+                let fallback = async {
+                    let stream = tokio::time::timeout(CONNECT_TIMEOUT, dialer.dial(host, port))
+                        .await
+                        .map_err(|_| "connect timeout".to_owned())??;
+                    tls_handshake(self.tls.clone(), name, stream).await
+                }
+                .await;
+                fallback.map_err(|_| primary_err)
+            }
+        }
+    }
     async fn transfer(
         &self,
         raw: &str,
@@ -64,25 +141,8 @@ impl Client {
         for _ in 0..=5 {
             progress(0)?;
             let host = url.host_str().ok_or("missing host")?.to_owned();
-            let stream = tokio::time::timeout(
-                Duration::from_secs(30),
-                tokio::net::TcpStream::connect((
-                    host.as_str(),
-                    url.port_or_known_default().unwrap_or(443),
-                )),
-            )
-            .await
-            .map_err(|_| "connect timeout")?
-            .map_err(|e| e.to_string())?;
-            let name =
-                rustls::pki_types::ServerName::try_from(host.clone()).map_err(|e| e.to_string())?;
-            let mut stream = tokio::time::timeout(
-                Duration::from_secs(30),
-                tokio_rustls::TlsConnector::from(self.tls.clone()).connect(name, stream),
-            )
-            .await
-            .map_err(|_| "TLS timeout")?
-            .map_err(|e| e.to_string())?;
+            let port = url.port_or_known_default().unwrap_or(443);
+            let mut stream = self.connect_tls(&host, port).await?;
             let path = format!(
                 "{}{}",
                 url.path(),
@@ -242,6 +302,249 @@ impl Client {
         Err("too many redirects".into())
     }
 }
+async fn tls_handshake(
+    tls: Arc<rustls::ClientConfig>,
+    name: rustls::pki_types::ServerName<'static>,
+    stream: BoxStream,
+) -> Result<tokio_rustls::client::TlsStream<BoxStream>> {
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        tokio_rustls::TlsConnector::from(tls).connect(name, stream),
+    )
+    .await
+    .map_err(|_| "TLS timeout".to_owned())?
+    .map_err(|e| e.to_string())
+}
+
+fn interleave_addrs(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let mut seen = HashSet::new();
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    let mut first_is_v6 = None;
+    for addr in addrs {
+        if !seen.insert(addr) {
+            continue;
+        }
+        if first_is_v6.is_none() {
+            first_is_v6 = Some(addr.is_ipv6());
+        }
+        if addr.is_ipv6() {
+            v6.push(addr);
+        } else {
+            v4.push(addr);
+        }
+    }
+    let (mut primary, mut secondary) = if first_is_v6 == Some(true) {
+        (v6.into_iter(), v4.into_iter())
+    } else {
+        (v4.into_iter(), v6.into_iter())
+    };
+    let mut out = Vec::with_capacity(seen.len());
+    loop {
+        match (primary.next(), secondary.next()) {
+            (Some(a), Some(b)) => {
+                out.push(a);
+                out.push(b);
+            }
+            (Some(a), None) => out.push(a),
+            (None, Some(b)) => out.push(b),
+            (None, None) => break,
+        }
+    }
+    out
+}
+
+async fn connect_addrs(addrs: Vec<SocketAddr>, timeout: Duration) -> Result<tokio::net::TcpStream> {
+    let ordered = interleave_addrs(addrs);
+    if ordered.is_empty() {
+        return Err("no addresses resolved".into());
+    }
+    tokio::time::timeout(timeout, async move {
+        let mut iter = ordered.into_iter();
+        let mut pending = tokio::task::JoinSet::new();
+        let mut last_err = None;
+        if let Some(addr) = iter.next() {
+            pending.spawn(tokio::net::TcpStream::connect(addr));
+        }
+        loop {
+            if iter.len() > 0 {
+                tokio::select! {
+                    res = pending.join_next() => {
+                        match res {
+                            Some(Ok(Ok(stream))) => return Ok(stream),
+                            Some(Ok(Err(e))) => {
+                                last_err = Some(e.to_string());
+                                if let Some(addr) = iter.next() {
+                                    pending.spawn(tokio::net::TcpStream::connect(addr));
+                                }
+                            }
+                            Some(Err(e)) => {
+                                last_err = Some(e.to_string());
+                                if let Some(addr) = iter.next() {
+                                    pending.spawn(tokio::net::TcpStream::connect(addr));
+                                }
+                            }
+                            None => {
+                                if let Some(addr) = iter.next() {
+                                    pending.spawn(tokio::net::TcpStream::connect(addr));
+                                }
+                            }
+                        }
+                    }
+                    _ = tokio::time::sleep(HAPPY_EYEBALLS_DELAY) => {
+                        if let Some(addr) = iter.next() {
+                            pending.spawn(tokio::net::TcpStream::connect(addr));
+                        }
+                    }
+                }
+            } else {
+                match pending.join_next().await {
+                    Some(Ok(Ok(stream))) => return Ok(stream),
+                    Some(Ok(Err(e))) => last_err = Some(e.to_string()),
+                    Some(Err(e)) => last_err = Some(e.to_string()),
+                    None => {
+                        return Err(last_err.unwrap_or_else(|| "connect failed".into()));
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| "connect timeout".to_owned())?
+}
+
+async fn connect_direct(host: &str, port: u16, timeout: Duration) -> Result<tokio::net::TcpStream> {
+    let start = tokio::time::Instant::now();
+    let addrs: Vec<SocketAddr> =
+        tokio::time::timeout(timeout, tokio::net::lookup_host((host, port)))
+            .await
+            .map_err(|_| "connect timeout".to_owned())?
+            .map_err(|e| e.to_string())?
+            .collect();
+    let remaining = timeout
+        .checked_sub(start.elapsed())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| "connect timeout".to_owned())?;
+    connect_addrs(addrs, remaining).await
+}
+
+fn no_proxy_matches(host: &str, no_proxy: &str) -> bool {
+    let host = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+    for entry in no_proxy.split(',') {
+        let entry = entry.trim().to_ascii_lowercase();
+        if entry.is_empty() {
+            continue;
+        }
+        if entry == "*" {
+            return true;
+        }
+        let pattern = entry
+            .split_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(entry.as_str())
+            .trim_matches(['[', ']']);
+        if pattern.is_empty() {
+            continue;
+        }
+        if let Some(suffix) = pattern.strip_prefix('.') {
+            if host == suffix || host.ends_with(pattern) {
+                return true;
+            }
+        } else if host == pattern || host.ends_with(&format!(".{pattern}")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_http_proxy_url(raw: &str) -> Option<Url> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let url = if trimmed.contains("://") {
+        Url::parse(trimmed).ok()?
+    } else {
+        Url::parse(&format!("http://{trimmed}")).ok()?
+    };
+    if url.scheme() != "http" || url.host_str().is_none() {
+        return None;
+    }
+    Some(url)
+}
+
+fn env_proxy_for_host(host: &str) -> Option<Url> {
+    if let Some(no_proxy) = std::env::var("NO_PROXY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("no_proxy").ok())
+    {
+        if no_proxy_matches(host, &no_proxy) {
+            return None;
+        }
+    }
+    for key in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+        if let Ok(val) = std::env::var(key) {
+            if !val.trim().is_empty() {
+                return parse_http_proxy_url(&val);
+            }
+        }
+    }
+    None
+}
+
+async fn connect_via_http_proxy(
+    proxy: &Url,
+    target_host: &str,
+    target_port: u16,
+    timeout: Duration,
+) -> Result<tokio::net::TcpStream> {
+    let proxy_host = proxy.host_str().ok_or("proxy missing host")?;
+    let proxy_port = proxy.port_or_known_default().unwrap_or(80);
+    let mut stream = connect_direct(proxy_host, proxy_port, timeout).await?;
+    let authority = if target_host.contains(':') && !target_host.starts_with('[') {
+        format!("[{target_host}]:{target_port}")
+    } else {
+        format!("{target_host}:{target_port}")
+    };
+    let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+    if !proxy.username().is_empty() || proxy.password().is_some() {
+        let creds = format!("{}:{}", proxy.username(), proxy.password().unwrap_or(""));
+        let encoded = base64::engine::general_purpose::STANDARD.encode(creds);
+        req.push_str(&format!("Proxy-Authorization: Basic {encoded}\r\n"));
+    }
+    req.push_str("\r\n");
+    tokio::time::timeout(timeout, stream.write_all(req.as_bytes()))
+        .await
+        .map_err(|_| "proxy request timeout".to_owned())?
+        .map_err(|e| e.to_string())?;
+    let mut headers = Vec::new();
+    loop {
+        let byte = tokio::time::timeout(timeout, stream.read_u8())
+            .await
+            .map_err(|_| "proxy header timeout".to_owned())?
+            .map_err(|e| e.to_string())?;
+        headers.push(byte);
+        if headers.ends_with(b"\r\n\r\n") {
+            break;
+        }
+        if headers.len() > 16384 {
+            return Err("proxy headers too large".into());
+        }
+    }
+    let text = std::str::from_utf8(&headers).map_err(|e| e.to_string())?;
+    let status = text
+        .split("\r\n")
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or("invalid proxy response")?;
+    if !(200..300).contains(&status) {
+        return Err(format!("proxy CONNECT HTTP {status}"));
+    }
+    Ok(stream)
+}
+
 async fn read_timeout(
     reader: &mut (impl tokio::io::AsyncRead + Unpin),
     buf: &mut [u8],
@@ -371,5 +674,127 @@ pub(crate) mod tests {
             .await
             .is_err());
         handle.abort();
+    }
+
+    #[test]
+    fn interleave_dedups_and_alternates_families() {
+        let a1: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        let a2: SocketAddr = "2.2.2.2:443".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        assert_eq!(
+            interleave_addrs(vec![a1, a1, a2, v6]),
+            vec![a1, v6, a2]
+        );
+        assert_eq!(
+            interleave_addrs(vec![v6, a1, a2]),
+            vec![v6, a1, a2]
+        );
+    }
+
+    #[test]
+    fn proxy_env_helpers_parse_and_match() {
+        assert_eq!(
+            parse_http_proxy_url("127.0.0.1:7890").unwrap().as_str(),
+            "http://127.0.0.1:7890/"
+        );
+        assert_eq!(
+            parse_http_proxy_url("http://u:p@127.0.0.1:7890")
+                .unwrap()
+                .username(),
+            "u"
+        );
+        assert!(parse_http_proxy_url("socks5://127.0.0.1:1080").is_none());
+        assert!(no_proxy_matches("github.com", "localhost,.github.com"));
+        assert!(no_proxy_matches("api.github.com", "github.com"));
+        assert!(no_proxy_matches("anything.test", "*"));
+        assert!(!no_proxy_matches("notgithub.com", "github.com"));
+    }
+
+    #[tokio::test]
+    async fn connect_addrs_fails_over_past_unreachable_first_addr() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let good = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+        // RFC 5737 TEST-NET-1 address simulates a blackholed/stalled IP ahead of a healthy IP.
+        let blackhole: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let start = tokio::time::Instant::now();
+        let stream = connect_addrs(vec![blackhole, good], Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), good);
+        assert!(start.elapsed() < Duration::from_secs(3));
+        accept.abort();
+    }
+
+    #[tokio::test]
+    async fn http_connect_proxy_tunnels_tls() {
+        let routes = BTreeMap::from([("/latest.json".into(), response(b"via-proxy"))]);
+        let (_client, feed, server_handle) = server(routes).await;
+        let target_port = feed.port().unwrap();
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_handle = tokio::spawn(async move {
+            let (mut client_stream, _) = proxy_listener.accept().await.unwrap();
+            let mut req = Vec::new();
+            while !req.ends_with(b"\r\n\r\n") {
+                req.push(client_stream.read_u8().await.unwrap());
+            }
+            let text = std::str::from_utf8(&req).unwrap();
+            assert!(text.starts_with(&format!("CONNECT localhost:{target_port} HTTP/1.1\r\n")));
+            let mut upstream = tokio::net::TcpStream::connect(("127.0.0.1", target_port))
+                .await
+                .unwrap();
+            client_stream
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream).await;
+        });
+        let proxy_url = Url::parse(&format!("http://{proxy_addr}")).unwrap();
+        let tunneled =
+            connect_via_http_proxy(&proxy_url, "localhost", target_port, Duration::from_secs(5))
+                .await
+                .unwrap();
+        assert_eq!(tunneled.peer_addr().unwrap(), proxy_addr);
+        proxy_handle.abort();
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn fallback_dialer_recovers_when_direct_fails() {
+        struct RedirectDialer(u16);
+        impl Dialer for RedirectDialer {
+            fn dial<'a>(
+                &'a self,
+                _host: &'a str,
+                _port: u16,
+            ) -> Pin<Box<dyn Future<Output = Result<BoxStream>> + Send + 'a>> {
+                let port = self.0;
+                Box::pin(async move {
+                    let s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok(Box::new(s) as BoxStream)
+                })
+            }
+        }
+        let routes = BTreeMap::from([("/latest.json".into(), response(b"via-fallback"))]);
+        let (client, real_feed, server_handle) = server(routes).await;
+        // Allocate and immediately drop a listener so direct TCP connect to this port fails.
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let broken_feed =
+            Url::parse(&format!("https://localhost:{closed_port}/latest.json")).unwrap();
+        let client =
+            client.with_fallback_dialer(Arc::new(RedirectDialer(real_feed.port().unwrap())));
+        let body = client
+            .bytes(broken_feed.as_str(), &broken_feed, 1024)
+            .await
+            .unwrap();
+        assert_eq!(body, b"via-fallback");
+        server_handle.abort();
     }
 }

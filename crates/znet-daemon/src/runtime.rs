@@ -454,6 +454,19 @@ impl Runtime {
             self.config.default_exit(),
         )
     }
+    /// Dial a remote host:port via the active proxy exit (used as updater fallback).
+    pub async fn dial_proxy(&self, host: &str, port: u16) -> NetResult<BoxStreamConn> {
+        let host = host.trim_matches(['[', ']']);
+        let target = match host.parse::<std::net::IpAddr>() {
+            Ok(ip) => znet_core::Target::Ip(std::net::SocketAddr::new(ip, port)),
+            Err(_) => znet_core::Target::domain(host, port)?,
+        };
+        let exit = self.config.default_exit();
+        self.router
+            .dial(exit.as_deref(), &target)
+            .await
+            .map(|(_, conn)| conn)
+    }
     /// 原始配置。
     pub fn config(&self) -> &ZnetConfig {
         &self.config
