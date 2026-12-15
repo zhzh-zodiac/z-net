@@ -1073,14 +1073,33 @@ impl ExitListener {
     }
 }
 
-#[derive(Default)]
 struct SpeedtestServerManager {
+    port: u16,
     bound_vip: Option<IpAddr>,
     task: Option<ExitServerTask>,
     port_occupied: bool,
 }
 
+impl Default for SpeedtestServerManager {
+    fn default() -> Self {
+        Self {
+            port: DEFAULT_SPEEDTEST_PORT,
+            bound_vip: None,
+            task: None,
+            port_occupied: false,
+        }
+    }
+}
+
 impl SpeedtestServerManager {
+    #[cfg(test)]
+    fn with_port(port: u16) -> Self {
+        Self {
+            port,
+            ..Self::default()
+        }
+    }
+
     async fn stop(&mut self) {
         self.bound_vip = None;
         if let Some(mut task) = self.task.take() {
@@ -1090,16 +1109,17 @@ impl SpeedtestServerManager {
     }
 
     async fn reconcile(&mut self, state: &Arc<DaemonState>, live_vip: Option<ipnet::IpNet>) {
+        let port = self.port;
         let port_occupied = state.runtime().is_some_and(|runtime| {
             runtime
                 .config()
                 .daemon
                 .shared_exits
                 .iter()
-                .any(|exit| exit.enabled && exit.port == DEFAULT_SPEEDTEST_PORT)
+                .any(|exit| exit.enabled && exit.port == port)
         });
         if port_occupied && !self.port_occupied {
-            eprintln!("znetd: warning: speedtest port {DEFAULT_SPEEDTEST_PORT} is reserved by an enabled shared exit");
+            eprintln!("znetd: warning: speedtest port {port} is reserved by an enabled shared exit");
         }
         self.port_occupied = port_occupied;
         let vip = live_vip
@@ -1116,15 +1136,24 @@ impl SpeedtestServerManager {
         }
 
         self.stop().await;
-        let addr = SocketAddr::new(vip, DEFAULT_SPEEDTEST_PORT);
-        let listener = match OsTransport::new()
-            .listen(znet_core::Endpoint::direct(addr))
-            .await
-        {
-            Ok(listener) => listener,
-            Err(err) => {
-                eprintln!("znetd: warning: cannot bind speedtest listener at {addr}: {err}");
-                return;
+        let addr = SocketAddr::new(vip, port);
+        let mut attempt = 0u8;
+        let listener = loop {
+            match OsTransport::new()
+                .listen(znet_core::Endpoint::direct(addr))
+                .await
+            {
+                Ok(listener) => break listener,
+                Err(znet_core::NetError::Io(ref io_err))
+                    if io_err.kind() == std::io::ErrorKind::AddrInUse && attempt < 5 =>
+                {
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(err) => {
+                    eprintln!("znetd: warning: cannot bind speedtest listener at {addr}: {err}");
+                    return;
+                }
             }
         };
         let state = Arc::clone(state);
@@ -1650,10 +1679,13 @@ mod tests {
 
     #[tokio::test]
     async fn speedtest_manager_rebinds_restarts_and_yields_to_shared_exit() {
+        let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
         let state_with_exit = |enabled| {
             let mut config =
                 ZnetConfig::parse(include_str!("../../../examples/znet.example.toml")).unwrap();
-            config.daemon.shared_exits[0].port = DEFAULT_SPEEDTEST_PORT;
+            config.daemon.shared_exits[0].port = port;
             config.daemon.shared_exits[0].enabled = enabled;
             let runtime = Runtime::build(config, Arc::new(OsTransport::new())).unwrap();
             Arc::new(DaemonState::new().with_runtime(Arc::new(runtime)))
@@ -1661,8 +1693,8 @@ mod tests {
         let state = state_with_exit(false);
         let conflict = state_with_exit(true);
         let vip = "127.0.0.1/32".parse::<ipnet::IpNet>().unwrap();
-        let addr = SocketAddr::new(vip.addr(), DEFAULT_SPEEDTEST_PORT);
-        let mut manager = SpeedtestServerManager::default();
+        let addr = SocketAddr::new(vip.addr(), port);
+        let mut manager = SpeedtestServerManager::with_port(port);
 
         manager.reconcile(&conflict, Some(vip)).await;
         assert!(manager.task.is_none());
