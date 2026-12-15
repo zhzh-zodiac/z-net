@@ -21,7 +21,7 @@ use std::num::NonZeroU32;
 use std::sync::{Arc,RwLock};
 
 use socket2::{Domain, Protocol, Socket, Type};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
 use znet_core::{Endpoint, NetError, NetResult, Target};
 
@@ -283,19 +283,9 @@ impl StreamConn for TcpConn {
         Box::pin(async move { self.stream.shutdown().await })
     }
 
-    fn into_split(
-        self: Box<Self>,
-    ) -> Option<(
-        Box<dyn AsyncRead + Send + Unpin>,
-        Box<dyn AsyncWrite + Send + Unpin>,
-    )> {
+    fn split_conn(self: Box<Self>) -> Option<(BoxStreamConn, BoxStreamConn)> {
         // `TcpStream::into_split` 得到的是 `OwnedReadHalf`/`OwnedWriteHalf`，
         // 生命周期独立，适合双向并发转发。
-        let (read, write) = self.stream.into_split();
-        Some((Box::new(read), Box::new(write)))
-    }
-
-    fn split_conn(self: Box<Self>) -> Option<(BoxStreamConn, BoxStreamConn)> {
         let (read, write) = self.stream.into_split();
         Some((Box::new(ReadHalfConn(read)), Box::new(WriteHalfConn(write))))
     }

@@ -2,16 +2,13 @@
 use std::collections::{hash_map::Entry, HashMap};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::pin::Pin;
 use std::sync::{Arc, RwLock};
-use std::task::{Context, Poll};
 
 use crate::config::UrlTestGroupConfig;
 use crate::conns::{ConnectionId, ConnectionRecord, ConnectionRegistry};
 use crate::forward::LineRouter;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, Semaphore};
 use znet_core::DEFAULT_EXIT_DISCOVERY_PORT;
 use znet_core::{Endpoint, Outbound, Target};
@@ -53,6 +50,12 @@ impl ExitRouter {
             && self.outbounds.get(node) == latest.outbounds.get(node)
             && self.urltest.get(outbound) == latest.urltest.get(outbound)
     }
+
+    /// 按出站名查询**当前** UDP 能力：订阅组切换节点后结果会变化，
+    /// 因此 Discovery 每次响应都要重新计算，不能沿用配置期的静态标记。
+    pub fn supports_udp(&self, outbound: &str) -> bool {
+        self.router.supports_udp(Some(outbound))
+    }
 }
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -85,55 +88,6 @@ impl Default for UdpLimits {
 pub struct UdpRelay {
     pub transport: Arc<dyn Transport>,
     pub bind: Endpoint,
-}
-
-struct Duplex {
-    read: Box<dyn AsyncRead + Send + Unpin>,
-    write: Box<dyn AsyncWrite + Send + Unpin>,
-    metrics: Option<crate::metrics::MetricHandle>,
-}
-
-impl AsyncRead for Duplex {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let before = buf.filled().len();
-        let res = Pin::new(&mut self.read).poll_read(cx, buf);
-        if let Poll::Ready(Ok(())) = &res {
-            let delta = buf.filled().len().saturating_sub(before) as u64;
-            if delta > 0 {
-                if let Some(m) = &self.metrics {
-                    m.add_up(delta);
-                }
-            }
-        }
-        res
-    }
-}
-impl AsyncWrite for Duplex {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let res = Pin::new(&mut self.write).poll_write(cx, buf);
-        if let Poll::Ready(Ok(n)) = &res {
-            if *n > 0 {
-                if let Some(m) = &self.metrics {
-                    m.add_down(*n as u64);
-                }
-            }
-        }
-        res
-    }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.write).poll_flush(cx)
-    }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.write).poll_shutdown(cx)
-    }
 }
 
 async fn read_exact(conn: &mut BoxStreamConn, mut buf: &mut [u8]) -> io::Result<()> {
@@ -298,28 +252,53 @@ async fn serve_routed_connection(
             crate::metrics::engine::now_unix_secs(),
         );
     }
+    // 先拆分再回成功应答：拆分失败说明该线路无法双向并发转发，此时必须给客户端
+    // SOCKS5 失败码，而不是先回 `reply(0)` 再让隧道立刻断掉。
+    let Some(upstream_halves) = upstream.split_conn() else {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(()),
+            _ = tokio::time::timeout_at(deadline, reply(&mut client, 1)) => {}
+        }
+        return Err(io::Error::from(io::ErrorKind::Unsupported));
+    };
     let metric_handle = exit.registry.metric_handle(id);
     tokio::select! {
         _ = cancel.cancelled() => Ok(()),
         result = async {
             tokio::time::timeout_at(deadline, reply(&mut client, 0)).await??;
-            let (client_read, client_write) =
-                client.into_split().ok_or(io::ErrorKind::Unsupported)?;
-            let (upstream_read, upstream_write) =
-                upstream.into_split().ok_or(io::ErrorKind::Unsupported)?;
-            let mut client = Duplex {
-                read: client_read,
-                write: client_write,
-                metrics: metric_handle,
+            let client_halves = client
+                .split_conn()
+                .ok_or_else(|| io::Error::from(io::ErrorKind::Unsupported))?;
+            let on_up = |bytes: u64| {
+                if let Some(metrics) = &metric_handle {
+                    metrics.add_up(bytes);
+                }
             };
-            let mut upstream = Duplex {
-                read: upstream_read,
-                write: upstream_write,
-                metrics: None,
+            let on_down = |bytes: u64| {
+                if let Some(metrics) = &metric_handle {
+                    metrics.add_down(bytes);
+                }
             };
-            tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
+            znet_proxy::relay::relay_split_with_hooks(
+                client_halves,
+                upstream_halves,
+                on_up,
+                on_down,
+            )
+            .await
+            .map_err(relay_error)?;
             Ok(())
         } => result,
+    }
+}
+
+/// `NetError` 收口为 `io::Error`：I/O 错误原样透传，其余用 `io::Error::other` 包装，
+/// 保留原始描述以便日志定位。
+fn relay_error(err: znet_core::NetError) -> io::Error {
+    match err {
+        znet_core::NetError::Io(err) => err,
+        other => io::Error::other(other),
     }
 }
 
@@ -593,7 +572,10 @@ pub fn shared_exit_acl(global: Option<&ExitAcl>, allowed_peers: &[IpAddr]) -> Ex
         match ExitAcl::deny_all().with_peers(allowed_peers.iter().map(ToString::to_string)) {
             Ok(acl) => acl,
             Err(err) => {
-                eprintln!("znetd: invalid shared exit peer list, denying all peers: {err}");
+                crate::logging::warn(
+                    "exit",
+                    format!("invalid shared exit peer list, denying all peers: {err}"),
+                );
                 return ExitAcl::deny_all();
             }
         };
@@ -651,7 +633,13 @@ pub async fn serve_routed(
             )
             .await
             {
-                eprintln!("znetd: shared exit connection: {err}");
+                crate::logging::warn(
+                    "exit",
+                    format!(
+                        "shared exit connection failed: exit={} outbound={} peer={peer} err={err}",
+                        exit.id, exit.outbound
+                    ),
+                );
             }
         });
     }
@@ -672,6 +660,9 @@ pub struct DiscoveredPeerExit {
 #[derive(Clone, PartialEq, Eq)]
 pub struct AdvertisedExit {
     pub exit: DiscoveredPeerExit,
+    /// 路由器中的出站名。`exit.outbound` 是对外展示名，两者可能不同：
+    /// default 直连出口展示 `direct`，路由器里可能是 `__builtin-direct`。
+    pub router_outbound: String,
     pub acl: ExitAcl,
 }
 
@@ -681,10 +672,16 @@ struct ExitCatalog {
     exits: Vec<DiscoveredPeerExit>,
 }
 
+/// 对外广告发现目录。
+///
+/// `exits` 由守护进程每轮按**真实绑定结果**刷新，`router` 是最新路由表：
+/// 每个请求都基于当前两者重新过滤 ACL、重算 UDP 能力，因此失败的端口不会出现，
+/// 订阅组切换节点后 `udp` 标记也会立刻跟上。
 pub async fn serve_discovery(
     mut listener: BoxStreamAcceptor,
     hostname: String,
-    exits: Vec<AdvertisedExit>,
+    exits: Arc<RwLock<Vec<AdvertisedExit>>>,
+    router: SharedRouter,
 ) -> io::Result<()> {
     let mut connections = tokio::task::JoinSet::new();
     let limit = Arc::new(tokio::sync::Semaphore::new(MAX_DISCOVERY_CONNECTIONS));
@@ -696,14 +693,23 @@ pub async fn serve_discovery(
         let Ok(permit) = Arc::clone(&limit).try_acquire_owned() else {
             continue;
         };
-        let exits = exits
-            .iter()
-            .filter(|entry| entry.acl.check_peer(&peer_addr).is_ok())
-            .map(|entry| entry.exit.clone())
-            .collect();
-        let catalog = ExitCatalog {
-            hostname: hostname.clone(),
-            exits,
+        let catalog = {
+            let router = router.read().unwrap().clone();
+            let exits = exits
+                .read()
+                .unwrap()
+                .iter()
+                .filter(|entry| entry.acl.check_peer(&peer_addr).is_ok())
+                .map(|entry| {
+                    let mut exit = entry.exit.clone();
+                    exit.udp = router.supports_udp(&entry.router_outbound);
+                    exit
+                })
+                .collect();
+            ExitCatalog {
+                hostname: hostname.clone(),
+                exits,
+            }
         };
         connections.spawn(async move {
             let _permit = permit;
@@ -782,6 +788,13 @@ mod tests {
             vec![],
             &[],
         ))))
+    }
+
+    /// 目录里的 `udp` 由当前路由重算，构造期望值时要按心跳后的能力覆盖。
+    fn with_udp(entry: &AdvertisedExit, udp: bool) -> DiscoveredPeerExit {
+        let mut exit = entry.exit.clone();
+        exit.udp = udp;
+        exit
     }
 
     #[derive(Clone)]
@@ -1443,6 +1456,11 @@ mod tests {
     async fn discovery_only_returns_exits_allowed_for_the_peer() {
         let vip = IpAddr::from([10, 144, 0, 2]);
         let peers = [IpAddr::from([10, 144, 0, 3]), IpAddr::from([10, 144, 0, 4])];
+        let transport: Arc<dyn Transport> = Arc::new(MockTransport::new());
+        let mut lines = LineRouter::new();
+        lines.insert("direct", Line::direct(transport));
+        let router = test_router(lines);
+        // 第二个出口指向路由器里不存在的出站：UDP 能力必须按当前路由算成 false。
         let exits: Vec<_> = peers
             .iter()
             .enumerate()
@@ -1453,14 +1471,16 @@ mod tests {
                     outbound: "direct".into(),
                     port: 10802 + index as u16,
                     auth_required: index == 0,
-                    udp: index != 0,
+                    udp: true,
                 },
+                router_outbound: if index == 0 { "direct" } else { "missing" }.into(),
                 acl: ExitAcl::deny_all().with_peers([peer.to_string()]).unwrap(),
             })
             .collect();
+        let active = Arc::new(RwLock::new(exits.clone()));
         for (peer, expected) in [
-            (peers[0], vec![exits[0].exit.clone()]),
-            (peers[1], vec![exits[1].exit.clone()]),
+            (peers[0], vec![with_udp(&exits[0], true)]),
+            (peers[1], vec![with_udp(&exits[1], false)]),
             (IpAddr::from([10, 144, 0, 5]), vec![]),
         ] {
             let mesh = MeshMock(MockTransport::new());
@@ -1470,7 +1490,12 @@ mod tests {
                 peer,
             )
             .await;
-            let task = tokio::spawn(serve_discovery(listener, "node".into(), exits.clone()));
+            let task = tokio::spawn(serve_discovery(
+                listener,
+                "node".into(),
+                active.clone(),
+                router.clone(),
+            ));
             assert_eq!(
                 discover_peer_exits(&mesh, vip, Duration::from_secs(2))
                     .await
@@ -1479,6 +1504,74 @@ mod tests {
             );
             task.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn discovery_tracks_active_exits_and_live_udp_capability() {
+        let vip = IpAddr::from([10, 144, 0, 2]);
+        let peer = IpAddr::from([10, 144, 0, 3]);
+        let transport: Arc<dyn Transport> = Arc::new(MockTransport::new());
+        let mut direct = LineRouter::new();
+        direct.insert("direct", Line::direct(Arc::clone(&transport)));
+        let router = test_router(direct);
+        let mut http = LineRouter::new();
+        http.insert("direct", Line::http(transport, Endpoint::loopback(8080)));
+        let http_router: Arc<ExitRouter> =
+            Arc::new(ExitRouter::new(Arc::new(http), vec![], &[]));
+        let exit = |id: &str, port: u16| AdvertisedExit {
+            exit: DiscoveredPeerExit {
+                id: id.into(),
+                name: id.into(),
+                outbound: "direct".into(),
+                port,
+                auth_required: false,
+                udp: false,
+            },
+            router_outbound: "direct".into(),
+            acl: ExitAcl::deny_all().with_peers([peer.to_string()]).unwrap(),
+        };
+        let first = exit("first", 10802);
+        let second = exit("second", 10803);
+        let active = Arc::new(RwLock::new(vec![first.clone()]));
+        let mesh = MeshMock(MockTransport::new());
+        let listener = MeshPeerAcceptor::listen(
+            &mesh,
+            SocketAddr::new(vip, DEFAULT_EXIT_DISCOVERY_PORT),
+            peer,
+        )
+        .await;
+        let task = tokio::spawn(serve_discovery(
+            listener,
+            "node".into(),
+            active.clone(),
+            router.clone(),
+        ));
+
+        // 活跃列表新增出口后无需重启任务即可在下一个请求里出现；udp 按最新路由重算。
+        let expected_second = with_udp(&second, true);
+        assert_eq!(
+            discover_peer_exits(&mesh, vip, Duration::from_secs(2))
+                .await
+                .unwrap(),
+            vec![with_udp(&first, true)]
+        );
+        active.write().unwrap().push(second.clone());
+        assert_eq!(
+            discover_peer_exits(&mesh, vip, Duration::from_secs(2))
+                .await
+                .unwrap(),
+            vec![with_udp(&first, true), expected_second]
+        );
+
+        // 路由切换（direct 出站换成不支持 UDP 的 HTTP 线路）后必须立刻反映到目录里。
+        *router.write().unwrap() = http_router;
+        assert_eq!(
+            discover_peer_exits(&mesh, vip, Duration::from_secs(2))
+                .await
+                .unwrap(),
+            vec![with_udp(&first, false), with_udp(&second, false)]
+        );
+        task.abort();
     }
 
     struct MeshPeerAcceptor {
@@ -1525,13 +1618,29 @@ mod tests {
             let vip = IpAddr::from([10, 144, 0, 2]);
             let peer = IpAddr::from([10, 144, 0, 9]);
             let mesh = Arc::new(MeshMock(MockTransport::new()));
-            let advertised = DiscoveredPeerExit {
-                id: exit.id.clone(),
-                name: exit.name.clone(),
-                outbound: exit.outbound.clone(),
-                port: exit.port,
-                auth_required: false,
-                udp: true,
+            let outbound = MockTransport::new();
+            let mut lines = LineRouter::new();
+            lines.insert(
+                &exit.outbound,
+                Line::direct_with_dns_list(Arc::new(outbound.clone()), vec![]),
+            );
+            let router = Arc::new(lines);
+            let shared: SharedRouter = Arc::new(RwLock::new(Arc::new(ExitRouter::new(
+                Arc::clone(&router),
+                vec![],
+                &[],
+            ))));
+            let advertised = AdvertisedExit {
+                exit: DiscoveredPeerExit {
+                    id: exit.id.clone(),
+                    name: exit.name.clone(),
+                    outbound: exit.outbound.clone(),
+                    port: exit.port,
+                    auth_required: false,
+                    udp: true,
+                },
+                router_outbound: exit.outbound.clone(),
+                acl: shared_exit_acl(Some(&global_acl), &exit.allowed_peers),
             };
             let discovery = tokio::spawn(serve_discovery(
                 MeshPeerAcceptor::listen(
@@ -1541,19 +1650,9 @@ mod tests {
                 )
                 .await,
                 "node".into(),
-                vec![AdvertisedExit {
-                    exit: advertised,
-                    acl: shared_exit_acl(Some(&global_acl), &exit.allowed_peers),
-                }],
+                Arc::new(RwLock::new(vec![advertised])),
+                Arc::clone(&shared),
             ));
-
-            let outbound = MockTransport::new();
-            let mut router = LineRouter::new();
-            router.insert(
-                &exit.outbound,
-                Line::direct_with_dns_list(Arc::new(outbound.clone()), vec![]),
-            );
-            let router = Arc::new(router);
             let denied = tokio::spawn(serve_test_routed(
                 MeshPeerAcceptor::listen(&mesh, SocketAddr::new(vip, exit.port), peer).await,
                 Arc::clone(&router),

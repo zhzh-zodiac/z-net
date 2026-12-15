@@ -24,25 +24,13 @@ pub trait StreamConn: Send {
 
     fn shutdown(&mut self) -> BoxFuture<'_, io::Result<()>>;
 
-    /// 拆成读半部与写半部，用于**双向并发**转发。
-    ///
-    /// `read` / `write_all` 都借 `&mut self`，无法同时使用；而 TCP 隧道必须双向同时流动，
-    /// 否则一个方向的大传输会把另一个方向饿死。默认返回 `None`——调用方据此显式报
-    /// 「该策略不支持转发」，而不是退化成一个方向拷贝（那会表现为「下载正常但上传卡死」）。
-    fn into_split(
-        self: Box<Self>,
-    ) -> Option<(
-        Box<dyn AsyncRead + Send + Unpin>,
-        Box<dyn AsyncWrite + Send + Unpin>,
-    )> {
-        None
-    }
-
     /// 拆成两个**单向** `StreamConn`（读半部 / 写半部），供双向并发转发使用。
     ///
-    /// 与 [`Self::into_split`] 的区别：这里保留 `StreamConn` 语义，因此加解密流
+    /// `read` / `write_all` 都借 `&mut self`，无法同时使用；而 TCP 隧道必须双向同时流动，
+    /// 否则一个方向的大传输会把另一个方向饿死。这里保留 `StreamConn` 语义，因此加解密流
     /// （Shadowsocks、TLS）不必先实现 `AsyncRead`/`AsyncWrite`，只要把内部状态
-    /// 按读 / 写切开即可。
+    /// 按读 / 写切开即可。默认返回 `None`——调用方据此显式报「该策略不支持转发」，
+    /// 而不是退化成一个方向拷贝（那会表现为「下载正常但上传卡死」）。
     fn split_conn(self: Box<Self>) -> Option<(BoxStreamConn, BoxStreamConn)> {
         None
     }
@@ -61,19 +49,10 @@ impl<T: StreamConn> StreamConn for Box<T> {
         (**self).shutdown()
     }
 
-    fn into_split(
-        self: Box<Self>,
-    ) -> Option<(
-        Box<dyn AsyncRead + Send + Unpin>,
-        Box<dyn AsyncWrite + Send + Unpin>,
-    )> {
-        // 取出内层 `T` 再拆，直接派发到具体实现的 `into_split`。
+    fn split_conn(self: Box<Self>) -> Option<(BoxStreamConn, BoxStreamConn)> {
+        // 取出内层 `T` 再拆，直接派发到具体实现的 `split_conn`。
         // 注意不能先 `let inner: Box<dyn StreamConn> = self;`：那是**再包一层**，
         // 会重新落回本 impl 造成无限递归。
-        (*self).into_split()
-    }
-
-    fn split_conn(self: Box<Self>) -> Option<(BoxStreamConn, BoxStreamConn)> {
         (*self).split_conn()
     }
 }
@@ -91,15 +70,6 @@ impl StreamConn for Box<dyn StreamConn> {
 
     fn shutdown(&mut self) -> BoxFuture<'_, io::Result<()>> {
         (**self).shutdown()
-    }
-
-    fn into_split(
-        self: Box<Self>,
-    ) -> Option<(
-        Box<dyn AsyncRead + Send + Unpin>,
-        Box<dyn AsyncWrite + Send + Unpin>,
-    )> {
-        StreamConn::into_split(*self)
     }
 
     fn split_conn(self: Box<Self>) -> Option<(BoxStreamConn, BoxStreamConn)> {

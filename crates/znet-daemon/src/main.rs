@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 #[cfg(not(any(windows, target_os = "macos")))]
 mod linux_mode;
 #[cfg(target_os = "macos")]
@@ -37,6 +37,7 @@ use znet_daemon::exit_server::{
     shared_exit_acl, AdvertisedExit, DiscoveredPeerExit, ExitRouter, SharedRouter, UdpRelay,
 };
 use znet_daemon::forward::TcpRelay;
+use znet_daemon::logging;
 use znet_daemon::pipeline::DnsAction;
 use znet_daemon::runtime::Runtime;
 use znet_daemon::server::BoundControlServer;
@@ -50,7 +51,6 @@ use znet_overlay::{
 #[cfg(not(target_os = "windows"))]
 use znet_platform::SystemRunner;
 use znet_platform::{DnsPlan, RoutePlan, TakeoverPlan};
-use znet_proxy::exit::ExitAcl;
 use znet_transport::{BoxStreamAcceptor, OsTransport, Transport};
 
 const USAGE: &str = "\
@@ -984,20 +984,52 @@ fn refresh_overlay_transport(
     state.set_overlay_transport(Some(Arc::clone(overlay_os) as Arc<dyn Transport>));
 }
 
-#[derive(PartialEq, Eq)]
 enum ExitListener {
     Routed {
-        id: String,
         vip: IpAddr,
-        outbound: String,
-        acl: ExitAcl,
+        advertised: AdvertisedExit,
     },
     Discovery {
         vip: IpAddr,
         hostname: String,
-        exits: Vec<AdvertisedExit>,
+        /// 配置意图（出口集合 + ACL），仅用于判断 Discovery 是否需要重启。
+        configured: Vec<AdvertisedExit>,
+        /// 当前真实在跑的出口列表，由 `ExitServerManager::apply` 每轮刷新。
+        active: Arc<RwLock<Vec<AdvertisedExit>>>,
     },
 }
+
+/// `active` 是共享的实时视图，不参与相等判定：出口上下线不应重启 Discovery 任务。
+impl PartialEq for ExitListener {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Routed { vip, advertised },
+                Self::Routed {
+                    vip: other_vip,
+                    advertised: other_advertised,
+                },
+            ) => vip == other_vip && advertised == other_advertised,
+            (
+                Self::Discovery {
+                    vip,
+                    hostname,
+                    configured,
+                    ..
+                },
+                Self::Discovery {
+                    vip: other_vip,
+                    hostname: other_hostname,
+                    configured: other_configured,
+                    ..
+                },
+            ) => vip == other_vip && hostname == other_hostname && configured == other_configured,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ExitListener {}
 
 impl ExitListener {
     fn vip(&self) -> IpAddr {
@@ -1014,25 +1046,28 @@ impl ExitListener {
         registry: Arc<ConnectionRegistry>,
     ) -> std::io::Result<()> {
         match self {
-            Self::Routed {
-                id, outbound, acl, ..
-            } => {
+            Self::Routed { advertised, .. } => {
                 znet_daemon::exit_server::serve_routed(
                     listener,
                     router,
-                    outbound.clone(),
-                    Arc::new(acl.clone()),
+                    advertised.router_outbound.clone(),
+                    Arc::new(advertised.acl.clone()),
                     udp,
-                    id.clone(),
+                    advertised.exit.id.clone(),
                     registry,
                 )
                 .await
             }
             Self::Discovery {
-                hostname, exits, ..
+                hostname, active, ..
             } => {
-                znet_daemon::exit_server::serve_discovery(listener, hostname.clone(), exits.clone())
-                    .await
+                znet_daemon::exit_server::serve_discovery(
+                    listener,
+                    hostname.clone(),
+                    active.clone(),
+                    router,
+                )
+                .await
             }
         }
     }
@@ -1111,11 +1146,14 @@ struct ExitServerManager {
     direct_name: Option<String>,
     dns: Vec<SocketAddr>,
     tasks: HashMap<u16, (Arc<ExitListener>, ExitServerTask)>,
+    /// 真实在跑的出口，Discovery 每次响应都读这里；由 `apply` 按运行状态刷新。
+    active: Arc<RwLock<Vec<AdvertisedExit>>>,
 }
 
 impl ExitServerManager {
     async fn stop(&mut self, state: &DaemonState) {
         self.remove_stale(&HashMap::new()).await;
+        self.active.write().unwrap().clear();
         state.set_shared_exit_status(Vec::new(), false, None);
         self.runtime = None;
         self.direct_name = None;
@@ -1131,10 +1169,14 @@ impl ExitServerManager {
             })
             .collect();
         for port in stale {
-            if let Some((_, mut task)) = self.tasks.remove(&port) {
-                task.0.abort();
-                let _ = (&mut task.0).await;
-            }
+            self.abort(port).await;
+        }
+    }
+
+    async fn abort(&mut self, port: u16) {
+        if let Some((_, mut task)) = self.tasks.remove(&port) {
+            task.0.abort();
+            let _ = (&mut task.0).await;
         }
     }
 
@@ -1175,7 +1217,10 @@ impl ExitServerManager {
             let outbounds = match runtime.all_outbounds() {
                 Ok(outbounds) => outbounds,
                 Err(err) => {
-                    eprintln!("znetd: could not load shared exit outbounds: {err}");
+                    logging::warn(
+                        "exit",
+                        format!("could not load shared exit outbounds: {err}"),
+                    );
                     return;
                 }
             };
@@ -1192,10 +1237,16 @@ impl ExitServerManager {
             .or_else(|| (!network.dhcp).then(|| network.virtual_ipv4.addr()))
         else {
             self.remove_stale(&HashMap::new()).await;
+            self.active.write().unwrap().clear();
             state.set_shared_exit_status(Vec::new(), false, None);
             return;
         };
-        let desired = exit_listeners(&runtime, vip, self.direct_name.as_deref());
+        let desired = exit_listeners(
+            &runtime,
+            vip,
+            self.direct_name.as_deref(),
+            Arc::clone(&self.active),
+        );
         let (listener_transport, overlay): (Arc<dyn Transport>, _) = match provider.data_plane() {
             Some(plane) => (Arc::new(OverlayTransport::new(plane)), true),
             None => (Arc::new(OsTransport::new()), false),
@@ -1212,43 +1263,50 @@ impl ExitServerManager {
         overlay: bool,
     ) {
         self.remove_stale(&desired).await;
-        let mut statuses = Vec::new();
-        let mut discovery_running = false;
-        let mut discovery_error = None;
+        // Discovery 排在路由出口之后：目录必须反映真实绑定结果，绑定失败或任务已退出的
+        // 出口不能出现在对外广告里。
+        let mut discovery = None;
+        let mut routed = HashMap::new();
         for (port, key) in desired {
-            let vip = key.vip();
-            let endpoint = |port| {
-                if overlay {
-                    znet_core::Endpoint::overlay(vip, port)
-                } else {
-                    znet_core::Endpoint::direct(SocketAddr::new(vip, port))
+            match key.as_ref() {
+                ExitListener::Routed { .. } => {
+                    routed.insert(port, key);
                 }
-            };
-            let local = endpoint(port);
+                ExitListener::Discovery { .. } => discovery = Some(key),
+            }
+        }
+
+        let mut statuses = Vec::new();
+        let mut active = Vec::new();
+        for (port, key) in &routed {
+            let vip = key.vip();
+            let local = exit_endpoint(overlay, vip, *port);
             let mut error = None;
-            if !self.tasks.contains_key(&port) {
+            if !self.tasks.contains_key(port) {
                 match transport.listen(local).await {
                     Ok(listener) => {
                         let router = self.router.clone();
                         let registry = state.registry().clone();
                         let udp = UdpRelay {
                             transport: transport.clone(),
-                            bind: endpoint(0),
+                            bind: exit_endpoint(overlay, vip, 0),
                         };
                         let task_key = key.clone();
                         let task = ExitServerTask(tokio::spawn(async move {
                             if let Err(err) = task_key.serve(listener, router, udp, registry).await
                             {
-                                eprintln!(
-                                    "znetd: warning: shared exit listener {local} stopped: {err}"
+                                logging::warn(
+                                    "exit",
+                                    format!("shared exit listener {local} stopped: {err}"),
                                 );
                             }
                         }));
-                        self.tasks.insert(port, (key.clone(), task));
+                        self.tasks.insert(*port, (key.clone(), task));
                     }
                     Err(err) => {
-                        eprintln!(
-                            "znetd: warning: shared exit listener {local} unavailable: {err}"
+                        logging::warn(
+                            "exit",
+                            format!("shared exit listener {local} unavailable: {err}"),
                         );
                         error = Some(err.to_string());
                     }
@@ -1256,24 +1314,86 @@ impl ExitServerManager {
             }
             let running = self
                 .tasks
-                .get(&port)
+                .get(port)
                 .is_some_and(|(_, task)| !task.0.is_finished());
-            match key.as_ref() {
-                ExitListener::Routed { id, .. } => statuses.push(SharedExitRuntimeStatus {
-                    id: id.clone(),
-                    port,
-                    listen_addr: SocketAddr::new(vip, port).to_string(),
-                    running,
-                    error,
-                }),
-                ExitListener::Discovery { .. } => {
-                    discovery_running = running;
-                    discovery_error = error;
+            let ExitListener::Routed { advertised, .. } = key.as_ref() else {
+                continue;
+            };
+            if running {
+                active.push(advertised.clone());
+            }
+            statuses.push(SharedExitRuntimeStatus {
+                id: advertised.exit.id.clone(),
+                port: *port,
+                listen_addr: SocketAddr::new(vip, *port).to_string(),
+                running,
+                error,
+            });
+        }
+        active.sort_by_key(|entry| entry.exit.port);
+        statuses.sort_by_key(|status| status.port);
+        let advertise_any = !active.is_empty();
+        *self.active.write().unwrap() = active;
+
+        // 活跃列表为空时 Discovery 不占端口；配置意图（集合/ACL）变化则重启以生效。
+        let wanted = discovery.filter(|_| advertise_any);
+        let running_key = self
+            .tasks
+            .get(&DEFAULT_EXIT_DISCOVERY_PORT)
+            .filter(|(_, task)| !task.0.is_finished())
+            .map(|(key, _)| key);
+        if running_key != wanted.as_ref() {
+            self.abort(DEFAULT_EXIT_DISCOVERY_PORT).await;
+        }
+        let mut discovery_running = false;
+        let mut discovery_error = None;
+        if let Some(key) = wanted {
+            if !self.tasks.contains_key(&DEFAULT_EXIT_DISCOVERY_PORT) {
+                let local = exit_endpoint(overlay, key.vip(), DEFAULT_EXIT_DISCOVERY_PORT);
+                match transport.listen(local).await {
+                    Ok(listener) => {
+                        let router = self.router.clone();
+                        let registry = state.registry().clone();
+                        let udp = UdpRelay {
+                            transport: transport.clone(),
+                            bind: exit_endpoint(overlay, key.vip(), 0),
+                        };
+                        let task_key = key.clone();
+                        let task = ExitServerTask(tokio::spawn(async move {
+                            if let Err(err) = task_key.serve(listener, router, udp, registry).await
+                            {
+                                logging::warn(
+                                    "exit",
+                                    format!("exit discovery listener {local} stopped: {err}"),
+                                );
+                            }
+                        }));
+                        self.tasks.insert(DEFAULT_EXIT_DISCOVERY_PORT, (key, task));
+                    }
+                    Err(err) => {
+                        logging::warn(
+                            "exit",
+                            format!("exit discovery listener {local} unavailable: {err}"),
+                        );
+                        discovery_error = Some(err.to_string());
+                    }
                 }
             }
+            discovery_running = self
+                .tasks
+                .get(&DEFAULT_EXIT_DISCOVERY_PORT)
+                .is_some_and(|(_, task)| !task.0.is_finished());
         }
-        statuses.sort_by_key(|status| status.port);
         state.set_shared_exit_status(statuses, discovery_running, discovery_error);
+    }
+}
+
+/// 共享出口监听地址：overlay 模式走虚拟 IP，否则直连本机 VIP。
+fn exit_endpoint(overlay: bool, vip: IpAddr, port: u16) -> znet_core::Endpoint {
+    if overlay {
+        znet_core::Endpoint::overlay(vip, port)
+    } else {
+        znet_core::Endpoint::direct(SocketAddr::new(vip, port))
     }
 }
 
@@ -1281,38 +1401,38 @@ fn exit_listeners(
     runtime: &Runtime,
     vip: IpAddr,
     direct_name: Option<&str>,
+    active: Arc<RwLock<Vec<AdvertisedExit>>>,
 ) -> HashMap<u16, Arc<ExitListener>> {
     let global_acl = match runtime.config().sharing.acl.to_exit_acl() {
         Ok(acl) => Some(acl),
         Err(err) => {
-            eprintln!("znetd: invalid sharing.acl, denying all shared exit peers: {err}");
+            logging::warn(
+                "exit",
+                format!("invalid sharing.acl, denying all shared exit peers: {err}"),
+            );
             None
         }
     };
     let mut exits = Vec::new();
     let mut listeners = HashMap::new();
     if let Some(direct_name) = direct_name {
-        let id = "default".to_owned();
         let acl = shared_exit_acl(global_acl.as_ref(), &[]);
-        exits.push(AdvertisedExit {
+        let advertised = AdvertisedExit {
             exit: DiscoveredPeerExit {
-                id: id.clone(),
+                id: "default".into(),
                 name: "默认直连出口".into(),
                 outbound: "direct".into(),
                 port: DEFAULT_PEER_EXIT_PORT,
                 auth_required: acl.credential().is_some(),
                 udp: true,
             },
-            acl: acl.clone(),
-        });
+            router_outbound: direct_name.into(),
+            acl,
+        };
+        exits.push(advertised.clone());
         listeners.insert(
             DEFAULT_PEER_EXIT_PORT,
-            Arc::new(ExitListener::Routed {
-                id,
-                vip,
-                outbound: direct_name.into(),
-                acl,
-            }),
+            Arc::new(ExitListener::Routed { vip, advertised }),
         );
     }
     for exit in runtime
@@ -1323,26 +1443,22 @@ fn exit_listeners(
         .filter(|exit| exit.enabled)
     {
         let acl = shared_exit_acl(global_acl.as_ref(), &exit.allowed_peers);
-        let udp = runtime.router().supports_udp(Some(&exit.outbound));
-        exits.push(AdvertisedExit {
+        let advertised = AdvertisedExit {
             exit: DiscoveredPeerExit {
                 id: exit.id.clone(),
                 name: exit.name.clone(),
                 outbound: exit.outbound.clone(),
                 port: exit.port,
                 auth_required: acl.credential().is_some(),
-                udp,
+                udp: runtime.router().supports_udp(Some(&exit.outbound)),
             },
-            acl: acl.clone(),
-        });
+            router_outbound: exit.outbound.clone(),
+            acl,
+        };
+        exits.push(advertised.clone());
         listeners.insert(
             exit.port,
-            Arc::new(ExitListener::Routed {
-                id: exit.id.clone(),
-                vip,
-                outbound: exit.outbound.clone(),
-                acl,
-            }),
+            Arc::new(ExitListener::Routed { vip, advertised }),
         );
     }
     if !exits.is_empty() {
@@ -1352,7 +1468,8 @@ fn exit_listeners(
             Arc::new(ExitListener::Discovery {
                 vip,
                 hostname: runtime.config().network.instance_name.clone(),
-                exits,
+                configured: exits,
+                active,
             }),
         );
     }
@@ -1529,6 +1646,7 @@ fn default_log_path(config_path: &std::path::Path, service: bool) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use znet_proxy::exit::ExitAcl;
 
     #[tokio::test]
     async fn speedtest_manager_rebinds_restarts_and_yields_to_shared_exit() {
@@ -1612,13 +1730,18 @@ mod tests {
             runtime.router().resolve_node("auto-oversea").as_deref(),
             Some("openclash")
         );
-        let listeners = exit_listeners(&runtime, vip, Some("direct"));
-        let ExitListener::Discovery { exits, .. } =
+        let listeners = exit_listeners(
+            &runtime,
+            vip,
+            Some("direct"),
+            Arc::new(RwLock::new(Vec::new())),
+        );
+        let ExitListener::Discovery { configured, .. } =
             listeners[&DEFAULT_EXIT_DISCOVERY_PORT].as_ref()
         else {
             panic!("expected a discovery listener");
         };
-        let capabilities: Vec<_> = exits
+        let capabilities: Vec<_> = configured
             .iter()
             .map(|entry| {
                 (
@@ -1639,6 +1762,38 @@ mod tests {
                 ("urltest", true, false),
             ]
         );
+    }
+
+    #[test]
+    fn default_shared_exit_keeps_display_name_distinct_from_router_outbound() {
+        let config =
+            ZnetConfig::parse(include_str!("../../../examples/znet.example.toml")).unwrap();
+        let runtime =
+            Runtime::build(config, Arc::new(znet_transport::MockTransport::new())).unwrap();
+        let vip = runtime.config().network.virtual_ipv4.addr();
+        let listeners = exit_listeners(
+            &runtime,
+            vip,
+            Some("__builtin-direct"),
+            Arc::new(RwLock::new(Vec::new())),
+        );
+        let ExitListener::Routed { advertised, .. } =
+            listeners[&DEFAULT_PEER_EXIT_PORT].as_ref()
+        else {
+            panic!("expected a routed listener");
+        };
+        assert_eq!(advertised.exit.outbound, "direct");
+        assert_eq!(advertised.router_outbound, "__builtin-direct");
+    }
+
+    fn advertised_ports(manager: &ExitServerManager) -> Vec<u16> {
+        manager
+            .active
+            .read()
+            .unwrap()
+            .iter()
+            .map(|entry| entry.exit.port)
+            .collect()
     }
 
     #[tokio::test]
@@ -1687,6 +1842,8 @@ type = "direct"
         manager.reconcile(&state, &provider, None).await;
         let first_id = manager.tasks[&first].1 .0.id();
         let discovery_id = manager.tasks[&DEFAULT_EXIT_DISCOVERY_PORT].1 .0.id();
+        // Discovery 目录只包含真实绑定成功的出口：`second` 的端口被占用，不能对外广告。
+        assert_eq!(advertised_ports(&manager), vec![first]);
         state
             .runtime()
             .unwrap()
@@ -1703,6 +1860,7 @@ type = "direct"
             discovery_id
         );
         assert!(!manager.tasks.contains_key(&second));
+        assert_eq!(advertised_ports(&manager), vec![first]);
         let status = state.status();
         assert!(status.discovery_running);
         assert!(status.discovery_error.is_none());
@@ -1744,6 +1902,9 @@ type = "direct"
             discovery_id
         );
         let second_id = manager.tasks[&second].1 .0.id();
+        let mut active_ports = [first, second];
+        active_ports.sort();
+        assert_eq!(advertised_ports(&manager), active_ports.to_vec());
         assert!(state
             .status()
             .shared_exit_status
@@ -1806,6 +1967,8 @@ type = "direct"
         assert!(status.shared_exit_status.is_empty());
         assert!(!status.discovery_running);
         assert!(status.discovery_error.is_none());
+        assert!(manager.active.read().unwrap().is_empty());
+        assert!(!manager.tasks.contains_key(&DEFAULT_EXIT_DISCOVERY_PORT));
     }
 
     #[test]
