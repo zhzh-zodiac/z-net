@@ -955,7 +955,7 @@ extension _ConnectionsPageExt on _DashboardState {
   }
 
   Widget _connectionsListView(bool desktop, ZnetPalette palette) {
-    final query = _query.toLowerCase();
+    final query = _query.trim().toLowerCase();
     final source = _showClosedConns ? _closedConns : _conns;
     final visible = source
         .where(
@@ -983,6 +983,7 @@ extension _ConnectionsPageExt on _DashboardState {
             Expanded(
               child: TextField(
                 key: const Key('connection-search'),
+                controller: _connSearchController,
                 style: const TextStyle(fontSize: 12.5),
                 decoration: InputDecoration(
                   prefixIcon: Icon(
@@ -992,6 +993,25 @@ extension _ConnectionsPageExt on _DashboardState {
                   ),
                   prefixIconConstraints: const BoxConstraints(
                     minWidth: 36,
+                    minHeight: 32,
+                  ),
+                  suffixIcon: _query.isEmpty
+                      ? null
+                      : IconButton(
+                          key: const Key('connection-search-clear'),
+                          tooltip: '清空搜索',
+                          icon: Icon(
+                            Icons.close_rounded,
+                            size: 16,
+                            color: palette.textMuted,
+                          ),
+                          onPressed: () {
+                            _connSearchController.clear();
+                            _updateState(() => _query = '');
+                          },
+                        ),
+                  suffixIconConstraints: const BoxConstraints(
+                    minWidth: 32,
                     minHeight: 32,
                   ),
                   hintText: '搜索目标、进程或线路',

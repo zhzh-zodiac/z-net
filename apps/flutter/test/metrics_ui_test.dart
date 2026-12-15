@@ -195,6 +195,47 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets(
+    'connection search text stays in sync across tab switches and clears cleanly',
+    (tester) async {
+      setDesktopSize(tester);
+      final client = MockDaemonClient();
+      await tester.pumpWidget(ZnetApp(client: client));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('监控与连接'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('metrics-tab-connections')));
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.byKey(const Key('connection-search')),
+        'nonexistent-host',
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('没有符合条件的连接'), findsOneWidget);
+
+      // 切走再切回实时连接，搜索框内容应与过滤状态保持一致，不会显示为空却继续过滤。
+      await tester.tap(find.byKey(const Key('metrics-tab-overview')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('metrics-tab-connections')));
+      await tester.pumpAndSettle();
+
+      final field = tester.widget<TextField>(
+        find.byKey(const Key('connection-search')),
+      );
+      expect(field.controller?.text, 'nonexistent-host');
+      expect(find.text('没有符合条件的连接'), findsOneWidget);
+
+      // 点击清空按钮后应恢复完整列表。
+      await tester.tap(find.byKey(const Key('connection-search-clear')));
+      await tester.pumpAndSettle();
+      expect(field.controller?.text, '');
+      expect(find.text('api.openai.com:443'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   testWidgets('settings privacy toggles and history reset mutate daemon state', (
     tester,
   ) async {

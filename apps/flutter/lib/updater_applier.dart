@@ -168,10 +168,14 @@ fi
     Future<void> Function()? beforeExit,
   }) async {
     final archive = File(path);
-    if (!archive.isAbsolute ||
-        !await archive.exists() ||
-        await FileSystemEntity.isLink(path)) {
-      throw const FormatException('无效的更新文件');
+    if (!archive.isAbsolute) {
+      throw FormatException('无效的更新文件（非绝对路径：$path）');
+    }
+    if (await FileSystemEntity.isLink(path)) {
+      throw FormatException('无效的更新文件（不支持符号链接：$path）');
+    }
+    if (!await archive.exists()) {
+      throw FormatException('无效的更新文件（文件不存在或无访问权限：$path）');
     }
     await verifyPackage(archive, sha256, size);
     final executable = File(Platform.resolvedExecutable);

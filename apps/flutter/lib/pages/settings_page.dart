@@ -507,8 +507,7 @@ extension _SettingsPageExt on _DashboardState {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _softwareUpdateCard(),
-        const SizedBox(height: 16),
+        _section('软件更新', _softwareUpdateCard()),
         _section(
           '诊断日志',
           _card(

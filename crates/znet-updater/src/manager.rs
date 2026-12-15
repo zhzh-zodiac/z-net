@@ -5,7 +5,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -313,6 +313,10 @@ impl Manager {
                 use std::os::unix::fs::DirBuilderExt;
                 builder.mode(0o755);
             }
+            #[cfg(windows)]
+            {
+                builder.recursive(true);
+            }
             builder.create(&self.directory).map_err(|e| e.to_string())?;
         }
         if self.directory.is_symlink() {
@@ -409,13 +413,35 @@ impl Manager {
         result
     }
 }
+fn is_windows_service_temp_dir(path: &Path) -> bool {
+    let normalized = path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    normalized.contains("\\windows\\temp")
+        || normalized.contains("\\systemprofile\\appdata\\local\\temp")
+}
+
+fn staging_base(temp_dir: &Path, exe_dir: Option<&Path>, windows: bool) -> PathBuf {
+    if windows && is_windows_service_temp_dir(temp_dir) {
+        if let Some(dir) = exe_dir {
+            return dir.join("updates");
+        }
+    }
+    temp_dir.to_path_buf()
+}
+
 pub fn default_staging() -> PathBuf {
     use ring::rand::SecureRandom;
     let mut nonce = [0u8; 16];
     ring::rand::SystemRandom::new()
         .fill(&mut nonce)
         .expect("system random source");
-    std::env::temp_dir().join(format!("znet-update-{}", hex::encode(nonce)))
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf));
+    let base = staging_base(&std::env::temp_dir(), exe_dir.as_deref(), cfg!(windows));
+    base.join(format!("znet-update-{}", hex::encode(nonce)))
 }
 
 #[cfg(test)]
@@ -561,5 +587,31 @@ mod feed_tests {
             assert!(result.unwrap_err().contains("signature"));
         }
         handle.abort();
+    }
+
+    #[test]
+    fn windows_service_temp_dir_stages_under_exe_updates() {
+        let exe_dir = Path::new(r"C:\Program Files\z-net");
+        assert_eq!(
+            staging_base(Path::new(r"C:\Windows\TEMP"), Some(exe_dir), true),
+            exe_dir.join("updates")
+        );
+        assert_eq!(
+            staging_base(
+                Path::new(r"C:\Windows\System32\config\systemprofile\AppData\Local\Temp"),
+                Some(exe_dir),
+                true
+            ),
+            exe_dir.join("updates")
+        );
+        let user_temp = Path::new(r"C:\Users\alice\AppData\Local\Temp");
+        assert_eq!(
+            staging_base(user_temp, Some(exe_dir), true),
+            user_temp.to_path_buf()
+        );
+        assert_eq!(
+            staging_base(Path::new("/tmp"), Some(Path::new("/usr/local/libexec/znet")), false),
+            PathBuf::from("/tmp")
+        );
     }
 }

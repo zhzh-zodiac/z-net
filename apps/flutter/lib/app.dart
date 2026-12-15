@@ -185,6 +185,7 @@ class _DashboardState extends State<Dashboard> {
   String _draftRuleType = 'DOMAIN-SUFFIX';
   List<String> _draftRules = [];
   final _ruleInput = TextEditingController();
+  final _connSearchController = TextEditingController();
   Timer? _poll;
   Timer? _updateStartup;
   Map<String, dynamic> _update = {};
@@ -361,6 +362,7 @@ class _DashboardState extends State<Dashboard> {
     _poll?.cancel();
     _updateStartup?.cancel();
     _ruleInput.dispose();
+    _connSearchController.dispose();
     _diagnosticsSessionChanges.dispose();
     super.dispose();
   }

@@ -150,10 +150,10 @@ void main() {
     expect([details, downloads, ignored], [1, 1, 1]);
   });
 
-  testWidgets('settings check channel feed auto-check and installation', (
+  testWidgets('settings check, update actions, progress and advanced dialog', (
     tester,
   ) async {
-    var checked = 0, installed = 0;
+    var checked = 0, downloaded = 0, installed = 0, cancelled = 0;
     Map<String, dynamic> saved = {};
     final config = {
       'channel': 'stable',
@@ -171,40 +171,65 @@ void main() {
               'config': config,
               'downloaded': 50,
               'total': 100,
+              'manifest': {'version': '1.2.0', 'notes': '修复已知问题'},
             },
             onCheck: () => checked++,
             onConfig: (c) => saved = c,
-            onDownload: () {},
+            onDownload: () => downloaded++,
             onInstall: () => installed++,
-            onCancel: () {},
+            onCancel: () => cancelled++,
           ),
         ),
       ),
     );
-    await tester.pumpWidget(card('ready'));
+
+    // 默认空闲态只展示版本与「检查更新」主按钮，不把通道/URL 输入框堆在主卡片上。
+    await tester.pumpWidget(card('idle'));
     expect(find.text('App 1.0.0 · Daemon 1.0.1'), findsOneWidget);
+    expect(find.byKey(const Key('update-channel')), findsNothing);
+    expect(find.byKey(const Key('update-feed-input')), findsNothing);
     await tester.tap(find.byKey(const Key('update-check')));
     expect(checked, 1);
+
+    // 发现新版本态主按钮切换为「立即更新」，并展示更新说明。
+    await tester.pumpWidget(card('available'));
+    expect(find.text('最新版本 1.2.0'), findsOneWidget);
+    expect(find.text('修复已知问题'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('update-download')));
+    expect(downloaded, 1);
+
+    // 高级设置收敛在弹窗中。
+    await tester.tap(find.byKey(const Key('update-settings')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('update-channel')));
     await tester.pumpAndSettle();
     await tester.tap(find.text('beta').last);
     await tester.pumpAndSettle();
-    expect(saved['channel'], 'beta');
     await tester.tap(find.byKey(const Key('update-auto-check')));
-    expect(saved['auto_check'], false);
+    await tester.pumpAndSettle();
     await tester.enterText(
-      find.byType(TextFormField),
+      find.byKey(const Key('update-feed-input')),
       'https://new.test/feed.json',
     );
-    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.tap(find.byKey(const Key('update-settings-save')));
+    await tester.pumpAndSettle();
+    expect(saved['channel'], 'beta');
+    expect(saved['auto_check'], false);
     expect(saved['feed_url'], 'https://new.test/feed.json');
-    await tester.tap(find.byKey(const Key('update-install')));
-    expect(installed, 1);
+
+    // 下载中展示进度条与取消按钮。
     await tester.pumpWidget(card('downloading'));
     final progress = tester.widget<LinearProgressIndicator>(
       find.byKey(const Key('update-progress')),
     );
     expect(progress.value, 0.5);
+    await tester.tap(find.byKey(const Key('update-cancel')));
+    expect(cancelled, 1);
+
+    // 下载就绪态主按钮切换为「重启并安装」。
+    await tester.pumpWidget(card('ready'));
+    await tester.tap(find.byKey(const Key('update-install')));
+    expect(installed, 1);
   });
 
   test('mock updater follows available ready and ignored states', () async {
