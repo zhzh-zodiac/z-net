@@ -712,15 +712,16 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn connect_addrs_fails_over_past_unreachable_first_addr() {
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bad = closed.local_addr().unwrap();
+        drop(closed);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let good = listener.local_addr().unwrap();
         let accept = tokio::spawn(async move {
             let _ = listener.accept().await;
         });
-        // RFC 5737 TEST-NET-1 address simulates a blackholed/stalled IP ahead of a healthy IP.
-        let blackhole: SocketAddr = "192.0.2.1:443".parse().unwrap();
         let start = tokio::time::Instant::now();
-        let stream = connect_addrs(vec![blackhole, good], Duration::from_secs(5))
+        let stream = connect_addrs(vec![bad, good], Duration::from_secs(5))
             .await
             .unwrap();
         assert_eq!(stream.peer_addr().unwrap(), good);

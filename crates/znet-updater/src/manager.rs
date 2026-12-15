@@ -422,11 +422,42 @@ fn is_windows_service_temp_dir(path: &Path) -> bool {
         || normalized.contains("\\systemprofile\\appdata\\local\\temp")
 }
 
+fn is_macos_root_temp_dir(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    s.starts_with("/var/folders/zz/") || s.starts_with("/private/var/folders/zz/")
+}
+
+#[cfg(unix)]
+fn is_not_world_traversable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|meta| meta.permissions().mode() & 0o001 == 0)
+}
+
+#[cfg(not(unix))]
+fn is_not_world_traversable(_path: &Path) -> bool {
+    false
+}
+
+fn shared_unix_temp_dir() -> PathBuf {
+    let private_tmp = Path::new("/private/tmp");
+    if private_tmp.is_dir() {
+        private_tmp.to_path_buf()
+    } else {
+        PathBuf::from("/tmp")
+    }
+}
+
 fn staging_base(temp_dir: &Path, exe_dir: Option<&Path>, windows: bool) -> PathBuf {
-    if windows && is_windows_service_temp_dir(temp_dir) {
-        if let Some(dir) = exe_dir {
-            return dir.join("updates");
+    if windows {
+        if is_windows_service_temp_dir(temp_dir) {
+            if let Some(dir) = exe_dir {
+                return dir.join("updates");
+            }
         }
+        return temp_dir.to_path_buf();
+    }
+    if is_macos_root_temp_dir(temp_dir) || is_not_world_traversable(temp_dir) {
+        return shared_unix_temp_dir();
     }
     temp_dir.to_path_buf()
 }
@@ -613,5 +644,34 @@ mod feed_tests {
             staging_base(Path::new("/tmp"), Some(Path::new("/usr/local/libexec/znet")), false),
             PathBuf::from("/tmp")
         );
+        let shared = shared_unix_temp_dir();
+        assert_eq!(
+            staging_base(
+                Path::new("/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T"),
+                Some(Path::new("/usr/local/libexec/znet")),
+                false
+            ),
+            shared
+        );
+        assert_eq!(
+            staging_base(
+                Path::new("/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T"),
+                Some(Path::new("/usr/local/libexec/znet")),
+                false
+            ),
+            shared
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_non_traversable_temp_dir_falls_back_to_shared_tmp() {
+        use std::os::unix::fs::PermissionsExt;
+        let private_dir = default_staging();
+        std::fs::create_dir_all(&private_dir).unwrap();
+        std::fs::set_permissions(&private_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let chosen = staging_base(&private_dir, None, false);
+        assert_eq!(chosen, shared_unix_temp_dir());
+        let _ = std::fs::remove_dir_all(&private_dir);
     }
 }
