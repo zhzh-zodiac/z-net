@@ -72,6 +72,8 @@ class DaemonStatus {
   DaemonStatus.fromJson(Map<String, dynamic> json)
     : disableSymHolePunching =
           json['disable_sym_hole_punching'] as bool? ?? true,
+      latencyFirst = json['latency_first'] as bool? ?? false,
+      enableKcpProxy = json['enable_kcp_proxy'] as bool? ?? false,
       diagnostics = json['diagnostics'] == null
           ? null
           : DiagnosticsSummary.fromJson(
@@ -79,6 +81,8 @@ class DaemonStatus {
             );
 
   final bool disableSymHolePunching;
+  final bool latencyFirst;
+  final bool enableKcpProxy;
   final DiagnosticsSummary? diagnostics;
 }
 
@@ -276,6 +280,8 @@ abstract class DaemonClient {
   Future<Map<String, dynamic>> setTakeover(bool enabled);
   Future<Map<String, dynamic>> setOverlay(bool enabled);
   Future<Map<String, dynamic>> setSymHolePunching(bool enabled);
+  Future<Map<String, dynamic>> setLatencyFirst(bool enabled);
+  Future<Map<String, dynamic>> setKcpProxy(bool enabled);
   Future<Map<String, dynamic>> resetNetwork();
   Future<Map<String, dynamic>> setLogging(bool enabled);
   Future<Map<String, dynamic>> logs({int limit = 200, bool clear = false});
@@ -720,6 +726,18 @@ abstract class _SocketDaemonClient implements DaemonClient {
   Future<Map<String, dynamic>> setSymHolePunching(bool enabled) async =>
       DaemonProtocol.object(
         await request('set-sym-hole-punching', {'enabled': enabled}),
+      );
+
+  @override
+  Future<Map<String, dynamic>> setLatencyFirst(bool enabled) async =>
+      DaemonProtocol.object(
+        await request('set-latency-first', {'enabled': enabled}),
+      );
+
+  @override
+  Future<Map<String, dynamic>> setKcpProxy(bool enabled) async =>
+      DaemonProtocol.object(
+        await request('set-kcp-proxy', {'enabled': enabled}),
       );
 
   @override

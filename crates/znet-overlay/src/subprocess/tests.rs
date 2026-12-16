@@ -269,7 +269,16 @@ fn core_args_omit_optional_flags_by_default() {
     let args = core_args(&cfg, 1080);
     assert!(!args.iter().any(|a| a == "--network-secret"));
     assert!(!args.iter().any(|a| a == "--enable-exit-node"));
+    assert!(!args.iter().any(|a| a == "--latency-first"));
+    assert!(!args.iter().any(|a| a == "--enable-kcp-proxy"));
     assert!(!args.iter().any(|a| a == "--peers" && false));
+
+    let mut tuned = config(15888);
+    tuned.latency_first = true;
+    tuned.enable_kcp_proxy = true;
+    let tuned_args = core_args(&tuned, 1080);
+    assert!(tuned_args.iter().any(|a| a == "--latency-first"));
+    assert!(tuned_args.iter().any(|a| a == "--enable-kcp-proxy"));
 }
 
 // ---------------------------------------------------------------------------

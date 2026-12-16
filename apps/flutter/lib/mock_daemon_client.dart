@@ -418,6 +418,8 @@ class MockDaemonClient implements DaemonClient {
   bool _overlayWired = true;
   bool _overlayEnabled = true;
   bool _disableSymHolePunching = true;
+  bool _latencyFirst = false;
+  bool _enableKcpProxy = false;
   bool _enableExitNode = false;
   List<String> _peersConfig = ['tcp://router.lan:11010'];
   List<String> _subnetsConfig = ['192.168.31.0/24'];
@@ -603,6 +605,8 @@ class MockDaemonClient implements DaemonClient {
     'overlay_running': _overlayEnabled && _peersConfig.isNotEmpty,
     'overlay_enabled': _overlayEnabled,
     'disable_sym_hole_punching': _disableSymHolePunching,
+    'latency_first': _latencyFirst,
+    'enable_kcp_proxy': _enableKcpProxy,
     'nat_type': 'FullCone',
     'enable_exit_node': _enableExitNode,
     'sharing_acl': {
@@ -957,6 +961,18 @@ class MockDaemonClient implements DaemonClient {
   Future<Map<String, dynamic>> setSymHolePunching(bool enabled) async {
     _disableSymHolePunching = !enabled;
     return {'disable_sym_hole_punching': _disableSymHolePunching};
+  }
+
+  @override
+  Future<Map<String, dynamic>> setLatencyFirst(bool enabled) async {
+    _latencyFirst = enabled;
+    return {'latency_first': _latencyFirst};
+  }
+
+  @override
+  Future<Map<String, dynamic>> setKcpProxy(bool enabled) async {
+    _enableKcpProxy = enabled;
+    return {'enable_kcp_proxy': _enableKcpProxy};
   }
 
   @override

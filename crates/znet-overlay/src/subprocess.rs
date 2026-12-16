@@ -622,6 +622,12 @@ pub fn core_args(config: &EasyTierConfig, socks5_port: u16) -> Vec<String> {
     if config.enable_exit_node {
         args.push("--enable-exit-node".to_owned());
     }
+    if config.latency_first {
+        args.push("--latency-first".to_owned());
+    }
+    if config.enable_kcp_proxy {
+        args.push("--enable-kcp-proxy".to_owned());
+    }
     // 配置里显式写的 `socks5` 优先于调用方传入的默认端口：上层可能只知道端口，
     // 但配置是唯一权威——否则「配置 9999、实际下发 1080」这种漂移会很难查。
     let socks5_port = config.socks5.map(|addr| addr.port()).unwrap_or(socks5_port);

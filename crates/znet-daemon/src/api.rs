@@ -271,6 +271,14 @@ pub enum Request {
     SetSymHolePunching {
         enabled: bool,
     },
+    /// Prefer lowest-latency EasyTier route over minimum hop count.
+    SetLatencyFirst {
+        enabled: bool,
+    },
+    /// Enable EasyTier KCP proxy to mitigate TCP-over-TCP congestion.
+    SetKcpProxy {
+        enabled: bool,
+    },
     /// 实时开关详细诊断日志（同时持久化到配置）。
     SetLogging {
         enabled: bool,
@@ -783,6 +791,24 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
                 Ok(())
             }) {
                 Ok(_) => Response::ok(json!({"disable_sym_hole_punching": !enabled})),
+                Err(err) => Response::err(err.to_string()),
+            }
+        }
+        Request::SetLatencyFirst { enabled } => {
+            match state.update_config(None, |config| {
+                config.network.latency_first = *enabled;
+                Ok(())
+            }) {
+                Ok(_) => Response::ok(json!({"latency_first": *enabled})),
+                Err(err) => Response::err(err.to_string()),
+            }
+        }
+        Request::SetKcpProxy { enabled } => {
+            match state.update_config(None, |config| {
+                config.network.enable_kcp_proxy = *enabled;
+                Ok(())
+            }) {
+                Ok(_) => Response::ok(json!({"enable_kcp_proxy": *enabled})),
                 Err(err) => Response::err(err.to_string()),
             }
         }
@@ -1461,6 +1487,12 @@ fn audit_request(request: &Request) -> Option<(&'static str, Option<AuditParamet
         Request::SetLogging { enabled, .. } => Some(("set-logging", Some(("enabled", *enabled)))),
         Request::SetSymHolePunching { enabled, .. } => {
             Some(("set-sym-hole-punching", Some(("enabled", *enabled))))
+        }
+        Request::SetLatencyFirst { enabled, .. } => {
+            Some(("set-latency-first", Some(("enabled", *enabled))))
+        }
+        Request::SetKcpProxy { enabled, .. } => {
+            Some(("set-kcp-proxy", Some(("enabled", *enabled))))
         }
         Request::SubscriptionSetImportRules { enabled, .. } => {
             Some(("subscription-set-import-rules", Some(("enabled", *enabled))))
@@ -3139,6 +3171,33 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
                 .network
                 .disable_sym_hole_punching
         );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn set_latency_first_and_kcp_proxy_persist_and_bump_overlay_generation() {
+        let path = std::env::temp_dir().join(format!(
+            "znet-overlay-tuning-{}.toml",
+            std::process::id()
+        ));
+        let state = std::sync::Arc::new(configured_state(path.clone()));
+        assert!(!state.status().latency_first);
+        assert!(!state.status().enable_kcp_proxy);
+        let gen0 = state.overlay_generation();
+
+        let r1 = handle(&state, &Request::SetLatencyFirst { enabled: true });
+        assert!(r1.ok, "{r1:?}");
+        assert!(state.status().latency_first);
+        assert_eq!(state.overlay_generation(), gen0 + 1);
+
+        let r2 = handle(&state, &Request::SetKcpProxy { enabled: true });
+        assert!(r2.ok, "{r2:?}");
+        assert!(state.status().enable_kcp_proxy);
+        assert_eq!(state.overlay_generation(), gen0 + 2);
+
+        let persisted = ZnetConfig::load_validated(&path).unwrap();
+        assert!(persisted.network.latency_first);
+        assert!(persisted.network.enable_kcp_proxy);
         std::fs::remove_file(path).unwrap();
     }
 

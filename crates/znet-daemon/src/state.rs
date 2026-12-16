@@ -179,6 +179,10 @@ pub struct StatusReport {
     #[serde(default = "default_true")]
     pub disable_sym_hole_punching: bool,
     #[serde(default)]
+    pub latency_first: bool,
+    #[serde(default)]
+    pub enable_kcp_proxy: bool,
+    #[serde(default)]
     pub enable_exit_node: bool,
     #[serde(default)]
     pub shared_exits: Vec<crate::config::SharedExitConfig>,
@@ -741,8 +745,10 @@ impl DaemonState {
             inner.scenes = scenes;
             inner.exit = default_exit;
             if current.as_ref().is_some_and(|runtime| {
-                runtime.config().network.disable_sym_hole_punching
-                    != config.network.disable_sym_hole_punching
+                let prev = &runtime.config().network;
+                prev.disable_sym_hole_punching != config.network.disable_sym_hole_punching
+                    || prev.latency_first != config.network.latency_first
+                    || prev.enable_kcp_proxy != config.network.enable_kcp_proxy
             }) {
                 inner.overlay_generation += 1;
             }
@@ -1612,6 +1618,12 @@ impl DaemonState {
             disable_sym_hole_punching: self
                 .runtime()
                 .is_none_or(|runtime| runtime.config().network.disable_sym_hole_punching),
+            latency_first: self
+                .runtime()
+                .is_some_and(|runtime| runtime.config().network.latency_first),
+            enable_kcp_proxy: self
+                .runtime()
+                .is_some_and(|runtime| runtime.config().network.enable_kcp_proxy),
             enable_exit_node: self
                 .runtime()
                 .is_some_and(|runtime| runtime.config().network.enable_exit_node),
