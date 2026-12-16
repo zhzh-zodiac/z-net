@@ -192,6 +192,9 @@ pub struct StatusReport {
     pub discovery_running: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discovery_error: Option<String>,
+    /// 最近一次测速监听绑定失败原因（含 addr 与 OS 错误码），成功绑定时清空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speedtest_listen_error: Option<String>,
     #[serde(default)]
     pub sharing_acl: SharingAclStatus,
     /// 最近一次启动覆盖网失败的原因。
@@ -269,6 +272,7 @@ struct Inner {
     shared_exit_status: Vec<SharedExitRuntimeStatus>,
     discovery_running: bool,
     discovery_error: Option<String>,
+    speedtest_listen_error: Option<String>,
     takeover_error: Option<String>,
     restore_error: Option<String>,
     restore_retry_pending: bool,
@@ -350,23 +354,33 @@ impl znet_updater::http::Dialer for UpdaterProxyDialer {
         host: &'a str,
         port: u16,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = znet_updater::Result<znet_updater::http::BoxStream>> + Send + 'a>,
+        Box<
+            dyn std::future::Future<Output = znet_updater::http::DialOutcome> + Send + 'a,
+        >,
     > {
+        use znet_updater::http::DialOutcome;
         Box::pin(async move {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let runtime = self
+            let Some(runtime) = self
                 .0
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone()
-                .ok_or_else(|| "no active proxy runtime".to_owned())?;
-            let conn = runtime
-                .dial_proxy(host, port)
-                .await
-                .map_err(|e| e.to_string())?;
-            let (mut read, mut write) = conn
-                .split_conn()
-                .ok_or_else(|| "proxy stream does not support split_conn".to_owned())?;
+            else {
+                return DialOutcome::Unavailable;
+            };
+            if !runtime.has_proxy_exit() {
+                return DialOutcome::Unavailable;
+            }
+            let conn = match runtime.dial_proxy(host, port).await {
+                Ok(conn) => conn,
+                Err(err) => return DialOutcome::Failed(err.to_string()),
+            };
+            let Some((mut read, mut write)) = conn.split_conn() else {
+                return DialOutcome::Failed(
+                    "proxy stream does not support split_conn".to_owned(),
+                );
+            };
             let (inner, bridge) = tokio::io::duplex(64 * 1024);
             let (mut rx, mut tx) = tokio::io::split(bridge);
             let download = tokio::spawn(async move {
@@ -397,7 +411,7 @@ impl znet_updater::http::Dialer for UpdaterProxyDialer {
                 }
                 let _ = write.shutdown().await;
             });
-            Ok(Box::new(UpdaterStreamBridge {
+            DialOutcome::Connected(Box::new(UpdaterStreamBridge {
                 inner,
                 pumps: [download, upload],
             }) as znet_updater::http::BoxStream)
@@ -479,6 +493,7 @@ impl DaemonState {
                 shared_exit_status: Vec::new(),
                 discovery_running: false,
                 discovery_error: None,
+                speedtest_listen_error: None,
                 takeover_error: None,
                 restore_error: None,
                 restore_retry_pending: false,
@@ -1575,6 +1590,12 @@ impl DaemonState {
         inner.discovery_error = discovery_error;
     }
 
+    /// 记录最近一次测速监听绑定失败原因（成功绑定或停用时传 `None` 清空）。
+    pub fn set_speedtest_listen_error(&self, error: Option<String>) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.speedtest_listen_error = error;
+    }
+
     /// 生成 `status` 报告。
     pub fn status(&self) -> StatusReport {
         let connections = self.registry.len();
@@ -1637,6 +1658,7 @@ impl DaemonState {
             shared_exit_status: inner.shared_exit_status.clone(),
             discovery_running: inner.discovery_running,
             discovery_error: inner.discovery_error.clone(),
+            speedtest_listen_error: inner.speedtest_listen_error.clone(),
             takeover_error: inner.takeover_error.clone(),
             restore_error: inner.restore_error.clone(),
             restore_retry_pending: inner.restore_retry_pending,
@@ -2413,5 +2435,120 @@ rules = ["DOMAIN-SUFFIX,openai.com"]
             "higher-priority unchanged process-routed connection must not be cancelled"
         );
         assert!(default_conn.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn updater_proxy_dialer_distinguishes_unavailable_direct_and_proxy_outcomes() {
+        use crate::{config::ZnetConfig, runtime::Runtime};
+        use znet_updater::http::{DialOutcome, Dialer};
+
+        // 1) 无活动运行期 -> Unavailable
+        let slot: Arc<Mutex<Option<Arc<Runtime>>>> = Arc::new(Mutex::new(None));
+        let dialer = UpdaterProxyDialer(Arc::clone(&slot));
+        assert!(matches!(
+            dialer.dial("github.com", 443).await,
+            DialOutcome::Unavailable
+        ));
+
+        // 2) 默认出口为 direct -> Unavailable（禁止把直连当代理回退）
+        let direct_cfg = ZnetConfig::parse(
+            r#"
+[network]
+instance_name = "local"
+network_name = "mesh"
+virtual_ipv4 = "10.144.0.1/24"
+[daemon]
+default_exit = "direct"
+[[outbounds]]
+name = "direct"
+type = "direct"
+"#,
+        )
+        .unwrap();
+        let transport: Arc<dyn znet_transport::Transport> =
+            Arc::new(znet_transport::MockTransport::new());
+        let direct_rt = Arc::new(Runtime::build(direct_cfg, Arc::clone(&transport)).unwrap());
+        assert!(!direct_rt.has_proxy_exit());
+        *slot.lock().unwrap() = Some(direct_rt);
+        assert!(matches!(
+            dialer.dial("github.com", 443).await,
+            DialOutcome::Unavailable
+        ));
+
+        // 2b) 默认出口为 URLTest 组且组内解析落到 direct -> Unavailable
+        let direct_group_cfg = ZnetConfig::parse(
+            r#"
+[network]
+instance_name = "local"
+network_name = "mesh"
+virtual_ipv4 = "10.144.0.1/24"
+[daemon]
+default_exit = "auto"
+[[outbounds]]
+name = "direct"
+type = "direct"
+[[urltest]]
+name = "auto"
+nodes = ["direct"]
+"#,
+        )
+        .unwrap();
+        let direct_group_rt =
+            Arc::new(Runtime::build(direct_group_cfg, Arc::clone(&transport)).unwrap());
+        assert!(!direct_group_rt.has_proxy_exit());
+        *slot.lock().unwrap() = Some(direct_group_rt);
+        assert!(matches!(
+            dialer.dial("github.com", 443).await,
+            DialOutcome::Unavailable
+        ));
+
+        // 3) 默认出口为 SOCKS5 代理但代理服务器未监听 -> Failed（非 Unavailable）
+        let proxy_cfg = ZnetConfig::parse(
+            r#"
+[network]
+instance_name = "local"
+network_name = "mesh"
+virtual_ipv4 = "10.144.0.1/24"
+[daemon]
+default_exit = "socks-exit"
+[[outbounds]]
+name = "socks-exit"
+type = "socks5"
+server = "127.0.0.1:10899"
+"#,
+        )
+        .unwrap();
+        let proxy_rt = Arc::new(Runtime::build(proxy_cfg, Arc::clone(&transport)).unwrap());
+        assert!(proxy_rt.has_proxy_exit());
+        *slot.lock().unwrap() = Some(proxy_rt);
+        assert!(matches!(
+            dialer.dial("github.com", 443).await,
+            DialOutcome::Failed(_)
+        ));
+
+        // 4) SOCKS5 代理可用并接受 CONNECT -> Connected
+        let mut listener = transport
+            .listen(znet_core::Endpoint::direct(
+                "127.0.0.1:10899".parse::<std::net::SocketAddr>().unwrap(),
+            ))
+            .await
+            .unwrap();
+        let server_task = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 64];
+            let _ = conn.read(&mut buf).await.unwrap();
+            conn.write_all(&[0x05, 0x00]).await.unwrap();
+            let _ = conn.read(&mut buf).await.unwrap();
+            conn.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                .await
+                .unwrap();
+            // 保持连接存活直到测试端关闭
+            let _ = conn.read(&mut buf).await;
+        });
+        assert!(matches!(
+            dialer.dial("github.com", 443).await,
+            DialOutcome::Connected(_)
+        ));
+        server_task.abort();
     }
 }

@@ -454,16 +454,35 @@ impl Runtime {
             self.config.default_exit(),
         )
     }
-    /// Dial a remote host:port via the active proxy exit (used as updater fallback).
+    /// Resolve the concrete non-direct proxy node name for updater fallback dialing.
+    /// Returns `None` if no line is registered, a group has no registered node, or
+    /// the resolved node is a `Direct` outbound.
+    pub fn resolve_proxy_exit(&self) -> Option<String> {
+        let exit = self.config.default_exit();
+        let requested = self.router.requested_name(exit.as_deref()).ok()?;
+        let concrete = self.router.resolve_node(&requested)?;
+        let is_direct = self.config.outbounds.iter().any(|outbound| {
+            outbound.name() == concrete
+                && matches!(outbound, crate::config::OutboundConfig::Direct { .. })
+        });
+        (!is_direct).then_some(concrete)
+    }
+    /// Whether the runtime currently has a concrete non-direct proxy exit available.
+    pub fn has_proxy_exit(&self) -> bool {
+        self.resolve_proxy_exit().is_some()
+    }
+    /// Dial a remote host:port via the active concrete proxy exit (used as updater fallback).
     pub async fn dial_proxy(&self, host: &str, port: u16) -> NetResult<BoxStreamConn> {
+        let node = self
+            .resolve_proxy_exit()
+            .ok_or_else(|| NetError::Config("no proxy exit available".into()))?;
         let host = host.trim_matches(['[', ']']);
         let target = match host.parse::<std::net::IpAddr>() {
             Ok(ip) => znet_core::Target::Ip(std::net::SocketAddr::new(ip, port)),
             Err(_) => znet_core::Target::domain(host, port)?,
         };
-        let exit = self.config.default_exit();
         self.router
-            .dial(exit.as_deref(), &target)
+            .dial(Some(&node), &target)
             .await
             .map(|(_, conn)| conn)
     }

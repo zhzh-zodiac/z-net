@@ -1174,7 +1174,7 @@ extension _NetworkPageExt on _DashboardState {
                           const SizedBox(height: 3),
                           Text(
                             supportsLatencyFirst
-                                ? '跨国或弱网 P2P 丢包高时建议开启，自动优先选择更低延迟的中转或直连路径。'
+                                ? '让 EasyTier 优先考虑延迟选择路径。实际效果取决于当前网络，可随时关闭。'
                                 : '当前 daemon 版本未提供此设置。',
                             style: TextStyle(
                               fontSize: 11,
@@ -1204,11 +1204,11 @@ extension _NetworkPageExt on _DashboardState {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          const Text('KCP 代理加速（enable_kcp_proxy）'),
+                          const Text('KCP 代理（enable_kcp_proxy）'),
                           const SizedBox(height: 3),
                           Text(
                             supportsKcpProxy
-                                ? '通过 KCP 转发组网内 TCP 流量，缓解跨国高丢包链路的 TCP-over-TCP 降速和断流。'
+                                ? '启用 EasyTier 的 KCP 代理选项。实际效果取决于链路状况，可随时关闭。'
                                 : '当前 daemon 版本未提供此设置。',
                             style: TextStyle(
                               fontSize: 11,

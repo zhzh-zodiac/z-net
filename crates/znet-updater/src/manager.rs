@@ -337,6 +337,12 @@ impl Manager {
             // Privileged services stage read-only archives for the desktop user.
             std::fs::set_permissions(&self.directory, std::fs::Permissions::from_mode(0o755))
                 .map_err(|e| e.to_string())?;
+            if is_not_world_traversable(&self.directory) {
+                return Err(format!(
+                    "staging directory is not traversable by desktop user: {}",
+                    self.directory.display()
+                ));
+            }
         }
         // Names come only from fixed platform keys, never from a remote URL.
         let ext = if key.ends_with("installer") {
@@ -427,10 +433,45 @@ fn is_macos_root_temp_dir(path: &Path) -> bool {
     s.starts_with("/var/folders/zz/") || s.starts_with("/private/var/folders/zz/")
 }
 
+/// 判断目录自身及其完整祖先链（直到 `/`）是否都可被其他用户穿越，且为真实目录。
+/// 任一祖先权限缺失、元数据读取失败或不是目录都返回 `false`（保守处理）。
+fn is_world_traversable_dir(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        if !meta.is_dir() {
+            return false;
+        }
+        for ancestor in path.ancestors() {
+            let Ok(meta) = std::fs::metadata(ancestor) else {
+                return false;
+            };
+            if !meta.is_dir() || meta.permissions().mode() & 0o001 == 0 {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_dir()
+    }
+}
+
 #[cfg(unix)]
 fn is_not_world_traversable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path).is_ok_and(|meta| meta.permissions().mode() & 0o001 == 0)
+    // 必须同时校验原路径祖先链（GUI 实际用来访问的路径）和 canonicalize 后的真实目标祖先链，
+    // 防止 `/private_dir/link -> /tmp/public_dir` 或 `/public_dir/link -> /private_dir/child` 任一方向漏检。
+    if !is_world_traversable_dir(path) {
+        return true;
+    }
+    match std::fs::canonicalize(path) {
+        Ok(resolved) => !is_world_traversable_dir(&resolved),
+        Err(_) => true,
+    }
 }
 
 #[cfg(not(unix))]
@@ -438,13 +479,33 @@ fn is_not_world_traversable(_path: &Path) -> bool {
     false
 }
 
-fn shared_unix_temp_dir() -> PathBuf {
-    let private_tmp = Path::new("/private/tmp");
-    if private_tmp.is_dir() {
-        private_tmp.to_path_buf()
-    } else {
-        PathBuf::from("/tmp")
+fn is_usable_shared_dir(candidate: &Path) -> bool {
+    if is_not_world_traversable(candidate) {
+        return false;
     }
+    use ring::rand::SecureRandom;
+    let mut nonce = [0u8; 8];
+    if ring::rand::SystemRandom::new().fill(&mut nonce).is_err() {
+        return false;
+    }
+    let probe = candidate.join(format!(".znet-stage-probe-{}", hex::encode(nonce)));
+    match std::fs::create_dir(&probe) {
+        Ok(()) => {
+            let _ = std::fs::remove_dir(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn shared_unix_temp_dir() -> PathBuf {
+    for candidate in [Path::new("/private/tmp"), Path::new("/tmp")] {
+        if is_usable_shared_dir(candidate) {
+            return candidate.to_path_buf();
+        }
+    }
+    // 极端环境下两个候选都不可用：退回 `/tmp`，后续创建暂存目录时会显式返回错误。
+    PathBuf::from("/tmp")
 }
 
 fn staging_base(temp_dir: &Path, exe_dir: Option<&Path>, windows: bool) -> PathBuf {
@@ -664,14 +725,88 @@ mod feed_tests {
     }
 
     #[cfg(unix)]
+    fn unique_test_dir(tag: &str) -> PathBuf {
+        use ring::rand::SecureRandom;
+        let mut nonce = [0u8; 8];
+        ring::rand::SystemRandom::new()
+            .fill(&mut nonce)
+            .unwrap();
+        shared_unix_temp_dir().join(format!("znet-{tag}-{}", hex::encode(nonce)))
+    }
+
+    #[cfg(unix)]
     #[test]
     fn unix_non_traversable_temp_dir_falls_back_to_shared_tmp() {
         use std::os::unix::fs::PermissionsExt;
-        let private_dir = default_staging();
+        let private_dir = unique_test_dir("private-self");
         std::fs::create_dir_all(&private_dir).unwrap();
         std::fs::set_permissions(&private_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let chosen = staging_base(&private_dir, None, false);
         assert_eq!(chosen, shared_unix_temp_dir());
         let _ = std::fs::remove_dir_all(&private_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_child_dir_under_private_parent_falls_back_to_shared_tmp() {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = unique_test_dir("private-parent");
+        let child = parent.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        // 对照：父子均 0755 且位于可穿越共享目录下时不回退。
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(staging_base(&child, None, false), child);
+
+        // 父目录改为 0700 后，尽管子目录仍 0755，应识别祖先不可穿越并回退。
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let chosen = staging_base(&child, None, false);
+        assert_eq!(chosen, shared_unix_temp_dir());
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_symlink_to_private_parent_child_falls_back_to_shared_tmp() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = unique_test_dir("symlink");
+        let parent = base.join("parent");
+        let child = parent.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&child, &link).unwrap();
+        let chosen = staging_base(&link, None, false);
+        assert_eq!(chosen, shared_unix_temp_dir());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_symlink_inside_private_parent_to_public_target_falls_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let public_target = unique_test_dir("public-target");
+        let private_parent = unique_test_dir("private-link-parent");
+        std::fs::create_dir_all(&public_target).unwrap();
+        std::fs::create_dir_all(&private_parent).unwrap();
+        std::fs::set_permissions(&public_target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&private_parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = private_parent.join("link");
+        std::os::unix::fs::symlink(&public_target, &link).unwrap();
+        let chosen = staging_base(&link, None, false);
+        assert_eq!(chosen, shared_unix_temp_dir());
+        let _ = std::fs::remove_dir_all(&private_parent);
+        let _ = std::fs::remove_dir_all(&public_target);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_missing_temp_dir_falls_back_conservatively() {
+        let missing = unique_test_dir("missing");
+        assert!(!missing.exists());
+        let chosen = staging_base(&missing, None, false);
+        assert_eq!(chosen, shared_unix_temp_dir());
     }
 }

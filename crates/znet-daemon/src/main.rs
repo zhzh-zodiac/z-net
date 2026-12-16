@@ -777,7 +777,7 @@ async fn supervise_overlay(
         if generation != applied || network != applied_network {
             applied = generation;
             applied_network = network.clone();
-            speedtest.stop().await;
+            speedtest.stop(&state).await;
             exit_servers.stop(&state).await;
             overlay_os.update_interface(None);
             state.set_overlay_transport(None);
@@ -839,8 +839,15 @@ async fn supervise_overlay(
             }
             last_poll = std::time::Instant::now();
             if running && !force_reprobe && !should_stop() {
-                speedtest.reconcile(&state, speedtest_vip).await;
-                exit_servers.reconcile(&state, &provider, live_vip).await;
+                reconcile_speedtest_and_exits(
+                    &state,
+                    &mut speedtest,
+                    &mut exit_servers,
+                    &provider,
+                    speedtest_vip,
+                    live_vip,
+                )
+                .await;
             }
             audit_overlay(generation, true, running, stop_ok, Some(start_ok));
             if !running || !force_reprobe {
@@ -850,7 +857,7 @@ async fn supervise_overlay(
 
         if running && !provider.is_alive() {
             eprintln!("znetd: warning: easytier-core exited unexpectedly; restarting");
-            speedtest.stop().await;
+            speedtest.stop(&state).await;
             exit_servers.stop(&state).await;
             overlay_os.update_interface(None);
             state.set_overlay_transport(None);
@@ -905,12 +912,19 @@ async fn supervise_overlay(
             break;
         }
         if running {
-            speedtest.reconcile(&state, speedtest_vip).await;
-            exit_servers.reconcile(&state, &provider, live_vip).await;
+            reconcile_speedtest_and_exits(
+                &state,
+                &mut speedtest,
+                &mut exit_servers,
+                &provider,
+                speedtest_vip,
+                live_vip,
+            )
+            .await;
         }
     }
 
-    speedtest.stop().await;
+    speedtest.stop(&state).await;
     exit_servers.stop(&state).await;
     overlay_os.update_interface(None);
     state.set_overlay_transport(None);
@@ -1073,17 +1087,47 @@ impl ExitListener {
     }
 }
 
+const SPEEDTEST_BIND_RETRIES: u8 = 3;
+const SPEEDTEST_BIND_RETRY_DELAY: Duration = Duration::from_millis(20);
+
 struct SpeedtestServerManager {
     transport: Arc<dyn Transport>,
     port: u16,
     bound_vip: Option<IpAddr>,
     task: Option<ExitServerTask>,
     port_occupied: bool,
+    /// 上一次绑定失败的可见错误（含 addr 与 OS 错误码），成功绑定或停用时清空。
+    bind_error: Option<String>,
+    /// 前任共享出口刚刚让出端口，本次 reconcile 允许窄范围瞬时重试。
+    predecessor_released: bool,
 }
 
 impl Default for SpeedtestServerManager {
     fn default() -> Self {
         Self::new(Arc::new(OsTransport::new()))
+    }
+}
+
+fn speedtest_port_contended(state: &DaemonState, port: u16) -> bool {
+    state.runtime().is_some_and(|runtime| {
+        runtime
+            .config()
+            .daemon
+            .shared_exits
+            .iter()
+            .any(|exit| exit.enabled && exit.port == port)
+    })
+}
+
+fn speedtest_bind_error(addr: SocketAddr, err: &znet_core::NetError) -> String {
+    match err {
+        znet_core::NetError::Io(io_err) => format!(
+            "speedtest listener {addr} bind failed: {io_err} (os error {})",
+            io_err
+                .raw_os_error()
+                .map_or_else(|| "n/a".to_owned(), |code| code.to_string())
+        ),
+        other => format!("speedtest listener {addr} bind failed: {other}"),
     }
 }
 
@@ -1095,10 +1139,19 @@ impl SpeedtestServerManager {
             bound_vip: None,
             task: None,
             port_occupied: false,
+            bind_error: None,
+            predecessor_released: false,
         }
     }
 
-    async fn stop(&mut self) {
+    #[cfg(test)]
+    fn with_port(mut self, port: u16) -> Self {
+        self.port = port;
+        self
+    }
+
+    /// 仅停止旧监听任务，保留 `bind_error`（供 `reconcile` 重绑前使用，避免持续占用时日志刷屏或错误闪烁）。
+    async fn stop_listener(&mut self) {
         self.bound_vip = None;
         if let Some(mut task) = self.task.take() {
             task.0.abort();
@@ -1106,16 +1159,27 @@ impl SpeedtestServerManager {
         }
     }
 
+    /// 彻底停用测速监听并清空绑定错误（供关闭 overlay / 停止 supervisor / 端口让位使用）。
+    async fn stop(&mut self, state: &DaemonState) {
+        self.stop_listener().await;
+        self.bind_error = None;
+        state.set_speedtest_listen_error(None);
+    }
+
+    /// 前任共享出口刚释放本端口：允许针对交接后的瞬时 AddrInUse 做短退避。
+    async fn reconcile_after_exit_release(
+        &mut self,
+        state: &Arc<DaemonState>,
+        live_vip: Option<ipnet::IpNet>,
+    ) {
+        self.predecessor_released = true;
+        self.reconcile(state, live_vip).await;
+    }
+
     async fn reconcile(&mut self, state: &Arc<DaemonState>, live_vip: Option<ipnet::IpNet>) {
         let port = self.port;
-        let port_occupied = state.runtime().is_some_and(|runtime| {
-            runtime
-                .config()
-                .daemon
-                .shared_exits
-                .iter()
-                .any(|exit| exit.enabled && exit.port == port)
-        });
+        let predecessor_released = std::mem::take(&mut self.predecessor_released);
+        let port_occupied = speedtest_port_contended(state, port);
         if port_occupied && !self.port_occupied {
             eprintln!("znetd: warning: speedtest port {port} is reserved by an enabled shared exit");
         }
@@ -1124,7 +1188,7 @@ impl SpeedtestServerManager {
             .map(|net| net.addr())
             .filter(|ip| !ip.is_unspecified());
         let Some(vip) = vip.filter(|_| !port_occupied) else {
-            self.stop().await;
+            self.stop(state).await;
             return;
         };
         if self.bound_vip == Some(vip)
@@ -1133,7 +1197,11 @@ impl SpeedtestServerManager {
             return;
         }
 
-        self.stop().await;
+        // 仅当本次确实释放了同地址上的本进程旧监听（或前任刚释放同地址端口）时，
+        // 才允许针对瞬时 AddrInUse 做短退避；旧 VIP 不同或无旧任务时不得放宽重试。
+        let released_same_addr = self.bound_vip == Some(vip) && self.task.is_some();
+        self.stop_listener().await;
+        let retry_after_release = predecessor_released || released_same_addr;
         let addr = SocketAddr::new(vip, port);
         let mut attempt = 0u8;
         let listener = loop {
@@ -1144,26 +1212,41 @@ impl SpeedtestServerManager {
             {
                 Ok(listener) => break listener,
                 Err(znet_core::NetError::Io(ref io_err))
-                    if io_err.kind() == std::io::ErrorKind::AddrInUse && attempt < 5 =>
+                    if retry_after_release
+                        && io_err.kind() == std::io::ErrorKind::AddrInUse
+                        && attempt < SPEEDTEST_BIND_RETRIES =>
                 {
                     attempt += 1;
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    tokio::time::sleep(SPEEDTEST_BIND_RETRY_DELAY).await;
                 }
                 Err(err) => {
-                    eprintln!("znetd: warning: cannot bind speedtest listener at {addr}: {err}");
+                    // 外部持续占用不盲目重试：记录一次可查询错误，交给后续轮询。
+                    let message = speedtest_bind_error(addr, &err);
+                    if self.bind_error.as_deref() != Some(message.as_str()) {
+                        eprintln!("znetd: warning: {message}");
+                        self.bind_error = Some(message.clone());
+                    }
+                    state.set_speedtest_listen_error(Some(message));
                     return;
                 }
             }
         };
-        let state = Arc::clone(state);
-        let validator =
-            Arc::new(move |ip| state.status().peers.iter().any(|peer| peer.vip == Some(ip)));
+        let validator_state = Arc::clone(state);
+        let validator = Arc::new(move |ip| {
+            validator_state
+                .status()
+                .peers
+                .iter()
+                .any(|peer| peer.vip == Some(ip))
+        });
         self.task = Some(ExitServerTask(tokio::spawn(async move {
             if let Err(err) = znet_daemon::speedtest::serve_speedtest(listener, validator).await {
                 eprintln!("znetd: warning: speedtest listener at {addr} exited: {err}");
             }
         })));
         self.bound_vip = Some(vip);
+        self.bind_error = None;
+        state.set_speedtest_listen_error(None);
     }
 }
 
@@ -1201,11 +1284,17 @@ impl ExitServerManager {
         }
     }
 
-    async fn abort(&mut self, port: u16) {
-        if let Some((_, mut task)) = self.tasks.remove(&port) {
-            task.0.abort();
-            let _ = (&mut task.0).await;
-        }
+    async fn abort(&mut self, port: u16) -> Option<IpAddr> {
+        let (listener, mut task) = self.tasks.remove(&port)?;
+        let vip = listener.vip();
+        task.0.abort();
+        let _ = (&mut task.0).await;
+        Some(vip)
+    }
+
+    /// 让出指定端口并等待监听任务真正结束；仅当实际停止了该端口任务时返回其原绑定 VIP。
+    async fn release_port(&mut self, port: u16) -> Option<IpAddr> {
+        self.abort(port).await
     }
 
     async fn reconcile(
@@ -1414,6 +1503,38 @@ impl ExitServerManager {
         }
         state.set_shared_exit_status(statuses, discovery_running, discovery_error);
     }
+}
+
+/// 端口交接：测速与共享出口共用同一端口时，先停掉前任并等待其监听任务结束，
+/// 再让后任绑定，避免用盲目重试掩盖交接顺序问题。
+async fn reconcile_speedtest_and_exits(
+    state: &Arc<DaemonState>,
+    speedtest: &mut SpeedtestServerManager,
+    exit_servers: &mut ExitServerManager,
+    provider: &Arc<dyn EasyTierProvider>,
+    speedtest_vip: Option<ipnet::IpNet>,
+    live_vip: Option<ipnet::IpNet>,
+) {
+    let contended = speedtest_port_contended(state, speedtest.port);
+    let handoff = contended != speedtest.port_occupied;
+    let mut released_vip = None;
+    if handoff {
+        if contended {
+            // 共享出口要占用测速端口：测速先让位并清空旧错误。
+            speedtest.stop(state).await;
+        } else {
+            // 共享出口让出测速端口：仅当出口确实停止了该端口监听任务时才标记交接释放。
+            released_vip = exit_servers.release_port(speedtest.port).await;
+        }
+    }
+    if released_vip.is_some() && released_vip == speedtest_vip.map(|net| net.addr()) {
+        speedtest
+            .reconcile_after_exit_release(state, speedtest_vip)
+            .await;
+    } else {
+        speedtest.reconcile(state, speedtest_vip).await;
+    }
+    exit_servers.reconcile(state, provider, live_vip).await;
 }
 
 /// 共享出口监听地址：overlay 模式走虚拟 IP，否则直连本机 VIP。
@@ -1728,8 +1849,423 @@ mod tests {
         let shared = transport.listen(endpoint.clone()).await.unwrap();
         drop(shared);
         manager.reconcile(&state, Some(vip)).await;
-        manager.stop().await;
+        manager.stop(&state).await;
         assert!(transport.dial(endpoint).await.is_err());
+    }
+
+    fn free_loopback_port() -> u16 {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    fn socket_phase_error(phase: &str, addr: SocketAddr, err: &std::io::Error) -> String {
+        format!(
+            "phase={phase} addr={addr} os_error={:?} err={err}",
+            err.raw_os_error()
+        )
+    }
+
+    fn bind_phase_error(phase: &str, addr: SocketAddr, err: &znet_core::NetError) -> String {
+        let os_error = match err {
+            znet_core::NetError::Io(io_err) => io_err.raw_os_error(),
+            _ => None,
+        };
+        format!("phase={phase} addr={addr} os_error={os_error:?} err={err}")
+    }
+
+    fn speedtest_test_state(
+        transport: &Arc<dyn Transport>,
+        speedtest_port: u16,
+        shared_exit_enabled: bool,
+    ) -> Arc<DaemonState> {
+        let mut config = ZnetConfig::parse(
+            r#"
+[network]
+instance_name = "local"
+network_name = "mesh"
+virtual_ipv4 = "127.0.0.1/32"
+
+[[outbounds]]
+name = "direct"
+type = "direct"
+"#,
+        )
+        .unwrap();
+        config.daemon.shared_exits = vec![znet_daemon::config::SharedExitConfig {
+            id: "speedtest-conflict".into(),
+            name: "Exit".into(),
+            outbound: "direct".into(),
+            port: speedtest_port,
+            enabled: shared_exit_enabled,
+            allowed_peers: vec![],
+        }];
+        let runtime = Runtime::build(config, Arc::clone(transport)).unwrap();
+        let state = Arc::new(DaemonState::new().with_runtime(Arc::new(runtime)));
+        state.update_overlay_snapshot(
+            vec![znet_overlay::PeerInfo::new(1, "local")
+                .with_vip(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))],
+            Vec::new(),
+        );
+        state
+    }
+
+    fn raw_speedtest_frame(op: u8, duration_ms: u16, session_id: u32) -> [u8; 16] {
+        let mut frame = [0u8; 16];
+        frame[..8].copy_from_slice(b"ZNETSPD1");
+        frame[8] = op;
+        frame[10..12].copy_from_slice(&duration_ms.to_be_bytes());
+        frame[12..].copy_from_slice(&session_id.to_be_bytes());
+        frame
+    }
+
+    #[tokio::test]
+    async fn speedtest_os_transport_lifecycle_rebind_and_exit_handoff() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+        use tokio::time::timeout;
+
+        let transport: Arc<dyn Transport> = Arc::new(OsTransport::new());
+        let vip = "127.0.0.1/32".parse::<ipnet::IpNet>().unwrap();
+        // 仅在首次夹具端口获取阶段允许有界重选；一旦进入交接阶段，绝不重试。
+        let mut fixture = None;
+        for _ in 0..3 {
+            let candidate = free_loopback_port();
+            let candidate_state = speedtest_test_state(&transport, candidate, false);
+            let mut candidate_mgr =
+                SpeedtestServerManager::new(Arc::clone(&transport)).with_port(candidate);
+            candidate_mgr.reconcile(&candidate_state, Some(vip)).await;
+            if candidate_mgr.task.is_some() {
+                fixture = Some((candidate, candidate_state, candidate_mgr));
+                break;
+            }
+            candidate_mgr.stop(&candidate_state).await;
+        }
+        let (port, state, mut manager) =
+            fixture.expect("phase=fixture_acquire: failed to bind any loopback port");
+        let addr = SocketAddr::new(vip.addr(), port);
+        assert_eq!(state.status().speedtest_listen_error, None);
+
+        let mut conn = timeout(Duration::from_secs(5), TcpStream::connect(addr))
+            .await
+            .unwrap_or_else(|_| panic!("phase=connect addr={addr} timed out"))
+            .unwrap_or_else(|err| panic!("{}", socket_phase_error("connect", addr, &err)));
+        conn.write_all(&raw_speedtest_frame(1, 1000, 7))
+            .await
+            .unwrap();
+        let mut status = [0u8; 2];
+        conn.read_exact(&mut status).await.unwrap();
+        assert_eq!(status, [0, 0], "phase=handshake addr={addr}");
+        let seq = [0x5au8; 8];
+        conn.write_all(&seq).await.unwrap();
+        let mut echo = [0u8; 8];
+        conn.read_exact(&mut echo).await.unwrap();
+        assert_eq!(echo, seq, "phase=ping addr={addr}");
+        drop(conn);
+
+        // 长下行连接：stop() 返回后必须有界观察连接关闭。
+        let mut download = TcpStream::connect(addr)
+            .await
+            .unwrap_or_else(|err| panic!("{}", socket_phase_error("connect_download", addr, &err)));
+        download
+            .write_all(&raw_speedtest_frame(3, 15000, 8))
+            .await
+            .unwrap();
+        let mut status = [0u8; 2];
+        download.read_exact(&mut status).await.unwrap();
+        assert_eq!(status, [0, 0], "phase=download_handshake addr={addr}");
+        download.write_all(&[1]).await.unwrap();
+        let mut chunk = [0u8; 1024];
+        let first = timeout(Duration::from_secs(5), download.read(&mut chunk))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(first > 0, "phase=download_stream addr={addr}");
+
+        manager.stop(&state).await;
+        let closed = timeout(Duration::from_secs(5), async {
+            let mut buf = [0u8; 4096];
+            loop {
+                match download.read(&mut buf).await {
+                    Ok(0) | Err(_) => break true,
+                    Ok(_) => continue,
+                }
+            }
+        })
+        .await;
+        assert!(
+            closed.is_ok(),
+            "phase=stop_close addr={addr}: connection still open after stop()"
+        );
+
+        // 端口已释放：可用真实 OsTransport::listen 同址重绑。
+        let rebound = timeout(
+            Duration::from_secs(5),
+            transport.listen(znet_core::Endpoint::direct(addr)),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("phase=rebind addr={addr} timed out"))
+        .unwrap_or_else(|err| panic!("{}", bind_phase_error("rebind", addr, &err)));
+        drop(rebound);
+
+        // 直接调用生产入口 reconcile_speedtest_and_exits 验证完整交接链：
+        // 1) 测速启动 -> 2) 共享出口启用（测速让位 + 出口接管）-> 3) 共享出口禁用（出口释放 + 测速恢复）。
+        let provider: Arc<dyn EasyTierProvider> =
+            Arc::new(znet_overlay::mock::MockEasyTierProvider::new());
+        let mut exit_servers = ExitServerManager::default();
+        reconcile_speedtest_and_exits(
+            &state,
+            &mut manager,
+            &mut exit_servers,
+            &provider,
+            Some(vip),
+            Some(vip),
+        )
+        .await;
+        assert!(
+            manager.task.is_some(),
+            "phase=handoff_initial_speedtest addr={addr}: {}",
+            state.status().speedtest_listen_error.unwrap_or_default()
+        );
+
+        let conflict_state = speedtest_test_state(&transport, port, true);
+        reconcile_speedtest_and_exits(
+            &conflict_state,
+            &mut manager,
+            &mut exit_servers,
+            &provider,
+            Some(vip),
+            Some(vip),
+        )
+        .await;
+        assert!(
+            manager.task.is_none(),
+            "phase=handoff_speedtest_yield addr={addr}: speedtest must yield when shared exit enabled"
+        );
+        let entry = conflict_state
+            .status()
+            .shared_exit_status
+            .into_iter()
+            .find(|entry| entry.port == port)
+            .expect("shared exit status should be published");
+        assert!(
+            entry.running,
+            "phase=handoff_exit_takeover addr={addr}: {:?}",
+            entry.error
+        );
+        // 确认真实连接当前由共享出口接管：发送测速握手帧后，共享出口（SOCKS5/ACL）会在超时前关闭或重置连接，不会返回测速 [0, 0]。
+        let mut probe_exit = TcpStream::connect(addr)
+            .await
+            .unwrap_or_else(|err| panic!("{}", socket_phase_error("connect_exit", addr, &err)));
+        probe_exit
+            .write_all(&raw_speedtest_frame(1, 1000, 10))
+            .await
+            .unwrap();
+        let mut resp = [0u8; 2];
+        let exit_reply = timeout(Duration::from_secs(2), probe_exit.read(&mut resp))
+            .await
+            .unwrap_or_else(|_| {
+                panic!("phase=handoff_exit_verify addr={addr}: timed out waiting for shared exit to close/reject probe")
+            });
+        assert!(
+            matches!(exit_reply, Ok(0) | Err(_)),
+            "phase=handoff_exit_verify addr={addr}: expected shared exit to close/reset speedtest probe, got {exit_reply:?} ({resp:?})"
+        );
+        let _ = probe_exit.shutdown().await;
+        assert!(
+            exit_servers
+                .tasks
+                .get(&port)
+                .is_some_and(|(_, task)| !task.0.is_finished()),
+            "phase=handoff_exit_alive addr={addr}: shared exit task exited prematurely"
+        );
+
+        // 共享出口禁用：reconcile_speedtest_and_exits 先释放出口端口再恢复测速监听。
+        reconcile_speedtest_and_exits(
+            &state,
+            &mut manager,
+            &mut exit_servers,
+            &provider,
+            Some(vip),
+            Some(vip),
+        )
+        .await;
+        assert!(
+            state
+                .status()
+                .shared_exit_status
+                .iter()
+                .all(|e| e.port != port || !e.running),
+            "phase=handoff_exit_released addr={addr}: shared exit should stop"
+        );
+        assert!(
+            manager.task.is_some(),
+            "phase=handoff_speedtest_resume addr={addr}: {}",
+            state.status().speedtest_listen_error.unwrap_or_default()
+        );
+        let mut resumed = TcpStream::connect(addr)
+            .await
+            .unwrap_or_else(|err| panic!("{}", socket_phase_error("reconnect", addr, &err)));
+        resumed
+            .write_all(&raw_speedtest_frame(1, 1000, 9))
+            .await
+            .unwrap();
+        let mut status = [0u8; 2];
+        resumed.read_exact(&mut status).await.unwrap();
+        assert_eq!(status, [0, 0], "phase=handoff_speedtest_handshake addr={addr}");
+        let _ = resumed.shutdown().await;
+
+        manager.stop(&state).await;
+        exit_servers.stop(&state).await;
+    }
+
+    #[tokio::test]
+    async fn speedtest_os_transport_reports_and_clears_bind_error() {
+        // 直接让内核在端口 0 上绑定 blocker，彻底消除先探测再 drop 再 bind 的竞态窗口。
+        let blocker = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = blocker.local_addr().unwrap().port();
+        let transport: Arc<dyn Transport> = Arc::new(OsTransport::new());
+        let vip = "127.0.0.1/32".parse::<ipnet::IpNet>().unwrap();
+        let addr = SocketAddr::new(vip.addr(), port);
+        let state = speedtest_test_state(&transport, port, false);
+        let mut manager = SpeedtestServerManager::new(Arc::clone(&transport)).with_port(port);
+
+        manager.reconcile(&state, Some(vip)).await;
+        assert!(
+            manager.task.is_none(),
+            "phase=bind_conflict addr={addr}: listener should not bind over blocker"
+        );
+        let error = state
+            .status()
+            .speedtest_listen_error
+            .expect("bind failure should be visible in runtime status");
+        assert!(
+            error.contains(&addr.to_string()),
+            "phase=bind_error addr={addr}: error should name addr, got {error}"
+        );
+        assert!(
+            error.contains("os error"),
+            "phase=bind_error addr={addr}: error should include OS error code, got {error}"
+        );
+
+        // 停用 overlay / stop() 时必须清除残留的绑定错误。
+        manager.stop(&state).await;
+        assert_eq!(
+            state.status().speedtest_listen_error,
+            None,
+            "stop() must clear stale speedtest_listen_error"
+        );
+
+        // 再次 reconcile 遇到外部占用仍记录错误，释放 blocker 后绑定成功并清空错误。
+        manager.reconcile(&state, Some(vip)).await;
+        assert_eq!(
+            state.status().speedtest_listen_error.as_deref(),
+            Some(error.as_str())
+        );
+
+        drop(blocker);
+        manager.reconcile(&state, Some(vip)).await;
+        assert!(
+            manager.task.is_some(),
+            "phase=bind_after_release addr={addr}: {}",
+            state.status().speedtest_listen_error.unwrap_or_default()
+        );
+        assert_eq!(state.status().speedtest_listen_error, None);
+        manager.stop(&state).await;
+    }
+
+    #[tokio::test]
+    async fn speedtest_retry_gating_rejects_unreleased_or_different_vip() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct CountingAddrInUseTransport {
+            inner: znet_transport::MockTransport,
+            blocked_ip: IpAddr,
+            blocked_listen_calls: Arc<AtomicUsize>,
+        }
+        impl Transport for CountingAddrInUseTransport {
+            fn name(&self) -> &'static str {
+                "counting-mock"
+            }
+            fn dial(
+                &self,
+                dst: znet_core::Endpoint,
+            ) -> znet_transport::BoxFuture<'_, znet_core::NetResult<znet_transport::BoxStreamConn>>
+            {
+                self.inner.dial(dst)
+            }
+            fn listen(
+                &self,
+                local: znet_core::Endpoint,
+            ) -> znet_transport::BoxFuture<
+                '_,
+                znet_core::NetResult<znet_transport::BoxStreamAcceptor>,
+            > {
+                if let znet_core::Endpoint::Direct { addr } = local {
+                    if addr.ip() == self.blocked_ip {
+                        self.blocked_listen_calls.fetch_add(1, Ordering::SeqCst);
+                        return Box::pin(async {
+                            Err(znet_core::NetError::Io(std::io::Error::new(
+                                std::io::ErrorKind::AddrInUse,
+                                "simulated external port occupant",
+                            )))
+                        });
+                    }
+                }
+                self.inner.listen(local)
+            }
+            fn bind_udp(
+                &self,
+                local: znet_core::Endpoint,
+            ) -> znet_transport::BoxFuture<
+                '_,
+                znet_core::NetResult<Box<dyn znet_transport::Datagram>>,
+            > {
+                self.inner.bind_udp(local)
+            }
+        }
+
+        let blocked_ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let transport: Arc<dyn Transport> = Arc::new(CountingAddrInUseTransport {
+            inner: znet_transport::MockTransport::new(),
+            blocked_ip,
+            blocked_listen_calls: Arc::clone(&calls),
+        });
+        let vip_v4 = "127.0.0.1/32".parse::<ipnet::IpNet>().unwrap();
+        let vip_v6 = "::1/128".parse::<ipnet::IpNet>().unwrap();
+        let state = speedtest_test_state(&transport, DEFAULT_SPEEDTEST_PORT, false);
+        let conflict = speedtest_test_state(&transport, DEFAULT_SPEEDTEST_PORT, true);
+        let provider: Arc<dyn EasyTierProvider> =
+            Arc::new(znet_overlay::mock::MockEasyTierProvider::new());
+        let mut exit_servers = ExitServerManager::default();
+        let mut manager = SpeedtestServerManager::new(Arc::clone(&transport));
+
+        // 1) 配置先切到冲突再切回非冲突，但 exit_servers 实际没有任何该端口任务 -> 不得放宽重试（仅调用 1 次）。
+        manager.reconcile(&conflict, Some(vip_v4)).await;
+        reconcile_speedtest_and_exits(
+            &state,
+            &mut manager,
+            &mut exit_servers,
+            &provider,
+            Some(vip_v4),
+            Some(vip_v4),
+        )
+        .await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "without an actually released exit task, AddrInUse must not retry"
+        );
+
+        // 2) 先在 ::1 成功监听，再切到不同的 VIP 127.0.0.1（被外部占用）-> 旧 VIP 不同，不得放宽重试（再调用 1 次）。
+        manager.reconcile(&state, Some(vip_v6)).await;
+        assert_eq!(manager.bound_vip, Some(vip_v6.addr()));
+        manager.reconcile(&state, Some(vip_v4)).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "changing VIP must not trigger same-address AddrInUse retries"
+        );
+        manager.stop(&state).await;
     }
 
     #[test]
