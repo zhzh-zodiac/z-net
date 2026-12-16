@@ -1074,6 +1074,7 @@ impl ExitListener {
 }
 
 struct SpeedtestServerManager {
+    transport: Arc<dyn Transport>,
     port: u16,
     bound_vip: Option<IpAddr>,
     task: Option<ExitServerTask>,
@@ -1082,16 +1083,21 @@ struct SpeedtestServerManager {
 
 impl Default for SpeedtestServerManager {
     fn default() -> Self {
+        Self::new(Arc::new(OsTransport::new()))
+    }
+}
+
+impl SpeedtestServerManager {
+    fn new(transport: Arc<dyn Transport>) -> Self {
         Self {
+            transport,
             port: DEFAULT_SPEEDTEST_PORT,
             bound_vip: None,
             task: None,
             port_occupied: false,
         }
     }
-}
 
-impl SpeedtestServerManager {
     async fn stop(&mut self) {
         self.bound_vip = None;
         if let Some(mut task) = self.task.take() {
@@ -1131,7 +1137,8 @@ impl SpeedtestServerManager {
         let addr = SocketAddr::new(vip, port);
         let mut attempt = 0u8;
         let listener = loop {
-            match OsTransport::new()
+            match self
+                .transport
                 .listen(znet_core::Endpoint::direct(addr))
                 .await
             {
@@ -1671,19 +1678,21 @@ mod tests {
 
     #[tokio::test]
     async fn speedtest_manager_rebinds_restarts_and_yields_to_shared_exit() {
+        let transport: Arc<dyn Transport> = Arc::new(znet_transport::MockTransport::new());
         let state_with_exit = |enabled| {
             let mut config =
                 ZnetConfig::parse(include_str!("../../../examples/znet.example.toml")).unwrap();
             config.daemon.shared_exits[0].port = DEFAULT_SPEEDTEST_PORT;
             config.daemon.shared_exits[0].enabled = enabled;
-            let runtime = Runtime::build(config, Arc::new(OsTransport::new())).unwrap();
+            let runtime = Runtime::build(config, Arc::clone(&transport)).unwrap();
             Arc::new(DaemonState::new().with_runtime(Arc::new(runtime)))
         };
         let state = state_with_exit(false);
         let conflict = state_with_exit(true);
         let vip = "127.0.0.1/32".parse::<ipnet::IpNet>().unwrap();
         let addr = SocketAddr::new(vip.addr(), DEFAULT_SPEEDTEST_PORT);
-        let mut manager = SpeedtestServerManager::default();
+        let endpoint = znet_core::Endpoint::direct(addr);
+        let mut manager = SpeedtestServerManager::new(Arc::clone(&transport));
 
         manager.reconcile(&conflict, Some(vip)).await;
         assert!(manager.task.is_none());
@@ -1708,19 +1717,19 @@ mod tests {
         let next_vip = "::1/128".parse::<ipnet::IpNet>().unwrap();
         manager.reconcile(&state, Some(next_vip)).await;
         assert_eq!(manager.bound_vip, Some(next_vip.addr()));
-        assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+        assert!(transport.dial(endpoint.clone()).await.is_err());
 
         manager.reconcile(&state, None).await;
         assert!(manager.task.is_none());
         manager.reconcile(&state, Some(vip)).await;
-        assert!(tokio::net::TcpStream::connect(addr).await.is_ok());
+        assert!(transport.dial(endpoint.clone()).await.is_ok());
         manager.reconcile(&conflict, Some(vip)).await;
         assert!(manager.task.is_none());
-        let shared = tokio::net::TcpListener::bind(addr).await.unwrap();
+        let shared = transport.listen(endpoint.clone()).await.unwrap();
         drop(shared);
         manager.reconcile(&state, Some(vip)).await;
         manager.stop().await;
-        assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+        assert!(transport.dial(endpoint).await.is_err());
     }
 
     #[test]

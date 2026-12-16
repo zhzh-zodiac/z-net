@@ -209,7 +209,11 @@ impl crate::Transport for MockTransport {
             }
             let (tx, rx) = mpsc::channel(LISTEN_BACKLOG);
             state.tcp.insert(addr, tx);
-            Ok(Box::new(MockAcceptor { rx, local: addr }) as BoxStreamAcceptor)
+            Ok(Box::new(MockAcceptor {
+                net: self.net.clone(),
+                rx,
+                local: addr,
+            }) as BoxStreamAcceptor)
         })
     }
 
@@ -326,8 +330,15 @@ impl StreamConn for MockHalf {
 
 /// 内存 TCP 监听器。
 struct MockAcceptor {
+    net: MockNet,
     rx: mpsc::Receiver<PendingConn>,
     local: SocketAddr,
+}
+
+impl Drop for MockAcceptor {
+    fn drop(&mut self) {
+        self.net.lock().tcp.remove(&self.local);
+    }
 }
 
 impl StreamAcceptor for MockAcceptor {
