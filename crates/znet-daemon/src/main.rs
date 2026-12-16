@@ -1092,14 +1092,6 @@ impl Default for SpeedtestServerManager {
 }
 
 impl SpeedtestServerManager {
-    #[cfg(test)]
-    fn with_port(port: u16) -> Self {
-        Self {
-            port,
-            ..Self::default()
-        }
-    }
-
     async fn stop(&mut self) {
         self.bound_vip = None;
         if let Some(mut task) = self.task.take() {
@@ -1679,13 +1671,10 @@ mod tests {
 
     #[tokio::test]
     async fn speedtest_manager_rebinds_restarts_and_yields_to_shared_exit() {
-        let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = probe.local_addr().unwrap().port();
-        drop(probe);
         let state_with_exit = |enabled| {
             let mut config =
                 ZnetConfig::parse(include_str!("../../../examples/znet.example.toml")).unwrap();
-            config.daemon.shared_exits[0].port = port;
+            config.daemon.shared_exits[0].port = DEFAULT_SPEEDTEST_PORT;
             config.daemon.shared_exits[0].enabled = enabled;
             let runtime = Runtime::build(config, Arc::new(OsTransport::new())).unwrap();
             Arc::new(DaemonState::new().with_runtime(Arc::new(runtime)))
@@ -1693,8 +1682,8 @@ mod tests {
         let state = state_with_exit(false);
         let conflict = state_with_exit(true);
         let vip = "127.0.0.1/32".parse::<ipnet::IpNet>().unwrap();
-        let addr = SocketAddr::new(vip.addr(), port);
-        let mut manager = SpeedtestServerManager::with_port(port);
+        let addr = SocketAddr::new(vip.addr(), DEFAULT_SPEEDTEST_PORT);
+        let mut manager = SpeedtestServerManager::default();
 
         manager.reconcile(&conflict, Some(vip)).await;
         assert!(manager.task.is_none());
