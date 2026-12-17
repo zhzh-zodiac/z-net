@@ -241,4 +241,40 @@ void main() {
     await client.updateConfigSet({'channel': 'beta'});
     expect((await client.updateStatus())['config']['channel'], 'beta');
   });
+
+  testWidgets(
+    'SoftwareUpdateCard treats stale daemon ready/available as up-to-date when app is already on latest',
+    (tester) async {
+      for (final staleState in ['ready', 'available']) {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SoftwareUpdateCard(
+                appVersion: '0.0.25',
+                daemonVersion: '0.0.24',
+                status: {
+                  'state': staleState,
+                  'config': const {},
+                  'manifest': const {'version': '0.0.25', 'notes': 'release'},
+                },
+                onCheck: () {},
+                onConfig: (_) {},
+                onDownload: () {},
+                onInstall: () {},
+                onCancel: () {},
+              ),
+            ),
+          ),
+        );
+        expect(find.text('已是最新版本'), findsOneWidget);
+        expect(find.text('更新已就绪'), findsNothing);
+        expect(find.byKey(const Key('update-install')), findsNothing);
+        expect(find.byKey(const Key('update-check')), findsOneWidget);
+        expect(find.text('最新版本 0.0.25'), findsNothing);
+      }
+      expect(isVersionNewer('0.0.25', '0.0.24'), isTrue);
+      expect(isVersionNewer('0.0.25', '0.0.25'), isFalse);
+      expect(isVersionNewer('0.0.24', '0.0.25'), isFalse);
+    },
+  );
 }

@@ -3,6 +3,37 @@ import 'package:flutter/material.dart';
 import 'metrics_widgets.dart';
 import 'theme.dart';
 
+/// Returns true when [candidate] is strictly newer than [current].
+bool isVersionNewer(String candidate, String current) {
+  final next = _parseSemver(candidate);
+  final prev = _parseSemver(current);
+  if (next != null && prev != null) {
+    for (var i = 0; i < 3; i++) {
+      if (next[i] != prev[i]) return next[i] > prev[i];
+    }
+    return false;
+  }
+  final c = candidate.trim().replaceFirst(RegExp(r'^v'), '');
+  final cur = current.trim().replaceFirst(RegExp(r'^v'), '');
+  return c.isNotEmpty && cur.isNotEmpty && c != cur;
+}
+
+List<int>? _parseSemver(String raw) {
+  final cleaned = raw.trim().replaceFirst(RegExp(r'^v'), '').split('-').first;
+  final parts = cleaned.split('.');
+  if (parts.length < 2 || parts.length > 3) return null;
+  final nums = <int>[];
+  for (final part in parts) {
+    final parsed = int.tryParse(part);
+    if (parsed == null) return null;
+    nums.add(parsed);
+  }
+  while (nums.length < 3) {
+    nums.add(0);
+  }
+  return nums;
+}
+
 class UpdateBanner extends StatelessWidget {
   const UpdateBanner({
     super.key,
@@ -81,16 +112,22 @@ class SoftwareUpdateCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = ZnetColors.of(context);
     final config = Map<String, dynamic>.from(status['config'] as Map? ?? {});
-    final state = status['state'] as String? ?? 'idle';
+    final rawState = status['state'] as String? ?? 'idle';
+    final manifest = status['manifest'] is Map
+        ? Map<String, dynamic>.from(status['manifest'] as Map)
+        : null;
+    final latestVersion = manifest?['version']?.toString() ?? '';
+    final alreadyOnLatest =
+        latestVersion.isNotEmpty && !isVersionNewer(latestVersion, appVersion);
+    final state =
+        alreadyOnLatest && (rawState == 'ready' || rawState == 'available')
+        ? 'up-to-date'
+        : rawState;
     final checking = state == 'checking';
     final transferring = state == 'downloading' || state == 'verifying';
     final active = checking || transferring;
     final total = (status['total'] as num?)?.toDouble() ?? 0;
     final downloaded = (status['downloaded'] as num?)?.toDouble() ?? 0;
-    final manifest = status['manifest'] is Map
-        ? Map<String, dynamic>.from(status['manifest'] as Map)
-        : null;
-    final latestVersion = manifest?['version']?.toString() ?? '';
     final releaseNotes = (manifest?['notes']?.toString() ?? '').trim();
     final errorText = status['error']?.toString();
 

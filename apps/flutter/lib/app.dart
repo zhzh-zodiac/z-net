@@ -1098,6 +1098,10 @@ class _DashboardState extends State<Dashboard> {
                                 children: [
                                   _pageHeader(palette),
                                   if (_update['state'] == 'available' &&
+                                      isVersionNewer(
+                                        '${_update['manifest']?['version'] ?? ''}',
+                                        _appVersion,
+                                      ) &&
                                       _update['manifest']?['version'] !=
                                           _update['config']?['ignored_version'])
                                     UpdateBanner(

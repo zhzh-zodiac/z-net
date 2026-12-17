@@ -425,6 +425,7 @@ fn is_windows_service_temp_dir(path: &Path) -> bool {
         .replace('/', "\\")
         .to_ascii_lowercase();
     normalized.contains("\\windows\\temp")
+        || normalized.contains("\\windows\\systemtemp")
         || normalized.contains("\\systemprofile\\appdata\\local\\temp")
 }
 
@@ -686,6 +687,10 @@ mod feed_tests {
         let exe_dir = Path::new(r"C:\Program Files\z-net");
         assert_eq!(
             staging_base(Path::new(r"C:\Windows\TEMP"), Some(exe_dir), true),
+            exe_dir.join("updates")
+        );
+        assert_eq!(
+            staging_base(Path::new(r"C:\Windows\SystemTemp"), Some(exe_dir), true),
             exe_dir.join("updates")
         );
         assert_eq!(
