@@ -174,6 +174,7 @@ fn assert_traffic_recorded(registry: &ConnectionRegistry, engine: &MetricsEngine
             dim: MetricDimension::Outbound,
             range: TimeRange::Session,
             origin: None,
+            outbound: None,
             limit: 32,
             sort: BreakdownSort::Total,
         },

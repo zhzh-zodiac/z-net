@@ -400,6 +400,7 @@ pub struct BreakdownQuery {
     pub dim: MetricDimension,
     pub range: TimeRange,
     pub origin: Option<TrafficOrigin>,
+    pub outbound: Option<String>,
     pub limit: usize,
     pub sort: BreakdownSort,
 }
@@ -440,6 +441,8 @@ pub struct BreakdownItem {
 pub struct BreakdownResponse {
     pub dim: MetricDimension,
     pub range: TimeRange,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound: Option<String>,
     pub total_bytes_up: u64,
     pub total_bytes_down: u64,
     pub items: Vec<BreakdownItem>,
@@ -572,7 +575,10 @@ mod tests {
 
     #[test]
     fn extract_host_parses_ipv4_ipv6_and_domain() {
-        assert_eq!(extract_host_from_target("API.OpenAI.com:443"), "api.openai.com");
+        assert_eq!(
+            extract_host_from_target("API.OpenAI.com:443"),
+            "api.openai.com"
+        );
         assert_eq!(extract_host_from_target("1.2.3.4:80"), "1.2.3.4");
         assert_eq!(extract_host_from_target("[2001:db8::1]:443"), "2001:db8::1");
         assert_eq!(extract_host_from_target("example.com"), "example.com");

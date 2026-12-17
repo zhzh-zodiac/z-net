@@ -185,12 +185,14 @@ pub fn request_for(command: &Command) -> Option<Request> {
             dim,
             range,
             origin,
+            outbound,
             limit,
             sort,
         } => Some(Request::MetricsBreakdown {
             dim: *dim,
             range: *range,
             origin: origin.clone(),
+            outbound: outbound.clone(),
             limit: *limit,
             sort: *sort,
         }),
@@ -355,6 +357,7 @@ pub fn run(parsed: &Parsed) -> NetResult<Outcome> {
                 dim,
                 range: znet_daemon::metrics::TimeRange::Session,
                 origin: None,
+                outbound: None,
                 limit: Some(limit),
                 sort: znet_daemon::metrics::BreakdownSort::Total,
             })?;

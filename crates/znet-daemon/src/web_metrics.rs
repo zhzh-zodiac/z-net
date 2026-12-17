@@ -32,7 +32,10 @@ pub fn spawn(state: Arc<DaemonState>, listen_addr: SocketAddr) -> tokio::task::J
             match TcpListener::bind(listen_addr).await {
                 Ok(l) => {
                     println!("metrics web  http://{listen_addr}");
-                    crate::logging::info("metrics-web", format!("listening on http://{listen_addr}"));
+                    crate::logging::info(
+                        "metrics-web",
+                        format!("listening on http://{listen_addr}"),
+                    );
                     break l;
                 }
                 Err(err) => {
@@ -53,7 +56,8 @@ pub fn spawn(state: Arc<DaemonState>, listen_addr: SocketAddr) -> tokio::task::J
                 Ok((stream, _peer)) => {
                     let st = Arc::clone(&state);
                     tokio::spawn(async move {
-                        let _ = tokio::time::timeout(CONNECTION_TIMEOUT, handle_conn(stream, st)).await;
+                        let _ =
+                            tokio::time::timeout(CONNECTION_TIMEOUT, handle_conn(stream, st)).await;
                     });
                 }
                 Err(err) => {
@@ -152,7 +156,11 @@ pub(crate) fn dispatch_http_request(request_line: &str, state: &DaemonState) -> 
         return HttpResponse::error(400, "Bad Request", "missing request target");
     };
     if method != "GET" {
-        return HttpResponse::error(405, "Method Not Allowed", "read-only dashboard only allows GET");
+        return HttpResponse::error(
+            405,
+            "Method Not Allowed",
+            "read-only dashboard only allows GET",
+        );
     }
 
     let (path, raw_query) = match target.split_once('?') {
@@ -166,7 +174,9 @@ pub(crate) fn dispatch_http_request(request_line: &str, state: &DaemonState) -> 
         "/api/status" => json_api(state, &Request::Status),
         "/api/conns" => json_api(state, &Request::Conns),
         "/api/metrics/overview" => {
-            let series_secs = params.get("series_secs").and_then(|v| v.parse::<usize>().ok());
+            let series_secs = params
+                .get("series_secs")
+                .and_then(|v| v.parse::<usize>().ok());
             json_api(state, &Request::MetricsOverview { series_secs })
         }
         "/api/metrics/breakdown" => {
@@ -182,6 +192,10 @@ pub(crate) fn dispatch_http_request(request_line: &str, state: &DaemonState) -> 
                 .get("origin")
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty() && s != "all");
+            let outbound = params
+                .get("outbound")
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
             let limit = params.get("limit").and_then(|v| v.parse::<usize>().ok());
             let sort = params
                 .get("sort")
@@ -193,6 +207,7 @@ pub(crate) fn dispatch_http_request(request_line: &str, state: &DaemonState) -> 
                     dim,
                     range,
                     origin,
+                    outbound,
                     limit,
                     sort,
                 },
@@ -204,10 +219,7 @@ pub(crate) fn dispatch_http_request(request_line: &str, state: &DaemonState) -> 
                 .cloned()
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "total".to_owned());
-            let scope_key = params
-                .get("scope_key")
-                .cloned()
-                .filter(|s| !s.is_empty());
+            let scope_key = params.get("scope_key").cloned().filter(|s| !s.is_empty());
             let range = params
                 .get("range")
                 .and_then(|v| parse_range(v))
@@ -564,6 +576,13 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_slice(&bd.body).unwrap();
         assert_eq!(parsed["ok"], true);
         assert_eq!(parsed["data"]["dim"], "peer");
+
+        let filtered = dispatch_http_request(
+            "GET /api/metrics/breakdown?dim=domain&outbound=%20A%20 HTTP/1.1",
+            &state,
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&filtered.body).unwrap();
+        assert_eq!(parsed["data"]["outbound"], "A");
 
         let post = dispatch_http_request("POST /api/status HTTP/1.1", &state);
         assert_eq!(post.status, 405);

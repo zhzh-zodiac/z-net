@@ -299,6 +299,7 @@ abstract class DaemonClient {
     required String dim,
     String range = 'session',
     String? origin,
+    String? outbound,
     int limit = 50,
     String sort = 'total',
   });
@@ -774,6 +775,7 @@ abstract class _SocketDaemonClient implements DaemonClient {
     required String dim,
     String range = 'session',
     String? origin,
+    String? outbound,
     int limit = 50,
     String sort = 'total',
   }) async => DaemonProtocol.object(
@@ -781,6 +783,8 @@ abstract class _SocketDaemonClient implements DaemonClient {
       'dim': dim,
       'range': range,
       'origin': ?origin,
+      if (outbound != null && outbound.trim().isNotEmpty)
+        'outbound': outbound.trim(),
       'limit': limit,
       'sort': sort,
     }),

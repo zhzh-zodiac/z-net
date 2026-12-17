@@ -528,7 +528,15 @@ impl DaemonState {
 
     /// 读取当前各维度活跃连接计数。
     pub fn active_dim_counts(&self) -> crate::metrics::engine::ActiveDimCounts {
-        self.registry.active_dim_counts()
+        self.active_dim_counts_filtered(None, None)
+    }
+
+    pub fn active_dim_counts_filtered(
+        &self,
+        outbound: Option<&str>,
+        origin: Option<crate::metrics::TrafficOrigin>,
+    ) -> crate::metrics::engine::ActiveDimCounts {
+        self.registry.active_dim_counts_filtered(outbound, origin)
     }
 
     /// 读取最近已关闭连接记录。

@@ -187,6 +187,7 @@ struct HourlyKey {
 struct SessionDimKey {
     dim_type: MetricDimension,
     dim_key: String,
+    outbound: String,
     origin: TrafficOrigin,
 }
 
@@ -202,12 +203,12 @@ struct StateInner {
     ring_proxy: SpeedRing,
     ring_easytier: SpeedRing,
 
-    /// 本次会话维度统计（按 dim + key + origin）。
+    /// 本次会话维度统计（按 dim + key + outbound + origin）。
     session_dims: HashMap<SessionDimKey, DimCounters>,
     /// 本周期（1s）各维度流量累加，供 1s tick 刷新瞬时速度。
-    tick_dim_deltas: HashMap<(MetricDimension, String), (u64, u64)>,
+    tick_dim_deltas: HashMap<(MetricDimension, String, String), (u64, u64)>,
     /// 各维度实时速率（1s 刷新）。
-    live_dim_speeds: HashMap<(MetricDimension, String), (u64, u64, u64, u64)>, // (up, down, peak_up, peak_down)
+    live_dim_speeds: HashMap<(MetricDimension, String, String), (u64, u64, u64, u64)>, // (up, down, peak_up, peak_down)
 
     /// 线路健康度。
     outbound_health: HashMap<String, OutboundHealth>,
@@ -368,7 +369,14 @@ impl MetricsEngine {
                 .entry((min_ts, "outbound".into(), ob.to_owned()))
                 .or_default()
                 .conn_count += 1;
-            Self::add_dim_conn(&mut inner, hour_ts, MetricDimension::Outbound, ob, "", meta.origin);
+            Self::add_dim_conn(
+                &mut inner,
+                hour_ts,
+                MetricDimension::Outbound,
+                ob,
+                "",
+                meta.origin,
+            );
         }
         if let Some(sc) = meta.scene.as_deref().filter(|s| !s.is_empty()) {
             inner
@@ -376,7 +384,14 @@ impl MetricsEngine {
                 .entry((min_ts, "scene".into(), sc.to_owned()))
                 .or_default()
                 .conn_count += 1;
-            Self::add_dim_conn(&mut inner, hour_ts, MetricDimension::Scene, sc, "", meta.origin);
+            Self::add_dim_conn(
+                &mut inner,
+                hour_ts,
+                MetricDimension::Scene,
+                sc,
+                "",
+                meta.origin,
+            );
         }
         if cfg.record_domains {
             let (domain_key, ip_key) = resolve_domain_and_ip(meta);
@@ -537,7 +552,10 @@ impl MetricsEngine {
             return;
         }
         let mut inner = self.inner.lock().unwrap();
-        let health = inner.outbound_health.entry(outbound.to_owned()).or_default();
+        let health = inner
+            .outbound_health
+            .entry(outbound.to_owned())
+            .or_default();
         if ok {
             health.dial_ok += 1;
             if let Some(ms) = dial_latency_ms {
@@ -566,6 +584,7 @@ impl MetricsEngine {
                 .entry(SessionDimKey {
                     dim_type: MetricDimension::Outbound,
                     dim_key: outbound.to_owned(),
+                    outbound: String::new(),
                     origin: TrafficOrigin::Local,
                 })
                 .or_default()
@@ -725,7 +744,14 @@ impl MetricsEngine {
 
         // 4. 更新 Outbound & Scene L0 增量。
         for (ob, u, d) in ob_deltas {
-            update_live_speed(&mut inner.live_dim_speeds, MetricDimension::Outbound, &ob, u, d);
+            update_live_speed(
+                &mut inner.live_dim_speeds,
+                MetricDimension::Outbound,
+                &ob,
+                "",
+                u,
+                d,
+            );
             if u > 0 || d > 0 {
                 record_minutely(&mut inner, min_ts, "outbound", &ob, u, d);
                 Self::add_dim_bytes(
@@ -744,7 +770,14 @@ impl MetricsEngine {
             }
         }
         for (sc, u, d) in sc_deltas {
-            update_live_speed(&mut inner.live_dim_speeds, MetricDimension::Scene, &sc, u, d);
+            update_live_speed(
+                &mut inner.live_dim_speeds,
+                MetricDimension::Scene,
+                &sc,
+                "",
+                u,
+                d,
+            );
             if u > 0 || d > 0 {
                 record_minutely(&mut inner, min_ts, "scene", &sc, u, d);
                 Self::add_dim_bytes(
@@ -763,15 +796,15 @@ impl MetricsEngine {
         // 5. 刷新其他维度（Domain / RootDomain / IP / Process / Peer）本秒瞬时速率。
         let tick_deltas = std::mem::take(&mut inner.tick_dim_deltas);
         // 先将本秒无增量的非 Outbound/Scene 维度速率归零。
-        for ((dim, _), entry) in inner.live_dim_speeds.iter_mut() {
+        for ((dim, _, _), entry) in inner.live_dim_speeds.iter_mut() {
             if !matches!(dim, MetricDimension::Outbound | MetricDimension::Scene) {
                 entry.0 = 0;
                 entry.1 = 0;
             }
         }
-        for ((dim, key), (u, d)) in tick_deltas {
+        for ((dim, key, outbound), (u, d)) in tick_deltas {
             if !matches!(dim, MetricDimension::Outbound | MetricDimension::Scene) {
-                update_live_speed(&mut inner.live_dim_speeds, dim, &key, u, d);
+                update_live_speed(&mut inner.live_dim_speeds, dim, &key, &outbound, u, d);
             }
         }
 
@@ -859,11 +892,7 @@ impl MetricsEngine {
     ) -> OverviewSnapshot {
         let cfg = self.config();
         let inner = self.inner.lock().unwrap();
-        let db_size_bytes = self
-            .store
-            .as_ref()
-            .map(|s| s.db_size_bytes())
-            .unwrap_or(0);
+        let db_size_bytes = self.store.as_ref().map(|s| s.db_size_bytes()).unwrap_or(0);
         OverviewSnapshot {
             ts: now_ts,
             enabled: cfg.enabled,
@@ -898,14 +927,23 @@ impl MetricsEngine {
         now_ts: u64,
         active: &ActiveDimCounts,
     ) -> BreakdownResponse {
+        let outbound_filter = query
+            .outbound
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let mut merged: HashMap<String, DimCounters> = HashMap::new();
 
         // 1. 历史区间（非 Session）先读 SQLite，再叠加内存未刷盘增量，做到零延迟实时性。
         if !matches!(query.range, TimeRange::Session) {
             if let Some(store) = &self.store {
-                if let Ok(rows) =
-                    store.query_breakdown(query.dim, query.range, query.origin, now_ts)
-                {
+                if let Ok(rows) = store.query_breakdown(
+                    query.dim,
+                    query.range,
+                    query.origin,
+                    outbound_filter,
+                    now_ts,
+                ) {
                     for r in rows {
                         let e = merged.entry(r.key).or_default();
                         e.bytes_up = e.bytes_up.saturating_add(r.bytes_up);
@@ -922,6 +960,13 @@ impl MetricsEngine {
             for (k, acc) in &inner.pending_hourly {
                 if k.dim_type != query.dim {
                     continue;
+                }
+                if let Some(ob) = outbound_filter {
+                    if (query.dim == MetricDimension::Outbound && k.dim_key != ob)
+                        || (query.dim != MetricDimension::Outbound && k.outbound != ob)
+                    {
+                        continue;
+                    }
                 }
                 if let Some(orig) = query.origin {
                     if k.origin != orig {
@@ -943,6 +988,13 @@ impl MetricsEngine {
                 if k.dim_type != query.dim {
                     continue;
                 }
+                if let Some(ob) = outbound_filter {
+                    if (query.dim == MetricDimension::Outbound && k.dim_key != ob)
+                        || (query.dim != MetricDimension::Outbound && k.outbound != ob)
+                    {
+                        continue;
+                    }
+                }
                 if let Some(orig) = query.origin {
                     if k.origin != orig {
                         continue;
@@ -960,17 +1012,15 @@ impl MetricsEngine {
         }
 
         // 2. 加载线路计费计数器（叠加内存未刷盘增量）。
-        let mut billing_map: HashMap<String, OutboundBillingCounter> = if matches!(
-            query.dim,
-            MetricDimension::Outbound
-        ) {
-            self.store
-                .as_ref()
-                .and_then(|s| s.load_billing_counters().ok())
-                .unwrap_or_default()
-        } else {
-            HashMap::new()
-        };
+        let mut billing_map: HashMap<String, OutboundBillingCounter> =
+            if matches!(query.dim, MetricDimension::Outbound) {
+                self.store
+                    .as_ref()
+                    .and_then(|s| s.load_billing_counters().ok())
+                    .unwrap_or_default()
+            } else {
+                HashMap::new()
+            };
 
         let inner = self.inner.lock().unwrap();
         if matches!(query.dim, MetricDimension::Outbound) {
@@ -986,14 +1036,39 @@ impl MetricsEngine {
         let total_down: u64 = merged.values().map(|v| v.bytes_down).sum();
         let grand_total = total_up.saturating_add(total_down);
 
+        // Aggregate once before building rows. Current speeds add across lines; historical
+        // peaks are the maximum observed on any one line, not a sum of unrelated peaks.
+        let mut all_speeds: HashMap<&str, (u64, u64, u64, u64)> = HashMap::new();
+        if outbound_filter.is_none() || query.dim == MetricDimension::Outbound {
+            for ((dim, key, _), &(up, down, peak_up, peak_down)) in &inner.live_dim_speeds {
+                if *dim != query.dim {
+                    continue;
+                }
+                let entry = all_speeds.entry(key.as_str()).or_default();
+                entry.0 = entry.0.saturating_add(up);
+                entry.1 = entry.1.saturating_add(down);
+                entry.2 = entry.2.max(peak_up);
+                entry.3 = entry.3.max(peak_down);
+            }
+        }
+
         let mut items: Vec<BreakdownItem> = merged
             .into_iter()
             .map(|(key, c)| {
-                let (up_bps, down_bps, peak_up_bps, peak_down_bps) = inner
-                    .live_dim_speeds
-                    .get(&(query.dim, key.clone()))
-                    .copied()
-                    .unwrap_or((0, 0, 0, 0));
+                let (up_bps, down_bps, peak_up_bps, peak_down_bps) =
+                    if query.dim != MetricDimension::Outbound {
+                        if let Some(ob) = outbound_filter {
+                            inner
+                                .live_dim_speeds
+                                .get(&(query.dim, key.clone(), ob.to_owned()))
+                                .copied()
+                                .unwrap_or_default()
+                        } else {
+                            all_speeds.get(key.as_str()).copied().unwrap_or_default()
+                        }
+                    } else {
+                        all_speeds.get(key.as_str()).copied().unwrap_or_default()
+                    };
                 let total_bytes = c.bytes_up.saturating_add(c.bytes_down);
                 let share_pct = if grand_total > 0 {
                     ((total_bytes as f64) * 100.0 / (grand_total as f64) * 10.0).round() / 10.0
@@ -1047,6 +1122,7 @@ impl MetricsEngine {
         BreakdownResponse {
             dim: query.dim,
             range: query.range,
+            outbound: outbound_filter.map(str::to_owned),
             total_bytes_up: total_up,
             total_bytes_down: total_down,
             items,
@@ -1121,11 +1197,7 @@ impl MetricsEngine {
                 .reset(target, key, now_ts)
                 .map_err(|e| e.to_string())?;
         }
-        let db_size_bytes = self
-            .store
-            .as_ref()
-            .map(|s| s.db_size_bytes())
-            .unwrap_or(0);
+        let db_size_bytes = self.store.as_ref().map(|s| s.db_size_bytes()).unwrap_or(0);
         Ok(ResetReport {
             target,
             key: key.map(ToOwned::to_owned),
@@ -1148,6 +1220,7 @@ impl MetricsEngine {
             .entry(SessionDimKey {
                 dim_type: dim,
                 dim_key: key.to_owned(),
+                outbound: outbound.to_owned(),
                 origin,
             })
             .or_default();
@@ -1185,6 +1258,7 @@ impl MetricsEngine {
             .entry(SessionDimKey {
                 dim_type: dim,
                 dim_key: key.to_owned(),
+                outbound: outbound.to_owned(),
                 origin,
             })
             .or_default();
@@ -1196,7 +1270,7 @@ impl MetricsEngine {
 
         let td = inner
             .tick_dim_deltas
-            .entry((dim, key.to_owned()))
+            .entry((dim, key.to_owned(), outbound.to_owned()))
             .or_default();
         td.0 = td.0.saturating_add(bytes_up);
         td.1 = td.1.saturating_add(bytes_down);
@@ -1251,6 +1325,7 @@ impl MetricsEngine {
                     .entry(SessionDimKey {
                         dim_type: dim,
                         dim_key: OTHER_BUCKET_KEY.to_owned(),
+                        outbound: k.outbound,
                         origin: k.origin,
                     })
                     .or_default();
@@ -1285,7 +1360,7 @@ impl MetricsEngine {
                         bucket_ts: k.bucket_ts,
                         dim_type: dim,
                         dim_key: OTHER_BUCKET_KEY.to_owned(),
-                        outbound: String::new(),
+                        outbound: k.outbound.clone(),
                         origin: k.origin,
                     })
                     .or_default();
@@ -1326,7 +1401,7 @@ impl MetricsEngine {
                             bucket_ts: prev_hour_ts,
                             dim_type: dim,
                             dim_key: OTHER_BUCKET_KEY.to_owned(),
-                            outbound: String::new(),
+                            outbound: k.outbound.clone(),
                             origin: k.origin,
                         })
                         .or_default();
@@ -1400,13 +1475,16 @@ fn record_minutely(
 }
 
 fn update_live_speed(
-    map: &mut HashMap<(MetricDimension, String), (u64, u64, u64, u64)>,
+    map: &mut HashMap<(MetricDimension, String, String), (u64, u64, u64, u64)>,
     dim: MetricDimension,
     key: &str,
+    outbound: &str,
     up: u64,
     down: u64,
 ) {
-    let e = map.entry((dim, key.to_owned())).or_insert((0, 0, 0, 0));
+    let e = map
+        .entry((dim, key.to_owned(), outbound.to_owned()))
+        .or_insert((0, 0, 0, 0));
     e.0 = up;
     e.1 = down;
     e.2 = e.2.max(up);
@@ -1423,6 +1501,290 @@ pub fn now_unix_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bd(
+        engine: &MetricsEngine,
+        dim: MetricDimension,
+        range: TimeRange,
+        ob: Option<&str>,
+        now: u64,
+    ) -> BreakdownResponse {
+        engine.breakdown(
+            &BreakdownQuery {
+                dim,
+                range,
+                origin: None,
+                outbound: ob.map(str::to_owned),
+                limit: 0,
+                sort: BreakdownSort::Total,
+            },
+            now,
+            &ActiveDimCounts::default(),
+        )
+    }
+
+    #[test]
+    fn outbound_filters_session_bytes_connections_share_and_live_speeds() {
+        let engine = MetricsEngine::new(MetricsConfig::default(), None);
+        let now = 1_700_000_000;
+        for (ob, up, down) in [("A", 100, 20), ("B", 40, 10)] {
+            let meta = ConnDimMeta {
+                target: "same.example:443".into(),
+                domain: Some("same.example".into()),
+                process_name: Some("Browser".into()),
+                outbound: Some(ob.into()),
+                origin: TrafficOrigin::Local,
+                ..Default::default()
+            };
+            engine.record_connection_opened(&meta, now);
+            engine.record_connection_bytes(&meta, up, down, now);
+        }
+        engine.tick_1s(now, None);
+        for dim in [MetricDimension::Domain, MetricDimension::Process] {
+            let a = bd(&engine, dim, TimeRange::Session, Some(" A "), now);
+            assert_eq!(a.outbound.as_deref(), Some("A"));
+            assert_eq!((a.total_bytes_up, a.total_bytes_down), (100, 20));
+            assert_eq!((a.items[0].total_conns, a.items[0].share_pct), (1, 100.0));
+            assert_eq!((a.items[0].up_bps, a.items[0].down_bps), (100, 20));
+            let b = bd(&engine, dim, TimeRange::Session, Some("B"), now);
+            assert_eq!(
+                (
+                    b.items[0].bytes_up,
+                    b.items[0].up_bps,
+                    b.items[0].total_conns
+                ),
+                (40, 40, 1)
+            );
+            let all = bd(&engine, dim, TimeRange::Session, None, now);
+            assert_eq!(all.outbound, None);
+            assert_eq!((all.items[0].up_bps, all.items[0].down_bps), (140, 30));
+            assert_eq!(
+                (all.items[0].peak_up_bps, all.items[0].peak_down_bps),
+                (100, 20)
+            );
+        }
+        assert_eq!(
+            bd(
+                &engine,
+                MetricDimension::Domain,
+                TimeRange::Session,
+                Some("  "),
+                now
+            )
+            .outbound,
+            None
+        );
+    }
+
+    #[test]
+    fn outbound_filter_combines_stored_and_pending_today_rows() {
+        let store = Arc::new(MetricsStore::open_in_memory().unwrap());
+        let engine = MetricsEngine::new(MetricsConfig::default(), Some(store));
+        let now = 1_700_000_000;
+        for (ob, up) in [("A", 10), ("B", 20)] {
+            let meta = ConnDimMeta {
+                target: "same.example:443".into(),
+                domain: Some("same.example".into()),
+                outbound: Some(ob.into()),
+                ..Default::default()
+            };
+            engine.record_connection_bytes(&meta, up, 0, now);
+        }
+        {
+            let mut inner = engine.inner.lock().unwrap();
+            for (ob, up) in [("A", 3), ("B", 4)] {
+                inner
+                    .pending_hourly
+                    .entry(HourlyKey {
+                        bucket_ts: align_hour(now),
+                        dim_type: MetricDimension::Outbound,
+                        dim_key: ob.into(),
+                        outbound: String::new(),
+                        origin: TrafficOrigin::Local,
+                    })
+                    .or_default()
+                    .bytes_up = up;
+            }
+        }
+        engine.flush_to_store(now).unwrap();
+        let meta = ConnDimMeta {
+            target: "same.example:443".into(),
+            domain: Some("same.example".into()),
+            outbound: Some("A".into()),
+            ..Default::default()
+        };
+        engine.record_connection_bytes(&meta, 5, 0, now);
+        assert_eq!(
+            bd(
+                &engine,
+                MetricDimension::Domain,
+                TimeRange::Today,
+                Some("A"),
+                now
+            )
+            .total_bytes_up,
+            15
+        );
+        assert_eq!(
+            bd(
+                &engine,
+                MetricDimension::Domain,
+                TimeRange::Today,
+                Some("B"),
+                now
+            )
+            .total_bytes_up,
+            20
+        );
+        {
+            let mut inner = engine.inner.lock().unwrap();
+            for (ob, up) in [("A", 7), ("B", 9)] {
+                inner
+                    .pending_hourly
+                    .entry(HourlyKey {
+                        bucket_ts: align_hour(now),
+                        dim_type: MetricDimension::Outbound,
+                        dim_key: ob.into(),
+                        outbound: String::new(),
+                        origin: TrafficOrigin::Local,
+                    })
+                    .or_default()
+                    .bytes_up = up;
+            }
+        }
+        assert_eq!(
+            bd(
+                &engine,
+                MetricDimension::Outbound,
+                TimeRange::Today,
+                Some("A"),
+                now
+            )
+            .total_bytes_up,
+            10
+        );
+        assert_eq!(
+            bd(
+                &engine,
+                MetricDimension::Outbound,
+                TimeRange::Today,
+                Some("B"),
+                now
+            )
+            .total_bytes_up,
+            13
+        );
+    }
+
+    #[test]
+    fn all_other_bucket_compactions_preserve_outbound_and_flush() {
+        let store = Arc::new(MetricsStore::open_in_memory().unwrap());
+        let engine = MetricsEngine::new(MetricsConfig::default(), Some(store));
+        let now = 1_700_000_000;
+        let hour = align_hour(now);
+        let mut inner = engine.inner.lock().unwrap();
+        for ob in ["A", "B"] {
+            for i in 0..3 {
+                let key = format!("{ob}-{i}");
+                inner.session_dims.insert(
+                    SessionDimKey {
+                        dim_type: MetricDimension::Domain,
+                        dim_key: key.clone(),
+                        outbound: ob.into(),
+                        origin: TrafficOrigin::Local,
+                    },
+                    DimCounters {
+                        bytes_up: 1,
+                        ..Default::default()
+                    },
+                );
+                inner.pending_hourly.insert(
+                    HourlyKey {
+                        bucket_ts: hour,
+                        dim_type: MetricDimension::Domain,
+                        dim_key: key,
+                        outbound: ob.into(),
+                        origin: TrafficOrigin::Local,
+                    },
+                    HourlyAcc {
+                        bytes_up: 1,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        MetricsEngine::evict_session_dim_if_needed(
+            &mut inner.session_dims,
+            MetricDimension::Domain,
+            2,
+        );
+        MetricsEngine::evict_hourly_dim_if_needed(
+            &mut inner.pending_hourly,
+            MetricDimension::Domain,
+            2,
+        );
+        for ob in ["A", "B"] {
+            assert!(inner
+                .session_dims
+                .keys()
+                .any(|k| k.dim_key == OTHER_BUCKET_KEY && k.outbound == ob));
+            assert!(inner
+                .pending_hourly
+                .keys()
+                .any(|k| k.dim_key == OTHER_BUCKET_KEY && k.outbound == ob));
+        }
+        // Separate keys force the cross-hour Top-N path as well.
+        for ob in ["A", "B"] {
+            inner.pending_hourly.insert(
+                HourlyKey {
+                    bucket_ts: hour,
+                    dim_type: MetricDimension::Ip,
+                    dim_key: ob.into(),
+                    outbound: ob.into(),
+                    origin: TrafficOrigin::Local,
+                },
+                HourlyAcc {
+                    bytes_up: 2,
+                    ..Default::default()
+                },
+            );
+        }
+        MetricsEngine::compress_hour_top_n(&mut inner, hour, 0);
+        for ob in ["A", "B"] {
+            assert!(inner
+                .pending_hourly
+                .keys()
+                .any(|k| k.dim_type == MetricDimension::Ip
+                    && k.dim_key == OTHER_BUCKET_KEY
+                    && k.outbound == ob));
+        }
+        drop(inner);
+        engine.flush_to_store(now).unwrap();
+        for ob in ["A", "B"] {
+            assert!(
+                bd(
+                    &engine,
+                    MetricDimension::Domain,
+                    TimeRange::Today,
+                    Some(ob),
+                    now
+                )
+                .total_bytes_up
+                    > 0
+            );
+            assert_eq!(
+                bd(
+                    &engine,
+                    MetricDimension::Ip,
+                    TimeRange::Today,
+                    Some(ob),
+                    now
+                )
+                .total_bytes_up,
+                2
+            );
+        }
+    }
 
     #[test]
     fn tick_computes_speeds_and_protects_counter_reset() {
@@ -1512,6 +1874,7 @@ mod tests {
                 dim: MetricDimension::Domain,
                 range: TimeRange::Session,
                 origin: None,
+                outbound: None,
                 limit: 0,
                 sort: BreakdownSort::Total,
             },

@@ -337,6 +337,7 @@ class MockDaemonClient implements DaemonClient {
       'id': 2,
       'protocol': 'TCP',
       'target': 'api.openai.com:443',
+      'peer': '10.144.0.2',
       'domain': 'api.openai.com',
       'dst_ip': '104.18.7.192',
       'scene': 'ai-direct',
@@ -1272,291 +1273,130 @@ class MockDaemonClient implements DaemonClient {
     required String dim,
     String range = 'session',
     String? origin,
+    String? outbound,
     int limit = 50,
     String sort = 'total',
   }) async {
-    if (_historyCleared && range != 'session') {
-      return {
-        'dim': dim,
-        'range': range,
-        'total_bytes_up': 0,
-        'total_bytes_down': 0,
-        'items': <Map<String, dynamic>>[],
-      };
-    }
+    final ob = outbound?.trim() ?? '';
     final rangeScale = switch (range) {
       'today' => 3,
       '7d' => 14,
       '30d' => 45,
       _ => 1,
     };
-    final originFactor = origin == 'shared'
-        ? 0.25
-        : origin == 'local'
-        ? 0.75
-        : 1.0;
-
-    List<Map<String, dynamic>> rawItems;
-    switch (dim) {
-      case 'outbound':
-        rawItems = [
-          _demoBreakdownItem(
-            key: 'OpenClash-ET',
-            up: (18874368 * rangeScale * originFactor).round(),
-            down: (157286400 * rangeScale * originFactor).round(),
-            upBps: 28672,
-            downBps: 421888,
-            active: 1,
-            total: 42 * rangeScale,
-            avgDial: 38,
-            rtt: 25,
-            billing: _outboundBilling['OpenClash-ET'],
-          ),
-          _demoBreakdownItem(
-            key: 'AnyTLS-URLTest',
-            up: (9437184 * rangeScale * originFactor).round(),
-            down: (83886080 * rangeScale * originFactor).round(),
-            upBps: 18432,
-            downBps: 262144,
-            active: 1,
-            total: 29 * rangeScale,
-            avgDial: 46,
-            rtt: 46,
-            billing: _outboundBilling['AnyTLS-URLTest'],
-          ),
-          _demoBreakdownItem(
-            key: 'docker-atrust',
-            up: (6291456 * rangeScale * originFactor).round(),
-            down: (41943040 * rangeScale * originFactor).round(),
-            upBps: 12288,
-            downBps: 114688,
-            active: 1,
-            total: 18 * rangeScale,
-            avgDial: 18,
-            rtt: 15,
-            billing: _outboundBilling['docker-atrust'],
-          ),
-          _demoBreakdownItem(
-            key: 'Direct',
-            up: (3145728 * rangeScale * originFactor).round(),
-            down: (20971520 * rangeScale * originFactor).round(),
-            upBps: 6144,
-            downBps: 40140,
-            active: 0,
-            total: 64 * rangeScale,
-            avgDial: 9,
-            rtt: 8,
-            billing: _outboundBilling['Direct'],
-          ),
-        ];
-      case 'domain':
-        rawItems = [
-          _demoBreakdownItem(
-            key: 'api.openai.com',
-            up: (10485760 * rangeScale * originFactor).round(),
-            down: (115343360 * rangeScale * originFactor).round(),
-            upBps: 18432,
-            downBps: 286720,
-            active: 1,
-            total: 35 * rangeScale,
-            avgDial: 38,
-            primaryOutbound: 'OpenClash-ET',
-          ),
-          _demoBreakdownItem(
-            key: 'git.corp.example',
-            up: (6291456 * rangeScale * originFactor).round(),
-            down: (41943040 * rangeScale * originFactor).round(),
-            upBps: 12400,
-            downBps: 86400,
-            active: 1,
-            total: 18 * rangeScale,
-            avgDial: 18,
-            primaryOutbound: 'docker-atrust',
-          ),
-          _demoBreakdownItem(
-            key: 'example.org',
-            up: (2097152 * rangeScale * originFactor).round(),
-            down: (25165824 * rangeScale * originFactor).round(),
-            upBps: 2100,
-            downBps: 153600,
-            active: 1,
-            total: 12 * rangeScale,
-            avgDial: 46,
-            primaryOutbound: 'AnyTLS-URLTest',
-          ),
-        ];
-      case 'root_domain':
-        rawItems = [
-          _demoBreakdownItem(
-            key: 'openai.com',
-            up: (14680064 * rangeScale * originFactor).round(),
-            down: (146800640 * rangeScale * originFactor).round(),
-            upBps: 24576,
-            downBps: 368640,
-            active: 1,
-            total: 52 * rangeScale,
-            avgDial: 37,
-            primaryOutbound: 'OpenClash-ET',
-          ),
-          _demoBreakdownItem(
-            key: 'corp.example',
-            up: (6291456 * rangeScale * originFactor).round(),
-            down: (41943040 * rangeScale * originFactor).round(),
-            upBps: 12400,
-            downBps: 86400,
-            active: 1,
-            total: 18 * rangeScale,
-            avgDial: 18,
-            primaryOutbound: 'docker-atrust',
-          ),
-          _demoBreakdownItem(
-            key: 'example.org',
-            up: (2097152 * rangeScale * originFactor).round(),
-            down: (25165824 * rangeScale * originFactor).round(),
-            upBps: 2100,
-            downBps: 153600,
-            active: 1,
-            total: 12 * rangeScale,
-            avgDial: 46,
-            primaryOutbound: 'AnyTLS-URLTest',
-          ),
-        ];
-      case 'ip':
-        rawItems = [
-          _demoBreakdownItem(
-            key: '104.18.7.192',
-            up: (10485760 * rangeScale * originFactor).round(),
-            down: (115343360 * rangeScale * originFactor).round(),
-            upBps: 18432,
-            downBps: 286720,
-            active: 1,
-            total: 35 * rangeScale,
-            avgDial: 38,
-            primaryOutbound: 'OpenClash-ET',
-          ),
-          _demoBreakdownItem(
-            key: '10.20.1.15',
-            up: (6291456 * rangeScale * originFactor).round(),
-            down: (41943040 * rangeScale * originFactor).round(),
-            upBps: 12400,
-            downBps: 86400,
-            active: 1,
-            total: 18 * rangeScale,
-            avgDial: 18,
-            primaryOutbound: 'docker-atrust',
-          ),
-          _demoBreakdownItem(
-            key: '93.184.216.34',
-            up: (2097152 * rangeScale * originFactor).round(),
-            down: (25165824 * rangeScale * originFactor).round(),
-            upBps: 2100,
-            downBps: 153600,
-            active: 1,
-            total: 12 * rangeScale,
-            avgDial: 46,
-            primaryOutbound: 'AnyTLS-URLTest',
-          ),
-        ];
-      case 'process':
-        rawItems = [
-          _demoBreakdownItem(
-            key: 'Cursor',
-            up: (12582912 * rangeScale * originFactor).round(),
-            down: (125829120 * rangeScale * originFactor).round(),
-            upBps: 20480,
-            downBps: 327680,
-            active: 1,
-            total: 40 * rangeScale,
-            avgDial: 36,
-            primaryOutbound: 'OpenClash-ET',
-          ),
-          _demoBreakdownItem(
-            key: 'Chrome',
-            up: (8388608 * rangeScale * originFactor).round(),
-            down: (88080384 * rangeScale * originFactor).round(),
-            upBps: 14336,
-            downBps: 221184,
-            active: 1,
-            total: 34 * rangeScale,
-            avgDial: 45,
-            primaryOutbound: 'AnyTLS-URLTest',
-          ),
-          _demoBreakdownItem(
-            key: 'git-remote-https',
-            up: (6291456 * rangeScale * originFactor).round(),
-            down: (41943040 * rangeScale * originFactor).round(),
-            upBps: 12400,
-            downBps: 86400,
-            active: 1,
-            total: 18 * rangeScale,
-            avgDial: 18,
-            primaryOutbound: 'docker-atrust',
-          ),
-        ];
-      case 'scene':
-        rawItems = [
-          _demoBreakdownItem(
-            key: 'ai-direct',
-            up: (14680064 * rangeScale * originFactor).round(),
-            down: (146800640 * rangeScale * originFactor).round(),
-            upBps: 24576,
-            downBps: 368640,
-            active: 1,
-            total: 44 * rangeScale,
-            avgDial: 38,
-            primaryOutbound: 'OpenClash-ET',
-          ),
-          _demoBreakdownItem(
-            key: 'company-vpn',
-            up: (6291456 * rangeScale * originFactor).round(),
-            down: (41943040 * rangeScale * originFactor).round(),
-            upBps: 12400,
-            downBps: 86400,
-            active: 1,
-            total: 18 * rangeScale,
-            avgDial: 18,
-            primaryOutbound: 'docker-atrust',
-          ),
-          _demoBreakdownItem(
-            key: 'overseas',
-            up: (4194304 * rangeScale * originFactor).round(),
-            down: (52428800 * rangeScale * originFactor).round(),
-            upBps: 8192,
-            downBps: 163840,
-            active: 1,
-            total: 26 * rangeScale,
-            avgDial: 46,
-            primaryOutbound: 'AnyTLS-URLTest',
-          ),
-        ];
-      case 'peer':
-      default:
-        rawItems = [
-          _demoBreakdownItem(
-            key: '10.144.0.2',
-            up: (8388608 * rangeScale * originFactor).round(),
-            down: (73400320 * rangeScale * originFactor).round(),
-            upBps: 16384,
-            downBps: 209715,
-            active: 1,
-            total: 22 * rangeScale,
-            avgDial: 11,
-            primaryOutbound: 'OpenClash-ET',
-          ),
-          _demoBreakdownItem(
-            key: '10.144.0.3',
-            up: (2097152 * rangeScale * originFactor).round(),
-            down: (16777216 * rangeScale * originFactor).round(),
-            upBps: 4096,
-            downBps: 32768,
-            active: 0,
-            total: 9 * rangeScale,
-            avgDial: 38,
-            primaryOutbound: 'Direct',
-          ),
-        ];
+    // 线路汇总模拟 L0 的本机计数，其他维度从连接逐条聚合。
+    final List<Map<String, dynamic>> rawItems;
+    if (_historyCleared && range != 'session') {
+      rawItems = [];
+    } else if (dim == 'outbound') {
+      rawItems =
+          [
+            _demoBreakdownItem(
+              key: 'OpenClash-ET',
+              up: 18874368 * rangeScale,
+              down: 157286400 * rangeScale,
+              upBps: 28672,
+              downBps: 421888,
+              active: 1,
+              total: 42 * rangeScale,
+              avgDial: 38,
+              rtt: 25,
+              billing: _outboundBilling['OpenClash-ET'],
+            ),
+            _demoBreakdownItem(
+              key: 'AnyTLS-URLTest',
+              up: 9437184 * rangeScale,
+              down: 83886080 * rangeScale,
+              upBps: 18432,
+              downBps: 262144,
+              active: 1,
+              total: 29 * rangeScale,
+              avgDial: 46,
+              rtt: 46,
+              billing: _outboundBilling['AnyTLS-URLTest'],
+            ),
+            _demoBreakdownItem(
+              key: 'docker-atrust',
+              up: 6291456 * rangeScale,
+              down: 41943040 * rangeScale,
+              upBps: 12288,
+              downBps: 114688,
+              active: 1,
+              total: 18 * rangeScale,
+              avgDial: 18,
+              rtt: 15,
+              billing: _outboundBilling['docker-atrust'],
+            ),
+            _demoBreakdownItem(
+              key: 'Direct',
+              up: 3145728 * rangeScale,
+              down: 20971520 * rangeScale,
+              upBps: 6144,
+              downBps: 40140,
+              active: 0,
+              total: 64 * rangeScale,
+              avgDial: 9,
+              rtt: 8,
+              billing: _outboundBilling['Direct'],
+            ),
+          ]..removeWhere(
+            (item) =>
+                origin == 'shared' || (ob.isNotEmpty && ob != item['key']),
+          );
+    } else {
+      final groups = <String, List<Map<String, dynamic>>>{};
+      for (final conn in [...await conns(), ...await closedConns()]) {
+        if (ob.isNotEmpty && conn['outbound'] != ob) continue;
+        if (origin != null && origin != 'all' && conn['origin'] != origin) {
+          continue;
+        }
+        final domain = '${conn['domain'] ?? ''}';
+        final key = switch (dim) {
+          'root_domain' =>
+            domain.split('.').reversed.take(2).toList().reversed.join('.'),
+          'ip' => conn['dst_ip'],
+          'process' => conn['process_name'],
+          _ => conn[dim],
+        };
+        if (key == null || '$key'.trim().isEmpty) continue;
+        (groups['$key'] ??= []).add(conn);
+      }
+      rawItems = groups.entries.map((group) {
+        final rows = group.value;
+        int sum(String field) =>
+            rows.fold<int>(0, (n, row) => n + (row[field] as int? ?? 0));
+        final byOutbound = <String, int>{};
+        for (final row in rows) {
+          final line = '${row['outbound'] ?? ''}';
+          byOutbound[line] =
+              (byOutbound[line] ?? 0) +
+              (row['bytes_up'] as int? ?? 0) +
+              (row['bytes_down'] as int? ?? 0);
+        }
+        return _demoBreakdownItem(
+          key: group.key,
+          up: sum('bytes_up') * rangeScale,
+          down: sum('bytes_down') * rangeScale,
+          upBps: sum('speed_up_bps'),
+          downBps: sum('speed_down_bps'),
+          active: rows.where((row) => row['closed_millis'] == null).length,
+          total: rows.length * rangeScale,
+          avgDial: sum('dial_latency_ms') ~/ rows.length,
+          primaryOutbound: byOutbound.entries
+              .reduce((a, b) => a.value >= b.value ? a : b)
+              .key,
+        );
+      }).toList();
     }
 
+    int rank(Map<String, dynamic> item) => switch (sort) {
+      'speed' => (item['up_bps'] as int) + (item['down_bps'] as int),
+      'conns' => item['total_conns'] as int,
+      'up' => item['bytes_up'] as int,
+      'down' => item['bytes_down'] as int,
+      _ => item['total_bytes'] as int,
+    };
+    rawItems.sort((a, b) => rank(b).compareTo(rank(a)));
     var totalUp = 0;
     var totalDown = 0;
     for (final item in rawItems) {
@@ -1571,6 +1411,7 @@ class MockDaemonClient implements DaemonClient {
     return {
       'dim': dim,
       'range': range,
+      if (ob.isNotEmpty) 'outbound': ob,
       'total_bytes_up': totalUp,
       'total_bytes_down': totalDown,
       'items': rawItems.take(limit).toList(),

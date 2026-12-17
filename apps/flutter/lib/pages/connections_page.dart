@@ -38,10 +38,7 @@ extension _ConnectionsPageExt on _DashboardState {
               label: label,
               selected:
                   _metricsTab == id || (id == 'scene' && _metricsTab == 'peer'),
-              onTap: () {
-                _updateState(() => _metricsTab = id);
-                unawaited(_refreshMetrics());
-              },
+              onTap: () => _changeMetricsFilter(() => _metricsTab = id),
               palette: palette,
             ),
         ],
@@ -483,10 +480,7 @@ extension _ConnectionsPageExt on _DashboardState {
                     selected: _metricsRange == id,
                     compact: true,
                     palette: palette,
-                    onTap: () {
-                      _updateState(() => _metricsRange = id);
-                      unawaited(_refreshMetrics());
-                    },
+                    onTap: () => _changeMetricsFilter(() => _metricsRange = id),
                   ),
               ],
             ),
@@ -500,10 +494,26 @@ extension _ConnectionsPageExt on _DashboardState {
                     selected: _metricsOrigin == id,
                     compact: true,
                     palette: palette,
-                    onTap: () {
-                      _updateState(() => _metricsOrigin = id);
-                      unawaited(_refreshMetrics());
-                    },
+                    onTap: () =>
+                        _changeMetricsFilter(() => _metricsOrigin = id),
+                  ),
+              ],
+            ),
+            Wrap(
+              runSpacing: 4,
+              children: [
+                for (final (id, label) in const [
+                  ('total', '总流量'),
+                  ('speed', '实时速率'),
+                  ('conns', '连接数'),
+                ])
+                  _metricsSegmentPill(
+                    key: Key('metrics-sort-$id'),
+                    label: label,
+                    selected: _metricsSort == id,
+                    compact: true,
+                    palette: palette,
+                    onTap: () => _changeMetricsFilter(() => _metricsSort = id),
                   ),
               ],
             ),
@@ -518,10 +528,7 @@ extension _ConnectionsPageExt on _DashboardState {
                       selected: _domainMode == id,
                       compact: true,
                       palette: palette,
-                      onTap: () {
-                        _updateState(() => _domainMode = id);
-                        unawaited(_refreshMetrics());
-                      },
+                      onTap: () => _changeMetricsFilter(() => _domainMode = id),
                     ),
                 ],
               ),
@@ -536,22 +543,34 @@ extension _ConnectionsPageExt on _DashboardState {
                       selected: _metricsTab == id,
                       compact: true,
                       palette: palette,
-                      onTap: () {
-                        _updateState(() => _metricsTab = id);
-                        unawaited(_refreshMetrics());
-                      },
+                      onTap: () => _changeMetricsFilter(() => _metricsTab = id),
                     ),
                 ],
               ),
           ],
         ),
         const SizedBox(height: 10),
-        Text(
-          '共 ${items.length} 项 · 累计 ↑ ${formatBytes(totalUp)} · ↓ ${formatBytes(totalDown)} · 总计 ${formatBytes(totalUp + totalDown)}',
-          style: monoStyle(fontSize: 10.5, color: palette.textMuted),
-        ),
-        const SizedBox(height: 8),
-        if (items.isEmpty)
+        if (breakdown != null) ...[
+          Text(
+            '共 ${items.length} 项 · 累计 ↑ ${formatBytes(totalUp)} · ↓ ${formatBytes(totalDown)} · 总计 ${formatBytes(totalUp + totalDown)}',
+            style: monoStyle(fontSize: 10.5, color: palette.textMuted),
+          ),
+          const SizedBox(height: 8),
+        ],
+        if (breakdown == null)
+          _card(
+            _metricsBreakdownError != null
+                ? _metricsFailure(
+                    _metricsBreakdownError!,
+                    _refreshMetrics,
+                    palette,
+                  )
+                : Text(
+                    '正在加载排行…',
+                    style: TextStyle(fontSize: 11.5, color: palette.textMuted),
+                  ),
+          )
+        else if (items.isEmpty)
           _card(
             Text(
               '当前筛选条件下暂无流量统计记录',
@@ -573,7 +592,10 @@ extension _ConnectionsPageExt on _DashboardState {
                     ),
                     child: Row(
                       children: [
-                        Expanded(flex: 4, child: _columnLabel('对象 / 占比', palette)),
+                        Expanded(
+                          flex: 4,
+                          child: _columnLabel('对象 / 占比', palette),
+                        ),
                         Expanded(
                           flex: 2,
                           child: Align(
@@ -624,7 +646,18 @@ extension _ConnectionsPageExt on _DashboardState {
     required bool isOutbound,
   }) {
     final rawKey = '${item['key'] ?? ''}';
-    final displayKey = _metricsTab == 'scene' ? _sceneName(rawKey) : rawKey;
+    final displayKey = switch (_metricsTab) {
+      'outbound' => _outboundDisplayName(rawKey),
+      'scene' => _sceneName(rawKey),
+      _ => rawKey,
+    };
+    final failCount = _connInt(item['fail_count']);
+    final failure = failCount > 0
+        ? Text(
+            '$failCount 失败',
+            style: monoStyle(fontSize: 10, color: palette.amber),
+          )
+        : null;
     final sharePct = ((item['share_pct'] as num?) ?? 0).toDouble().clamp(
       0.0,
       100.0,
@@ -692,58 +725,64 @@ extension _ConnectionsPageExt on _DashboardState {
             ),
             if (!isOutbound && primaryOutbound.isNotEmpty) ...[
               const SizedBox(width: 6),
-              _microTag(primaryOutbound, palette.accent),
+              Flexible(child: _microTag(primaryOutbound, palette.accent)),
             ],
           ],
         ),
+        if (isOutbound && rawKey.isNotEmpty && displayKey != rawKey)
+          Tooltip(
+            message: rawKey,
+            child: Text(
+              rawKey,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: monoStyle(fontSize: 10, color: palette.textMuted),
+            ),
+          ),
         const SizedBox(height: 5),
         shareBar,
       ],
     );
 
+    final expanded = isOutbound && _expandedOutbound == rawKey;
     final billingRow = isOutbound
         ? Padding(
             padding: const EdgeInsets.only(top: 8),
-            child: Row(
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                Expanded(
-                  child: Text(
-                    '计费累计 ${formatBytes(billingTotal)}（↑ ${formatBytes(billingUp)} / ↓ ${formatBytes(billingDown)}）',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: monoStyle(fontSize: 10, color: palette.textMuted),
-                  ),
+                Text(
+                  '计费累计 ${formatBytes(billingTotal)}（↑ ${formatBytes(billingUp)} / ↓ ${formatBytes(billingDown)}）',
+                  style: monoStyle(fontSize: 10, color: palette.textMuted),
                 ),
-                const SizedBox(width: 8),
-                SizedBox(
-                  height: 24,
-                  child: OutlinedButton(
-                    key: Key('reset-billing-$rawKey'),
-                    onPressed: _busy ? null : () => _resetOutboundBilling(rawKey),
-                    style: OutlinedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(horizontal: 8),
-                      visualDensity: VisualDensity.compact,
-                      side: BorderSide(color: palette.borderStrong),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(6),
-                      ),
-                    ),
-                    child: Text(
-                      '重置计费',
-                      style: TextStyle(
-                        fontSize: 10,
-                        fontWeight: FontWeight.w600,
-                        color: palette.textSecondary,
-                      ),
-                    ),
-                  ),
+                _outboundAction(
+                  'outbound-view-conns-$rawKey',
+                  '查看连接',
+                  () => _jumpToConnections(outbound: rawKey),
+                  palette,
+                ),
+                _outboundAction(
+                  'outbound-toggle-detail-$rawKey',
+                  expanded ? '收起' : '明细',
+                  rawKey.trim().isEmpty
+                      ? null
+                      : () => _toggleOutboundDetail(rawKey),
+                  palette,
+                ),
+                _outboundAction(
+                  'reset-billing-$rawKey',
+                  '重置计费',
+                  _busy ? null : () => _resetOutboundBilling(rawKey),
+                  palette,
                 ),
               ],
             ),
           )
         : null;
 
-    return Container(
+    final row = Container(
       padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
       decoration: BoxDecoration(
         border: first ? null : Border(top: BorderSide(color: palette.border)),
@@ -822,6 +861,7 @@ extension _ConnectionsPageExt on _DashboardState {
                               color: palette.textSecondary,
                             ),
                           ),
+                          ?failure,
                           Text(
                             avgDial > 0 ? '$avgDial ms' : '—',
                             style: monoStyle(
@@ -838,6 +878,7 @@ extension _ConnectionsPageExt on _DashboardState {
                   ],
                 ),
                 ?billingRow,
+                if (expanded) _outboundDetailPanel(rawKey, desktop, palette),
               ],
             )
           : Column(
@@ -860,6 +901,7 @@ extension _ConnectionsPageExt on _DashboardState {
                         color: palette.textPrimary,
                       ),
                     ),
+                    ?failure,
                     Text(
                       '$activeConns 活 / $totalConns · ${avgDial > 0 ? '$avgDial ms' : '—'}',
                       style: monoStyle(fontSize: 10, color: palette.textMuted),
@@ -867,8 +909,184 @@ extension _ConnectionsPageExt on _DashboardState {
                   ],
                 ),
                 ?billingRow,
+                if (expanded) _outboundDetailPanel(rawKey, desktop, palette),
               ],
             ),
+    );
+    if (isOutbound || !_canJump(rawKey)) return row;
+    return InkWell(
+      onTap: () => _metricsTab == 'scene'
+          ? _jumpToConnections(scene: rawKey)
+          : _jumpToConnections(query: rawKey),
+      child: row,
+    );
+  }
+
+  bool _canJump(String key) => key.trim().isNotEmpty && key != '_other';
+
+  Widget _outboundAction(
+    String key,
+    String label,
+    VoidCallback? onPressed,
+    ZnetPalette palette,
+  ) => OutlinedButton(
+    key: Key(key),
+    onPressed: onPressed,
+    style: OutlinedButton.styleFrom(
+      foregroundColor: palette.textSecondary,
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+      minimumSize: const Size(0, 32),
+      visualDensity: VisualDensity.compact,
+      side: BorderSide(color: palette.borderStrong),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
+      textStyle: const TextStyle(fontSize: 10, fontWeight: FontWeight.w600),
+    ),
+    child: Text(label),
+  );
+
+  Widget _metricsFailure(
+    String message,
+    VoidCallback retry,
+    ZnetPalette palette,
+  ) => Wrap(
+    spacing: 8,
+    crossAxisAlignment: WrapCrossAlignment.center,
+    children: [
+      Text(message, style: TextStyle(fontSize: 11.5, color: palette.amber)),
+      TextButton(onPressed: retry, child: const Text('重试')),
+    ],
+  );
+
+  Widget _outboundDetailPanel(
+    String rawKey,
+    bool desktop,
+    ZnetPalette palette,
+  ) {
+    const dims = [
+      ('domain', '域名'),
+      ('root_domain', '根域名'),
+      ('ip', 'IP'),
+      ('process', '应用进程'),
+      ('peer', '对端'),
+    ];
+    final matches =
+        _outboundDetailFilter ==
+        (rawKey, _outboundDetailDim, _metricsRange, _metricsOrigin);
+    final data = matches ? _outboundDetailBreakdown : null;
+    final items = DaemonProtocol.objects(data?['items'] ?? const []);
+    final muted = TextStyle(fontSize: 11, color: palette.textMuted);
+    return Container(
+      margin: const EdgeInsets.only(top: 8),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: palette.surfaceHover,
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Wrap(
+            runSpacing: 6,
+            children: [
+              for (final (dim, label) in dims)
+                _metricsSegmentPill(
+                  key: Key('outbound-detail-dim-$dim'),
+                  label: label,
+                  compact: true,
+                  palette: palette,
+                  selected: _outboundDetailDim == dim,
+                  onTap: () {
+                    _updateState(() {
+                      _invalidateOutboundDetail();
+                      _outboundDetailDim = dim;
+                    });
+                    unawaited(_refreshOutboundDetail());
+                  },
+                ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text('占比为当前筛选明细合计', style: muted),
+          if (_metricsRange != 'session')
+            Text('历史中已合并到默认线路的 _other 流量无法还原。', style: muted),
+          const SizedBox(height: 6),
+          if (!matches ||
+              (_outboundDetailLoading &&
+                  data == null &&
+                  _outboundDetailError == null))
+            Text('正在加载线路明细…', style: muted)
+          else if (_outboundDetailError != null)
+            _metricsFailure(
+              _outboundDetailError!,
+              _refreshOutboundDetail,
+              palette,
+            )
+          else if (items.isEmpty)
+            Text('当前筛选条件下暂无线路明细', style: muted)
+          else
+            for (final item in items)
+              _outboundDetailRow(item, rawKey, desktop, palette),
+        ],
+      ),
+    );
+  }
+
+  Widget _outboundDetailRow(
+    Map<String, dynamic> item,
+    String rawKey,
+    bool desktop,
+    ZnetPalette palette,
+  ) {
+    final key = '${item['key'] ?? ''}';
+    final share = (item['share_pct'] as num?) ?? 0;
+    final speed = _connInt(item['up_bps']) + _connInt(item['down_bps']);
+    final total = _connInt(
+      item['total_bytes'] ??
+          (_connInt(item['bytes_up']) + _connInt(item['bytes_down'])),
+    );
+    final title = Row(
+      children: [
+        Expanded(
+          child: Tooltip(
+            message: key,
+            child: Text(
+              key,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: monoStyle(fontSize: 11, color: palette.textPrimary),
+            ),
+          ),
+        ),
+        const SizedBox(width: 6),
+        Text(
+          '${share.toStringAsFixed(1)}%',
+          style: monoStyle(fontSize: 10, color: palette.accent),
+        ),
+      ],
+    );
+    final stats = Text(
+      '${formatSpeed(speed)} · ${formatBytes(total)} · ${formatCompactCount(_connInt(item['total_conns']))} 连接',
+      style: monoStyle(fontSize: 10, color: palette.textSecondary),
+    );
+    final row = Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: desktop
+          ? Row(
+              children: [
+                Expanded(child: title),
+                const SizedBox(width: 16),
+                stats,
+              ],
+            )
+          : Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [title, const SizedBox(height: 3), stats],
+            ),
+    );
+    if (!_canJump(key)) return row;
+    return InkWell(
+      onTap: () => _jumpToConnections(outbound: rawKey, query: key),
+      child: row,
     );
   }
 
@@ -954,30 +1172,108 @@ extension _ConnectionsPageExt on _DashboardState {
     );
   }
 
+  Widget _connectionLine(
+    String ob,
+    String name,
+    ZnetPalette palette, {
+    required bool desktop,
+  }) {
+    final text = Text(
+      desktop ? name : '线路 $name',
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      textAlign: desktop ? TextAlign.left : TextAlign.right,
+      style: monoStyle(
+        fontSize: desktop ? 11 : 10,
+        color: desktop ? palette.accent : palette.textMuted,
+      ),
+    );
+    return ob.isEmpty ? text : Tooltip(message: ob, child: text);
+  }
+
+  Widget _connectionOutboundPill(
+    String ob,
+    String name,
+    int count,
+    ZnetPalette palette,
+  ) {
+    final pill = _metricsSegmentPill(
+      key: Key('conn-outbound-value-${Uri.encodeComponent(ob)}'),
+      label: '$name ($count)',
+      selected: _connOutboundFilter == ob,
+      compact: true,
+      palette: palette,
+      onTap: () => _updateState(() => _connOutboundFilter = ob),
+    );
+    return ob.isNotEmpty && name != ob
+        ? Tooltip(message: ob, child: pill)
+        : pill;
+  }
+
   Widget _connectionsListView(bool desktop, ZnetPalette palette) {
     final searchText = _connSearchController.text;
     final query = searchText.trim().toLowerCase();
     final source = _showClosedConns ? _closedConns : _conns;
-    final sceneExists =
-        _filter == 'all' || _scenes.any((scene) => scene['id'] == _filter);
-    final activeFilter = sceneExists ? _filter : 'all';
-    final visible = source
-        .where(
-          (conn) =>
-              (activeFilter == 'all' || conn['scene'] == activeFilter) &&
-              '${conn['target']} ${conn['scene']} ${conn['outbound']} ${conn['process_name'] ?? ''} ${conn['protocol'] ?? ''}'
-                  .toLowerCase()
-                  .contains(query),
-        )
-        .toList()
+    final selected = _connOutboundFilter;
+    final filtered = query.isNotEmpty || _filter != 'all' || selected != null;
+    final sort = _showClosedConns && _connSort == 'speed' ? 'time' : _connSort;
+    String outbound(Map<String, dynamic> conn) => '${conn['outbound'] ?? ''}';
+    final counts = <String, int>{?selected: 0};
+    for (final conn in source) {
+      final ob = outbound(conn);
+      counts[ob] = (counts[ob] ?? 0) + 1;
+    }
+    final names = {for (final ob in counts.keys) ob: _outboundDisplayName(ob)};
+    final lines = counts.keys.toList()
       ..sort((a, b) {
-        final timeKey = _showClosedConns ? 'closed_millis' : 'opened_millis';
-        final timeCmp = _connInt(b[timeKey] ?? b['opened_millis']).compareTo(
-          _connInt(a[timeKey] ?? a['opened_millis']),
-        );
-        if (timeCmp != 0) return timeCmp;
-        return _connInt(b['id']).compareTo(_connInt(a['id']));
+        final count = counts[b]!.compareTo(counts[a]!);
+        if (count != 0) return count;
+        final name = names[a]!.compareTo(names[b]!);
+        return name != 0 ? name : a.compareTo(b);
       });
+
+    int speed(Map<String, dynamic> row) =>
+        _connInt(row['speed_up_bps']) + _connInt(row['speed_down_bps']);
+    int bytes(Map<String, dynamic> row) =>
+        _connInt(row['bytes_up']) + _connInt(row['bytes_down']);
+    final visible =
+        source.where((conn) {
+          final ob = outbound(conn);
+          if (_filter != 'all' && conn['scene'] != _filter) return false;
+          if (selected != null && ob != selected) return false;
+          if (query.isEmpty) return true;
+          return [
+            conn['target'],
+            conn['domain'],
+            conn['dst_ip'],
+            conn['scene'],
+            ob,
+            names[ob],
+            conn['process_name'],
+            conn['protocol'],
+            conn['peer'],
+          ].whereType<Object>().join(' ').toLowerCase().contains(query);
+        }).toList()..sort((a, b) {
+          if (sort == 'speed') {
+            final cmp = speed(b).compareTo(speed(a));
+            if (cmp != 0) return cmp;
+          }
+          if (sort != 'time') {
+            final cmp = bytes(b).compareTo(bytes(a));
+            if (cmp != 0) return cmp;
+          }
+          final timeKey = _showClosedConns ? 'closed_millis' : 'opened_millis';
+          final timeCmp = _connInt(
+            b[timeKey] ?? b['opened_millis'],
+          ).compareTo(_connInt(a[timeKey] ?? a['opened_millis']));
+          if (timeCmp != 0) return timeCmp;
+          return _connInt(b['id']).compareTo(_connInt(a['id']));
+        });
+
+    void showClosed(bool closed) {
+      _updateState(() => _showClosedConns = closed);
+      if (closed) unawaited(_refreshMetrics());
+    }
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1040,9 +1336,7 @@ extension _ConnectionsPageExt on _DashboardState {
                   selected: !_showClosedConns,
                   compact: true,
                   palette: palette,
-                  onTap: () {
-                    _updateState(() => _showClosedConns = false);
-                  },
+                  onTap: () => showClosed(false),
                 ),
                 _metricsSegmentPill(
                   key: const Key('conns-mode-closed'),
@@ -1050,11 +1344,27 @@ extension _ConnectionsPageExt on _DashboardState {
                   selected: _showClosedConns,
                   compact: true,
                   palette: palette,
-                  onTap: () {
-                    _updateState(() => _showClosedConns = true);
-                    unawaited(_refreshMetrics());
-                  },
+                  onTap: () => showClosed(true),
                 ),
+              ],
+            ),
+            Wrap(
+              runSpacing: 4,
+              children: [
+                for (final (id, label) in const [
+                  ('time', '最新'),
+                  ('speed', '速率'),
+                  ('bytes', '流量'),
+                ])
+                  if (!_showClosedConns || id != 'speed')
+                    _metricsSegmentPill(
+                      key: Key('conns-sort-$id'),
+                      label: label,
+                      selected: sort == id,
+                      compact: true,
+                      palette: palette,
+                      onTap: () => _updateState(() => _connSort = id),
+                    ),
               ],
             ),
           ],
@@ -1065,9 +1375,30 @@ extension _ConnectionsPageExt on _DashboardState {
           child: Row(
             children: [
               _filterPill('all', '全部场景'),
+              if (_filter != 'all' &&
+                  !_scenes.any((scene) => scene['id'] == _filter))
+                _filterPill(_filter, _filter),
               ..._scenes.map(
                 (scene) => _filterPill('${scene['id']}', '${scene['name']}'),
               ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 8),
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Row(
+            children: [
+              _metricsSegmentPill(
+                key: const Key('conn-outbound-any'),
+                label: '全部线路',
+                selected: selected == null,
+                compact: true,
+                palette: palette,
+                onTap: () => _updateState(() => _connOutboundFilter = null),
+              ),
+              for (final ob in lines)
+                _connectionOutboundPill(ob, names[ob]!, counts[ob]!, palette),
             ],
           ),
         ),
@@ -1081,41 +1412,42 @@ extension _ConnectionsPageExt on _DashboardState {
         const SizedBox(height: 8),
         if (visible.isEmpty)
           _card(
-            Row(
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        '没有符合条件的连接',
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          color: palette.textMuted,
-                        ),
-                      ),
-                      if (source.isNotEmpty) ...[
-                        const SizedBox(height: 2),
-                        Text(
-                          '当前有 ${source.length} 条记录被筛选条件隐藏',
-                          style: TextStyle(
-                            fontSize: 10.5,
-                            color: palette.textMuted,
-                          ),
-                        ),
-                      ],
-                    ],
-                  ),
+                Text(
+                  '没有符合条件的连接',
+                  style: TextStyle(fontSize: 11.5, color: palette.textMuted),
                 ),
                 if (source.isNotEmpty)
-                  TextButton(
-                    key: const Key('connection-reset-filters'),
-                    onPressed: () {
-                      _connSearchController.clear();
-                      _updateState(() => _filter = 'all');
-                    },
-                    child: const Text('重置筛选'),
+                  Text(
+                    '当前有 ${source.length} 条记录被筛选条件隐藏',
+                    style: TextStyle(fontSize: 10.5, color: palette.textMuted),
                   ),
+                if (filtered || _showClosedConns) ...[
+                  Text(
+                    '已关闭记录仅保留最近 200 条',
+                    style: TextStyle(fontSize: 10.5, color: palette.textMuted),
+                  ),
+                  Wrap(
+                    children: [
+                      if (filtered)
+                        TextButton(
+                          key: const Key('connection-reset-filters'),
+                          onPressed: () => _updateState(() {
+                            _connSearchController.clear();
+                            _filter = 'all';
+                            _connOutboundFilter = null;
+                          }),
+                          child: const Text('重置筛选'),
+                        ),
+                      TextButton(
+                        onPressed: () => showClosed(!_showClosedConns),
+                        child: Text(_showClosedConns ? '返回活跃连接' : '查看已关闭记录'),
+                      ),
+                    ],
+                  ),
+                ],
               ],
             ),
           ),
@@ -1158,7 +1490,8 @@ extension _ConnectionsPageExt on _DashboardState {
                   final down = (conn['bytes_down'] as num?) ?? 0;
                   final upBps = (conn['speed_up_bps'] as num?) ?? 0;
                   final downBps = (conn['speed_down_bps'] as num?) ?? 0;
-                  final hasSpeed = !_showClosedConns && (upBps > 0 || downBps > 0);
+                  final hasSpeed =
+                      !_showClosedConns && (upBps > 0 || downBps > 0);
                   return Container(
                     padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
                     decoration: BoxDecoration(
@@ -1188,14 +1521,11 @@ extension _ConnectionsPageExt on _DashboardState {
                         ),
                         Expanded(
                           flex: 2,
-                          child: Text(
-                            '${conn['outbound'] ?? '默认'}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: monoStyle(
-                              fontSize: 11,
-                              color: palette.accent,
-                            ),
+                          child: _connectionLine(
+                            outbound(conn),
+                            names[outbound(conn)]!,
+                            palette,
+                            desktop: true,
                           ),
                         ),
                         Expanded(
@@ -1285,15 +1615,11 @@ extension _ConnectionsPageExt on _DashboardState {
                         _pill(_sceneName(conn['scene']), palette.accent),
                         const SizedBox(width: 8),
                         Expanded(
-                          child: Text(
-                            '线路 ${conn['outbound'] ?? '默认'}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            textAlign: TextAlign.right,
-                            style: monoStyle(
-                              fontSize: 10,
-                              color: palette.textMuted,
-                            ),
+                          child: _connectionLine(
+                            outbound(conn),
+                            names[outbound(conn)]!,
+                            palette,
+                            desktop: false,
                           ),
                         ),
                       ],

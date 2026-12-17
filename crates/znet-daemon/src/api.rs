@@ -305,6 +305,8 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         origin: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        outbound: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<usize>,
         #[serde(default)]
         sort: crate::metrics::BreakdownSort,
@@ -869,15 +871,19 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
             dim,
             range,
             origin,
+            outbound,
             limit,
             sort,
         } => {
             let now_ts = crate::metrics::engine::now_unix_secs();
-            let active = state.active_dim_counts();
+            let outbound_filter = outbound.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let origin_filter = crate::metrics::TrafficOrigin::parse_filter(origin.as_deref());
+            let active = state.active_dim_counts_filtered(outbound_filter, origin_filter);
             let query = crate::metrics::BreakdownQuery {
                 dim: *dim,
                 range: *range,
-                origin: crate::metrics::TrafficOrigin::parse_filter(origin.as_deref()),
+                origin: origin_filter,
+                outbound: outbound_filter.map(str::to_owned),
                 limit: limit.unwrap_or(50),
                 sort: *sort,
             };
@@ -1412,10 +1418,13 @@ async fn dispatch_shared(state: std::sync::Arc<DaemonState>, request: Request) -
         }
         let result = match request {
             Request::UpdateCheck => state.updater.start_check(config),
-            Request::UpdateDownload {platform} => state.updater.start_download(platform),
+            Request::UpdateDownload { platform } => state.updater.start_download(platform),
             _ => unreachable!(),
         };
-        return match result {Ok(()) => update_response(&state), Err(e) => Response::err(e)};
+        return match result {
+            Ok(()) => update_response(&state),
+            Err(e) => Response::err(e),
+        };
     }
     if matches!(request, Request::ResetNetwork) {
         return reset_network_async(state).await;
@@ -1857,7 +1866,6 @@ pub fn decode_response(line: &str) -> NetResult<Response> {
         .map_err(|err| NetError::Protocol(format!("decode response: {err}")))
 }
 
-
 fn update_config(state: &DaemonState) -> znet_updater::UpdateConfig {
     state
         .runtime()
@@ -1873,6 +1881,24 @@ fn update_response(state: &DaemonState) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn breakdown_request_accepts_old_and_new_outbound_forms() {
+        let old: Request =
+            serde_json::from_value(serde_json::json!({"cmd":"metrics-breakdown","dim":"domain"}))
+                .unwrap();
+        assert!(matches!(
+            old,
+            Request::MetricsBreakdown { outbound: None, .. }
+        ));
+        let new: Request = serde_json::from_value(
+            serde_json::json!({"cmd":"metrics-breakdown","dim":"domain","outbound":"A"}),
+        )
+        .unwrap();
+        assert!(
+            matches!(new, Request::MetricsBreakdown { outbound: Some(ref ob), .. } if ob == "A")
+        );
+    }
     use crate::config::ZnetConfig;
     use crate::runtime::Runtime;
     use std::sync::Arc;
@@ -1932,10 +1958,12 @@ mod tests {
             ("streams", -1, SPEEDTEST_STREAMS_ERROR),
             ("streams", 256, SPEEDTEST_STREAMS_ERROR),
         ] {
-            let line = format!(
-                r#"{{"cmd":"net-speedtest","target":"10.0.0.2","{field}":{value}}}"#,
-            );
-            assert!(decode_request(&line).unwrap_err().to_string().contains(error));
+            let line =
+                format!(r#"{{"cmd":"net-speedtest","target":"10.0.0.2","{field}":{value}}}"#,);
+            assert!(decode_request(&line)
+                .unwrap_err()
+                .to_string()
+                .contains(error));
         }
         for (target, duration_secs, streams, error) in [
             (" ", 3, 4, "不能为空"),
@@ -1966,21 +1994,62 @@ mod tests {
 
     #[test]
     fn update_controls_persist_and_old_config_defaults() {
-        let path=std::env::temp_dir().join(format!("znet-update-api-{}.toml",std::process::id()));
-        let state=configured_state(path.clone());
-        assert_eq!(state.runtime().unwrap().config().update,znet_updater::UpdateConfig::default());
-        let mut config=znet_updater::UpdateConfig {channel:"beta".into(),auto_check:false,feed_url:"https://mirror.test/beta.json".into(),..Default::default()};
-        let request=Request::UpdateConfigSet {config:config.clone()};
-        assert!(handle(&state,&request).ok);
-        assert_eq!(ZnetConfig::load_validated(&path).unwrap().update,config);
-        assert!(handle(&state,&Request::UpdateIgnore {version:Some("2.0.0".into())}).ok);
-        assert_eq!(handle(&state,&Request::UpdateStatus).data.unwrap()["config"]["ignored_version"],"2.0.0");
-        assert!(handle(&state,&Request::UpdateCancel).ok);
-        config.channel="bad".into();assert!(!handle(&state,&Request::UpdateConfigSet {config}).ok);
-        assert!(!handle(&state,&Request::UpdateIgnore {version:Some("bad".into())}).ok);
-        let status=handle(&state,&Request::Status).data.unwrap();
-        assert_eq!(status["version"],znet_updater::VERSION);assert_eq!(status["git_sha"],znet_updater::GIT_SHA);assert_eq!(status["build_target"],znet_updater::BUILD_TARGET);
-        for raw in [r#"{"cmd":"update-check"}"#,r#"{"cmd":"update-status"}"#,r#"{"cmd":"update-download"}"#,r#"{"cmd":"update-cancel"}"#,r#"{"cmd":"update-ignore","version":null}"#] {assert!(decode_request(raw).is_ok());}
+        let path =
+            std::env::temp_dir().join(format!("znet-update-api-{}.toml", std::process::id()));
+        let state = configured_state(path.clone());
+        assert_eq!(
+            state.runtime().unwrap().config().update,
+            znet_updater::UpdateConfig::default()
+        );
+        let mut config = znet_updater::UpdateConfig {
+            channel: "beta".into(),
+            auto_check: false,
+            feed_url: "https://mirror.test/beta.json".into(),
+            ..Default::default()
+        };
+        let request = Request::UpdateConfigSet {
+            config: config.clone(),
+        };
+        assert!(handle(&state, &request).ok);
+        assert_eq!(ZnetConfig::load_validated(&path).unwrap().update, config);
+        assert!(
+            handle(
+                &state,
+                &Request::UpdateIgnore {
+                    version: Some("2.0.0".into())
+                }
+            )
+            .ok
+        );
+        assert_eq!(
+            handle(&state, &Request::UpdateStatus).data.unwrap()["config"]["ignored_version"],
+            "2.0.0"
+        );
+        assert!(handle(&state, &Request::UpdateCancel).ok);
+        config.channel = "bad".into();
+        assert!(!handle(&state, &Request::UpdateConfigSet { config }).ok);
+        assert!(
+            !handle(
+                &state,
+                &Request::UpdateIgnore {
+                    version: Some("bad".into())
+                }
+            )
+            .ok
+        );
+        let status = handle(&state, &Request::Status).data.unwrap();
+        assert_eq!(status["version"], znet_updater::VERSION);
+        assert_eq!(status["git_sha"], znet_updater::GIT_SHA);
+        assert_eq!(status["build_target"], znet_updater::BUILD_TARGET);
+        for raw in [
+            r#"{"cmd":"update-check"}"#,
+            r#"{"cmd":"update-status"}"#,
+            r#"{"cmd":"update-download"}"#,
+            r#"{"cmd":"update-cancel"}"#,
+            r#"{"cmd":"update-ignore","version":null}"#,
+        ] {
+            assert!(decode_request(raw).is_ok());
+        }
         std::fs::remove_file(path).unwrap();
     }
 
@@ -3176,10 +3245,8 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
 
     #[tokio::test]
     async fn set_latency_first_and_kcp_proxy_persist_and_bump_overlay_generation() {
-        let path = std::env::temp_dir().join(format!(
-            "znet-overlay-tuning-{}.toml",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("znet-overlay-tuning-{}.toml", std::process::id()));
         let state = std::sync::Arc::new(configured_state(path.clone()));
         assert!(!state.status().latency_first);
         assert!(!state.status().enable_kcp_proxy);

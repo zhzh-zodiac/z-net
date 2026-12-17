@@ -302,7 +302,8 @@ impl MetricsStore {
         )?;
 
         // 2. 分层 TTL 清理。
-        let minutely_cutoff = now_ts.saturating_sub(cfg.minutely_retention_hours.saturating_mul(3600));
+        let minutely_cutoff =
+            now_ts.saturating_sub(cfg.minutely_retention_hours.saturating_mul(3600));
         let hourly_cutoff = now_ts.saturating_sub(cfg.hourly_retention_days.saturating_mul(86400));
         let daily_cutoff = now_ts.saturating_sub(cfg.daily_retention_days.saturating_mul(86400));
 
@@ -322,7 +323,8 @@ impl MetricsStore {
         tx.commit()?;
 
         // 3. 轻量增量空间回收 + WAL 截断。
-        let _ = conn.execute_batch("PRAGMA incremental_vacuum(200); PRAGMA wal_checkpoint(TRUNCATE);");
+        let _ =
+            conn.execute_batch("PRAGMA incremental_vacuum(200); PRAGMA wal_checkpoint(TRUNCATE);");
         drop(conn);
 
         // 4. 磁盘体积硬配额保护（Quota Guard）。
@@ -342,7 +344,8 @@ impl MetricsStore {
         }
 
         let conn = self.conn.lock().unwrap();
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA incremental_vacuum(500);");
+        let _ =
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA incremental_vacuum(500);");
         drop(conn);
         if self.db_size_bytes() <= high_water {
             return Ok(());
@@ -356,7 +359,8 @@ impl MetricsStore {
                 "DELETE FROM traffic_minutely WHERE bucket_ts < ?1",
                 params![cutoff as i64],
             )?;
-            let _ = conn.execute_batch("PRAGMA incremental_vacuum(500); PRAGMA wal_checkpoint(TRUNCATE);");
+            let _ = conn
+                .execute_batch("PRAGMA incremental_vacuum(500); PRAGMA wal_checkpoint(TRUNCATE);");
         }
         if self.db_size_bytes() <= high_water {
             return Ok(());
@@ -386,7 +390,8 @@ impl MetricsStore {
                 params![cutoff as i64, OTHER_BUCKET_KEY],
             )?;
             tx.commit()?;
-            let _ = conn.execute_batch("PRAGMA incremental_vacuum(1000); PRAGMA wal_checkpoint(TRUNCATE);");
+            let _ = conn
+                .execute_batch("PRAGMA incremental_vacuum(1000); PRAGMA wal_checkpoint(TRUNCATE);");
         }
         if self.db_size_bytes() <= high_water {
             return Ok(());
@@ -410,7 +415,8 @@ impl MetricsStore {
                 "DELETE FROM traffic_daily WHERE day_ts <= ?1",
                 params![oldest_day + 7 * 86400],
             )?;
-            let _ = conn.execute_batch("PRAGMA incremental_vacuum(1000); PRAGMA wal_checkpoint(TRUNCATE);");
+            let _ = conn
+                .execute_batch("PRAGMA incremental_vacuum(1000); PRAGMA wal_checkpoint(TRUNCATE);");
         }
         Ok(())
     }
@@ -435,6 +441,7 @@ impl MetricsStore {
         dim: MetricDimension,
         range: TimeRange,
         origin: Option<TrafficOrigin>,
+        outbound: Option<&str>,
         now_ts: u64,
     ) -> rusqlite::Result<Vec<StoredBreakdownRow>> {
         let conn = self.conn.lock().unwrap();
@@ -448,18 +455,23 @@ impl MetricsStore {
         };
 
         // 30 天以内直接查 traffic_hourly（含今天最新数据），兼顾实时性与完整度。
-        let sql = if origin.is_some() {
-            "SELECT dim_key, SUM(bytes_up), SUM(bytes_down), SUM(conn_count), SUM(fail_count),
-                    MAX(CASE WHEN outbound != '' THEN outbound ELSE NULL END)
-             FROM traffic_hourly
-             WHERE bucket_ts >= ?1 AND dim_type = ?2 AND origin = ?3
-             GROUP BY dim_key"
-        } else {
-            "SELECT dim_key, SUM(bytes_up), SUM(bytes_down), SUM(conn_count), SUM(fail_count),
-                    MAX(CASE WHEN outbound != '' THEN outbound ELSE NULL END)
-             FROM traffic_hourly
-             WHERE bucket_ts >= ?1 AND dim_type = ?2
-             GROUP BY dim_key"
+        let sql = match (origin, outbound) {
+            (Some(_), Some(_)) => {
+                if dim == MetricDimension::Outbound {
+                    "SELECT dim_key, SUM(bytes_up), SUM(bytes_down), SUM(conn_count), SUM(fail_count), MAX(CASE WHEN outbound != '' THEN outbound ELSE NULL END) FROM traffic_hourly WHERE bucket_ts >= ?1 AND dim_type = ?2 AND origin = ?3 AND dim_key = ?4 GROUP BY dim_key"
+                } else {
+                    "SELECT dim_key, SUM(bytes_up), SUM(bytes_down), SUM(conn_count), SUM(fail_count), MAX(CASE WHEN outbound != '' THEN outbound ELSE NULL END) FROM traffic_hourly WHERE bucket_ts >= ?1 AND dim_type = ?2 AND origin = ?3 AND outbound = ?4 GROUP BY dim_key"
+                }
+            }
+            (None, Some(_)) => {
+                if dim == MetricDimension::Outbound {
+                    "SELECT dim_key, SUM(bytes_up), SUM(bytes_down), SUM(conn_count), SUM(fail_count), MAX(CASE WHEN outbound != '' THEN outbound ELSE NULL END) FROM traffic_hourly WHERE bucket_ts >= ?1 AND dim_type = ?2 AND dim_key = ?3 GROUP BY dim_key"
+                } else {
+                    "SELECT dim_key, SUM(bytes_up), SUM(bytes_down), SUM(conn_count), SUM(fail_count), MAX(CASE WHEN outbound != '' THEN outbound ELSE NULL END) FROM traffic_hourly WHERE bucket_ts >= ?1 AND dim_type = ?2 AND outbound = ?3 GROUP BY dim_key"
+                }
+            }
+            (Some(_), None) => "SELECT dim_key, SUM(bytes_up), SUM(bytes_down), SUM(conn_count), SUM(fail_count), MAX(CASE WHEN outbound != '' THEN outbound ELSE NULL END) FROM traffic_hourly WHERE bucket_ts >= ?1 AND dim_type = ?2 AND origin = ?3 GROUP BY dim_key",
+            (None, None) => "SELECT dim_key, SUM(bytes_up), SUM(bytes_down), SUM(conn_count), SUM(fail_count), MAX(CASE WHEN outbound != '' THEN outbound ELSE NULL END) FROM traffic_hourly WHERE bucket_ts >= ?1 AND dim_type = ?2 GROUP BY dim_key",
         };
 
         let mut rows_out = Vec::new();
@@ -475,7 +487,20 @@ impl MetricsStore {
             })
         };
 
-        if let Some(orig) = origin {
+        if let (Some(orig), Some(ob)) = (origin, outbound) {
+            let iter = stmt.query_map(
+                params![since_ts as i64, dim.as_str(), orig.as_str(), ob],
+                map_row,
+            )?;
+            for item in iter {
+                rows_out.push(item?);
+            }
+        } else if let Some(ob) = outbound {
+            let iter = stmt.query_map(params![since_ts as i64, dim.as_str(), ob], map_row)?;
+            for item in iter {
+                rows_out.push(item?);
+            }
+        } else if let Some(orig) = origin {
             let iter = stmt.query_map(
                 params![since_ts as i64, dim.as_str(), orig.as_str()],
                 map_row,
@@ -547,16 +572,17 @@ impl MetricsStore {
                          GROUP BY hr ORDER BY hr ASC",
                     )?;
                     let mut pts = Vec::new();
-                    let iter = stmt.query_map(params![since as i64, scope_type, scope_key], |r| {
-                        Ok(HistoryPoint {
-                            bucket_ts: r.get::<_, i64>(0)?.max(0) as u64,
-                            bytes_up: r.get::<_, i64>(1)?.max(0) as u64,
-                            bytes_down: r.get::<_, i64>(2)?.max(0) as u64,
-                            peak_up_bps: r.get::<_, i64>(3)?.max(0) as u64,
-                            peak_down_bps: r.get::<_, i64>(4)?.max(0) as u64,
-                            conn_count: r.get::<_, i64>(5)?.max(0) as u64,
-                        })
-                    })?;
+                    let iter =
+                        stmt.query_map(params![since as i64, scope_type, scope_key], |r| {
+                            Ok(HistoryPoint {
+                                bucket_ts: r.get::<_, i64>(0)?.max(0) as u64,
+                                bytes_up: r.get::<_, i64>(1)?.max(0) as u64,
+                                bytes_down: r.get::<_, i64>(2)?.max(0) as u64,
+                                peak_up_bps: r.get::<_, i64>(3)?.max(0) as u64,
+                                peak_down_bps: r.get::<_, i64>(4)?.max(0) as u64,
+                                conn_count: r.get::<_, i64>(5)?.max(0) as u64,
+                            })
+                        })?;
                     for p in iter {
                         pts.push(p?);
                     }
@@ -569,16 +595,17 @@ impl MetricsStore {
                          GROUP BY bucket_ts ORDER BY bucket_ts ASC",
                     )?;
                     let mut pts = Vec::new();
-                    let iter = stmt.query_map(params![since as i64, scope_type, scope_key], |r| {
-                        Ok(HistoryPoint {
-                            bucket_ts: r.get::<_, i64>(0)?.max(0) as u64,
-                            bytes_up: r.get::<_, i64>(1)?.max(0) as u64,
-                            bytes_down: r.get::<_, i64>(2)?.max(0) as u64,
-                            peak_up_bps: 0,
-                            peak_down_bps: 0,
-                            conn_count: r.get::<_, i64>(5)?.max(0) as u64,
-                        })
-                    })?;
+                    let iter =
+                        stmt.query_map(params![since as i64, scope_type, scope_key], |r| {
+                            Ok(HistoryPoint {
+                                bucket_ts: r.get::<_, i64>(0)?.max(0) as u64,
+                                bytes_up: r.get::<_, i64>(1)?.max(0) as u64,
+                                bytes_down: r.get::<_, i64>(2)?.max(0) as u64,
+                                peak_up_bps: 0,
+                                peak_down_bps: 0,
+                                conn_count: r.get::<_, i64>(5)?.max(0) as u64,
+                            })
+                        })?;
                     for p in iter {
                         pts.push(p?);
                     }
@@ -614,7 +641,9 @@ impl MetricsStore {
     }
 
     /// 读取全部线路可重置计费计数器。
-    pub fn load_billing_counters(&self) -> rusqlite::Result<HashMap<String, OutboundBillingCounter>> {
+    pub fn load_billing_counters(
+        &self,
+    ) -> rusqlite::Result<HashMap<String, OutboundBillingCounter>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT outbound, bytes_up, bytes_down, reset_at FROM outbound_billing_counters",
@@ -638,7 +667,12 @@ impl MetricsStore {
     }
 
     /// 执行手动重置或清空。
-    pub fn reset(&self, target: ResetTarget, key: Option<&str>, now_ts: u64) -> rusqlite::Result<()> {
+    pub fn reset(
+        &self,
+        target: ResetTarget,
+        key: Option<&str>,
+        now_ts: u64,
+    ) -> rusqlite::Result<()> {
         let conn = self.conn.lock().unwrap();
         match target {
             ResetTarget::ClosedConns => {}
@@ -747,13 +781,37 @@ mod tests {
         store.flush_batch(&batch).unwrap();
 
         let rows = store
-            .query_breakdown(MetricDimension::Domain, TimeRange::Days7, None, now)
+            .query_breakdown(MetricDimension::Domain, TimeRange::Days7, None, None, now)
             .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].key, "openai.com");
         assert_eq!(rows[0].bytes_up, 3072);
         assert_eq!(rows[0].bytes_down, 12288);
         assert_eq!(rows[0].fail_count, 1);
+
+        assert_eq!(
+            store
+                .query_breakdown(
+                    MetricDimension::Domain,
+                    TimeRange::Days7,
+                    Some(TrafficOrigin::Local),
+                    Some("OpenClash"),
+                    now
+                )
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(store
+            .query_breakdown(
+                MetricDimension::Domain,
+                TimeRange::Days7,
+                Some(TrafficOrigin::Local),
+                Some("other"),
+                now
+            )
+            .unwrap()
+            .is_empty());
 
         let billing = store.load_billing_counters().unwrap();
         assert_eq!(billing["OpenClash"].bytes_down, 12288);
@@ -770,14 +828,14 @@ mod tests {
         assert_eq!(billing2["OpenClash"].bytes_up, 0);
         assert_eq!(billing2["OpenClash"].bytes_down, 0);
         let rows_after = store
-            .query_breakdown(MetricDimension::Domain, TimeRange::Days7, None, now)
+            .query_breakdown(MetricDimension::Domain, TimeRange::Days7, None, None, now)
             .unwrap();
         assert_eq!(rows_after[0].bytes_down, 12288);
 
         // Reset history clears tables.
         store.reset(ResetTarget::History, None, now).unwrap();
         let rows_empty = store
-            .query_breakdown(MetricDimension::Domain, TimeRange::Days7, None, now)
+            .query_breakdown(MetricDimension::Domain, TimeRange::Days7, None, None, now)
             .unwrap();
         assert!(rows_empty.is_empty());
     }

@@ -666,12 +666,25 @@ impl ConnectionRegistry {
 
     /// 统计当前各维度的活跃连接数（供 `metrics-breakdown` 使用）。
     pub fn active_dim_counts(&self) -> ActiveDimCounts {
+        self.active_dim_counts_filtered(None, None)
+    }
+
+    pub fn active_dim_counts_filtered(
+        &self,
+        outbound: Option<&str>,
+        origin: Option<TrafficOrigin>,
+    ) -> ActiveDimCounts {
         let inner = self.inner.lock().unwrap();
         let mut counts = ActiveDimCounts {
-            total: inner.entries.len(),
             ..Default::default()
         };
         for entry in inner.entries.values() {
+            if outbound.is_some_and(|ob| entry.record.outbound.as_deref() != Some(ob))
+                || origin.is_some_and(|orig| entry.record.origin != orig)
+            {
+                continue;
+            }
+            counts.total += 1;
             if let Some(ob) = entry.record.outbound.as_deref().filter(|s| !s.is_empty()) {
                 *counts.outbound.entry(ob.to_owned()).or_default() += 1;
             }
@@ -845,6 +858,34 @@ fn now_millis() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_counts_filter_outbound_and_record_origin() {
+        let (registry, _) = registry();
+        for (ob, origin) in [
+            ("A", TrafficOrigin::Local),
+            ("A", TrafficOrigin::Shared),
+            ("B", TrafficOrigin::Shared),
+        ] {
+            registry.register(
+                ConnectionRecord::new("same.example:443")
+                    .with_domain("same.example")
+                    .with_outbound(ob)
+                    .with_origin(origin),
+            );
+        }
+        assert_eq!(registry.active_dim_counts().total, 3);
+        let filtered = registry.active_dim_counts_filtered(Some("A"), Some(TrafficOrigin::Shared));
+        assert_eq!(filtered.total, 1);
+        assert_eq!(filtered.domain["same.example"], 1);
+        assert_eq!(filtered.outbound["A"], 1);
+        assert_eq!(
+            registry
+                .active_dim_counts_filtered(Some("B"), Some(TrafficOrigin::Local))
+                .total,
+            0
+        );
+    }
 
     fn registry() -> (ConnectionRegistry, Arc<RecordingDnsPurge>) {
         let purge = Arc::new(RecordingDnsPurge::default());

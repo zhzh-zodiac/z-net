@@ -164,7 +164,18 @@ class _DashboardState extends State<Dashboard> {
   List<Map<String, dynamic>> _subscriptions = [];
   Map<String, dynamic>? _metricsOverview;
   Map<String, dynamic>? _metricsBreakdown;
-  (String, String, String, String)? _metricsBreakdownFilter;
+  (String, String, String, String, String)? _metricsBreakdownFilter;
+  String? _metricsBreakdownError;
+  String _metricsSort = 'total';
+  String? _connOutboundFilter;
+  String _connSort = 'time';
+  String? _expandedOutbound;
+  String _outboundDetailDim = 'domain';
+  Map<String, dynamic>? _outboundDetailBreakdown;
+  (String, String, String, String)? _outboundDetailFilter;
+  bool _outboundDetailLoading = false;
+  String? _outboundDetailError;
+  int _outboundDetailGeneration = 0;
 
   Map<String, Map<String, dynamic>> _outboundMetrics = {};
   List<Map<String, dynamic>> _closedConns = [];
@@ -350,6 +361,7 @@ class _DashboardState extends State<Dashboard> {
     ++_speedtestSeq;
     _demo = useDemo;
     _client = client;
+    _resetMetricsClient();
     _speedtestRunningKey = null;
     _speedtestResults.clear();
     _status = {};
@@ -534,13 +546,118 @@ class _DashboardState extends State<Dashboard> {
     }
   }
 
-  (String, String, String, String) get _metricsFilter =>
-      (_metricsTab, _metricsRange, _metricsOrigin, _domainMode);
+  (String, String, String, String, String) get _metricsFilter =>
+      (_metricsTab, _metricsRange, _metricsOrigin, _domainMode, _metricsSort);
+
+  void _resetMetricsClient() {
+    _metricsOverview = null;
+    _metricsBreakdown = null;
+    _metricsBreakdownFilter = null;
+    _metricsBreakdownError = null;
+    _outboundMetrics = {};
+    _closedConns = [];
+    _conns = [];
+    _expandedOutbound = null;
+    _invalidateOutboundDetail();
+  }
+
+  void _invalidateOutboundDetail() {
+    ++_outboundDetailGeneration;
+    _outboundDetailBreakdown = null;
+    _outboundDetailFilter = null;
+    _outboundDetailLoading = false;
+    _outboundDetailError = null;
+  }
+
+  void _changeMetricsFilter(VoidCallback change) {
+    setState(() {
+      final old = _metricsFilter;
+      change();
+      if (old == _metricsFilter) return;
+      _metricsBreakdownError = null;
+      if (old.$1 != _metricsTab) _expandedOutbound = null;
+      if (old.$1 != _metricsTab ||
+          old.$2 != _metricsRange ||
+          old.$3 != _metricsOrigin ||
+          old.$4 != _domainMode) {
+        _invalidateOutboundDetail();
+      }
+    });
+    unawaited(_refreshMetrics());
+  }
+
+  void _toggleOutboundDetail(String outboundKey) {
+    if (outboundKey.trim().isEmpty) return;
+    setState(() {
+      _invalidateOutboundDetail();
+      _expandedOutbound = _expandedOutbound == outboundKey ? null : outboundKey;
+    });
+    if (_expandedOutbound != null) unawaited(_refreshOutboundDetail());
+  }
+
+  Future<void> _refreshOutboundDetail({bool silent = false}) async {
+    final rawKey = _expandedOutbound;
+    if (rawKey == null || (silent && _outboundDetailLoading)) return;
+    final ob = rawKey.trim();
+    final filter = (rawKey, _outboundDetailDim, _metricsRange, _metricsOrigin);
+    final generation = ++_outboundDetailGeneration;
+    setState(() {
+      _outboundDetailFilter = filter;
+      _outboundDetailLoading = true;
+      if (!silent) _outboundDetailError = null;
+    });
+    Map<String, dynamic>? response;
+    String? error;
+    try {
+      response = await _client.metricsBreakdown(
+        dim: _outboundDetailDim,
+        range: _metricsRange,
+        origin: _metricsOrigin == 'all' ? null : _metricsOrigin,
+        outbound: ob,
+      );
+    } catch (e) {
+      error = '加载线路明细失败：$e';
+    }
+    if (!mounted ||
+        generation != _outboundDetailGeneration ||
+        filter != _outboundDetailFilter) {
+      return;
+    }
+    // 旧 daemon 会忽略未知参数，只有回显线路才可以使用响应。
+    if (error == null && response?['outbound'] != ob) {
+      error = '当前 daemon 版本不支持按线路下钻，请升级后重试';
+    }
+    setState(() {
+      _outboundDetailLoading = false;
+      _outboundDetailError = error;
+      _outboundDetailBreakdown = error == null ? response : null;
+    });
+  }
+
+  void _jumpToConnections({String? outbound, String? scene, String? query}) {
+    _changeMetricsFilter(() {
+      _metricsTab = 'connections';
+      _showClosedConns = false;
+      _connOutboundFilter = outbound;
+      _filter = scene ?? 'all';
+      _connSearchController.text = query ?? '';
+    });
+  }
+
+  String _outboundDisplayName(String? rawKey) {
+    if (rawKey == null || rawKey.trim().isEmpty) return '默认';
+    final title = _targetLabel(rawKey).title;
+    return title.trim().isEmpty ? rawKey : title;
+  }
 
   Future<void> _refreshMetrics() async {
     final generation = ++_metricsGeneration;
     final filter = _metricsFilter;
-    final (tab, range, originFilter, domainMode) = filter;
+    final (tab, range, originFilter, domainMode, sort) = filter;
+    final client = _client;
+    if (tab == 'outbound' && _expandedOutbound != null) {
+      unawaited(_refreshOutboundDetail(silent: true));
+    }
     final origin = originFilter == 'all' ? null : originFilter;
     final dim = tab == 'domain' ? domainMode : tab;
     final loadClosed = _showClosedConns || (_page == 2 && tab == 'connections');
@@ -551,21 +668,29 @@ class _DashboardState extends State<Dashboard> {
         tab == 'scene' ||
         tab == 'peer';
 
+    final reuseOutbound =
+        isBreakdownTab &&
+        dim == 'outbound' &&
+        range == 'session' &&
+        origin == null &&
+        sort == 'total';
+    String? breakdownError;
     Map<String, dynamic>? overview;
     Map<String, dynamic>? breakdown;
     Map<String, Map<String, dynamic>>? outboundMap;
     List<Map<String, dynamic>>? closed;
 
     try {
-      overview = await _client.metricsOverview(seriesSecs: 60);
+      overview = await client.metricsOverview(seriesSecs: 60);
     } catch (_) {
       // 老版 daemon 不支持监控命令时静默降级，不影响主控台与连接列表。
     }
 
     try {
-      final ob = await _client.metricsBreakdown(
+      final ob = await client.metricsBreakdown(
         dim: 'outbound',
         range: 'session',
+        sort: 'total',
         limit: 50,
       );
       final items = DaemonProtocol.objects(ob['items'] ?? const []);
@@ -573,28 +698,28 @@ class _DashboardState extends State<Dashboard> {
         for (final item in items)
           if (item['key'] is String) item['key'] as String: item,
       };
-      if (isBreakdownTab &&
-          dim == 'outbound' &&
-          range == 'session' &&
-          origin == null) {
-        breakdown = ob;
-      }
-    } catch (_) {}
+      if (reuseOutbound) breakdown = ob;
+    } catch (e) {
+      if (reuseOutbound) breakdownError = '加载排行失败：$e';
+    }
 
-    if (isBreakdownTab && breakdown == null) {
+    if (isBreakdownTab && !reuseOutbound) {
       try {
-        breakdown = await _client.metricsBreakdown(
+        breakdown = await client.metricsBreakdown(
           dim: dim,
           range: range,
           origin: origin,
+          sort: sort,
           limit: 50,
         );
-      } catch (_) {}
+      } catch (e) {
+        breakdownError = '加载排行失败：$e';
+      }
     }
 
     if (loadClosed) {
       try {
-        closed = await _client.closedConns(limit: 200);
+        closed = await client.closedConns(limit: 200);
       } catch (_) {}
     }
 
@@ -606,9 +731,10 @@ class _DashboardState extends State<Dashboard> {
     setState(() {
       if (overview != null) _metricsOverview = overview;
       if (outboundMap != null) _outboundMetrics = outboundMap;
-      if (breakdown != null) {
+      if (isBreakdownTab) {
         _metricsBreakdown = breakdown;
-        _metricsBreakdownFilter = filter;
+        _metricsBreakdownFilter = breakdown == null ? null : filter;
+        _metricsBreakdownError = breakdownError;
       }
       if (closed != null) _closedConns = closed;
     });
@@ -671,10 +797,7 @@ class _DashboardState extends State<Dashboard> {
       _status = {};
       _snapshot = null;
       _groups = [];
-      _metricsOverview = null;
-      _metricsBreakdown = null;
-      _outboundMetrics = {};
-      _closedConns = [];
+      _resetMetricsClient();
     });
     await _refresh();
     _toast(value ? '已进入演示模式' : '已返回本机 daemon');

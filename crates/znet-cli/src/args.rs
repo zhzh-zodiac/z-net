@@ -169,6 +169,7 @@ pub enum Command {
         dim: MetricDimension,
         range: TimeRange,
         origin: Option<String>,
+        outbound: Option<String>,
         limit: Option<usize>,
         sort: BreakdownSort,
     },
@@ -283,7 +284,7 @@ znet-cli - z-net 控制与压测工具
   znet-cli metrics [overview] [--secs <秒>]
                                         查看实时流量监控总览与波形
   znet-cli metrics breakdown [--dim peer|outbound|scene|domain|root_domain|ip|process]
-                             [--range session|today|7d|30d] [--origin local|shared]
+                             [--range session|today|7d|30d] [--origin local|shared] [--outbound <name>]
                              [--sort total|speed|up|down|conns] [--limit <N>]
                                         查看多维流量排行榜
   znet-cli metrics history [--scope total|outbound|scene|peer] [--key <键>]
@@ -881,7 +882,14 @@ fn parse_metrics(rest: &[String]) -> Result<Command, UsageError> {
         Some("breakdown") => {
             let flags = Flags::parse(
                 &rest[1..],
-                &["--dim", "--range", "--origin", "--sort", "--limit"],
+                &[
+                    "--dim",
+                    "--range",
+                    "--origin",
+                    "--outbound",
+                    "--sort",
+                    "--limit",
+                ],
             )?;
             let dim = match flags.single("--dim")? {
                 Some(raw) => parse_metrics_dim(&raw)?,
@@ -892,6 +900,7 @@ fn parse_metrics(rest: &[String]) -> Result<Command, UsageError> {
                 None => TimeRange::Session,
             };
             let origin = flags.single("--origin")?;
+            let outbound = flags.single("--outbound")?;
             let sort = match flags.single("--sort")? {
                 Some(raw) => parse_metrics_sort(&raw)?,
                 None => BreakdownSort::Total,
@@ -907,6 +916,7 @@ fn parse_metrics(rest: &[String]) -> Result<Command, UsageError> {
                 dim,
                 range,
                 origin,
+                outbound,
                 limit,
                 sort,
             })
@@ -1670,7 +1680,10 @@ fn parse_update(args: &[String]) -> Result<Command, UsageError> {
                     if feed_url.is_some() {
                         return Err(UsageError::new("duplicate feed URL"));
                     }
-                    let c = znet_updater::UpdateConfig {feed_url: value.clone(), ..Default::default()};
+                    let c = znet_updater::UpdateConfig {
+                        feed_url: value.clone(),
+                        ..Default::default()
+                    };
                     c.validate().map_err(UsageError::new)?;
                     feed_url = Some(value);
                 }
