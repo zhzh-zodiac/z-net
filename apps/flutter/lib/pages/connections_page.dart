@@ -955,12 +955,16 @@ extension _ConnectionsPageExt on _DashboardState {
   }
 
   Widget _connectionsListView(bool desktop, ZnetPalette palette) {
-    final query = _query.trim().toLowerCase();
+    final searchText = _connSearchController.text;
+    final query = searchText.trim().toLowerCase();
     final source = _showClosedConns ? _closedConns : _conns;
+    final sceneExists =
+        _filter == 'all' || _scenes.any((scene) => scene['id'] == _filter);
+    final activeFilter = sceneExists ? _filter : 'all';
     final visible = source
         .where(
           (conn) =>
-              (_filter == 'all' || conn['scene'] == _filter) &&
+              (activeFilter == 'all' || conn['scene'] == activeFilter) &&
               '${conn['target']} ${conn['scene']} ${conn['outbound']} ${conn['process_name'] ?? ''} ${conn['protocol'] ?? ''}'
                   .toLowerCase()
                   .contains(query),
@@ -995,7 +999,7 @@ extension _ConnectionsPageExt on _DashboardState {
                     minWidth: 36,
                     minHeight: 32,
                   ),
-                  suffixIcon: _query.isEmpty
+                  suffixIcon: searchText.isEmpty
                       ? null
                       : IconButton(
                           key: const Key('connection-search-clear'),
@@ -1007,7 +1011,7 @@ extension _ConnectionsPageExt on _DashboardState {
                           ),
                           onPressed: () {
                             _connSearchController.clear();
-                            _updateState(() => _query = '');
+                            _updateState(() {});
                           },
                         ),
                   suffixIconConstraints: const BoxConstraints(
@@ -1016,7 +1020,7 @@ extension _ConnectionsPageExt on _DashboardState {
                   ),
                   hintText: '搜索目标、进程或线路',
                 ),
-                onChanged: (value) => _updateState(() => _query = value),
+                onChanged: (_) => _updateState(() {}),
               ),
             ),
           ],
@@ -1077,9 +1081,42 @@ extension _ConnectionsPageExt on _DashboardState {
         const SizedBox(height: 8),
         if (visible.isEmpty)
           _card(
-            Text(
-              '没有符合条件的连接',
-              style: TextStyle(fontSize: 11.5, color: palette.textMuted),
+            Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '没有符合条件的连接',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: palette.textMuted,
+                        ),
+                      ),
+                      if (source.isNotEmpty) ...[
+                        const SizedBox(height: 2),
+                        Text(
+                          '当前有 ${source.length} 条记录被筛选条件隐藏',
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            color: palette.textMuted,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                if (source.isNotEmpty)
+                  TextButton(
+                    key: const Key('connection-reset-filters'),
+                    onPressed: () {
+                      _connSearchController.clear();
+                      _updateState(() => _filter = 'all');
+                    },
+                    child: const Text('重置筛选'),
+                  ),
+              ],
             ),
           ),
         if (desktop && visible.isNotEmpty)

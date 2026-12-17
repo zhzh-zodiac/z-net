@@ -14,6 +14,7 @@ import 'daemon_launcher.dart';
 import 'metrics_widgets.dart';
 import 'theme.dart';
 import 'mesh_topology.dart';
+import 'scene_rule_lookup.dart';
 import 'subscription_ui.dart';
 import 'target_picker.dart';
 
@@ -149,7 +150,6 @@ class _DashboardState extends State<Dashboard> {
   int _version = 0;
   int _metricsGeneration = 0;
   String? _loadError;
-  String _query = '';
   String _filter = 'all';
   Map<String, dynamic> _status = {};
   DiagnosticsSummary? _diagnostics;
@@ -1566,8 +1566,22 @@ class _DashboardState extends State<Dashboard> {
       children: [
         Row(
           children: [
-            Expanded(
-              child: Text(
+            if (action == null)
+              Expanded(
+                child: Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: -0.1,
+                    color: palette.textPrimary,
+                  ),
+                ),
+              )
+            else ...[
+              Text(
                 title,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
@@ -1578,8 +1592,14 @@ class _DashboardState extends State<Dashboard> {
                   color: palette.textPrimary,
                 ),
               ),
-            ),
-            ?action,
+              const SizedBox(width: 8),
+              Expanded(
+                child: Align(
+                  alignment: Alignment.centerRight,
+                  child: action,
+                ),
+              ),
+            ],
           ],
         ),
         const SizedBox(height: 9),
