@@ -30,6 +30,7 @@ struct MockState {
     peers: Vec<PeerInfo>,
     extra_routes: Vec<SubnetRoute>,
     fail_start: Option<String>,
+    fail_stop: Option<String>,
 }
 
 /// 可编程的 EasyTier provider 替身。
@@ -56,6 +57,7 @@ impl MockEasyTierProvider {
                 peers: Vec::new(),
                 extra_routes: Vec::new(),
                 fail_start: None,
+                fail_stop: None,
             }),
             plane: Arc::new(MockDataPlane::new()),
             start_calls: AtomicUsize::new(0),
@@ -83,8 +85,16 @@ impl MockEasyTierProvider {
 
     /// 让下一次 `start` 失败（测生命周期回滚）。
     pub fn failing_start(self, message: impl Into<String>) -> Self {
-        self.state.lock().unwrap().fail_start = Some(message.into());
+        self.fail_next_start(message);
         self
+    }
+
+    pub fn fail_next_start(&self, message: impl Into<String>) {
+        self.state.lock().unwrap().fail_start = Some(message.into());
+    }
+
+    pub fn fail_next_stop(&self, message: impl Into<String>) {
+        self.state.lock().unwrap().fail_stop = Some(message.into());
     }
 
     /// 底层数据面，便于测试注入入站连接。
@@ -124,7 +134,11 @@ impl EasyTierProvider for MockEasyTierProvider {
 
     fn stop(&self) -> NetResult<()> {
         self.stop_calls.fetch_add(1, Ordering::SeqCst);
-        self.state.lock().unwrap().running = false;
+        let mut state = self.state.lock().unwrap();
+        if let Some(message) = state.fail_stop.take() {
+            return Err(znet_core::NetError::Other(message));
+        }
+        state.running = false;
         Ok(())
     }
 
@@ -182,6 +196,7 @@ impl EasyTierProvider for MockEasyTierProvider {
 
 // ---------------------------------------------------------------- data plane
 
+#[derive(Default)]
 struct PlaneState {
     listeners: HashMap<u16, tokio::sync::mpsc::UnboundedSender<(BoxStreamConn, Target)>>,
     udp: HashMap<u16, Arc<UdpInbox>>,
@@ -192,16 +207,6 @@ struct PlaneState {
 #[derive(Default)]
 pub struct MockDataPlane {
     inner: Arc<Mutex<PlaneState>>,
-}
-
-impl Default for PlaneState {
-    fn default() -> Self {
-        Self {
-            listeners: HashMap::new(),
-            udp: HashMap::new(),
-            dialed: Vec::new(),
-        }
-    }
 }
 
 impl MockDataPlane {

@@ -91,6 +91,7 @@ impl PlatformBackend for LinuxHeadlessBackend {
         _tun_name: &str,
         _config: &ZnetConfig,
         _active_physical: Option<&PhysicalEndpoint>,
+        _stop: &std::sync::atomic::AtomicBool,
     ) -> HealthCheck {
         HealthCheck::Healthy
     }

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use znet_core::{Endpoint, NetError, NetResult, ServerAddr};
@@ -14,6 +14,11 @@ use znet_stack::dns::filter::FakeIpFilter;
 use znet_transport::{BoxFuture, HostResolver, Transport};
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3);
+const CACHE_CAPACITY: usize = 4096;
+const MAX_LOOKUPS: usize = 64;
+// Bound distinct names before spawning, and sockets separately because of hedging.
+static DNS_LOOKUPS: Semaphore = Semaphore::const_new(MAX_LOOKUPS);
+static DNS_SOCKETS: Semaphore = Semaphore::const_new(MAX_LOOKUPS);
 const HEDGE_DELAY: Duration = Duration::from_millis(250);
 const DEFAULT_UPSTREAM: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)), 53);
 static NEXT_TXID: AtomicU16 = AtomicU16::new(0);
@@ -104,6 +109,32 @@ struct ResolverState {
     pending: HashMap<String, PendingQuery>,
 }
 
+impl ResolverState {
+    fn cache_answer(&mut self, name: String, ip: Ipv4Addr, ttl: u32) {
+        let now = Instant::now();
+        if self.cache.len() >= CACHE_CAPACITY && !self.cache.contains_key(&name) {
+            self.cache.retain(|_, entry| entry.expires_at > now);
+            if self.cache.len() >= CACHE_CAPACITY {
+                if let Some(oldest) = self
+                    .cache
+                    .iter()
+                    .min_by_key(|(_, e)| e.expires_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.cache.remove(&oldest);
+                }
+            }
+        }
+        self.cache.insert(
+            name,
+            CachedEntry {
+                ip: IpAddr::V4(ip),
+                expires_at: now + Duration::from_secs(u64::from(ttl.clamp(30, 600))),
+            },
+        );
+    }
+}
+
 pub struct DirectDnsResolver {
     transport: Arc<dyn Transport>,
     timeout: Duration,
@@ -167,7 +198,10 @@ impl DirectDnsResolver {
         state.pending.clear();
     }
 
-    fn start_query(&self, name: String, state: &mut ResolverState) -> PendingQuery {
+    fn start_query(&self, name: String, state: &mut ResolverState) -> NetResult<PendingQuery> {
+        let permit = DNS_LOOKUPS
+            .try_acquire()
+            .map_err(|_| NetError::Dns("too many pending DNS lookups".into()))?;
         let primary = state.upstreams.clone();
         let fallback = state.fallback_upstreams.clone();
         let transport = Arc::clone(&self.transport);
@@ -181,6 +215,7 @@ impl DirectDnsResolver {
         state.pending.insert(name.clone(), rx.clone());
         // The lookup lives through individual callers cancelling their waits.
         tokio::spawn(async move {
+            let _permit = permit;
             let query = async {
                 if fallback.is_empty() {
                     return hedged_query(transport, &name, primary).await;
@@ -205,21 +240,13 @@ impl DirectDnsResolver {
             let mut state = resolver_state.lock().unwrap();
             if generation.load(Ordering::Relaxed) == started_in {
                 if let Ok((ip, ttl)) = &answer {
-                    let now = Instant::now();
-                    state.cache.retain(|_, entry| entry.expires_at > now);
-                    state.cache.insert(
-                        name.clone(),
-                        CachedEntry {
-                            ip: IpAddr::V4(*ip),
-                            expires_at: now + Duration::from_secs(u64::from((*ttl).clamp(30, 600))),
-                        },
-                    );
+                    state.cache_answer(name.clone(), *ip, *ttl);
                 }
                 state.pending.remove(&name);
             }
             tx.send_replace(Some(answer.map(|(ip, _)| IpAddr::V4(ip)).map_err(Arc::new)));
         });
-        rx
+        Ok(rx)
     }
 }
 
@@ -242,7 +269,7 @@ impl HostResolver for DirectDnsResolver {
                 }
                 match state.pending.get(&name) {
                     Some(pending) => pending.clone(),
-                    None => self.start_query(name, &mut state),
+                    None => self.start_query(name, &mut state)?,
                 }
             };
             let result = pending
@@ -298,6 +325,7 @@ async fn query_upstream(
     upstream: SocketAddr,
     query: Vec<u8>,
 ) -> NetResult<(Ipv4Addr, u32)> {
+    let _socket = DNS_SOCKETS.acquire().await.map_err(|_| NetError::Closed)?;
     let local = SocketAddr::new(
         if upstream.is_ipv4() {
             IpAddr::V4(Ipv4Addr::UNSPECIFIED)
@@ -308,7 +336,7 @@ async fn query_upstream(
     );
     let server = Endpoint::direct(upstream);
     let mut socket = transport.bind_udp(Endpoint::direct(local)).await?;
-    socket.send_to(&query, server.clone()).await?;
+    socket.send_to(&query, server).await?;
     let mut response = [0u8; 4096];
     loop {
         let (len, source) = socket.recv_from(&mut response).await?;
@@ -433,6 +461,17 @@ mod tests {
             .expect("expected a DNS query")
             .unwrap();
         (buf[..len].to_vec(), from)
+    }
+
+    #[test]
+    fn cache_evicts_earliest_expiry_at_capacity() {
+        let mut state = ResolverState::default();
+        state.cache_answer("first".into(), Ipv4Addr::LOCALHOST, 30);
+        for i in 0..CACHE_CAPACITY {
+            state.cache_answer(format!("{i}.test"), Ipv4Addr::LOCALHOST, 600);
+        }
+        assert_eq!(state.cache.len(), CACHE_CAPACITY);
+        assert!(!state.cache.contains_key("first"));
     }
 
     #[test]
@@ -636,12 +675,12 @@ mod tests {
         let (query, from) = receive(&mut server).await;
         let mut wrong_id = answer(&query, 60, [192, 0, 2, 99]);
         wrong_id[0] ^= 1;
-        server.send_to(&wrong_id, from.clone()).await.unwrap();
+        server.send_to(&wrong_id, from).await.unwrap();
         let mut wrong_name = answer(&query, 60, [192, 0, 2, 99]);
         wrong_name[13] ^= 1;
-        server.send_to(&wrong_name, from.clone()).await.unwrap();
+        server.send_to(&wrong_name, from).await.unwrap();
         unexpected_source
-            .send_to(&answer(&query, 60, [192, 0, 2, 99]), from.clone())
+            .send_to(&answer(&query, 60, [192, 0, 2, 99]), from)
             .await
             .unwrap();
         server

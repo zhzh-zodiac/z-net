@@ -708,8 +708,11 @@ async fn vless_vision_tls_and_direct_splice() {
         resp.extend_from_slice(&4u16.to_be_bytes());
         resp.extend_from_slice(b"part1:");
         resp.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]);
-        tls.write_all(&resp).await.unwrap();
-        tls.flush().await.unwrap();
+        // 分别在 UUID、帧头、内容、填充中切分 TLS 记录。
+        for record in resp.chunks(4) {
+            tls.write_all(record).await.unwrap();
+            tls.flush().await.unwrap();
+        }
 
         // 取出底层裸 TCP，直接发未经过外层 TLS 的后续字节，验证读侧无缝切换。
         let (mut raw_tcp, _) = tls.into_inner();

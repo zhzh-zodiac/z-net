@@ -1550,7 +1550,7 @@ fn znet_core_bypass_defaults() -> Vec<IpNet> {
 }
 
 /// 单机多端口共享配置。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SharingConfig {
     /// 是否共享本机线路。
@@ -1565,17 +1565,6 @@ pub struct SharingConfig {
     /// 准入控制（对端白名单 + 凭据）。
     #[serde(default)]
     pub acl: ExitAclConfig,
-}
-
-impl Default for SharingConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            vip: None,
-            lines: Vec::new(),
-            acl: ExitAclConfig::default(),
-        }
-    }
 }
 
 impl SharingConfig {

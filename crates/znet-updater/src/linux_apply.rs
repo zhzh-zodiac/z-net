@@ -1,5 +1,8 @@
 //! Headless installation. All new binaries are prepared on the destination filesystem.
 use crate::Result;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::{
     fs,
     io::{Read, Write},
@@ -160,24 +163,184 @@ fn pid_alive(pid: u32) -> bool {
     }
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+enum UpdatePhase {
+    Preparing,
+    Prepared,
+    Applying,
+    Verifying,
+    Committed,
+    RollingBack,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Backup {
+    existed: bool,
+    sha256: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct UpdateJournal {
+    phase: UpdatePhase,
+    files: BTreeMap<String, Backup>,
+}
+
+const JOURNAL: &str = "journal.json";
+
+fn sync_directory(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    fs::File::open(path)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| e.to_string())?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn remove_if_present(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn copy_synced(source: &Path, destination: &Path) -> Result<()> {
+    fs::copy(source, destination)
+        .and_then(|_| {
+            fs::OpenOptions::new()
+                .read(true)
+                .write(cfg!(windows))
+                .open(destination)?
+                .sync_all()
+        })
+        .map_err(|e| format!("prepare {}: {e}", destination.display()))
+}
+
+fn sha256(path: &Path) -> Result<String> {
+    if path.is_symlink() || !path.is_file() {
+        return Err(format!("missing or unsafe backup: {}", path.display()));
+    }
+    let mut input = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut hash = Sha256::new();
+    std::io::copy(&mut input, &mut hash).map_err(|e| e.to_string())?;
+    Ok(hex::encode(hash.finalize()))
+}
+
+impl UpdateJournal {
+    fn persist(&mut self, lock: &Path, phase: UpdatePhase) -> Result<()> {
+        self.phase = phase;
+        let tmp = lock.join("journal.partial");
+        remove_if_present(&tmp)?;
+        let data = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+        let mut file = fs::File::create_new(&tmp).map_err(|e| e.to_string())?;
+        file.write_all(&data)
+            .and_then(|_| file.sync_all())
+            .map_err(|e| e.to_string())?;
+        drop(file);
+        fs::rename(tmp, lock.join(JOURNAL)).map_err(|e| e.to_string())?;
+        sync_directory(lock)
+    }
+
+    fn prepare(source: &Path, bin: &Path, lock: &Path) -> Result<Self> {
+        let mut journal = Self {
+            phase: UpdatePhase::Preparing,
+            files: BTreeMap::new(),
+        };
+        journal.persist(lock, UpdatePhase::Preparing)?;
+        for name in BINARIES {
+            let new = source.join(name);
+            if !new.is_file() {
+                continue;
+            }
+            let target = bin.join(name);
+            let existed = target.try_exists().map_err(|e| e.to_string())?;
+            if target.is_symlink() || (existed && !target.is_file()) {
+                return Err("unsafe binary destination".into());
+            }
+            let digest = if existed {
+                let partial = lock.join(format!("{name}.partial"));
+                copy_synced(&target, &partial)?;
+                let digest = sha256(&partial)?;
+                fs::rename(partial, lock.join(format!("{name}.bak"))).map_err(|e| e.to_string())?;
+                Some(digest)
+            } else {
+                None
+            };
+            journal.files.insert(
+                name.into(),
+                Backup {
+                    existed,
+                    sha256: digest,
+                },
+            );
+            copy_synced(&new, &lock.join(name))?;
+        }
+        sync_directory(lock)?;
+        journal.persist(lock, UpdatePhase::Prepared)?;
+        Ok(journal)
+    }
+
+    fn rollback(&mut self, lock: &Path, bin: &Path) -> Result<()> {
+        // Validate the entire set before touching even one destination. Never
+        // consume a .bak: a second crash must leave every rollback replayable.
+        for (name, backup) in &self.files {
+            if !BINARIES.contains(&name.as_str()) || backup.existed != backup.sha256.is_some() {
+                return Err(format!("invalid backup record for {name}"));
+            }
+            if let Some(expected) = &backup.sha256 {
+                let path = lock.join(format!("{name}.bak"));
+                if sha256(&path)? != *expected {
+                    return Err(format!("backup SHA-256 mismatch for {name}"));
+                }
+            }
+        }
+        self.persist(lock, UpdatePhase::RollingBack)?;
+        for (name, backup) in &self.files {
+            let target = bin.join(name);
+            if backup.existed {
+                let temp = lock.join(format!("{name}.restore"));
+                remove_if_present(&temp)?;
+                copy_synced(&lock.join(format!("{name}.bak")), &temp)?;
+                fs::rename(temp, target).map_err(|e| format!("restore {name}: {e}"))?;
+            } else {
+                remove_if_present(&target)?;
+            }
+        }
+        sync_directory(bin)?;
+        // The old installation is durable. Interrupted lock cleanup is now harmless.
+        self.persist(lock, UpdatePhase::Prepared)
+    }
+}
+
 fn recover_stale_lock(lock: &Path, bin: &Path) -> Result<()> {
-    let pid_file = lock.join(".pid");
-    let pid = fs::read_to_string(&pid_file)
+    if lock.is_symlink() || !lock.is_dir() {
+        return Err("unsafe update lock".into());
+    }
+    let pid = fs::read_to_string(lock.join(".pid"))
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
         .unwrap_or(0);
     if pid_alive(pid) {
         return Err(format!("another update process (pid {pid}) is running"));
     }
-    for name in BINARIES {
-        let backup = lock.join(format!("{name}.bak"));
-        if backup.is_file() {
-            let target = bin.join(name);
-            fs::rename(&backup, &target).map_err(|e| format!("stale rollback failed: {e}"))?;
+    let path = lock.join(JOURNAL);
+    if path.is_symlink() {
+        return Err("unsafe update journal".into());
+    }
+    if path.try_exists().map_err(|e| e.to_string())? {
+        let bytes = fs::read(path).map_err(|e| e.to_string())?;
+        let mut journal: UpdateJournal =
+            serde_json::from_slice(&bytes).map_err(|e| format!("invalid update journal: {e}"))?;
+        if matches!(
+            journal.phase,
+            UpdatePhase::Applying | UpdatePhase::Verifying | UpdatePhase::RollingBack
+        ) {
+            journal.rollback(lock, bin)?;
         }
     }
     fs::remove_dir_all(lock).map_err(|e| format!("failed to clear stale lock: {e}"))?;
-    Ok(())
+    sync_directory(bin)
 }
 
 /// The callbacks allow deterministic restart/health and rollback tests without systemd.
@@ -187,82 +350,55 @@ pub fn replace(
     mut restart: impl FnMut() -> Result<()>,
     mut healthy: impl FnMut() -> Result<()>,
 ) -> Result<()> {
+    // Serialize stale recovery too, including the gap between mkdir and .pid.
+    #[cfg(unix)]
+    let directory = fs::File::open(bin).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    rustix::fs::flock(
+        &directory,
+        rustix::fs::FlockOperation::NonBlockingLockExclusive,
+    )
+    .map_err(|e| format!("installation locked: {e}"))?;
     let lock = bin.join(".znet-update-lock");
-    if let Err(err) = fs::create_dir(&lock) {
-        if lock.is_dir() {
-            recover_stale_lock(&lock, bin)?;
-            fs::create_dir(&lock).map_err(|e| format!("installation locked: {e}"))?;
-        } else {
-            return Err(format!("installation locked: {err}"));
-        }
+    if lock.try_exists().map_err(|e| e.to_string())? {
+        recover_stale_lock(&lock, bin)?;
     }
-    let _ = fs::write(lock.join(".pid"), std::process::id().to_string());
-    let result = (|| {
-        let mut prepared = Vec::new();
-        for name in BINARIES {
-            if source.join(name).is_file() {
-                let target = bin.join(name);
-                let backup = lock.join(format!("{name}.bak"));
-                if target.exists() {
-                    if target.is_symlink() || !target.is_file() {
-                        return Err("unsafe binary destination".into());
-                    }
-                    fs::copy(&target, &backup).map_err(|e| e.to_string())?;
-                }
-                let new = lock.join(name);
-                fs::copy(source.join(name), &new).map_err(|e| e.to_string())?;
-                fs::OpenOptions::new()
-                    .write(true)
-                    .open(&new)
-                    .and_then(|f| f.sync_all())
-                    .map_err(|e| e.to_string())?;
-                prepared.push((target, backup, new));
-            }
+    fs::create_dir(&lock).map_err(|e| format!("installation locked: {e}"))?;
+    let mut journal = match (|| {
+        fs::write(lock.join(".pid"), std::process::id().to_string()).map_err(|e| e.to_string())?;
+        sync_directory(bin)?;
+        UpdateJournal::prepare(source, bin, &lock)
+    })() {
+        Ok(journal) => journal,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&lock);
+            return Err(err);
         }
-        let mut installed = 0;
-        let apply = (|| {
-            for (target, _, new) in &prepared {
-                fs::rename(new, target).map_err(|e| e.to_string())?;
-                installed += 1;
-            }
-            restart()?;
-            healthy()
-        })();
-        if let Err(error) = apply {
-            let mut rollback_errors = Vec::new();
-            for (target, backup, _) in prepared.iter().take(installed).rev() {
-                let r = if backup.exists() {
-                    fs::rename(backup, target)
-                } else {
-                    fs::remove_file(target)
-                };
-                if let Err(e) = r {
-                    rollback_errors.push(e.to_string());
-                }
-            }
-            if let Err(e) = restart() {
-                rollback_errors.push(e);
-            }
-            if !rollback_errors.is_empty() {
-                return Err(format!(
-                    "{error}; rollback incomplete (backup kept at {}): {}",
-                    lock.display(),
-                    rollback_errors.join(", ")
-                ));
-            }
-            return Err(format!("{error}; previous version restored"));
+    };
+    journal.persist(&lock, UpdatePhase::Applying)?;
+    let apply = (|| {
+        for name in journal.files.keys() {
+            fs::rename(lock.join(name), bin.join(name)).map_err(|e| e.to_string())?;
         }
-        Ok(())
+        sync_directory(bin)?;
+        journal.persist(&lock, UpdatePhase::Verifying)?;
+        restart()?;
+        healthy()?;
+        journal.persist(&lock, UpdatePhase::Committed)
     })();
-    // Preserve backups when rollback was incomplete.
-    if !result
-        .as_ref()
-        .err()
-        .is_some_and(|e: &String| e.contains("rollback incomplete"))
-    {
-        let _ = fs::remove_dir_all(lock);
+    if let Err(error) = apply {
+        if let Err(err) = journal.rollback(&lock, bin).and_then(|_| restart()) {
+            return Err(format!(
+                "{error}; rollback incomplete (backup kept at {}): {err}",
+                lock.display()
+            ));
+        }
+        fs::remove_dir_all(&lock).map_err(|e| e.to_string())?;
+        sync_directory(bin)?;
+        return Err(format!("{error}; previous version restored"));
     }
-    result
+    fs::remove_dir_all(&lock).map_err(|e| e.to_string())?;
+    sync_directory(bin)
 }
 #[cfg(test)]
 mod tests {
@@ -296,18 +432,90 @@ mod tests {
         assert!(safe_path("z-net-linux-x86_64/znetd"));
     }
     #[test]
-    fn recovers_stale_lock_with_backup() {
-        let root = std::env::temp_dir().join(format!("znet-stale-lock-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("src")).unwrap();
-        fs::create_dir_all(root.join("bin/.znet-update-lock")).unwrap();
-        fs::write(root.join("src/znetd"), b"v2").unwrap();
-        fs::write(root.join("bin/znetd"), b"partial").unwrap();
-        fs::write(root.join("bin/.znet-update-lock/.pid"), b"999999").unwrap();
-        fs::write(root.join("bin/.znet-update-lock/znetd.bak"), b"v1").unwrap();
-        replace(&root.join("src"), &root.join("bin"), || Ok(()), || Ok(())).unwrap();
-        assert_eq!(fs::read(root.join("bin/znetd")).unwrap(), b"v2");
-        assert!(!root.join("bin/.znet-update-lock").exists());
-        fs::remove_dir_all(root).unwrap();
+    fn interrupted_preparation_and_legacy_lock_never_replace_live_files() {
+        for phase in [
+            None,
+            Some(UpdatePhase::Preparing),
+            Some(UpdatePhase::Prepared),
+            Some(UpdatePhase::Committed),
+        ] {
+            let bin = crate::manager::default_staging();
+            let lock = bin.join(".znet-update-lock");
+            fs::create_dir_all(&lock).unwrap();
+            fs::write(bin.join("znetd"), b"live").unwrap();
+            fs::write(lock.join("znetd.bak"), b"incomplete").unwrap();
+            fs::write(lock.join("znetd.partial"), b"part").unwrap();
+            if let Some(phase) = phase {
+                UpdateJournal {
+                    phase,
+                    files: BTreeMap::new(),
+                }
+                .persist(&lock, phase)
+                .unwrap();
+            }
+            recover_stale_lock(&lock, &bin).unwrap();
+            assert_eq!(fs::read(bin.join("znetd")).unwrap(), b"live");
+            assert!(!lock.exists());
+            fs::remove_dir_all(bin).unwrap();
+        }
+    }
+
+    fn interrupted(phase: UpdatePhase) -> std::path::PathBuf {
+        let bin = crate::manager::default_staging();
+        let source = bin.join("src");
+        let lock = bin.join(".znet-update-lock");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir(&lock).unwrap();
+        for name in ["znet-cli", "znetd", "easytier-core"] {
+            fs::write(source.join(name), b"new").unwrap();
+            if name != "easytier-core" {
+                fs::write(bin.join(name), b"original").unwrap();
+            }
+        }
+        let mut journal = UpdateJournal::prepare(&source, &bin, &lock).unwrap();
+        journal.persist(&lock, phase).unwrap();
+        for name in journal.files.keys() {
+            fs::rename(lock.join(name), bin.join(name)).unwrap();
+        }
+        bin
+    }
+
+    #[test]
+    fn stale_apply_verify_and_rollback_restore_old_and_remove_new_files() {
+        for phase in [
+            UpdatePhase::Applying,
+            UpdatePhase::Verifying,
+            UpdatePhase::RollingBack,
+        ] {
+            let bin = interrupted(phase);
+            let lock = bin.join(".znet-update-lock");
+            fs::write(lock.join("journal.partial"), b"unfinished").unwrap();
+            if matches!(phase, UpdatePhase::RollingBack) {
+                fs::remove_file(bin.join("easytier-core")).unwrap();
+                fs::write(bin.join("znet-cli"), b"original").unwrap();
+            }
+            recover_stale_lock(&lock, &bin).unwrap();
+            assert_eq!(fs::read(bin.join("znetd")).unwrap(), b"original");
+            assert_eq!(fs::read(bin.join("znet-cli")).unwrap(), b"original");
+            assert!(!bin.join("easytier-core").exists());
+            assert!(!lock.exists());
+            fs::remove_dir_all(bin).unwrap();
+        }
+    }
+
+    #[test]
+    fn corrupt_backup_blocks_the_whole_rollback_and_keeps_evidence() {
+        let bin = interrupted(UpdatePhase::Applying);
+        let lock = bin.join(".znet-update-lock");
+        fs::write(lock.join("znetd.bak"), b"tampered").unwrap();
+        assert!(recover_stale_lock(&lock, &bin)
+            .unwrap_err()
+            .contains("SHA-256 mismatch"));
+        for name in ["znet-cli", "znetd", "easytier-core"] {
+            assert_eq!(fs::read(bin.join(name)).unwrap(), b"new");
+        }
+        assert!(lock.join(JOURNAL).is_file());
+        assert!(lock.join("znet-cli.bak").is_file());
+        fs::remove_dir_all(bin).unwrap();
     }
 }

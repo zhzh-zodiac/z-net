@@ -31,6 +31,7 @@ pub struct HttpConnectClient {
     proxy: ServerAddr,
     resolver: Option<Arc<dyn HostResolver>>,
     auth: Option<ProxyAuth>,
+    tls: bool,
 }
 
 impl HttpConnectClient {
@@ -44,6 +45,7 @@ impl HttpConnectClient {
             proxy: proxy.into(),
             resolver: None,
             auth,
+            tls: false,
         }
     }
 
@@ -60,6 +62,12 @@ impl HttpConnectClient {
             }),
         )
         .with_resolver(resolver)
+        .with_tls(outbound.tls)
+    }
+
+    pub fn with_tls(mut self, enabled: bool) -> Self {
+        self.tls = enabled;
+        self
     }
 
     pub fn with_resolver(mut self, resolver: Arc<dyn HostResolver>) -> Self {
@@ -71,16 +79,35 @@ impl HttpConnectClient {
     ///
     /// 返回的连接**已带上响应头之后的残余数据**（若代理紧跟响应推了数据）。
     pub async fn connect(&self, target: &Target) -> NetResult<BoxStreamConn> {
-        let mut conn = self
-            .transport
-            .dial(resolve_server(&self.proxy, self.resolver.as_deref()).await?)
-            .await?;
+        let mut conn = if self.tls {
+            crate::tls::boxed(
+                crate::tls::open_tls(
+                    Arc::clone(&self.transport),
+                    &self.proxy,
+                    self.resolver.clone(),
+                    &self.proxy.host_string(),
+                    false,
+                    &[],
+                )
+                .await?,
+            )
+        } else {
+            self.transport
+                .dial(resolve_server(&self.proxy, self.resolver.as_deref()).await?)
+                .await?
+        };
         let leftover = self.handshake(&mut conn, target).await?;
         Ok(Box::new(PrefixedConn::new(leftover, conn)))
     }
 
     async fn handshake(&self, conn: &mut BoxStreamConn, target: &Target) -> NetResult<Vec<u8>> {
         let authority = authority_of(target);
+        if authority
+            .chars()
+            .any(|c| c.is_ascii_control() || c.is_whitespace())
+        {
+            return Err(NetError::InvalidTarget("invalid CONNECT authority".into()));
+        }
         let mut request = String::with_capacity(160);
         request.push_str(&format!("CONNECT {authority} HTTP/1.1\r\n"));
         request.push_str(&format!("Host: {authority}\r\n"));

@@ -259,6 +259,8 @@ pub enum Request {
     },
     /// 请求退出（daemon 进入 `Stopping` 并还原系统状态）。
     Shutdown,
+    /// 仅暂停当前进程的接管，保留下一次启动偏好。
+    PauseTakeover,
     /// 暂停 / 恢复单 TUN 接管；暂停时还原系统路由与 NRPT DNS，daemon 与 UI 保持存活。
     SetTakeover {
         enabled: bool,
@@ -686,16 +688,14 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
             network_secret,
             subnets,
             enable_exit_node,
-        } => match apply_net_join(
-            state,
-            instance_name.as_deref(),
-            network_name,
-            virtual_ipv4,
-            peers,
-            network_secret.as_deref(),
-            subnets.as_deref(),
-            *enable_exit_node,
-        ) {
+        } => match JoinRequest::parse(network_name, virtual_ipv4, peers, subnets.as_deref())
+            .and_then(|joined| apply_net_join(
+                state,
+                joined,
+                instance_name.as_deref(),
+                network_secret.as_deref(),
+                *enable_exit_node,
+            )) {
             Ok(value) => Response::ok(value),
             Err(err) => Response::err(err.to_string()),
         },
@@ -759,6 +759,10 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
             }
         }
         Request::Ping => Response::ok(json!({ "pong": true })),
+        Request::PauseTakeover => {
+            state.pause_takeover();
+            Response::ok(json!({ "enabled": false, "phase": state.phase().as_str() }))
+        }
         Request::SetTakeover { enabled } => match state.set_takeover_persisted(*enabled) {
             Ok(phase) => Response::ok(json!({ "enabled": enabled, "phase": phase.as_str() })),
             Err(err) => Response::err(err.to_string()),
@@ -1483,6 +1487,7 @@ fn audit_request(request: &Request) -> Option<(&'static str, Option<AuditParamet
         }
         Request::ResetNetwork => Some(("reset-network", None)),
         Request::Shutdown => Some(("shutdown", None)),
+        Request::PauseTakeover => Some(("pause-takeover", None)),
         Request::MetricsReset { .. } => Some(("metrics-reset", None)),
         Request::SubscriptionUpsert { refresh, .. } => {
             Some(("subscription-upsert", Some(("refresh", *refresh))))
@@ -1619,15 +1624,11 @@ impl JoinRequest {
 /// `znet.toml` 里已经是新组网配置。
 fn apply_net_join(
     state: &DaemonState,
+    joined: JoinRequest,
     instance_name: Option<&str>,
-    network_name: &str,
-    virtual_ipv4: &str,
-    peers: &[String],
     network_secret: Option<&str>,
-    subnets: Option<&[String]>,
     enable_exit_node: Option<bool>,
 ) -> NetResult<Value> {
-    let joined = JoinRequest::parse(network_name, virtual_ipv4, peers, subnets)?;
     let instance = instance_name
         .map(str::trim)
         .filter(|name| !name.is_empty())
@@ -2004,7 +2005,7 @@ mod tests {
         let mut config = znet_updater::UpdateConfig {
             channel: "beta".into(),
             auto_check: false,
-            feed_url: "https://mirror.test/beta.json".into(),
+            feed_url: znet_updater::BETA_FEED.into(),
             ..Default::default()
         };
         let request = Request::UpdateConfigSet {
@@ -2026,6 +2027,13 @@ mod tests {
             "2.0.0"
         );
         assert!(handle(&state, &Request::UpdateCancel).ok);
+        let mut untrusted = config.clone();
+        untrusted.feed_url = "https://mirror.test/beta.json".into();
+        assert!(!handle(&state, &Request::UpdateConfigSet { config: untrusted }).ok);
+        assert_eq!(
+            ZnetConfig::load_validated(&path).unwrap().update.feed_url,
+            znet_updater::BETA_FEED
+        );
         config.channel = "bad".into();
         assert!(!handle(&state, &Request::UpdateConfigSet { config }).ok);
         assert!(
@@ -3268,8 +3276,8 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
         std::fs::remove_file(path).unwrap();
     }
 
-    #[tokio::test]
-    async fn set_logging_audits_runtime_change_when_config_persistence_fails() {
+    #[test]
+    fn set_logging_audits_runtime_change_when_config_persistence_fails() {
         let _guard = crate::logging::TEST_LOG_STATE.lock().unwrap();
         let original = crate::logging::is_enabled();
         let path =
@@ -3279,11 +3287,17 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
         std::fs::create_dir(&path).unwrap();
 
         let mut record = None;
-        let response =
-            handle_with_audit(state, Request::SetLogging { enabled: !original }, |line| {
-                record = serde_json::from_str::<Value>(&line).ok();
-            })
-            .await;
+        let response = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(handle_with_audit(
+                state,
+                Request::SetLogging { enabled: !original },
+                |line| {
+                    record = serde_json::from_str::<Value>(&line).ok();
+                },
+            ));
         let active = crate::logging::is_enabled();
         crate::logging::set_enabled(original);
         std::fs::remove_dir(path).unwrap();
@@ -3347,6 +3361,10 @@ rules = ["DOMAIN-SUFFIX,corp.example"]
         let response = handle(&state, &Request::SetTakeover { enabled: true });
         assert!(response.is_ok(), "{:?}", response.error);
         assert!(state.takeover_desired());
+        assert!(persisted_takeover());
+
+        assert!(handle(&state, &Request::PauseTakeover).is_ok());
+        assert!(!state.takeover_desired());
         assert!(persisted_takeover());
 
         // 与出口 / 场景的持久化互不覆盖。

@@ -106,16 +106,19 @@ impl FilterPattern {
 
     /// 域名是否命中该规则。
     pub fn matches(&self, host: &str) -> bool {
-        let host = normalize_domain(host);
+        self.matches_normalized(&normalize_domain(host))
+    }
+
+    fn matches_normalized(&self, host: &str) -> bool {
         match self {
-            FilterPattern::Exact(pattern) => host == *pattern,
+            FilterPattern::Exact(pattern) => host == pattern,
             FilterPattern::Suffix(suffix) => {
-                host == *suffix
+                host == suffix
                     || host
                         .strip_suffix(suffix)
                         .is_some_and(|prefix| prefix.ends_with('.'))
             }
-            FilterPattern::Glob(pattern) => glob_match(pattern, &host),
+            FilterPattern::Glob(pattern) => glob_match(pattern.as_bytes(), host.as_bytes()),
         }
     }
 }
@@ -132,29 +135,38 @@ fn bare_suffix(raw: &str) -> Option<FilterPattern> {
 /// 轻量 glob：`*` 任意长度、`?` 单字符，其余按字面比较。
 ///
 /// 只用经典双指针回溯，避免为一条白名单引入正则依赖。
-fn glob_match(pattern: &str, text: &str) -> bool {
-    let pattern: Vec<char> = pattern.chars().collect();
-    let text: Vec<char> = text.chars().collect();
+fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
+    // Preserve '?' semantics on UTF-8 hostnames without allocating a char vector.
+    let next = |mut i: usize| {
+        i += 1;
+        while i < text.len() && text[i] & 0xc0 == 0x80 {
+            i += 1;
+        }
+        i
+    };
     let (mut p, mut t) = (0usize, 0usize);
     let (mut star, mut resume) = (None, 0usize);
 
     while t < text.len() {
-        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == text[t]) {
+        if p < pattern.len() && pattern[p] == b'?' {
+            p += 1;
+            t = next(t);
+        } else if p < pattern.len() && pattern[p] == text[t] && pattern[p] != b'*' {
             p += 1;
             t += 1;
-        } else if p < pattern.len() && pattern[p] == '*' {
+        } else if p < pattern.len() && pattern[p] == b'*' {
             star = Some(p);
             resume = t;
             p += 1;
         } else if let Some(star_pos) = star {
             p = star_pos + 1;
-            resume += 1;
+            resume = next(resume);
             t = resume;
         } else {
             return false;
         }
     }
-    while p < pattern.len() && pattern[p] == '*' {
+    while p < pattern.len() && pattern[p] == b'*' {
         p += 1;
     }
     p == pattern.len()
@@ -208,7 +220,10 @@ impl FakeIpFilter {
 
     /// 域名是否应跳过假 IP（`Bypass`）。
     pub fn matches(&self, host: &str) -> bool {
-        self.patterns.iter().any(|pattern| pattern.matches(host))
+        let host = normalize_domain(host);
+        self.patterns
+            .iter()
+            .any(|pattern| pattern.matches_normalized(&host))
     }
 
     pub fn patterns(&self) -> &[FilterPattern] {
@@ -342,6 +357,7 @@ mod tests {
 
         let pattern = FilterPattern::parse("node-?.example").unwrap();
         assert!(pattern.matches("node-1.example"));
+        assert!(pattern.matches("node-甲.example"));
         assert!(!pattern.matches("node-12.example"));
     }
 
@@ -374,7 +390,7 @@ mod tests {
     fn extend_returns_number_of_accepted_patterns() {
         let mut filter = FakeIpFilter::empty();
         assert_eq!(filter.extend(["*.a", "", "+b", ".c"]), 3);
-        assert!(filter.is_empty() == false);
+        assert!(!filter.is_empty());
         assert_eq!(filter.len(), 3);
     }
 

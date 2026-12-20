@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::task::JoinSet;
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -31,12 +31,30 @@ const MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 static COMMANDS: Semaphore = Semaphore::const_new(4);
+const BUFFER_BLOCK: usize = 64 * 1024;
+static TCP_BUFFER_BUDGET: Semaphore = Semaphore::const_new(64 * 1024 * 1024 / BUFFER_BLOCK);
 
-async fn read_request(
+/// 额度与请求缓冲同寿命，读取超时、解析失败、取消和正常返回都会释放。
+#[derive(Debug)]
+struct RequestLine<'a> {
+    text: String,
+    _permit: Option<SemaphorePermit<'a>>,
+}
+
+impl std::ops::Deref for RequestLine<'_> {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
+async fn read_request<'a>(
     reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
     max_bytes: usize,
-) -> std::io::Result<Option<String>> {
+    budget: Option<&'a Semaphore>,
+) -> std::io::Result<Option<RequestLine<'a>>> {
     let mut line = Vec::new();
+    let mut permit: Option<SemaphorePermit<'a>> = None;
     loop {
         let bytes = reader.fill_buf().await?;
         if bytes.is_empty() {
@@ -54,12 +72,34 @@ async fn read_request(
                 "control request too large",
             ));
         }
+        if let Some(pool) = budget {
+            let needed = line.len() + take;
+            if needed > line.capacity() {
+                // 先申请容量再分配。额度用尽时拒绝本次读取，避免多个半包互相等待。
+                let capacity = needed.next_power_of_two().max(BUFFER_BLOCK).min(max_bytes);
+                let blocks = capacity.div_ceil(BUFFER_BLOCK);
+                let held = permit.as_ref().map_or(0, SemaphorePermit::num_permits);
+                let extra = pool
+                    .try_acquire_many((blocks - held) as u32)
+                    .map_err(|_| std::io::Error::other("TCP control buffer budget exhausted"))?;
+                if let Some(permit) = &mut permit {
+                    permit.merge(extra);
+                } else {
+                    permit = Some(extra);
+                }
+                line.reserve_exact(capacity - line.len());
+            }
+        }
         line.extend_from_slice(&bytes[..take]);
         reader.consume(take);
         if newline.is_some() {
-            return String::from_utf8(line)
-                .map(Some)
-                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err));
+            let text = String::from_utf8(line).map_err(|err| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, err.utf8_error())
+            })?;
+            return Ok(Some(RequestLine {
+                text,
+                _permit: permit,
+            }));
         }
     }
 }
@@ -368,7 +408,7 @@ async fn serve_tcp(
     let mut reader = BufReader::new(reader);
     let line = tokio::time::timeout(
         Duration::from_secs(5),
-        read_request(&mut reader, MAX_REQUEST_BYTES),
+        read_request(&mut reader, MAX_REQUEST_BYTES, Some(&TCP_BUFFER_BUDGET)),
     )
     .await??;
     let verified = line.as_deref().and_then(|line| {
@@ -432,8 +472,11 @@ where
 {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut reader = BufReader::new(reader);
-    while let Some(line) =
-        tokio::time::timeout(READ_TIMEOUT, read_request(&mut reader, MAX_REQUEST_BYTES)).await??
+    while let Some(line) = tokio::time::timeout(
+        READ_TIMEOUT,
+        read_request(&mut reader, MAX_REQUEST_BYTES, None),
+    )
+    .await??
     {
         if line.trim().is_empty() {
             continue;
@@ -922,10 +965,11 @@ mod tcp_tests {
         let token = "ab".repeat(32);
         let server = ControlServer::new("tcp://127.0.0.1:0").tcp_token(token.clone());
         let bound = server.bind().await.unwrap();
-        let BoundControlServer::Tcp(listener, _) = &bound else {
-            unreachable!()
+        let addr = match &bound {
+            BoundControlServer::Tcp(listener, _) => listener.local_addr().unwrap(),
+            #[cfg(unix)]
+            BoundControlServer::Unix(..) => unreachable!(),
         };
-        let addr = listener.local_addr().unwrap();
         let state = Arc::new(DaemonState::new());
         let mut previous_proof = None;
         for key in [
@@ -1018,19 +1062,47 @@ mod request_limit_tests {
     }
 
     #[tokio::test]
+    async fn tcp_budget_is_shared_and_released_on_failure_or_drop() {
+        let budget = Semaphore::new(2);
+        let mut data = vec![b'a'; BUFFER_BLOCK];
+        data.push(b'\n');
+        let first = read_request(&mut data.as_slice(), MAX_REQUEST_BYTES, Some(&budget))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(budget.available_permits(), 0);
+        let mut other = b"small\n".as_slice();
+        assert!(read_request(&mut other, MAX_REQUEST_BYTES, Some(&budget))
+            .await
+            .is_err());
+        drop(first);
+        assert_eq!(budget.available_permits(), 2);
+        assert!(read_request(&mut other, MAX_REQUEST_BYTES, Some(&budget))
+            .await
+            .is_ok());
+        let mut truncated = b"incomplete".as_slice();
+        assert!(
+            read_request(&mut truncated, MAX_REQUEST_BYTES, Some(&budget))
+                .await
+                .is_err()
+        );
+        assert_eq!(budget.available_permits(), 2);
+    }
+
+    #[tokio::test]
     async fn rejects_incomplete_overlong_line_and_preserves_frame_boundaries() {
         let mut reader = BufReader::new(&b"12345"[..]);
         assert_eq!(
-            read_request(&mut reader, 4).await.unwrap_err().kind(),
+            read_request(&mut reader, 4, None).await.unwrap_err().kind(),
             std::io::ErrorKind::InvalidData
         );
         let mut reader = BufReader::new(&b"123\n4\n"[..]);
         assert_eq!(
-            read_request(&mut reader, 4).await.unwrap().as_deref(),
+            read_request(&mut reader, 4, None).await.unwrap().as_deref(),
             Some("123\n")
         );
         assert_eq!(
-            read_request(&mut reader, 4).await.unwrap().as_deref(),
+            read_request(&mut reader, 4, None).await.unwrap().as_deref(),
             Some("4\n")
         );
     }

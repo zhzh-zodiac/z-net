@@ -545,7 +545,7 @@ mod tests {
     #[test]
     fn ipv6_loopback_and_whitelist_work() {
         let acl = ExitAcl::deny_all().with_peers(["fd00::/64"]).unwrap();
-        assert!(acl.allows_ip(Ipv6Addr::LOCALHOST.into()) == false);
+        assert!(!acl.allows_ip(Ipv6Addr::LOCALHOST.into()));
         assert!(acl.allows_ip(ip("fd00::abcd")));
     }
 }

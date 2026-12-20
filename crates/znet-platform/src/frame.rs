@@ -195,7 +195,7 @@ mod tests {
     fn encode_rejects_bad_packets() {
         assert_eq!(encode_frame(&[]).unwrap_err(), FrameError::EmptyPacket);
         assert_eq!(
-            encode_frame(&vec![0x50u8; 21]).unwrap_err(),
+            encode_frame(&[0x50u8; 21]).unwrap_err(),
             FrameError::UnknownVersion(5)
         );
         let huge = vec![0x45u8; MAX_PACKET_LEN + 1];

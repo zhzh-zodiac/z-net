@@ -114,7 +114,7 @@ mod tests {
                 .all(|line| line.starts_with("route")),
             "all route commands must precede dns takeover: {preview:?}"
         );
-        assert!(preview.len() >= 4 + 1);
+        assert!(preview.len() > 4);
     }
 
     #[test]

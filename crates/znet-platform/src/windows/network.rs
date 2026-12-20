@@ -31,6 +31,39 @@ impl ResumeDebounce {
     }
 }
 
+// A table may grow between IP Helper's size probe and the actual read.
+#[cfg(any(windows, test))]
+pub(super) fn read_ip_table(
+    mut call: impl FnMut(*mut std::ffi::c_void, &mut u32) -> u32,
+) -> Result<Vec<u8>, PlatformError> {
+    const INSUFFICIENT_BUFFER: u32 = 122;
+    let mut size = 0;
+    let mut rc = call(std::ptr::null_mut(), &mut size);
+    for _ in 0..3 {
+        if rc != INSUFFICIENT_BUFFER {
+            break;
+        }
+        let capacity = size as usize;
+        let padded = capacity.checked_add(7)
+            .ok_or_else(|| PlatformError::Plan("invalid IP Helper size".into()))?;
+        let mut bytes = vec![0u8; padded];
+        let offset = bytes.as_ptr().align_offset(8);
+        rc = call(bytes[offset..].as_mut_ptr().cast(), &mut size);
+        if rc == 0 {
+            let len = size as usize;
+            if !(4..=capacity).contains(&len) {
+                return Err(PlatformError::Plan("invalid IP Helper table size".into()));
+            }
+            if offset != 0 {
+                bytes.copy_within(offset..offset + len, 0);
+            }
+            bytes.truncate(len);
+            return Ok(bytes);
+        }
+    }
+    Err(std::io::Error::from_raw_os_error(rc as i32).into())
+}
+
 /// `IP_UNICAST_IF` expects the interface index in network byte order.
 pub fn unicast_if_value(index: u32) -> Result<[u8; 4], PlatformError> {
     if index == 0 {
@@ -159,6 +192,41 @@ mod tests {
             self.0.lock().unwrap().push(event);
         }
     }
+    #[test]
+    fn table_retries_growth_truncates_and_stops_at_limit() {
+        let mut calls = 0;
+        let table = read_ip_table(|ptr, size| {
+            calls += 1;
+            match calls {
+                1 => {
+                    assert!(ptr.is_null());
+                    *size = 8;
+                    122
+                }
+                2 => {
+                    assert_eq!(*size, 8);
+                    *size = 24;
+                    122
+                }
+                _ => {
+                    assert_eq!(*size, 24);
+                    *size = 12;
+                    0
+                }
+            }
+        })
+        .unwrap();
+        assert_eq!(table.len(), 12);
+        let mut calls = 0;
+        assert!(read_ip_table(|_, size| {
+            calls += 1;
+            *size += 8;
+            122
+        })
+        .is_err());
+        assert_eq!(calls, 4);
+    }
+
     #[test]
     fn recognizes_windows_resume_events() {
         assert!(is_windows_resume_event(0x12));
@@ -305,13 +373,31 @@ pub fn probe_adapter_snapshot(index: u32) -> Result<WindowsAdapterSnapshot, Plat
     };
     use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
 
+    let ipv4 = |address: &windows_sys::Win32::Networking::WinSock::SOCKET_ADDRESS| {
+        let len = usize::try_from(address.iSockaddrLength).ok()?;
+        if address.lpSockaddr.is_null() || len < std::mem::size_of::<SOCKADDR_IN>() {
+            return None;
+        }
+        // SAFETY: only used on live GetAdaptersAddresses records with a checked length.
+        let sin = unsafe { std::ptr::read_unaligned(address.lpSockaddr.cast::<SOCKADDR_IN>()) };
+        if sin.sin_family != AF_INET {
+            return None;
+        }
+        // SAFETY: AF_INET selects the IPv4 address union.
+        Some(Ipv4Addr::from(
+            unsafe { sin.sin_addr.S_un.S_addr }.to_ne_bytes(),
+        ))
+    };
     let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_FRIENDLY_NAME;
     let mut size: u32 = 16 * 1024;
-    let mut buf: Vec<u8> = Vec::new();
+    const {
+        assert!(std::mem::align_of::<IP_ADAPTER_ADDRESSES_LH>() <= std::mem::align_of::<u64>());
+    }
+    let mut buf: Vec<u64> = Vec::new();
     let mut succeeded = false;
     for _ in 0..3 {
-        buf.resize(size as usize, 0);
-        // SAFETY: `buf` has length `size` and stays live across the Win32 call.
+        buf.resize((size as usize).div_ceil(8), 0);
+        // SAFETY: buf is aligned for the adapter list and writable for at least size bytes.
         let rc = unsafe {
             GetAdaptersAddresses(
                 u32::from(AF_INET),
@@ -343,22 +429,9 @@ pub fn probe_adapter_snapshot(index: u32) -> Result<WindowsAdapterSnapshot, Plat
                 while !unicast_ptr.is_null() {
                     // SAFETY: valid linked-list node inside `buf`.
                     let unicast = unsafe { &*unicast_ptr };
-                    let sa = unicast.Address.lpSockaddr;
-                    if !sa.is_null() {
-                        // SAFETY: `sa` points to a valid `SOCKADDR` of length `iSockaddrLength`.
-                        let family = unsafe { (*sa).sa_family };
-                        if family == AF_INET
-                            && (unicast.Address.iSockaddrLength as usize)
-                                >= std::mem::size_of::<SOCKADDR_IN>()
-                        {
-                            // SAFETY: `sa_family == AF_INET` and length verified above.
-                            let sin = unsafe { &*(sa.cast::<SOCKADDR_IN>()) };
-                            // SAFETY: `S_un.S_addr` holds network-byte-order IPv4 octets.
-                            let ip = Ipv4Addr::from(unsafe { sin.sin_addr.S_un.S_addr }.to_ne_bytes());
-                            let mask = ipv4_mask_from_prefix(unicast.OnLinkPrefixLength);
-                            address = Some((ip, mask));
-                            break;
-                        }
+                    if let Some(ip) = ipv4(&unicast.Address) {
+                        address = Some((ip, ipv4_mask_from_prefix(unicast.OnLinkPrefixLength)));
+                        break;
                     }
                     unicast_ptr = unicast.Next;
                 }
@@ -368,22 +441,8 @@ pub fn probe_adapter_snapshot(index: u32) -> Result<WindowsAdapterSnapshot, Plat
                 while !dns_ptr.is_null() {
                     // SAFETY: valid linked-list node inside `buf`.
                     let dns = unsafe { &*dns_ptr };
-                    let sa = dns.Address.lpSockaddr;
-                    if !sa.is_null() {
-                        // SAFETY: `sa` points to a valid `SOCKADDR` of length `iSockaddrLength`.
-                        let family = unsafe { (*sa).sa_family };
-                        if family == AF_INET
-                            && (dns.Address.iSockaddrLength as usize)
-                                >= std::mem::size_of::<SOCKADDR_IN>()
-                        {
-                            // SAFETY: `sa_family == AF_INET` and length verified above.
-                            let sin = unsafe { &*(sa.cast::<SOCKADDR_IN>()) };
-                            // SAFETY: `S_un.S_addr` holds network-byte-order IPv4 octets.
-                            let ip = Ipv4Addr::from(unsafe { sin.sin_addr.S_un.S_addr }.to_ne_bytes());
-                            if !ip.is_unspecified() {
-                                dns_servers.push(IpAddr::V4(ip));
-                            }
-                        }
+                    if let Some(ip) = ipv4(&dns.Address).filter(|ip| !ip.is_unspecified()) {
+                        dns_servers.push(IpAddr::V4(ip));
                     }
                     dns_ptr = dns.Next;
                 }
@@ -440,22 +499,15 @@ pub fn probe_adapter_ipv4_dns(index: u32) -> Vec<std::net::Ipv4Addr> {
 #[cfg(target_os = "windows")]
 pub fn find_interface_index_by_ipv4(target: std::net::Ipv4Addr) -> Option<std::num::NonZeroU32> {
     use windows_sys::Win32::NetworkManagement::IpHelper::{GetIpAddrTable, MIB_IPADDRROW_XP};
-    let mut size = 0u32;
-    // SAFETY: a null table requests the buffer size through writable storage.
-    let rc = unsafe { GetIpAddrTable(std::ptr::null_mut(), &mut size, 0) };
-    if rc != 122 || size < 4 {
-        return None;
-    }
-    let mut buf = vec![0u8; size as usize];
-    // SAFETY: the output buffer has the requested size and stays live for the call.
-    let rc = unsafe { GetIpAddrTable(buf.as_mut_ptr().cast(), &mut size, 0) };
-    if rc != 0 {
-        return None;
-    }
+    let buf = read_ip_table(|ptr, size| {
+        // SAFETY: null for the size probe or an aligned buffer of at least *size bytes.
+        unsafe { GetIpAddrTable(ptr.cast(), size, 0) }
+    })
+    .ok()?;
     let count = u32::from_ne_bytes(buf[..4].try_into().ok()?) as usize;
     let row_size = std::mem::size_of::<MIB_IPADDRROW_XP>();
     let target_u32 = u32::from_ne_bytes(target.octets());
-    for i in 0..count {
+    for i in 0..count.min((buf.len() - 4) / row_size) {
         let offset = 4 + i * row_size;
         if offset + row_size > buf.len() {
             break;
@@ -474,8 +526,7 @@ mod system {
     use super::*;
     use crate::InterfaceKind;
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
     #[link(name = "iphlpapi")]
     unsafe extern "system" {
@@ -509,23 +560,10 @@ mod system {
     pub struct SystemInterfaceSource;
     impl InterfaceSource for SystemInterfaceSource {
         fn current(&self) -> Result<Option<PhysicalInterface>, PlatformError> {
-            let mut size = 0u32;
-            // SAFETY: a null table requests the buffer size through writable storage.
-            let rc = unsafe { GetIpForwardTable(std::ptr::null_mut(), &mut size, 0) };
-            if rc != 122 {
-                return Err(PlatformError::Io(std::io::Error::from_raw_os_error(
-                    rc as i32,
-                )));
-            }
-            let mut bytes = vec![0u8; size as usize];
-            // SAFETY: the output buffer has the requested size and stays live for the call.
-            let rc = unsafe { GetIpForwardTable(bytes.as_mut_ptr().cast(), &mut size, 0) };
-            if rc != 0 {
-                return Err(PlatformError::Io(std::io::Error::from_raw_os_error(
-                    rc as i32,
-                )));
-            }
-            bytes.truncate(size as usize);
+            let bytes = read_ip_table(|ptr, size| {
+                // SAFETY: null for sizing or an aligned buffer of the indicated capacity.
+                unsafe { GetIpForwardTable(ptr, size, 0) }
+            })?;
             let routes = decode_routes(&bytes)?;
             use windows_sys::Win32::NetworkManagement::IpHelper::{GetIfEntry2,MIB_IF_ROW2};
             let mut indices:Vec<_> = routes.iter().filter(|r| r.default).map(|r|r.index).collect();
@@ -543,46 +581,44 @@ mod system {
             ).map(|a|PhysicalInterface::new(a.alias,a.index,InterfaceKind::Other,None)))
         }
     }
+    const INTERFACE: u8 = 1;
+    const SUSPEND: u8 = 2;
+    const RESUME: u8 = 4;
+
     struct CallbackState {
-        source: Arc<dyn InterfaceSource>,
-        sink: Arc<dyn NetworkEventSink>,
-        previous: Mutex<Option<PhysicalInterface>>,
-        resume: Mutex<ResumeDebounce>,
+        pending: AtomicU8,
+        worker: std::thread::Thread,
         stop: Arc<AtomicBool>,
     }
-    unsafe extern "system" fn callback(context: *mut c_void, _row: *mut c_void, _kind: u32) {
-        // SAFETY: registration owns this Box until CancelMibChangeNotify2 returns.
-        let state = unsafe { &*(context as *const CallbackState) };
-        if state.stop.load(Ordering::Acquire) {
-            return;
-        }
-        if let Ok(current) = state.source.current() {
-            if let Ok(mut previous) = state.previous.lock() {
-                if *previous != current {
-                    state.sink.on_event(NetworkEvent::InterfaceChanged {
-                        previous: previous.clone(),
-                        current: current.clone(),
-                    });
-                    *previous = current;
-                }
+
+    unsafe fn post(context: *mut c_void, event: u8) {
+        let _ = std::panic::catch_unwind(|| {
+            // SAFETY: both registrations retain this context through unregistration.
+            let state = unsafe { &*context.cast::<CallbackState>() };
+            if !state.stop.load(Ordering::Acquire) {
+                state.pending.fetch_or(event, Ordering::Release);
+                state.worker.unpark();
             }
-        }
+        });
     }
+
+    unsafe extern "system" fn callback(context: *mut c_void, _row: *mut c_void, _kind: u32) {
+        // SAFETY: context was supplied to NotifyIpInterfaceChange by listen.
+        unsafe { post(context, INTERFACE) };
+    }
+
     unsafe extern "system" fn power_callback(
         context: *mut c_void,
         event_type: u32,
         _setting: *mut c_void,
     ) -> u32 {
-        // SAFETY: the callback state is kept alive until unregistration completes.
-        let state = unsafe { &*context.cast::<CallbackState>() };
-        if !state.stop.load(Ordering::Acquire) {
-            let wake = state.resume.lock().is_ok_and(|mut debounce| {
-                debounce.check(event_type, std::time::Instant::now())
-            });
-            if wake {
-                state.sink.on_event(NetworkEvent::Wake);
-            }
-        }
+        let event = match event_type {
+            0x04 => SUSPEND,
+            kind if is_windows_resume_event(kind) => RESUME,
+            _ => return 0,
+        };
+        // SAFETY: the power subscription shares the interface callback's lifetime.
+        unsafe { post(context, event) };
         0
     }
 
@@ -593,17 +629,11 @@ mod system {
     ) -> Result<MonitorHandle, PlatformError> {
         let previous = source.current()?;
         let stop = Arc::new(AtomicBool::new(false));
-        let state = Box::new(CallbackState {
-            source,
-            sink,
-            previous: Mutex::new(previous),
-            resume: Mutex::new(ResumeDebounce::default()),
-            stop: Arc::clone(&stop),
-        });
+        let thread_stop = stop.clone();
         let (ready, registered) = std::sync::mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("znet-windows-netmon".into())
-            .spawn(move || listen(state, interval, ready))?;
+            .spawn(move || listen(thread_stop, source, sink, previous, interval, ready))?;
         let handle = MonitorHandle::with_thread(stop, thread);
         registered.recv().map_err(|err| PlatformError::Unsupported(
             format!("Windows network monitor failed to start: {err}"),
@@ -612,10 +642,19 @@ mod system {
     }
 
     fn listen(
-        state: Box<CallbackState>,
+        stop: Arc<AtomicBool>,
+        source: Arc<dyn InterfaceSource>,
+        sink: Arc<dyn NetworkEventSink>,
+        mut previous: Option<PhysicalInterface>,
         interval: Duration,
         ready: std::sync::mpsc::Sender<Result<(), PlatformError>>,
     ) {
+        let state = Box::new(CallbackState {
+            pending: AtomicU8::new(0),
+            worker: std::thread::current(),
+            stop,
+        });
+        let mut resume = ResumeDebounce::default();
         let context = (&*state as *const CallbackState)
             .cast_mut()
             .cast::<c_void>();
@@ -651,7 +690,31 @@ mod system {
 
         if ready.send(Ok(())).is_ok() {
             while !state.stop.load(Ordering::Acquire) {
-                std::thread::park_timeout(interval.min(Duration::from_millis(100)));
+                let pending = state.pending.swap(0, Ordering::Acquire);
+                if pending == 0 {
+                    std::thread::park_timeout(interval.min(Duration::from_millis(100)));
+                    continue;
+                }
+                // A panicking sink must not unwind past live Win32 registrations.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if pending & SUSPEND != 0 {
+                        resume = ResumeDebounce::default();
+                    }
+                    if pending & RESUME != 0 && resume.check(0x12, std::time::Instant::now()) {
+                        sink.on_event(NetworkEvent::Wake);
+                    }
+                    if pending & INTERFACE != 0 {
+                        if let Ok(current) = source.current() {
+                            if previous != current {
+                                let old = std::mem::replace(&mut previous, current.clone());
+                                sink.on_event(NetworkEvent::InterfaceChanged {
+                                    previous: old,
+                                    current,
+                                });
+                            }
+                        }
+                    }
+                }));
             }
         }
         // SAFETY: both handles came from successful registrations and

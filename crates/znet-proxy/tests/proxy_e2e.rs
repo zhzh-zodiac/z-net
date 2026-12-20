@@ -376,3 +376,62 @@ async fn domain_proxy_servers_resolve_before_tcp_and_udp_dial() {
         Err(NetError::Dns(_))
     ));
 }
+
+#[tokio::test]
+async fn http_tls_outbound_starts_with_client_hello_and_never_falls_back() {
+    let transport = transport();
+    let proxy = Endpoint::loopback(8443);
+    let mut listener = transport.listen(proxy).await.unwrap();
+    let mut outbound = znet_core::HttpOutbound::new("tls", proxy);
+    outbound.tls = true;
+    let client = HttpConnectClient::from_outbound_with_resolver(
+        transport,
+        &outbound,
+        Arc::new(znet_transport::StaticHostResolver::default()),
+    );
+    let server = tokio::spawn(async move {
+        let (mut conn, _) = listener.accept().await.unwrap();
+        let mut buf = [0; 512];
+        assert!(conn.read(&mut buf).await.unwrap() >= 6);
+        assert_eq!((buf[0], buf[1], buf[5]), (22, 3, 1));
+        conn.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+    });
+    let target = Target::domain("example.org", 443).unwrap();
+    let error = expect_err(client.connect(&target).await);
+    assert!(error.to_string().contains("TLS handshake"));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn connect_and_ws_reject_injected_request_fields() {
+    use znet_proxy::ws::{upgrade, WsConfig};
+    let transport = transport();
+    let proxy = Endpoint::loopback(8888);
+    let mut listener = transport.listen(proxy).await.unwrap();
+    let client = HttpConnectClient::new(transport.clone(), proxy, None);
+    for c in ['\r', '\n', '\0'] {
+        let field = format!("bad{c}field");
+        let target = Target::Domain {
+            host: field.clone(),
+            port: 80,
+        };
+        assert!(matches!(
+            client.connect(&target).await,
+            Err(NetError::InvalidTarget(_))
+        ));
+        drop(listener.accept().await.unwrap());
+        for cfg in [
+            WsConfig::new(&field, "/"),
+            WsConfig::new("host", &field),
+            WsConfig::new("host", "/").with_header(&field, "v"),
+            WsConfig::new("host", "/").with_header("X", &field),
+        ] {
+            let conn = transport.dial(proxy).await.unwrap();
+            assert!(matches!(
+                upgrade(conn, &cfg).await,
+                Err(NetError::Protocol(_))
+            ));
+            drop(listener.accept().await.unwrap());
+        }
+    }
+}

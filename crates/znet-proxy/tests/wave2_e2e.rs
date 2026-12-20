@@ -118,7 +118,7 @@ fn disabled_group_falls_through_and_enabled_group_contributes_fake_ip_filter() {
 }
 
 #[test]
-fn toggling_scene_and_clearing_dns_cache_drops_stale_fake_ips() {
+fn toggling_scene_reroutes_outstanding_fake_ip_leases_until_expiry() {
     let mut dns = FakeIpDns::new();
     let ip = dns
         .handle_query(&build_a_query(1, "vpn.corp.example"), 0)
@@ -128,19 +128,28 @@ fn toggling_scene_and_clearing_dns_cache_drops_stale_fake_ips() {
 
     let engine =
         RuleEngine::new(RuleTable::compile(&[company_group(true)], Some("direct".into())).unwrap());
-    // 关闭场景（热替换），再刷新 DNS 缓存，避免旧假 IP 继续命中旧线路。
+    let host = dns.lookup_domain(IpAddr::V4(ip)).unwrap();
+    assert_eq!(
+        engine.evaluate(&MatchContext::domain(host)).unwrap().outbound,
+        "docker-atrust"
+    );
+
+    // 已发给客户端的地址在租约内仍能反查，选路必须立即应用新规则。
     engine
         .reload(&[company_group(false)], Some("direct".into()))
         .unwrap();
     assert_eq!(dns.clear_cache(), 1);
-    assert!(dns.lookup_domain(IpAddr::V4(ip)).is_none());
+    assert!(dns.lookup_ip("vpn.corp.example", 0).is_none());
+    let expiry = i64::from(dns.ttl_secs()) * 1000;
+    dns.purge_expired(expiry - 1);
+    let host = dns.lookup_domain(IpAddr::V4(ip)).unwrap();
+    assert_eq!(host, "vpn.corp.example");
     assert_eq!(
-        engine
-            .evaluate(&MatchContext::domain("vpn.corp.example"))
-            .unwrap()
-            .outbound,
+        engine.evaluate(&MatchContext::domain(host)).unwrap().outbound,
         "direct"
     );
+    dns.purge_expired(expiry);
+    assert!(dns.lookup_domain(IpAddr::V4(ip)).is_none());
 }
 
 fn expect_connect_error(result: Result<Box<dyn znet_transport::StreamConn>, NetError>) -> NetError {

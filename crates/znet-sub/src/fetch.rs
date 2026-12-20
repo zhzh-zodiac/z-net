@@ -213,10 +213,7 @@ impl SubscriptionFetcher {
             };
             let io = stream_io(conn)?;
             let mut stream: Box<dyn Io> = if url.scheme() == "https" {
-                let mut roots = rustls::RootCertStore::empty();
-                for cert in rustls_native_certs::load_native_certs().certs {
-                    let _ = roots.add(cert);
-                }
+                let roots = znet_proxy::tls::native_roots().await?;
                 let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
                     rustls::crypto::ring::default_provider(),
                 ))
@@ -244,6 +241,7 @@ impl SubscriptionFetcher {
                 Some(q) => format!("{}?{q}", url.path()),
                 None => url.path().to_owned(),
             };
+            validate_request(&authority, &path, &config.user_agent)?;
             stream.write_all(format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: {}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",config.user_agent).as_bytes()).await?;
             let header = read_until(&mut stream, b"\r\n\r\n", 64 * 1024).await?;
             let header = std::str::from_utf8(&header).map_err(|_| bad("invalid HTTP header"))?;
@@ -422,12 +420,10 @@ pub async fn probe_http_204(
     path: &str,
     tls: bool,
 ) -> NetResult<()> {
+    validate_request(host, path, "")?;
     let io = stream_io(conn)?;
     let mut stream: Box<dyn Io> = if tls {
-        let mut roots = rustls::RootCertStore::empty();
-        for cert in rustls_native_certs::load_native_certs().certs {
-            let _ = roots.add(cert);
-        }
+        let roots = znet_proxy::tls::native_roots().await?;
         let config = rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
@@ -456,4 +452,31 @@ pub async fn probe_http_204(
         return Err(NetError::Protocol("HTTP probe expected 204".into()));
     }
     Ok(())
+}
+
+fn validate_request(host: &str, path: &str, user_agent: &str) -> NetResult<()> {
+    if [host, path]
+        .iter()
+        .any(|s| s.chars().any(|c| c.is_ascii_control() || c.is_whitespace()))
+        || user_agent.contains(['\r', '\n', '\0'])
+    {
+        return Err(bad("invalid HTTP request fields"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_request_injection() {
+        for c in ['\r', '\n', '\0'] {
+            let field = format!("test{c}X: 1");
+            assert!(validate_request(&field, "/", "").is_err());
+            assert!(validate_request("host", &field, "").is_err());
+            assert!(validate_request("host", "/", &field).is_err());
+        }
+        validate_request("host", "/probe", "test agent").unwrap();
+    }
 }

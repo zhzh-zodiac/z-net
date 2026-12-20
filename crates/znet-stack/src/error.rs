@@ -28,6 +28,9 @@ pub enum StackError {
     #[error("malformed packet: {0}")]
     Malformed(String),
 
+    #[error("all usable 198.18.0.0/15 fake IP addresses are leased")]
+    FakeIpExhausted,
+
     /// 会话不存在（已过期或从未建立）。
     #[error("unknown udp session: {0}")]
     UnknownSession(String),
@@ -41,6 +44,7 @@ impl From<StackError> for NetError {
             StackError::DatagramTooLarge { len, mtu } => NetError::Protocol(format!(
                 "datagram of {len} bytes exceeds UDP MTU of {mtu} bytes"
             )),
+            StackError::FakeIpExhausted => NetError::Protocol(err.to_string()),
             StackError::Malformed(detail) => NetError::Protocol(detail),
             StackError::UnknownSession(key) => {
                 NetError::Protocol(format!("unknown udp session: {key}"))

@@ -515,7 +515,7 @@ impl SsStream {
         }
         let sealer = match self.sealer.as_mut() {
             Some(s) => s,
-            None => return Err(std::io::Error::new(std::io::ErrorKind::Other, "sealer missing")),
+            None => return Err(std::io::Error::other("sealer missing")),
         };
         for chunk in buf.chunks(MAX_CHUNK) {
             let sealed = sealer.seal_chunk(chunk).map_err(aead_to_io)?;
@@ -696,12 +696,7 @@ impl StreamConn for SsWriteHalf {
             }
             let sealer = match self.sealer.as_mut() {
                 Some(s) => s,
-                None => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        "sealer missing",
-                    ))
-                }
+                None => return Err(std::io::Error::other("sealer missing")),
             };
             for chunk in buf.chunks(MAX_CHUNK) {
                 let sealed = sealer.seal_chunk(chunk).map_err(aead_to_io)?;

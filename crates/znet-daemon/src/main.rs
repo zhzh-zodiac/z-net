@@ -78,6 +78,44 @@ struct Args {
     web_listen: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExecutionMode {
+    DryRun,
+    User,
+    Privileged,
+}
+
+impl ExecutionMode {
+    fn detect(args: &Args) -> Self {
+        #[cfg(unix)]
+        let privileged = args.service || nix::unistd::geteuid().is_root();
+        #[cfg(not(unix))]
+        let privileged = args.service;
+        if args.dry_run {
+            Self::DryRun
+        } else if privileged {
+            Self::Privileged
+        } else {
+            Self::User
+        }
+    }
+
+    fn easytier_bin(self, config: &ZnetConfig) -> Result<PathBuf, String> {
+        match self {
+            Self::Privileged => {
+                let exe = std::env::current_exe()
+                    .map_err(|error| format!("resolve service executable: {error}"))?;
+                Ok(exe.with_file_name(format!(
+                    "{}{}",
+                    znet_daemon::config::EASYTIER_CORE_NAME,
+                    std::env::consts::EXE_SUFFIX
+                )))
+            }
+            Self::User | Self::DryRun => Ok(config.daemon.resolve_easytier_bin()),
+        }
+    }
+}
+
 fn main() {
     if std::env::args().any(|a| a == "--version" || a == "-V") {
         println!("znetd {} ({}, {})", znet_updater::VERSION, znet_updater::GIT_SHA, znet_updater::BUILD_TARGET);
@@ -88,7 +126,7 @@ fn main() {
         .skip(1)
         .eq(["--restore-macos-dns".to_owned()])
     {
-        if let Err(err) = macos_mode::reset_dns() {
+        if let Err(err) = znet_platform::macos::reset::restore_and_verify_dns() {
             eprintln!("znetd: {err}");
             std::process::exit(1);
         }
@@ -379,20 +417,16 @@ async fn run(args: Args) -> Result<(), String> {
     };
 
     // 真实模式总是构造托管子进程 provider；是否启动由配置和后台 supervisor 决定。
-    let easytier_bin = if cfg!(windows) && args.service {
-        // The SCM installer stages companions beside the protected service executable.
-        // Configs migrated from portable installations may point at user-writable binaries.
-        std::env::current_exe()
-            .map_err(|error| format!("resolve service executable: {error}"))?
-            .with_file_name("easytier-core.exe")
-    } else {
-        config.daemon.resolve_easytier_bin()
-    };
+    let mode = ExecutionMode::detect(&args);
+    let easytier_bin = mode.easytier_bin(&config)?;
     println!("easytier     {}", easytier_bin.display());
-    let provider: Option<Arc<dyn EasyTierProvider>> = if args.dry_run {
+    let supervisor_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let provider: Option<Arc<dyn EasyTierProvider>> = if mode == ExecutionMode::DryRun {
         None
     } else {
-        let mut subprocess = SubprocessEasyTierProvider::new(easytier_bin);
+        let cli = znet_overlay::ProcessEasyTierCli::beside_core(&easytier_bin)
+            .with_cancellation(supervisor_stop.clone());
+        let mut subprocess = SubprocessEasyTierProvider::new(easytier_bin).with_cli(Arc::new(cli));
         if let Some(port) = config.daemon.easytier_socks5_port {
             subprocess =
                 subprocess.with_socks5(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
@@ -400,36 +434,9 @@ async fn run(args: Args) -> Result<(), String> {
         Some(Arc::new(subprocess))
     };
 
-    // 启动期拉起一次；虚拟 Socket 会在首次绑定时等待数据面就绪。
-    let mut overlay_running = false;
-    let mut overlay_error = None;
-    if let Some(provider) = &provider {
-        if config.network.enabled {
-            match provider.start(
-                &overlay_config(&config.network, config.daemon.mtu)
-                    .map_err(|e| e.to_string())?,
-            ) {
-                Ok(()) => overlay_running = true,
-                Err(err) => {
-                    eprintln!("znetd: warning: EasyTier unavailable: {err}");
-                    overlay_error = Some(err.to_string());
-                }
-            }
-            audit_overlay(0, true, overlay_running, true, Some(overlay_running));
-        }
-    }
-    let overlay = if overlay_running {
-        provider.clone().map(OverlaySession)
-    } else {
-        None
-    };
-    let overlay_transport = overlay.as_ref().and_then(|session| {
-        session
-            .0
-            .data_plane()
-            .map(|plane| Arc::new(OverlayTransport::new(plane)) as Arc<dyn Transport>)
-    });
-    let overlay_slot = Arc::new(std::sync::RwLock::new(overlay_transport));
+    // 首次启动和 peers 查询也交给后台监督，避免阻塞控制服务与历史 DNS 恢复。
+    let overlay = provider.clone().map(OverlaySession);
+    let overlay_slot = Arc::new(std::sync::RwLock::new(None));
     let runtime = Arc::new(
         Runtime::build_with_overlay_slot(
             config.clone(),
@@ -464,13 +471,7 @@ async fn run(args: Args) -> Result<(), String> {
             .set_exit(&default_exit)
             .map_err(|err| format!("default exit {default_exit:?}: {err}"))?;
     }
-    state.update_overlay(
-        overlay
-            .as_ref()
-            .and_then(|s| s.0.peers().ok())
-            .unwrap_or_default(),
-        Some(config.network.virtual_ipv4),
-    );
+    state.update_overlay(Vec::new(), Some(config.network.virtual_ipv4));
     // 组网配置种子：`net join` 之前 supervisor 与 `status` 都以启动配置为准。
     state.set_network_config(
         config.network.network_name.clone(),
@@ -483,7 +484,6 @@ async fn run(args: Args) -> Result<(), String> {
             .map(ToString::to_string)
             .collect(),
     );
-    state.set_overlay_status(overlay_running, overlay_error);
     let metrics_cfg = config.metrics.clone();
     let metrics_store = if metrics_cfg.enabled && !metrics_cfg.db_path.trim().is_empty() {
         let raw_db = PathBuf::from(metrics_cfg.db_path.trim());
@@ -561,23 +561,10 @@ async fn run(args: Args) -> Result<(), String> {
     }
     state.set_network_reset_hook(Arc::new(|| {
         let mut runner = znet_platform::SystemRunner;
-        let report = znet_platform::emergency_reset_network(&mut runner);
-        #[cfg(target_os = "macos")]
-        {
-            let mut report = report;
-            report.executed.push("restore and verify macOS DNS".into());
-            match macos_mode::reset_dns() {
-                Ok(()) => report.succeeded += 1,
-                Err(err) => report.warnings.push(err),
-            }
-            report
-        }
-        #[cfg(not(target_os = "macos"))]
-        report
+        znet_platform::emergency_reset_network(&mut runner)
     }));
     // 后台覆盖网监督：配置世代变化时热重启 EasyTier，并每 3 秒同步实时对端 / 子网。
     let overlay_reprobe_notify = Arc::new(Notify::new());
-    let supervisor_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let supervisor = spawn_overlay_supervisor(
         Arc::clone(&state),
         provider.clone(),
@@ -617,7 +604,7 @@ async fn run(args: Args) -> Result<(), String> {
         let _ = metrics_state.metrics().flush_to_store(now_ts);
     })
     .await;
-    // Keep the startup guard alive until the supervisor has joined its blocking start.
+    // Keep the lifecycle guard alive until the supervisor has joined its blocking start.
     let stop_result = tokio::task::spawn_blocking(move || {
         let result = shutdown_provider.map_or(Ok(()), |provider| provider.stop());
         drop(overlay);
@@ -649,32 +636,32 @@ fn spawn_metrics_supervisor(
         loop {
             ticker.tick().await;
             let now_ts = znet_daemon::metrics::engine::now_unix_secs();
-            state.sample_active_connections(now_ts);
 
             let znet_tun = state.tun_device_name();
             let easytier_tun = state
                 .runtime()
                 .and_then(|rt| rt.config().network.dev_name.clone());
             let phys = physical_hint.clone();
-            let layered = tokio::task::spawn_blocking(move || {
-                znet_platform::sample_layered_bytes(
+            let sampler = Arc::clone(&state);
+            let _ = tokio::task::spawn_blocking(move || {
+                sampler.sample_active_connections(now_ts);
+                let layered = znet_platform::sample_layered_bytes(
                     znet_tun.as_deref(),
                     easytier_tun.as_deref(),
                     phys.as_deref(),
                 )
-                .ok()
+                .ok();
+                sampler.metrics().tick_1s(now_ts, layered);
             })
-            .await
-            .ok()
-            .flatten();
-
+            .await;
             let metrics = state.metrics();
-            metrics.tick_1s(now_ts, layered);
 
             secs_since_flush += 1;
             secs_since_maint += 1;
 
-            if secs_since_flush >= 30 {
+            let due_maint = (!initial_maint_done && secs_since_maint >= 60)
+                || (initial_maint_done && secs_since_maint >= 3600);
+            if secs_since_flush >= 30 && !due_maint {
                 secs_since_flush = 0;
                 let m = Arc::clone(&metrics);
                 let _ = tokio::task::spawn_blocking(move || {
@@ -688,9 +675,8 @@ fn spawn_metrics_supervisor(
                 .await;
             }
 
-            let due_maint = (!initial_maint_done && secs_since_maint >= 60)
-                || (initial_maint_done && secs_since_maint >= 3600);
             if due_maint {
+                secs_since_flush = 0;
                 initial_maint_done = true;
                 secs_since_maint = 0;
                 let m = Arc::clone(&metrics);
@@ -725,6 +711,34 @@ fn spawn_overlay_supervisor(
     })
 }
 
+type OverlayTarget = (u64, znet_daemon::config::NetworkConfig);
+
+// Starting / stopping are serialized awaits inside the supervisor. Only Running
+// and Disabled carry applied configuration. A failed stop always retries stop first.
+enum OverlayPhase {
+    Idle,
+    Disabled(OverlayTarget),
+    Running(OverlayTarget),
+    Backoff {
+        failed: OverlayTarget,
+        retry_at: tokio::time::Instant,
+        attempts: u32,
+        needs_stop: bool,
+    },
+}
+
+impl OverlayPhase {
+    fn backoff(failed: OverlayTarget, attempts: u32, needs_stop: bool) -> Self {
+        let delay = Duration::from_secs((1u64 << attempts.min(5)).min(30));
+        Self::Backoff {
+            failed,
+            retry_at: tokio::time::Instant::now() + delay,
+            attempts: attempts.saturating_add(1),
+            needs_stop,
+        }
+    }
+}
+
 /// 覆盖网监督循环。
 ///
 /// 两件事：
@@ -743,27 +757,25 @@ async fn supervise_overlay(
         stop.load(std::sync::atomic::Ordering::Acquire) || state.phase() == Phase::Stopping
     };
     let overlay_os = Arc::new(OverlayOsTransport::new());
-    let mut applied = state.overlay_generation();
-    let mut running = state.status().overlay_running;
-    let mut applied_network = state
-        .runtime()
-        .map(|runtime| runtime.config().network.clone())
-        .filter(|network| running && network.enabled);
-    let mut retry_stop = false;
-    let mut live_vip = applied_network
-        .as_ref()
-        .and_then(|n| (!n.dhcp).then_some(n.virtual_ipv4));
-    if running {
-        refresh_overlay_transport(&state, &provider, &overlay_os, live_vip);
-    }
+    let mut phase = OverlayPhase::Idle;
+    let mut live_vip = None;
     let mut exit_servers = ExitServerManager::default();
     let mut speedtest = SpeedtestServerManager::default();
-    let mut speedtest_vip = live_vip;
+    let mut speedtest_vip = None;
     let mut last_poll = std::time::Instant::now();
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     loop {
-        let force_reprobe = tokio::select! {
+        let retry = async {
+            if let OverlayPhase::Backoff { retry_at, .. } = &phase {
+                tokio::time::sleep_until(*retry_at).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        let mut force_reprobe = tokio::select! {
             _ = ticker.tick() => false,
+            _ = retry => false,
+            _ = state.overlay_changed() => false,
             _ = overlay_reprobe_notify.notified() => true,
         };
         if should_stop() {
@@ -771,123 +783,89 @@ async fn supervise_overlay(
         }
 
         let generation = state.overlay_generation();
-        let network = state
-            .runtime()
-            .map(|runtime| runtime.config().network.clone());
-        if generation != applied || network != applied_network {
-            applied = generation;
-            applied_network = network.clone();
+        let Some(runtime) = state.runtime() else {
+            continue;
+        };
+        let network = &runtime.config().network;
+        let matches_target = |(g, n): &OverlayTarget| *g == generation && n == network;
+        let (reconcile, needs_stop, attempts) = match &phase {
+            OverlayPhase::Idle => (true, false, 0),
+            OverlayPhase::Disabled(applied) if matches_target(applied) => continue,
+            OverlayPhase::Disabled(_) => (true, false, 0),
+            OverlayPhase::Running(applied) => {
+                let restart = !matches_target(applied) || !provider.is_alive();
+                (restart, restart, 0)
+            }
+            OverlayPhase::Backoff {
+                failed,
+                retry_at,
+                attempts,
+                needs_stop,
+            } => {
+                let unchanged = matches_target(failed);
+                if unchanged && tokio::time::Instant::now() < *retry_at {
+                    continue;
+                }
+                (true, *needs_stop, if unchanged { *attempts } else { 0 })
+            }
+        };
+        if reconcile {
+            let target = (generation, network.clone());
             speedtest.stop(&state).await;
             exit_servers.stop(&state).await;
             overlay_os.update_interface(None);
             state.set_overlay_transport(None);
-            let stop_ok = if running || retry_stop {
-                let result = stop_overlay(&provider).await;
-                if let Err(err) = &result {
+            state.update_overlay(Vec::new(), Some(network.virtual_ipv4));
+            if needs_stop {
+                if let Err(err) = stop_overlay(&provider).await {
+                    let alive = provider.is_alive();
                     eprintln!("znetd: warning: EasyTier stop failed: {err}");
+                    state.set_overlay_status(alive, Some(err));
+                    audit_overlay(generation, network.enabled, alive, false, None);
+                    phase = OverlayPhase::backoff(target, attempts, true);
+                    continue;
                 }
-                running = false;
-                result.is_ok()
-            } else {
-                true
-            };
-            retry_stop = !stop_ok;
-            live_vip = None;
-            speedtest_vip = None;
-            let Some(network) = network else {
-                continue;
-            };
-            if !network.enabled || !stop_ok {
-                let still_running = !stop_ok && provider.is_alive();
-                state.set_overlay_status(
-                    still_running,
-                    (!stop_ok).then(|| "EasyTier stop failed".into()),
-                );
-                audit_overlay(generation, network.enabled, still_running, stop_ok, None);
-                if retry_stop {
-                    applied_network = None;
-                }
-                state.update_overlay(Vec::new(), Some(network.virtual_ipv4));
-                last_poll = std::time::Instant::now();
+            }
+            state.set_overlay_status(false, None);
+            if !network.enabled {
+                phase = OverlayPhase::Disabled(target);
+                audit_overlay(generation, false, false, true, None);
                 continue;
             }
             if should_stop() {
                 break;
             }
-            let daemon_mtu = state
-                .runtime()
-                .map(|runtime| runtime.config().daemon.mtu)
-                .unwrap_or(znet_overlay::DEFAULT_MTU);
-            let start_result = match overlay_config(&network, daemon_mtu) {
+            let start_result = match overlay_config(network, runtime.config().daemon.mtu) {
                 Ok(easytier) => start_overlay(&provider, easytier).await,
                 Err(err) => Err(err.to_string()),
             };
-            let start_ok = start_result.is_ok();
-            match start_result {
-                Ok(()) => {
-                    running = true;
-                    live_vip = (!network.dhcp).then_some(network.virtual_ipv4);
-                    speedtest_vip = live_vip;
-                    state.set_overlay_status(true, None);
-                    refresh_overlay_transport(&state, &provider, &overlay_os, live_vip);
-                }
-                Err(err) => {
-                    // 起不来不是致命错误：控制面继续活着，用户还能改配置重试。
-                    eprintln!("znetd: warning: EasyTier restart failed: {err}");
-                    state.set_overlay_status(false, Some(err));
-                }
-            }
-            last_poll = std::time::Instant::now();
-            if running && !force_reprobe && !should_stop() {
-                reconcile_speedtest_and_exits(
-                    &state,
-                    &mut speedtest,
-                    &mut exit_servers,
-                    &provider,
-                    speedtest_vip,
-                    live_vip,
-                )
-                .await;
-            }
-            audit_overlay(generation, true, running, stop_ok, Some(start_ok));
-            if !running || !force_reprobe {
+            let started = start_result.is_ok();
+            audit_overlay(generation, true, started, true, Some(started));
+            if let Err(err) = start_result {
+                eprintln!("znetd: warning: EasyTier start failed: {err}");
+                state.set_overlay_status(false, Some(err));
+                phase = OverlayPhase::backoff(target, attempts, false);
                 continue;
             }
-        }
-
-        if running && !provider.is_alive() {
-            eprintln!("znetd: warning: easytier-core exited unexpectedly; restarting");
-            speedtest.stop(&state).await;
-            exit_servers.stop(&state).await;
-            overlay_os.update_interface(None);
-            state.set_overlay_transport(None);
-            let _ = stop_overlay(&provider).await;
-            running = false;
-            live_vip = None;
-            speedtest_vip = None;
-            state.set_overlay_status(
-                false,
-                Some("easytier-core exited unexpectedly; restarting".into()),
-            );
-            // 重置 applied_network 触发下一拍按当前配置重新拉起。
-            applied_network = None;
-            if force_reprobe {
-                overlay_reprobe_notify.notify_one();
+            phase = OverlayPhase::Running(target);
+            if should_stop() {
+                break;
             }
-            continue;
+            live_vip = (!network.dhcp).then_some(network.virtual_ipv4);
+            speedtest_vip = live_vip;
+            state.set_overlay_status(true, None);
+            refresh_overlay_transport(&state, &provider, &overlay_os, live_vip);
+            force_reprobe = true;
         }
 
-        if running && (force_reprobe || last_poll.elapsed() >= Duration::from_secs(3)) {
+        if force_reprobe || last_poll.elapsed() >= Duration::from_secs(3) {
             last_poll = std::time::Instant::now();
             match refresh_overlay_snapshot(&provider).await {
                 Ok((peers, routes, node_vip)) => {
                     match node_vip {
                         Ok(vip) => {
-                            speedtest_vip = vip.or_else(|| {
-                                applied_network.as_ref().and_then(|network| {
-                                    (!network.dhcp).then_some(network.virtual_ipv4)
-                                })
-                            });
+                            speedtest_vip =
+                                vip.or_else(|| (!network.dhcp).then_some(network.virtual_ipv4));
                             if let Some(vip) = vip {
                                 live_vip = Some(vip);
                                 state.set_live_virtual_ipv4(vip);
@@ -911,17 +889,15 @@ async fn supervise_overlay(
         if should_stop() {
             break;
         }
-        if running {
-            reconcile_speedtest_and_exits(
-                &state,
-                &mut speedtest,
-                &mut exit_servers,
-                &provider,
-                speedtest_vip,
-                live_vip,
-            )
-            .await;
-        }
+        reconcile_speedtest_and_exits(
+            &state,
+            &mut speedtest,
+            &mut exit_servers,
+            &provider,
+            speedtest_vip,
+            live_vip,
+        )
+        .await;
     }
 
     speedtest.stop(&state).await;
@@ -1838,15 +1814,15 @@ mod tests {
         let next_vip = "::1/128".parse::<ipnet::IpNet>().unwrap();
         manager.reconcile(&state, Some(next_vip)).await;
         assert_eq!(manager.bound_vip, Some(next_vip.addr()));
-        assert!(transport.dial(endpoint.clone()).await.is_err());
+        assert!(transport.dial(endpoint).await.is_err());
 
         manager.reconcile(&state, None).await;
         assert!(manager.task.is_none());
         manager.reconcile(&state, Some(vip)).await;
-        assert!(transport.dial(endpoint.clone()).await.is_ok());
+        assert!(transport.dial(endpoint).await.is_ok());
         manager.reconcile(&conflict, Some(vip)).await;
         assert!(manager.task.is_none());
-        let shared = transport.listen(endpoint.clone()).await.unwrap();
+        let shared = transport.listen(endpoint).await.unwrap();
         drop(shared);
         manager.reconcile(&state, Some(vip)).await;
         manager.stop(&state).await;
@@ -2573,6 +2549,39 @@ type = "direct"
     }
 
     #[test]
+    fn privileged_provider_uses_only_the_executable_sibling() {
+        let mut args = parse_args(["--service", "--config", "test.toml"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(ExecutionMode::detect(&args), ExecutionMode::Privileged);
+        args.dry_run = true;
+        assert_eq!(ExecutionMode::detect(&args), ExecutionMode::DryRun);
+        let mut config =
+            ZnetConfig::parse(include_str!("../../../examples/znet.example.toml")).unwrap();
+        let custom = PathBuf::from("custom/core");
+        config.daemon.easytier_bin = Some(custom.clone());
+        for mode in [ExecutionMode::User, ExecutionMode::DryRun] {
+            assert_eq!(mode.easytier_bin(&config).unwrap(), custom);
+        }
+        let sibling = std::env::current_exe()
+            .unwrap()
+            .with_file_name(if cfg!(windows) {
+                "easytier-core.exe"
+            } else {
+                "easytier-core"
+            });
+        assert_eq!(
+            ExecutionMode::Privileged.easytier_bin(&config).unwrap(),
+            sibling
+        );
+        config.daemon.easytier_bin = None;
+        assert_eq!(
+            ExecutionMode::Privileged.easytier_bin(&config).unwrap(),
+            sibling
+        );
+    }
+
+    #[test]
     fn parses_config_and_dry_run() {
         let args = parse_args(["--config", "/tmp/znet.toml", "--dry-run"])
             .unwrap()
@@ -2690,6 +2699,122 @@ type = "direct"
             .unwrap();
     }
 
+    fn overlay_test_state() -> Arc<DaemonState> {
+        let config = ZnetConfig::parse(
+            r#"
+[network]
+instance_name = "node"
+network_name = "mesh"
+virtual_ipv4 = "10.144.0.3/24"
+[[outbounds]]
+name = "direct"
+type = "direct"
+"#,
+        )
+        .unwrap();
+        let runtime =
+            Runtime::build(config, Arc::new(znet_transport::MockTransport::new())).unwrap();
+        Arc::new(DaemonState::new().with_runtime(Arc::new(runtime)))
+    }
+
+    #[tokio::test]
+    async fn overlay_hot_restart_retries_stop_before_retrying_start() {
+        let state = overlay_test_state();
+        let provider = Arc::new(znet_overlay::mock::MockEasyTierProvider::new());
+        let handle = spawn_overlay_supervisor(
+            state.clone(),
+            Some(provider.clone()),
+            Arc::default(),
+            Arc::default(),
+        );
+        tokio::time::timeout(Duration::from_secs(6), async {
+            while !state.status().overlay_running {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            provider.fail_next_stop("stop blocked");
+            provider.fail_next_start("start failed");
+            state.set_network_config("mesh", None, vec![], vec![]);
+            while state.status().overlay_error.as_deref() != Some("stop blocked") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(provider.start_calls(), 1);
+            assert!(provider.status().unwrap().running);
+            while state.status().overlay_error.as_deref() != Some("start failed") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(provider.stop_calls(), 2);
+            assert_eq!(provider.start_calls(), 2);
+            assert!(!provider.status().unwrap().running);
+            while !state.status().overlay_running {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(provider.start_calls(), 3);
+            state.set_phase(Phase::Stopping);
+            handle.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn check_overlay_start_retry(change_config: bool) {
+        let state = overlay_test_state();
+        let provider =
+            Arc::new(znet_overlay::mock::MockEasyTierProvider::new().failing_start("once"));
+        let notify = Arc::new(Notify::new());
+        let handle = spawn_overlay_supervisor(
+            state.clone(),
+            Some(provider.clone()),
+            notify.clone(),
+            Arc::default(),
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while state.status().overlay_error.is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(provider.start_calls(), 1);
+        notify.notify_one(); // a plain reprobe must not skip backoff
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(provider.start_calls(), 1);
+        if change_config {
+            let response = znet_daemon::api::handle(
+                &state,
+                &znet_daemon::api::Request::SetSymHolePunching { enabled: true },
+            );
+            assert!(response.ok);
+        }
+        let wait = if change_config { 600 } else { 2000 };
+        tokio::time::timeout(Duration::from_millis(wait), async {
+            while !state.status().overlay_running {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(provider.start_calls(), 2);
+        assert_eq!(
+            provider.started_config().unwrap().disable_sym_hole_punching,
+            !change_config
+        );
+        state.set_phase(Phase::Stopping);
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn overlay_supervisor_retries_failed_start() {
+        check_overlay_start_retry(false).await;
+    }
+
+    #[tokio::test]
+    async fn overlay_config_change_interrupts_backoff() {
+        check_overlay_start_retry(true).await;
+    }
+
     #[tokio::test]
     async fn overlay_supervisor_survives_initial_stopped_phase() {
         let provider: Arc<dyn EasyTierProvider> =
@@ -2719,8 +2844,10 @@ type = "direct"
 
     #[test]
     fn overlay_config_clamps_mtu_for_udp_encapsulation_headroom() {
-        let mut network = znet_daemon::config::NetworkConfig::default();
-        network.mtu = 1380;
+        let mut network = znet_daemon::config::NetworkConfig {
+            mtu: 1380,
+            ..Default::default()
+        };
         let clamped = overlay_config(&network, 1380).unwrap();
         assert_eq!(clamped.mtu, 1280);
 

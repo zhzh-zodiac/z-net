@@ -17,7 +17,7 @@
 //! 帧编解码在 [`crate::frame`]，本文件只负责 fd I/O。
 
 #[cfg(target_os = "macos")]
-pub use macos::TunDevice;
+pub use macos::{is_transient_write_error, TunDevice};
 
 #[cfg(not(target_os = "macos"))]
 pub use other::TunDevice;
@@ -31,6 +31,45 @@ mod macos {
 
     use crate::error::PlatformError;
     use crate::frame::{decode_frame, FrameError, IpFamily, FRAME_HEADER_LEN, MAX_PACKET_LEN};
+
+    pub fn is_transient_write_error(err: &PlatformError) -> bool {
+        match err {
+            PlatformError::Frame(_) => true,
+            PlatformError::Io(e) => match e.raw_os_error() {
+                Some(libc::ENOBUFS | libc::EMSGSIZE | libc::EWOULDBLOCK | libc::EINTR) => true,
+                Some(
+                    libc::EBADF
+                    | libc::ENODEV
+                    | libc::ENXIO
+                    | libc::EIO
+                    | libc::ENOTCONN
+                    | libc::EPIPE
+                    | libc::ECONNRESET
+                    | libc::ENETDOWN,
+                ) => false,
+                _ => !matches!(
+                    e.kind(),
+                    io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::NotConnected
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::WriteZero
+                ),
+            },
+            _ => false,
+        }
+    }
+
+    fn retry_interrupted(
+        mut write: impl FnMut() -> Result<(), PlatformError>,
+    ) -> Result<(), PlatformError> {
+        for _ in 0..3 {
+            match write() {
+                Err(PlatformError::Io(err)) if err.kind() == io::ErrorKind::Interrupted => continue,
+                result => return result,
+            }
+        }
+        write()
+    }
 
     /// utun 内核控制名。
     const UTUN_CONTROL_NAME: &str = "com.apple.net.utun_control";
@@ -280,6 +319,10 @@ mod macos {
 
         /// 写一个 IP 报文；地址族由报文首字节推断。
         pub fn write_packet(&self, packet: &[u8]) -> Result<(), PlatformError> {
+            retry_interrupted(|| self.write_once(packet))
+        }
+
+        fn write_once(&self, packet: &[u8]) -> Result<(), PlatformError> {
             if packet.is_empty() {
                 return Err(PlatformError::Frame(FrameError::EmptyPacket));
             }
@@ -368,6 +411,30 @@ mod macos {
             let n = peer.recv(&mut out).unwrap();
             assert_eq!(&out[..4], &[0, 0, 0, 30]);
             assert_eq!(&out[4..n], &IPV6_PACKET);
+        }
+
+        #[test]
+        fn transient_write_failures_are_packet_local_and_interrupt_retries_bounded() {
+            let error = |code| PlatformError::Io(io::Error::from_raw_os_error(code));
+            for code in [
+                libc::EINTR,
+                libc::EWOULDBLOCK,
+                libc::ENOBUFS,
+                libc::EMSGSIZE,
+            ] {
+                assert!(is_transient_write_error(&error(code)));
+            }
+            for code in [libc::EBADF, libc::ENODEV, libc::ENXIO] {
+                assert!(!is_transient_write_error(&error(code)));
+            }
+            let mut calls = 0;
+            let err = retry_interrupted(|| {
+                calls += 1;
+                Err(error(libc::EINTR))
+            })
+            .unwrap_err();
+            assert_eq!(calls, 4);
+            assert!(is_transient_write_error(&err));
         }
 
         #[test]

@@ -30,17 +30,17 @@ impl Target {
     /// 由域名 + 端口构造；空域名视为调用方 bug，直接返回错误。
     pub fn domain(host: impl Into<String>, port: u16) -> Result<Self, NetError> {
         let host = host.into();
-        let host = host.trim();
-        if host.is_empty() {
-            return Err(NetError::InvalidTarget("empty domain".into()));
+        if host.is_empty()
+            || host
+                .chars()
+                .any(|c| c.is_ascii_control() || c.is_whitespace())
+        {
+            return Err(NetError::InvalidTarget("invalid domain".into()));
         }
         if port == 0 {
             return Err(NetError::InvalidTarget(format!("{host}:0")));
         }
-        Ok(Target::Domain {
-            host: host.to_owned(),
-            port,
-        })
+        Ok(Target::Domain { host, port })
     }
 
     /// 端口。
@@ -124,6 +124,19 @@ impl fmt::Display for Target {
         match self {
             Target::Ip(addr) => write!(f, "{addr}"),
             Target::Domain { host, port } => write!(f, "{host}:{port}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn domain_rejects_controls_and_whitespace_without_trimming() {
+        for c in (0..=31).map(char::from).chain(['\x7f', ' ', '\u{2003}']) {
+            assert!(Target::domain(format!("example{c}.com"), 80).is_err());
+            assert!(Target::domain(format!("example.com{c}"), 80).is_err());
         }
     }
 }

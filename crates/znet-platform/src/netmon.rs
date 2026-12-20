@@ -318,9 +318,7 @@ impl MacNetworkMonitor {
             return Ok(None);
         };
 
-        let ifconfig = self
-            .run("ifconfig", &[name.as_str()], stop)
-            .unwrap_or_default();
+        let ifconfig = self.run("ifconfig", &[name.as_str()], stop)?;
         let address = parse_ifconfig_inet(&ifconfig);
 
         // 探测不到硬件端口表时按接口名退化判断（`en0` 在笔记本上基本都是 Wi-Fi）。
@@ -613,7 +611,7 @@ pub fn parse_default_route_interface(output: &str) -> Option<String> {
 ///
 /// ```text
 /// en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
-/// 	inet 192.168.1.5 netmask 0xffffff00 broadcast 192.168.1.255
+///     inet 192.168.1.5 netmask 0xffffff00 broadcast 192.168.1.255
 /// ```
 pub fn parse_ifconfig_inet(output: &str) -> Option<IpAddr> {
     output.lines().find_map(|line| {
@@ -790,7 +788,7 @@ pub fn parse_proc_net_route_default(content: &str) -> Option<(String, Option<std
     let mut best: Option<(u32, String, Option<std::net::Ipv4Addr>)> = None;
     for line in content.lines().skip(1) {
         let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 7 {
+        if cols.len() < 8 || cols[7] != "00000000" {
             continue;
         }
         let iface = cols[0];
@@ -855,7 +853,7 @@ pub fn probe_linux_dns_upstreams() -> Vec<std::net::SocketAddr> {
         .unwrap_or_default()
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn find_ifconfig_interface_by_ipv4(output: &str, target: std::net::Ipv4Addr) -> Option<String> {
     let target_str = target.to_string();
     let mut current: Option<&str> = None;
@@ -1313,6 +1311,26 @@ mod tests {
     }
 
     #[test]
+    fn ifconfig_failure_does_not_publish_an_interface_change() {
+        let exec = Arc::new(ScriptedExecutor::new(vec![
+            Ok(ROUTE_DEFAULT.to_owned()),
+            Ok(IFCONFIG_EN0.to_owned()),
+            Ok(HARDWARE_PORTS.to_owned()),
+            Ok(ROUTE_DEFAULT.to_owned()),
+            Err(PlatformError::Unsupported("ifconfig failed".into())),
+        ]));
+        let log = Arc::new(RecoveryLog::new());
+        let supervisor = RecoverySupervisor::new(
+            Arc::new(MacNetworkMonitor::with_executor(exec)),
+            log.clone(),
+        );
+        let before = supervisor.snapshot().interface.unwrap();
+        assert!(supervisor.refresh().is_err());
+        assert_eq!(supervisor.snapshot().interface, Some(before));
+        assert!(log.reprobes().is_empty());
+    }
+
+    #[test]
     fn probe_reports_no_interface_without_default_route() {
         let exec = Arc::new(ScriptedExecutor::new(vec![Ok("no route\n".to_owned())]));
         let monitor = MacNetworkMonitor::with_executor(exec);
@@ -1656,6 +1674,8 @@ An asterisk (*) denotes that a network service is disabled.
         let gw2 = u32::from_ne_bytes([10, 0, 0, 1]);
         let sample = format!(
             "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n\
+             tun0\t00000000\t00000000\t0001\t0\t0\t0\t00000080\n\
+             tun1\t00000000\t00000000\t0001\t0\t0\t0\n\
              eth1\t00000000\t{gw2:08X}\t0003\t0\t0\t200\t00000000\n\
              eth0\t00000000\t{gw1:08X}\t0003\t0\t0\t100\t00000000\n\
              et0\t0000900A\t00000000\t0001\t0\t0\t0\t00FFFFFF\n"

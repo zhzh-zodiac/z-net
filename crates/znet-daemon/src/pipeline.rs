@@ -202,7 +202,11 @@ impl DnsInterceptor {
             // 非 UDP / 畸形报文都交给正常分流：这里不是「错误」，只是不归 DNS 管。
             Err(_) => return DnsAction::PassThrough,
         };
-        if datagram.dst.port() != DNS_PORT {
+        self.handle_udp(&datagram, now_millis)
+    }
+
+    pub fn handle_udp(&self, datagram: &znet_stack::UdpDatagram, now_millis: i64) -> DnsAction {
+        if !self.enabled || datagram.dst.port() != DNS_PORT {
             return DnsAction::PassThrough;
         }
         let decision = match self.dns.handle_query(&datagram.payload, now_millis) {

@@ -6,6 +6,66 @@ import 'package:znet_flutter/update_widgets.dart';
 import 'package:znet_flutter/mock_daemon_client.dart';
 
 void main() {
+  test('beforeExit failure prevents starting the updater', () async {
+    final calls = <String>[];
+    await expectLater(
+      UpdaterApplier.startAfterRestore(() async {
+        calls.add('restore');
+        throw StateError('network');
+      }, () async => calls.add('launch')),
+      throwsStateError,
+    );
+    expect(calls, ['restore']);
+  });
+
+  test('portable update rolls back early exit before deleting backup', () {
+    final script = UpdaterApplier.windowsScript(
+      archive: r'C:\update.zip',
+      directory: r'C:\app',
+      processId: 12,
+    );
+    final launch = script.indexOf('-PassThru');
+    final health = script.indexOf(r'$client.WaitForExit(5000)');
+    final failure = script.indexOf("throw 'Updated client exited");
+    final rollback = script.indexOf(r'Get-ChildItem -LiteralPath $backup');
+    final relaunch = script.lastIndexOf('Start-Process');
+    final cleanup = script.indexOf(r'Remove-Item -LiteralPath $backup');
+    expect(launch, greaterThan(0));
+    expect(health, greaterThan(launch));
+    expect(failure, greaterThan(health));
+    expect(rollback, greaterThan(failure));
+    expect(relaunch, greaterThan(rollback));
+    expect(cleanup, greaterThan(relaunch));
+    expect(script.substring(relaunch, cleanup), contains('throw'));
+  });
+
+  test('macOS pins the installed signing team at both verification steps', () {
+    const id = 'ABC1234567';
+    expect(UpdaterApplier.installedTeamId('Info\nTeamIdentifier=$id\n'), id);
+    expect(UpdaterApplier.installedTeamId('TeamIdentifier=not set\n'), isNull);
+    expect(UpdaterApplier.installedTeamId('Signature=adhoc\n'), isNull);
+    expect(() => UpdaterApplier.installedTeamId(''), throwsFormatException);
+    expect(
+      () => UpdaterApplier.macVerifyArguments(expectedTeamId: 'bad" || true'),
+      throwsFormatException,
+    );
+    final args = UpdaterApplier.macVerifyArguments(expectedTeamId: id);
+    expect(args, contains('-R'));
+    expect(
+      args.last,
+      '=anchor apple generic and certificate leaf[subject.OU] = "$id"',
+    );
+    final mac = UpdaterApplier.macScript(
+      stagedApp: '/tmp/update.app',
+      targetApp: '/Applications/z-net.app',
+      processId: 123,
+      launchCommand: 'open app',
+      expectedTeamId: id,
+    );
+    expect(mac, contains("-R '${args.last}'"));
+    expect(UpdaterApplier.macVerifyArguments(), isNot(contains('-R')));
+  });
+
   test('archive paths reject traversal and Windows drive paths', () {
     for (final path in [
       '../bad',

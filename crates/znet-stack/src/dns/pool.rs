@@ -9,9 +9,10 @@
 //! 1. **TTL 只有 1~5 秒**：DNS 负缓存与长 TTL 会让切线路后短时不可用，
 //!    因此池内条目按毫秒计时，`now_millis` 由调用方注入（便于测试）。
 //! 2. **LRU 上限 8192**：域名规模必须封顶，否则长期运行会吃光内存。
-//! 3. **假 IP → 域名必须可反查**：反查表与正向表同生共死，条目被淘汰时一起删。
+//! 3. **假 IP → 域名必须可反查**：淘汰或清缓存后，仍保留反查直到已发出的 TTL 到期。
 
-use std::collections::{HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::net::Ipv4Addr;
 
 use crate::error::StackError;
@@ -57,6 +58,14 @@ struct Entry {
     tick: u64,
 }
 
+// 每个地址最多一条退休记录，总数受 /15 限制。TTL 可变，不能按淘汰顺序判断到期。
+#[derive(Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct RetiredLease {
+    reusable_after: i64,
+    tick: u64,
+    ip: Ipv4Addr,
+}
+
 /// fake-ip 地址池。
 #[derive(Debug)]
 pub struct FakeIpPool {
@@ -65,7 +74,8 @@ pub struct FakeIpPool {
     by_domain: HashMap<String, Entry>,
     by_ip: HashMap<Ipv4Addr, String>,
     order: VecDeque<(String, u64)>,
-    free: Vec<Ipv4Addr>,
+    free: VecDeque<Ipv4Addr>,
+    retired: BinaryHeap<Reverse<RetiredLease>>,
     recently_removed: VecDeque<(Ipv4Addr, i64)>,
     next_index: u32,
     tick: u64,
@@ -86,7 +96,8 @@ impl FakeIpPool {
             by_domain: HashMap::new(),
             by_ip: HashMap::new(),
             order: VecDeque::new(),
-            free: Vec::new(),
+            free: VecDeque::new(),
+            retired: BinaryHeap::new(),
             recently_removed: VecDeque::new(),
             next_index: 1,
             tick: 0,
@@ -126,6 +137,8 @@ impl FakeIpPool {
             ));
         }
 
+        self.release_retired(now_millis);
+        let expires = now_millis.saturating_add(self.ttl_millis);
         self.tick += 1;
         let tick = self.tick;
 
@@ -133,6 +146,8 @@ impl FakeIpPool {
             if entry.expires_at_millis > now_millis {
                 let ip = entry.ip;
                 entry.tick = tick;
+                // 缩短配置 TTL 也不能提前收回上一次答复的租约。
+                entry.expires_at_millis = entry.expires_at_millis.max(expires);
                 self.order.push_back((domain, tick));
                 self.compact_order();
                 return Ok(ip);
@@ -142,39 +157,26 @@ impl FakeIpPool {
         // 过期或从未分配：先清掉旧映射，再用同一域名重建。
         self.remove_domain(&domain, now_millis);
 
-        while self.by_domain.len() >= self.capacity {
-            if !self.evict_lru(now_millis) {
-                break;
+        // 先取得地址，耗尽时不可误淘汰仍有效的正向条目。
+        let ip = if self.next_index + 1 < FAKE_IP_ADDRESS_COUNT {
+            self.next_index += 1;
+            ip_for_index(self.next_index)
+        } else {
+            if self.free.is_empty() {
+                self.purge_expired(now_millis);
             }
-        }
-
-        let ip = match self.free.pop() {
-            Some(ip) => ip,
-            None => {
-                let mut allocated = None;
-                for _ in 0..(FAKE_IP_ADDRESS_COUNT - 2) {
-                    if self.next_index + 1 >= FAKE_IP_ADDRESS_COUNT {
-                        self.next_index = 1;
-                    }
-                    self.next_index += 1;
-                    let candidate = ip_for_index(self.next_index);
-                    if !self.by_ip.contains_key(&candidate) {
-                        allocated = Some(candidate);
-                        break;
-                    }
-                }
-                allocated.ok_or_else(|| {
-                    StackError::Malformed("fake ip pool exhausted the 198.18.0.0/15 range".into())
-                })?
-            }
+            self.free.pop_front().ok_or(StackError::FakeIpExhausted)?
         };
+        if self.by_domain.len() >= self.capacity {
+            self.evict_lru(now_millis);
+        }
 
         self.by_domain.insert(
             domain.clone(),
             Entry {
                 ip,
                 domain: domain.clone(),
-                expires_at_millis: now_millis + self.ttl_millis,
+                expires_at_millis: expires,
                 tick,
             },
         );
@@ -203,31 +205,32 @@ impl FakeIpPool {
 
     /// 主动清空缓存，返回被清理的条目数。
     pub fn clear(&mut self) -> usize {
-        let removed = self.by_domain.len();
-        self.recently_removed.clear();
-        self.by_domain.clear();
-        self.by_ip.clear();
-        self.order.clear();
-        self.free.clear();
-        removed
+        // 未传时钟时保守地保留所有租约，到下次分配或清理时再按注入时间释放。
+        self.clear_at(i64::MIN)
     }
 
-    /// Keep a bounded sample of old mappings for diagnostics when flushing the pool.
     pub fn clear_at(&mut self, now_millis: i64) -> usize {
-        let mut removed = std::mem::take(&mut self.recently_removed);
-        for ip in self.by_ip.keys().take(256) {
-            if removed.len() == 256 {
-                removed.pop_front();
-            }
-            removed.push_back((*ip, now_millis));
-        }
-        let count = self.clear();
-        self.recently_removed = removed;
+        self.release_retired(now_millis);
+        let count = self.len();
+        while self.evict_lru(now_millis) {}
         count
+    }
+
+    fn release_retired(&mut self, now_millis: i64) {
+        while self
+            .retired
+            .peek()
+            .is_some_and(|r| r.0.reusable_after <= now_millis)
+        {
+            let Reverse(lease) = self.retired.pop().unwrap();
+            self.by_ip.remove(&lease.ip);
+            self.free.push_back(lease.ip);
+        }
     }
 
     /// 回收所有过期条目，返回数量。
     pub fn purge_expired(&mut self, now_millis: i64) -> usize {
+        self.release_retired(now_millis);
         let expired: Vec<String> = self
             .by_domain
             .iter()
@@ -257,8 +260,16 @@ impl FakeIpPool {
 
     fn remove_domain(&mut self, domain: &str, now_millis: i64) {
         if let Some(entry) = self.by_domain.remove(domain) {
-            self.by_ip.remove(&entry.ip);
-            self.free.push(entry.ip);
+            if entry.expires_at_millis > now_millis {
+                self.retired.push(Reverse(RetiredLease {
+                    reusable_after: entry.expires_at_millis,
+                    tick: entry.tick,
+                    ip: entry.ip,
+                }));
+            } else {
+                self.by_ip.remove(&entry.ip);
+                self.free.push_back(entry.ip);
+            }
             if self.recently_removed.len() == 256 {
                 self.recently_removed.pop_front();
             }
@@ -285,8 +296,12 @@ impl FakeIpPool {
     /// `order` 只是 LRU 辅助队列，保留上限即可，避免只为排序而无限增长。
     fn compact_order(&mut self) {
         let limit = self.capacity.saturating_mul(4).max(64);
-        while self.order.len() > limit {
-            self.order.pop_front();
+        if self.order.len() > limit {
+            self.order.retain(|(domain, tick)| {
+                self.by_domain
+                    .get(domain)
+                    .is_some_and(|entry| entry.tick == *tick)
+            });
         }
     }
 }
@@ -310,7 +325,7 @@ mod tests {
         assert!(!pool.recently_removed(expired, 130_001));
         let flushed = pool.allocate("flush.example", 11_000).unwrap();
         pool.clear_at(12_000);
-        assert!(pool.lookup_domain(flushed).is_none());
+        assert_eq!(pool.lookup_domain(flushed), Some("flush.example"));
         assert!(pool.recently_removed(flushed, 12_001));
     }
 
@@ -366,12 +381,11 @@ mod tests {
         pool.set_ttl_secs(1);
         let first = pool.allocate("rotate.example", 0).unwrap();
         let second = pool.allocate("rotate.example", 5_000).unwrap();
-        // 过期条目释放的地址会被立即回收复用；关键是映射与过期时间被刷新。
+        assert_ne!(first, second);
         assert_eq!(pool.lookup_domain(second), Some("rotate.example"));
         assert_eq!(pool.lookup_ip("rotate.example", 5_000), Some(second));
         assert_eq!(pool.lookup_ip("rotate.example", 6_000), None);
         assert_eq!(pool.len(), 1);
-        let _ = first;
     }
 
     #[test]
@@ -399,34 +413,70 @@ mod tests {
             "b 应为 LRU 被淘汰"
         );
         assert_eq!(pool.lookup_domain(c), Some("c.example"));
-        let _ = b;
+        assert_eq!(pool.lookup_domain(b), Some("b.example"));
     }
 
     #[test]
-    fn evicted_ips_are_recycled() {
+    fn compaction_keeps_cold_entries_linked() {
+        let mut pool = FakeIpPool::with_capacity(3);
+        for name in ["a", "b", "hot"] {
+            pool.allocate(name, 0).unwrap();
+        }
+        for _ in 0..200 {
+            pool.allocate("hot", 1).unwrap();
+        }
+        for name in ["c", "d"] {
+            pool.allocate(name, 2).unwrap();
+            assert_eq!(pool.len(), 3);
+            assert!(pool.lookup_ip("hot", 2).is_some());
+        }
+        assert!(pool.lookup_ip("b", 2).is_none());
+    }
+
+    #[test]
+    fn renewal_protects_retired_address_until_last_answer_expires() {
         let mut pool = FakeIpPool::with_capacity(1);
-        let first = pool.allocate("one.example", 0).unwrap();
-        let second = pool.allocate("two.example", 0).unwrap();
-        assert_eq!(first, second, "容量 1 时应复用刚释放的地址");
-        assert_eq!(pool.len(), 1);
+        let first = pool.allocate("one", 0).unwrap();
+        assert_eq!(pool.allocate("one", 2999).unwrap(), first);
+        assert_eq!(pool.lookup_ip("one", 5998), Some(first));
+        let second = pool.allocate("two", 3000).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(pool.lookup_domain(first), Some("one"));
+        pool.next_index = FAKE_IP_ADDRESS_COUNT - 1;
+        assert!(matches!(
+            pool.allocate("three", 5998),
+            Err(StackError::FakeIpExhausted)
+        ));
+        assert_eq!(pool.lookup_ip("two", 5998), Some(second));
+        assert_eq!(pool.allocate("three", 5999).unwrap(), first);
     }
 
     #[test]
-    fn clear_empties_both_directions_and_returns_count() {
+    fn clear_preserves_leases_and_prefers_unused_then_fifo() {
         let mut pool = FakeIpPool::new();
-        let ip = pool.allocate("one.example", 0).unwrap();
-        pool.allocate("two.example", 0).unwrap();
+        let a = pool.allocate("one", 0).unwrap();
+        let b = pool.allocate("two", 1).unwrap();
         assert_eq!(pool.clear(), 2);
         assert!(pool.is_empty());
-        assert_eq!(pool.lookup_domain(ip), None);
-        assert_eq!(pool.allocate("three.example", 0).unwrap(), ip_for_index(4));
-        pool.clear();
+        assert_eq!(pool.lookup_domain(a), Some("one"));
+        assert_eq!(pool.allocate("three", 3002).unwrap(), ip_for_index(4));
         pool.next_index = FAKE_IP_ADDRESS_COUNT - 1;
-        assert_eq!(pool.allocate("wrap.example", 0).unwrap(), ip_for_index(2));
-        // Wrap around again while 198.18.0.2 is still active: must skip it.
-        pool.next_index = FAKE_IP_ADDRESS_COUNT - 1;
-        assert_eq!(pool.allocate("wrap2.example", 0).unwrap(), ip_for_index(3));
-        assert_eq!(pool.lookup_domain(ip_for_index(2)), Some("wrap.example"));
+        assert_eq!(pool.allocate("four", 3002).unwrap(), a);
+        assert_eq!(pool.allocate("five", 3002).unwrap(), b);
+    }
+
+    #[test]
+    fn dns_replies_servfail_when_all_addresses_are_leased() {
+        use crate::dns::{build_a_query, FakeIpDns};
+        let mut dns = FakeIpDns::new();
+        dns.pool.next_index = FAKE_IP_ADDRESS_COUNT - 2;
+        dns.handle_query(&build_a_query(1, "first.example"), 0)
+            .unwrap();
+        dns.clear_cache_at(1);
+        let query = build_a_query(2, "second.example");
+        let decision = dns.handle_query(&query, 2).unwrap();
+        assert_eq!(decision.response().unwrap()[3] & 15, 2);
+        assert!(dns.handle_query(&query, 3000).unwrap().fake_ip().is_some());
     }
 
     #[test]

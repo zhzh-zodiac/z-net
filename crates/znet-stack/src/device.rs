@@ -14,7 +14,7 @@ use smoltcp::time::Instant;
 pub const DEFAULT_MTU: usize = 1500;
 
 /// RX / TX 队列深度上限。
-const MAX_QUEUE: usize = 1024;
+pub(crate) const MAX_QUEUE: usize = 1024;
 
 /// 基于队列的 smoltcp 设备。
 #[derive(Debug)]
@@ -73,13 +73,16 @@ impl Device for QueueDevice {
     type TxToken<'a> = TxBuf<'a>;
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        if self.tx.len() >= MAX_QUEUE {
+            return None;
+        }
         let packet = self.rx.pop_front()?;
         // 借用已拆分：rx 出栈后，tx 的可变借用可以同时交给写 token。
         Some((RxBuf(packet), TxBuf(&mut self.tx)))
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
-        Some(TxBuf(&mut self.tx))
+        (self.tx.len() < MAX_QUEUE).then_some(TxBuf(&mut self.tx))
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -113,9 +116,7 @@ impl TxToken for TxBuf<'_> {
     {
         let mut buf = vec![0u8; len];
         let ret = f(&mut buf);
-        if self.0.len() < MAX_QUEUE {
-            self.0.push_back(buf);
-        }
+        self.0.push_back(buf);
         ret
     }
 }
@@ -139,6 +140,16 @@ mod tests {
             device.push_rx(vec![i as u8]);
         }
         assert_eq!(device.rx_len(), MAX_QUEUE);
+    }
+
+    #[test]
+    fn full_tx_stops_issuing_tokens() {
+        let mut device = QueueDevice::new();
+        device.tx.resize(MAX_QUEUE, Vec::new());
+        device.push_rx(vec![1]);
+        assert!(device.transmit(Instant::ZERO).is_none());
+        assert!(device.receive(Instant::ZERO).is_none());
+        assert_eq!(device.rx_len(), 1);
     }
 
     #[test]

@@ -108,10 +108,7 @@ impl HttpConnectServer {
 /// 直接比较编码后的期望值，省掉一份 base64 解码实现——这里只需要
 /// 「是否等于预期凭据」，不需要真正还原用户名密码。
 pub(crate) fn check_proxy_authorization(head: &str, auth: &ProxyAuth) -> NetResult<()> {
-    let expected = format!(
-        "Basic {}",
-        base64_encode(format!("{}:{}", auth.username, auth.password).as_bytes())
-    );
+    let expected = base64_encode(format!("{}:{}", auth.username, auth.password).as_bytes());
     let presented = head.lines().find_map(|line| {
         let (name, value) = line.split_once(':')?;
         if name.trim().eq_ignore_ascii_case("proxy-authorization") {
@@ -122,7 +119,14 @@ pub(crate) fn check_proxy_authorization(head: &str, auth: &ProxyAuth) -> NetResu
     });
 
     match presented {
-        Some(value) if value.eq_ignore_ascii_case(&expected) => Ok(()),
+        Some(value)
+            if value.split_once(' ').is_some_and(|(scheme, token)| {
+                scheme.eq_ignore_ascii_case("Basic")
+                    && constant_time_eq::constant_time_eq(token.as_bytes(), expected.as_bytes())
+            }) =>
+        {
+            Ok(())
+        }
         Some(_) => Err(NetError::Auth(
             "http proxy credentials were rejected".into(),
         )),
@@ -147,6 +151,8 @@ mod tests {
             base64_encode(b"peer:s3cret")
         );
         assert!(check_proxy_authorization(&head, &auth()).is_ok());
+        assert!(check_proxy_authorization(&head.replace("Basic ", "bAsIc "), &auth()).is_ok());
+        assert!(check_proxy_authorization(&head.replace("Basic c", "Basic C"), &auth()).is_err());
         // 头部名大小写不敏感。
         let head = head.replace("Proxy-Authorization", "proxy-authorization");
         assert!(check_proxy_authorization(&head, &auth()).is_ok());

@@ -24,7 +24,7 @@ use smoltcp::socket::tcp;
 use smoltcp::time::Instant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpProtocol};
 
-use crate::device::QueueDevice;
+use crate::device::{QueueDevice, MAX_QUEUE};
 
 /// 单条连接每个方向的 smoltcp 缓冲区。
 pub const SOCKET_BUF: usize = 64 * 1024;
@@ -66,6 +66,8 @@ pub enum TcpEvent {
     },
     /// 客户端发来的字节流。
     Data { handle: SocketHandle, data: Vec<u8> },
+    /// 客户端 FIN 之前的字节已全部交付，下行仍可继续。
+    ReadClosed { handle: SocketHandle },
     /// 连接结束（RST / FIN 处理完，或握手失败被回收）。
     Closed { handle: SocketHandle },
 }
@@ -84,13 +86,19 @@ pub struct TerminatorStats {
     pub dropped_syn_conn_limit: u64,
 }
 
+struct Connection {
+    tuple: FourTuple,
+    read_closed: bool,
+}
+
 /// 四元组 TCP 终结器。
 pub struct TcpTerminator {
     device: QueueDevice,
     iface: Interface,
     sockets: SocketSet<'static>,
     /// 已建立：socket → 四元组。
-    conns: HashMap<SocketHandle, FourTuple>,
+    conns: HashMap<SocketHandle, Connection>,
+    scan: Vec<SocketHandle>,
     /// 等待握手：socket → 监听记录。
     listeners: HashMap<SocketHandle, PendingListener>,
     /// 四元组 → socket。**这是唯一的去重依据**。
@@ -122,6 +130,7 @@ impl TcpTerminator {
             iface,
             sockets: SocketSet::new(Vec::new()),
             conns: HashMap::new(),
+            scan: Vec::new(),
             listeners: HashMap::new(),
             tuples: HashMap::new(),
             now_millis: 0,
@@ -134,7 +143,7 @@ impl TcpTerminator {
     /// 必须先识别新 SYN 并建好监听 socket，再入队：smoltcp 在 `poll` 时
     /// 若发现无人监听会直接丢弃该 SYN，晚一步就得等客户端重传。
     pub fn feed(&mut self, packet: Vec<u8>) {
-        if self.maybe_listen(&packet) {
+        if self.device.rx_len() < MAX_QUEUE && self.maybe_listen(&packet) {
             self.device.push_rx(packet);
         }
     }
@@ -187,22 +196,41 @@ impl TcpTerminator {
     ///
     /// 调用方应先 [`Self::feed`] 完本轮所有新包，再调用本方法一次。
     pub fn poll(&mut self, now_millis: i64) -> Vec<TcpEvent> {
-        self.poll_inner(now_millis, |_| true, false)
+        self.poll_inner(now_millis, |_, _| true, false)
     }
 
     /// 推进状态机，每个允许读取的连接至多产出一个数据块。
     pub fn poll_with(
         &mut self,
         now_millis: i64,
-        can_read: impl FnMut(SocketHandle) -> bool,
+        mut can_read: impl FnMut(SocketHandle) -> bool,
     ) -> Vec<TcpEvent> {
-        self.poll_inner(now_millis, can_read, true)
+        self.poll_inner(now_millis, |handle, _| can_read(handle), true)
+    }
+
+    /// 每个 Data 事件出队前按实际长度申请一次预算，拒绝时字节仍在 TCP 窗口内。
+    pub fn poll_with_budget(
+        &mut self,
+        now_millis: i64,
+        reserve: impl FnMut(SocketHandle, usize) -> bool,
+    ) -> Vec<TcpEvent> {
+        self.poll_inner(now_millis, reserve, true)
+    }
+
+    /// 同一轮内冲刷新写入的响应和 FIN，无需再扫描入站事件。
+    pub fn poll_egress(&mut self) {
+        let now = Instant::from_millis(self.now_millis);
+        while self
+            .iface
+            .poll_egress(now, &mut self.device, &mut self.sockets)
+            == smoltcp::iface::PollResult::SocketStateChanged
+        {}
     }
 
     fn poll_inner(
         &mut self,
         now_millis: i64,
-        can_read: impl FnMut(SocketHandle) -> bool,
+        can_read: impl FnMut(SocketHandle, usize) -> bool,
         single_chunk: bool,
     ) -> Vec<TcpEvent> {
         self.now_millis = now_millis;
@@ -217,16 +245,17 @@ impl TcpTerminator {
 
     /// 把握手完成的监听 socket 迁移到连接表，回收失败的监听 socket。
     fn finish_handshakes(&mut self, now_millis: i64, events: &mut Vec<TcpEvent>) {
-        let handles: Vec<SocketHandle> = self.listeners.keys().copied().collect();
+        self.scan.clear();
+        self.scan.extend(self.listeners.keys().copied());
 
-        for handle in handles {
+        while let Some(handle) = self.scan.pop() {
             let socket = self.sockets.get::<tcp::Socket>(handle);
             let state = socket.state();
             let local = socket.local_endpoint();
             let remote = socket.remote_endpoint();
 
             match state {
-                tcp::State::Established => {
+                tcp::State::Established | tcp::State::CloseWait => {
                     let Some(pending) = self.listeners.remove(&handle) else {
                         continue;
                     };
@@ -243,7 +272,13 @@ impl TcpTerminator {
                         self.tuples.remove(&pending.tuple);
                     }
                     self.tuples.insert(tuple, handle);
-                    self.conns.insert(handle, tuple);
+                    self.conns.insert(
+                        handle,
+                        Connection {
+                            tuple,
+                            read_closed: false,
+                        },
+                    );
                     events.push(TcpEvent::Established { handle, tuple });
                 }
                 tcp::State::Listen | tcp::State::SynReceived => {
@@ -278,17 +313,16 @@ impl TcpTerminator {
     fn drain_data(
         &mut self,
         events: &mut Vec<TcpEvent>,
-        mut can_read: impl FnMut(SocketHandle) -> bool,
+        mut can_read: impl FnMut(SocketHandle, usize) -> bool,
         single_chunk: bool,
     ) {
-        let handles: Vec<SocketHandle> = self.conns.keys().copied().collect();
-        let mut closed = Vec::new();
+        self.scan.clear();
+        self.scan.extend(self.conns.keys().copied());
         let mut buf = [0u8; 16 * 1024];
 
-        for handle in handles {
+        while let Some(handle) = self.scan.pop() {
             let socket = self.sockets.get_mut::<tcp::Socket>(handle);
-            let readable = can_read(handle);
-            while readable && socket.can_recv() {
+            while socket.can_recv() && can_read(handle, socket.recv_queue().min(buf.len())) {
                 match socket.recv_slice(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => events.push(TcpEvent::Data {
@@ -300,15 +334,25 @@ impl TcpTerminator {
                     break;
                 }
             }
-            // 终态回收不依赖上游通道容量。CloseWait 保留下行半连接。
-            if socket.state() == tcp::State::Closed
-                || (!socket.is_active() && socket.recv_queue() == 0)
+            if matches!(
+                socket.state(),
+                tcp::State::CloseWait
+                    | tcp::State::LastAck
+                    | tcp::State::Closing
+                    | tcp::State::TimeWait
+            ) && socket.recv_queue() == 0
             {
-                closed.push(handle);
+                let conn = self.conns.get_mut(&handle).expect("scanned connection");
+                if !conn.read_closed {
+                    conn.read_closed = true;
+                    events.push(TcpEvent::ReadClosed { handle });
+                }
             }
-        }
-
-        for handle in closed {
+            if socket.state() != tcp::State::Closed
+                && (socket.is_active() || socket.recv_queue() != 0)
+            {
+                continue;
+            }
             self.abort(handle);
             events.push(TcpEvent::Closed { handle });
         }
@@ -322,20 +366,31 @@ impl TcpTerminator {
             return 0;
         }
         let socket = self.sockets.get_mut::<tcp::Socket>(handle);
-        match socket.send_slice(data) {
-            Ok(n) => n,
-            Err(_) => 0,
+        socket.send_slice(data).unwrap_or_default()
+    }
+
+    /// Bytes still waiting for a client acknowledgement, including unsent data.
+    pub fn send_queue(&self, handle: SocketHandle) -> usize {
+        if self.conns.contains_key(&handle) {
+            self.sockets.get::<tcp::Socket>(handle).send_queue()
+        } else {
+            0
         }
     }
 
     /// Immediately release a pending or established socket and its tuple.
     pub fn abort(&mut self, handle: SocketHandle) {
-        let existed = self.conns.remove(&handle).is_some()
-            || self.listeners.remove(&handle).is_some();
-        if existed {
+        let tuple = self
+            .conns
+            .remove(&handle)
+            .map(|c| c.tuple)
+            .or_else(|| self.listeners.remove(&handle).map(|p| p.tuple));
+        if let Some(tuple) = tuple {
+            if self.tuples.get(&tuple) == Some(&handle) {
+                self.tuples.remove(&tuple);
+            }
             self.sockets.get_mut::<tcp::Socket>(handle).abort();
             self.sockets.remove(handle);
-            self.tuples.retain(|_, mapped| *mapped != handle);
         }
     }
 
@@ -371,17 +426,17 @@ impl TcpTerminator {
 
     /// 连接的服务器侧地址（诊断用）。
     pub fn remote_of(&self, handle: SocketHandle) -> Option<SocketAddr> {
-        self.conns.get(&handle).map(|tuple| tuple.server)
+        self.conns.get(&handle).map(|conn| conn.tuple.server)
     }
 
     /// 连接的四元组（诊断用）。
     pub fn tuple_of(&self, handle: SocketHandle) -> Option<FourTuple> {
-        self.conns.get(&handle).copied()
+        self.conns.get(&handle).map(|c| c.tuple)
     }
 
     /// 当前所有已建立连接的四元组。
     pub fn established_tuples(&self) -> Vec<FourTuple> {
-        self.conns.values().copied().collect()
+        self.conns.values().map(|c| c.tuple).collect()
     }
 }
 
@@ -536,6 +591,35 @@ mod tests {
     }
 
     #[test]
+    fn batched_ack_and_fin_wait_for_byte_budget() {
+        let mut term = TcpTerminator::new();
+        let port = 40_000;
+        term.feed(packet(port, TcpControl::Syn, None, &[]));
+        term.poll(1);
+        let out = term.take_outgoing();
+        let ip = Ipv4Packet::new_checked(&out[0]).unwrap();
+        let ack = TcpPacket::new_checked(ip.payload()).unwrap().seq_number() + 1;
+        term.feed(packet(port, TcpControl::None, Some(ack), &[]));
+        term.feed(packet(port, TcpControl::Fin, Some(ack), b"body"));
+        let events = term.poll_with_budget(2, |_, n| n <= 3);
+        assert!(matches!(events.as_slice(), [TcpEvent::Established { .. }]));
+        let events = term.poll_with_budget(3, |_, n| n == 4);
+        assert!(matches!(events.as_slice(), [TcpEvent::Data { data, .. },
+            TcpEvent::ReadClosed { .. }] if data == b"body"));
+        assert!(term.poll(4).is_empty());
+    }
+
+    #[test]
+    fn full_rx_skips_listener_allocation() {
+        let mut terminator = TcpTerminator::new();
+        for _ in 0..MAX_QUEUE {
+            terminator.feed(vec![]);
+        }
+        terminator.feed(packet(40_000, TcpControl::Syn, None, &[]));
+        assert_eq!(terminator.pending_count(), 0);
+    }
+
+    #[test]
     fn poll_with_leaves_blocked_data_in_the_receive_buffer() {
         let mut terminator = TcpTerminator::new();
         let (handle, ack) = handshake(&mut terminator, 40_000);
@@ -550,8 +634,9 @@ mod tests {
         let events = terminator.poll_with(4, |h| h == handle);
         assert!(matches!(
             events.as_slice(),
-            [TcpEvent::Data { handle: h, data: received }] if *h == handle && received == data
+            [TcpEvent::Data { handle: h, data: received }, TcpEvent::ReadClosed { handle: fin }] if *h == handle && *fin == handle && received == data
         ));
+        assert!(terminator.poll(5).is_empty());
         assert_eq!(
             terminator.sockets.get::<tcp::Socket>(handle).recv_queue(),
             0
@@ -601,7 +686,15 @@ mod tests {
 
         terminator
             .conns
-            .extend(terminator.listeners.drain().map(|(h, p)| (h, p.tuple)));
+            .extend(terminator.listeners.drain().map(|(h, p)| {
+                (
+                    h,
+                    Connection {
+                        tuple: p.tuple,
+                        read_closed: false,
+                    },
+                )
+            }));
         for port in (MAX_PENDING_LISTENERS + 1) as u16..=MAX_ESTABLISHED_CONNS as u16 {
             let syn = packet(port, TcpControl::Syn, None, &[]);
             let tuple = parse_tcp_syn(&syn).unwrap();
@@ -609,7 +702,13 @@ mod tests {
                 tcp::SocketBuffer::new(Vec::new()),
                 tcp::SocketBuffer::new(Vec::new()),
             ));
-            terminator.conns.insert(handle, tuple);
+            terminator.conns.insert(
+                handle,
+                Connection {
+                    tuple,
+                    read_closed: false,
+                },
+            );
             terminator.tuples.insert(tuple, handle);
         }
 

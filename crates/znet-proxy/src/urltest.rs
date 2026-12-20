@@ -20,8 +20,23 @@ use znet_transport::{resolve_server, BoxFuture, HostResolver, Transport};
 
 /// 探测接口。
 pub trait Prober: Send + Sync {
+    /// Shared across groups. Queueing does not consume a node's network timeout.
+    fn limit(&self) -> Option<&tokio::sync::Semaphore> {
+        None
+    }
+
     /// 探测单个节点，返回往返延迟。
     fn probe<'a>(&'a self, node: &'a str) -> BoxFuture<'a, NetResult<Duration>>;
+}
+
+async fn timed_probe(prober: &dyn Prober, name: &str, timeout: Duration) -> NetResult<Duration> {
+    let _permit = match prober.limit() {
+        Some(limit) => Some(limit.acquire().await.map_err(|_| NetError::Closed)?),
+        None => None,
+    };
+    tokio::time::timeout(timeout, prober.probe(name))
+        .await
+        .map_err(|_| NetError::Timeout(format!("urltest probe for {name} timed out")))?
 }
 
 /// 默认探测间隔。
@@ -169,12 +184,7 @@ impl NodeLatencyCache {
                 };
             }
         }
-        let result = match tokio::time::timeout(config.timeout, prober.probe(name)).await {
-            Ok(result) => result,
-            Err(_) => Err(NetError::Timeout(format!(
-                "urltest probe for {name} timed out"
-            ))),
-        };
+        let result = timed_probe(prober, name, config.timeout).await;
         self.insert(
             name,
             NodeLatency {
@@ -266,13 +276,7 @@ impl UrlTest {
                     let outcome = cache.probe(&name, prober.as_ref(), &config).await;
                     return (name, outcome);
                 }
-                let result = tokio::time::timeout(timeout, prober.probe(&name)).await;
-                let outcome = match result {
-                    Ok(result) => result,
-                    Err(_) => Err(NetError::Timeout(format!(
-                        "urltest probe for {name} timed out"
-                    ))),
-                };
+                let outcome = timed_probe(prober.as_ref(), &name, timeout).await;
                 (name, outcome)
             });
         }
@@ -659,6 +663,33 @@ mod tests {
         assert!(test.fastest().is_none());
         assert!(!test.is_available("a"));
         assert!(test.snapshot().tested_at_millis.is_none());
+    }
+
+    #[tokio::test]
+    async fn waiting_for_permit_does_not_time_out_a_node() {
+        struct Limited(tokio::sync::Semaphore);
+        impl Prober for Limited {
+            fn limit(&self) -> Option<&tokio::sync::Semaphore> {
+                Some(&self.0)
+            }
+            fn probe<'a>(&'a self, _: &'a str) -> BoxFuture<'a, NetResult<Duration>> {
+                Box::pin(async { Ok(Duration::from_millis(1)) })
+            }
+        }
+        let prober = Arc::new(Limited(tokio::sync::Semaphore::new(0)));
+        let test = UrlTest::new(
+            vec!["node".into()],
+            prober.clone(),
+            UrlTestConfig {
+                timeout: Duration::from_millis(5),
+                ..Default::default()
+            },
+        );
+        let (view, ()) = tokio::join!(test.run_once(), async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            prober.0.add_permits(1);
+        });
+        assert!(view.nodes[0].available);
     }
 
     #[tokio::test]

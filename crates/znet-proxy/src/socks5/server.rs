@@ -4,7 +4,7 @@
 //! [`StreamConn`]，拨号走 [`Transport`]。因此同一个服务端既能监听物理网卡，
 //! 也能监听 EasyTier 虚拟 Socket 或内存虚拟网。
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use znet_core::{Endpoint, NetError, NetResult, Target};
@@ -79,7 +79,8 @@ async fn authenticate(conn: &mut BoxStreamConn, auth: &Auth) -> NetResult<()> {
     let mut pass = vec![0u8; len[0] as usize];
     read_exact(conn, &mut pass).await?;
 
-    let ok = user == expect_user && pass == expect_pass;
+    let ok = constant_time_eq::constant_time_eq(&user, expect_user)
+        & constant_time_eq::constant_time_eq(&pass, expect_pass);
     write_all(conn, &[USER_PASS_VERSION, if ok { 0x00 } else { 0x01 }]).await?;
     if ok {
         Ok(())
@@ -133,11 +134,19 @@ impl Socks5Server {
 
     /// 处理一条已完成传输层接受的连接。
     pub async fn serve_conn(&self, conn: BoxStreamConn) -> NetResult<()> {
-        let mut conn = conn;
+        self.serve_conn_with_peer(conn, None).await
+    }
+
+    /// 收到 TCP 对端地址时，UDP 数据报只能来自同一 IP。
+    pub async fn serve_conn_with_peer(
+        &self,
+        mut conn: BoxStreamConn,
+        peer: Option<IpAddr>,
+    ) -> NetResult<()> {
         let request = self.negotiate(&mut conn).await?;
         match request.command {
             CMD_CONNECT => self.handle_connect(conn, request.target).await,
-            CMD_UDP_ASSOCIATE => self.handle_udp_associate(conn).await,
+            CMD_UDP_ASSOCIATE => self.handle_udp_associate(conn, peer).await,
             other => {
                 let _ = send_reply(&mut conn, reply::COMMAND_NOT_SUPPORTED, None).await;
                 Err(NetError::Protocol(format!(
@@ -173,7 +182,11 @@ impl Socks5Server {
     ///
     /// 客户端发来的数据报带 SOCKS5 报头（含目标），服务端剥头后发往真实目标；
     /// 回程数据报再补上报头发回客户端。控制连接一关，中继即结束。
-    async fn handle_udp_associate(&self, mut control: BoxStreamConn) -> NetResult<()> {
+    async fn handle_udp_associate(
+        &self,
+        mut control: BoxStreamConn,
+        peer: Option<IpAddr>,
+    ) -> NetResult<()> {
         let unspecified = Endpoint::direct(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0));
         let mut relay = match self.transport.bind_udp(unspecified).await {
             Ok(relay) => relay,
@@ -212,12 +225,22 @@ impl Socks5Server {
                 // 客户端 → 目标。
                 result = relay.recv_from(&mut relay_buf) => {
                     let (len, from) = result.map_err(NetError::Io)?;
-                    client_addr = Some(from);
-                    let (target, payload) = decode_datagram(&relay_buf[..len])?;
+                    if peer.is_some_and(|ip| ip.to_canonical() != from.ip().to_canonical())
+                        || client_addr.is_some_and(|addr| addr != from)
+                    {
+                        continue;
+                    }
+                    let Ok((target, payload)) = decode_datagram(&relay_buf[..len]) else {
+                        continue;
+                    };
                     let Some(addr) = target.as_socket_addr() else {
                         // 域名目标需要解析；跳过而不是中断整条关联。
                         continue;
                     };
+                    if addr.port() == 0 {
+                        continue;
+                    }
+                    client_addr = Some(from);
                     outbound
                         .send_to(payload, Endpoint::direct(addr))
                         .await
@@ -239,10 +262,11 @@ impl Socks5Server {
     /// 接受循环：每条连接一个任务，单条失败不影响其它连接。
     pub async fn serve(self: Arc<Self>, mut acceptor: BoxStreamAcceptor) -> NetResult<()> {
         loop {
-            let (conn, _peer) = acceptor.accept().await.map_err(NetError::Io)?;
+            let (conn, peer) = acceptor.accept().await.map_err(NetError::Io)?;
             let server = Arc::clone(&self);
             tokio::spawn(async move {
-                let _ = server.serve_conn(conn).await;
+                let ip = peer.as_socket_addr().map(|addr| addr.ip());
+                let _ = server.serve_conn_with_peer(conn, ip).await;
             });
         }
     }
@@ -252,5 +276,51 @@ fn endpoint_target(endpoint: Endpoint) -> Target {
     match endpoint {
         Endpoint::Direct { addr } => Target::Ip(addr),
         Endpoint::Overlay { ip, port } => Target::Ip(SocketAddr::new(ip, port)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn udp_relay_ignores_foreign_and_malformed_packets_before_pinning_port() {
+        let net = Arc::new(znet_transport::MockTransport::new());
+        let addr = "127.0.0.1:1080".parse().unwrap();
+        let mut listener = net.listen_addr(addr).await.unwrap();
+        let mut control = net.dial_addr(addr).await.unwrap();
+        let (conn, _) = listener.accept().await.unwrap();
+        let server = Socks5Server::no_auth(net.clone());
+        let task =
+            tokio::spawn(async move { server.handle_udp_associate(conn, Some(addr.ip())).await });
+        let mut reply = [0; 10];
+        read_exact(&mut control, &mut reply).await.unwrap();
+        let relay = Endpoint::loopback(u16::from_be_bytes([reply[8], reply[9]]));
+        let mut foreign = net
+            .bind_udp_addr("192.0.2.1:1001".parse().unwrap())
+            .await
+            .unwrap();
+        let mut other = net.bind_udp(Endpoint::loopback(1002)).await.unwrap();
+        let mut peer = net.bind_udp(Endpoint::loopback(1003)).await.unwrap();
+        let mut sink = net.bind_udp(Endpoint::loopback(1004)).await.unwrap();
+        let target = endpoint_target(sink.local_endpoint().unwrap());
+        let bad = encode_datagram(&target, b"bad").unwrap();
+        let good = encode_datagram(&target, b"good").unwrap();
+        foreign.send_to(&bad, relay).await.unwrap();
+        other.send_to(b"bad", relay).await.unwrap();
+        peer.send_to(&good, relay).await.unwrap();
+        other.send_to(&bad, relay).await.unwrap();
+        peer.send_to(&good, relay).await.unwrap();
+        for _ in 0..2 {
+            let mut buf = [0; 16];
+            let (n, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(1), sink.recv_from(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(&buf[..n], b"good");
+        }
+        drop(control);
+        task.await.unwrap().unwrap();
     }
 }

@@ -18,6 +18,7 @@ use crate::api::{self, Request};
 use crate::metrics::{BreakdownSort, MetricDimension, TimeRange};
 use crate::state::{DaemonState, Phase};
 
+const MAX_CONNECTIONS: usize = 32;
 const MAX_HTTP_HEADER_BYTES: usize = 8 * 1024;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
 const BIND_RETRY_INTERVAL: Duration = Duration::from_secs(2);
@@ -48,25 +49,33 @@ pub fn spawn(state: Arc<DaemonState>, listen_addr: SocketAddr) -> tokio::task::J
             }
         };
 
-        loop {
-            if state.phase() == Phase::Stopping {
-                break;
+        serve_listener(listener, state).await;
+    })
+}
+
+async fn serve_listener(listener: TcpListener, state: Arc<DaemonState>) {
+    let connections = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+    loop {
+        if state.phase() == Phase::Stopping {
+            break;
+        }
+        match listener.accept().await {
+            Ok((stream, _peer)) => {
+                let Ok(permit) = connections.clone().try_acquire_owned() else {
+                    continue;
+                };
+                let st = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let _ = tokio::time::timeout(CONNECTION_TIMEOUT, handle_conn(stream, st)).await;
+                });
             }
-            match listener.accept().await {
-                Ok((stream, _peer)) => {
-                    let st = Arc::clone(&state);
-                    tokio::spawn(async move {
-                        let _ =
-                            tokio::time::timeout(CONNECTION_TIMEOUT, handle_conn(stream, st)).await;
-                    });
-                }
-                Err(err) => {
-                    crate::logging::warn("metrics-web", format!("accept error: {err}"));
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                }
+            Err(err) => {
+                crate::logging::warn("metrics-web", format!("accept error: {err}"));
+                tokio::time::sleep(Duration::from_millis(200)).await;
             }
         }
-    })
+    }
 }
 
 async fn handle_conn(mut stream: TcpStream, state: Arc<DaemonState>) -> std::io::Result<()> {
@@ -88,11 +97,49 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<DaemonState>) -> std::io:
     if read_len == 0 {
         return Ok(());
     }
-    let head = String::from_utf8_lossy(&buf[..read_len]);
-    let request_line = head.lines().next().unwrap_or("");
-    let resp = dispatch_http_request(request_line, &state);
+    let local = stream.local_addr()?;
+    let resp = match std::str::from_utf8(&buf[..read_len])
+        .ok()
+        .and_then(|head| head.split_once("\r\n\r\n"))
+        .and_then(|(head, _)| checked_request_line(head, local))
+    {
+        Some(line) => dispatch_http_request(line, &state),
+        None => HttpResponse::error(400, "Bad Request", "invalid Host or request headers"),
+    };
     stream.write_all(&resp.to_bytes()).await?;
     stream.shutdown().await
+}
+
+fn checked_request_line(head: &str, local: SocketAddr) -> Option<&str> {
+    let mut lines = head.split("\r\n");
+    let request = lines.next()?;
+    let mut host = None;
+    for header in lines {
+        if header.starts_with([' ', '\t']) || header.contains(['\r', '\n', '\0']) {
+            return None;
+        }
+        let (name, value) = header.split_once(':')?;
+        if name.trim() != name {
+            return None;
+        }
+        if name.eq_ignore_ascii_case("host")
+            && host.replace(value.trim_matches([' ', '\t'])).is_some()
+        {
+            return None;
+        }
+    }
+    let host = host?;
+    let suffix = format!(":{}", local.port());
+    let host = host.strip_suffix(&suffix).unwrap_or(host);
+    let allowed = if local.ip().is_loopback() {
+        host.eq_ignore_ascii_case("localhost") || matches!(host, "127.0.0.1" | "[::1]")
+    } else {
+        match local.ip() {
+            std::net::IpAddr::V4(ip) => host == ip.to_string(),
+            std::net::IpAddr::V6(ip) => host == format!("[{ip}]"),
+        }
+    };
+    allowed.then_some(request)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -271,9 +318,10 @@ fn percent_decode(input: &str) -> String {
                 i += 1;
             }
             b'%' if i + 2 < bytes.len() => {
-                let hex = &input[i + 1..i + 3];
-                if let Ok(b) = u8::from_str_radix(hex, 16) {
-                    out.push(b);
+                let high = char::from(bytes[i + 1]).to_digit(16);
+                let low = char::from(bytes[i + 2]).to_digit(16);
+                if let (Some(high), Some(low)) = (high, low) {
+                    out.push((high * 16 + low) as u8);
                     i += 3;
                 } else {
                     out.push(b'%');
@@ -549,6 +597,64 @@ setInterval(refresh,2000);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn listener_rejects_external_host_and_bounds_idle_connections() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_listener(listener, Arc::new(DaemonState::new())));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            for (host, status) in [("external.test", "400"), ("localhost", "200")] {
+                let mut conn = TcpStream::connect(local).await.unwrap();
+                conn.write_all(format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes())
+                    .await
+                    .unwrap();
+                let mut data = String::new();
+                conn.read_to_string(&mut data).await.unwrap();
+                assert!(data.starts_with(&format!("HTTP/1.1 {status}")));
+            }
+            let mut idle = Vec::new();
+            for _ in 0..MAX_CONNECTIONS {
+                idle.push(TcpStream::connect(local).await.unwrap());
+            }
+            let mut overflow = TcpStream::connect(local).await.unwrap();
+            assert_eq!(overflow.read(&mut [0]).await.unwrap(), 0);
+        })
+        .await
+        .unwrap();
+        server.abort();
+    }
+
+    #[test]
+    fn percent_decoding_never_slices_utf8() {
+        assert_eq!(percent_decode("%中%a中%+%GG"), "%中%a中% %GG");
+        assert_eq!(percent_decode("%E4%b8%AD+%2f%"), "中 /%");
+    }
+
+    #[test]
+    fn host_must_match_listener_and_be_unique() {
+        let local = "127.0.0.1:17780".parse().unwrap();
+        let vip = "10.144.0.1:17780".parse().unwrap();
+        let valid = |addr, host| {
+            checked_request_line(&format!("GET / HTTP/1.1\r\nhOsT: {host}"), addr).is_some()
+        };
+        for name in ["LocalHost", "127.0.0.1:17780", "[::1]"] {
+            assert!(valid(local, name));
+            assert!(!valid(vip, name));
+        }
+        assert!(valid(vip, "10.144.0.1:17780"));
+        assert!(!valid(local, "10.144.0.1:17780"));
+        for bad in [
+            "localhost.evil",
+            "localhost:80",
+            "localhost\r\nHost: localhost",
+            "evil.test",
+            "",
+        ] {
+            assert!(!valid(local, bad));
+        }
+        assert!(checked_request_line("GET / HTTP/1.1", local).is_none());
+    }
 
     #[test]
     fn dispatch_serves_dashboard_and_read_only_api() {

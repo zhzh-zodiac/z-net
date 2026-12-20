@@ -11,6 +11,19 @@ use super::{
     OTHER_BUCKET_KEY,
 };
 
+impl TimeRange {
+    pub(crate) fn since(self, now_ts: u64) -> u64 {
+        match self {
+            TimeRange::Today => align_day(now_ts),
+            TimeRange::Hour1 => now_ts.saturating_sub(3600),
+            TimeRange::Hours24 => now_ts.saturating_sub(86400),
+            TimeRange::Days7 => now_ts.saturating_sub(7 * 86400),
+            TimeRange::Days30 => now_ts.saturating_sub(30 * 86400),
+            TimeRange::Session => now_ts,
+        }
+    }
+}
+
 const SCHEMA_VERSION: &str = "1";
 
 /// 单条分钟级增量记录。
@@ -188,6 +201,11 @@ impl MetricsStore {
         &self.path
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_connection(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap()
+    }
+
     /// 单事务批量刷盘。
     pub fn flush_batch(&self, batch: &FlushBatch) -> rusqlite::Result<()> {
         if batch.is_empty() {
@@ -270,21 +288,14 @@ impl MetricsStore {
         Ok(())
     }
 
-    /// 定时维护：小时表归档到天表（幂等覆写已完成天数）+ TTL 过期删除 + 磁盘配额保护 + 增量 Vacuum。
+    /// 定时维护：小时表归档到天表（仅补齐未归档的完整天）+ TTL 过期删除 + 磁盘配额保护 + 增量 Vacuum。
     pub fn rollup_and_prune(&self, now_ts: u64, cfg: &MetricsConfig) -> rusqlite::Result<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
 
-        // 1. 将 traffic_hourly 按 UTC 天桶汇总写入 traffic_daily（对已存在天桶取覆盖刷新以保证幂等）。
-        //    使用 `bucket_ts - (bucket_ts % 86400)` 对齐天桶，避免时区跳变导致重复累加。
-        let current_day_ts = align_day(now_ts);
-        let rollup_cutoff = current_day_ts; // 仅归档完整过去天数；今日查询直接读 hourly
-        tx.execute(
-            "DELETE FROM traffic_daily WHERE day_ts IN (
-                SELECT DISTINCT (bucket_ts - (bucket_ts % 86400)) FROM traffic_hourly WHERE bucket_ts < ?1
-            )",
-            params![rollup_cutoff as i64],
-        )?;
+        // Existing days may be backed by only a partial set of hours from an older
+        // rolling cutoff. Never replace those days, even at the deletion boundary.
+        let rollup_cutoff = align_day(now_ts);
         tx.execute(
             "INSERT INTO traffic_daily (day_ts, dim_type, dim_key, origin, bytes_up, bytes_down, conn_count, fail_count)
              SELECT (bucket_ts - (bucket_ts % 86400)) AS day_ts,
@@ -295,8 +306,10 @@ impl MetricsStore {
                     SUM(bytes_down),
                     SUM(conn_count),
                     SUM(fail_count)
-             FROM traffic_hourly
-             WHERE bucket_ts < ?1
+             FROM traffic_hourly h
+             WHERE bucket_ts < ?1 AND NOT EXISTS (
+                 SELECT 1 FROM traffic_daily d WHERE d.day_ts = h.bucket_ts - h.bucket_ts % 86400
+             )
              GROUP BY day_ts, dim_type, dim_key, origin",
             params![rollup_cutoff as i64],
         )?;
@@ -304,8 +317,10 @@ impl MetricsStore {
         // 2. 分层 TTL 清理。
         let minutely_cutoff =
             now_ts.saturating_sub(cfg.minutely_retention_hours.saturating_mul(3600));
-        let hourly_cutoff = now_ts.saturating_sub(cfg.hourly_retention_days.saturating_mul(86400));
-        let daily_cutoff = now_ts.saturating_sub(cfg.daily_retention_days.saturating_mul(86400));
+        let hourly_cutoff =
+            align_day(now_ts.saturating_sub(cfg.hourly_retention_days.saturating_mul(86400)));
+        let daily_cutoff =
+            align_day(now_ts.saturating_sub(cfg.daily_retention_days.saturating_mul(86400)));
 
         tx.execute(
             "DELETE FROM traffic_minutely WHERE bucket_ts < ?1",
@@ -445,14 +460,7 @@ impl MetricsStore {
         now_ts: u64,
     ) -> rusqlite::Result<Vec<StoredBreakdownRow>> {
         let conn = self.conn.lock().unwrap();
-        let since_ts = match range {
-            TimeRange::Today => align_day(now_ts),
-            TimeRange::Hour1 => now_ts.saturating_sub(3600),
-            TimeRange::Hours24 => now_ts.saturating_sub(86400),
-            TimeRange::Days7 => now_ts.saturating_sub(7 * 86400),
-            TimeRange::Days30 => now_ts.saturating_sub(30 * 86400),
-            TimeRange::Session => now_ts,
-        };
+        let since_ts = range.since(now_ts);
 
         // 30 天以内直接查 traffic_hourly（含今天最新数据），兼顾实时性与完整度。
         let sql = match (origin, outbound) {
@@ -728,6 +736,62 @@ pub fn align_day(ts: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn complete_days_survive_rolling_hourly_retention_and_legacy_partial_hours() {
+        let store = MetricsStore::open_in_memory().unwrap();
+        let day = align_day(1_700_000_000);
+        let cfg = MetricsConfig {
+            hourly_retention_days: 2,
+            ..Default::default()
+        };
+        let batch = FlushBatch {
+            now_ts: day,
+            hourly: (0..24)
+                .map(|h| HourlyDelta {
+                    bucket_ts: day + h * 3600,
+                    dim_type: MetricDimension::Domain,
+                    dim_key: "day.test".into(),
+                    outbound: "line".into(),
+                    origin: TrafficOrigin::Local,
+                    bytes_up: 1,
+                    bytes_down: 1,
+                    conn_count: 1,
+                    fail_count: 1,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        store.flush_batch(&batch).unwrap();
+        for hours in [24, 48, 55, 70, 71, 72, 75] {
+            store.rollup_and_prune(day + hours * 3600, &cfg).unwrap();
+            let conn = store.test_connection();
+            let total: i64 = conn
+                .query_row(
+                    "SELECT bytes_up FROM traffic_daily WHERE day_ts = ?1",
+                    [day],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(total, 24, "maintenance hour {hours}");
+            let remaining: i64 = conn
+                .query_row("SELECT COUNT(*) FROM traffic_hourly", [], |r| r.get(0))
+                .unwrap();
+            if hours <= 70 {
+                assert_eq!(remaining, 24);
+            }
+            if hours >= 72 {
+                assert_eq!(remaining, 0);
+            }
+            if hours == 70 {
+                conn.execute(
+                    "DELETE FROM traffic_hourly WHERE bucket_ts < ?1",
+                    [day + 12 * 3600],
+                )
+                .unwrap();
+            }
+        }
+    }
 
     #[test]
     fn flush_query_rollup_and_reset_roundtrip() {

@@ -223,69 +223,120 @@ pub fn sample_layered_bytes(
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use std::ffi::CStr;
-    use std::io;
-    use std::ptr;
-
     use super::InterfaceBytes;
-
-    struct IfAddrsGuard(*mut libc::ifaddrs);
-
-    impl Drop for IfAddrsGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: `self.0` was allocated by `libc::getifaddrs` and is freed once on drop.
-                unsafe {
-                    libc::freeifaddrs(self.0);
-                }
-            }
-        }
-    }
+    use std::{
+        io,
+        mem::{offset_of, size_of},
+        ptr,
+    };
 
     pub(super) fn sample_interface_bytes() -> io::Result<Vec<InterfaceBytes>> {
-        let mut head: *mut libc::ifaddrs = ptr::null_mut();
-        // SAFETY: `head` is a valid writable out-pointer; on success `getifaddrs` initializes
-        // it to a linked list that must be released via `freeifaddrs`.
-        if unsafe { libc::getifaddrs(&mut head) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let _guard = IfAddrsGuard(head);
-
-        let mut entries = Vec::new();
-        let mut cur = head;
-
-        while !cur.is_null() {
-            // SAFETY: `cur` is a non-null node in the linked list owned by `_guard`.
-            let ifa = unsafe { &*cur };
-            let next = ifa.ifa_next;
-
-            if !ifa.ifa_addr.is_null() && !ifa.ifa_name.is_null() && !ifa.ifa_data.is_null() {
-                // SAFETY: `ifa.ifa_addr` is non-null and points to a valid `sockaddr` header.
-                let family = unsafe { (*ifa.ifa_addr).sa_family as libc::c_int };
-                if family == libc::AF_LINK {
-                    // SAFETY: `ifa.ifa_name` is a non-null NUL-terminated C string from `getifaddrs`.
-                    let name = unsafe { CStr::from_ptr(ifa.ifa_name) }
-                        .to_string_lossy()
-                        .into_owned();
-                    // SAFETY: For `AF_LINK` entries on macOS, `ifa.ifa_data` points to `libc::if_data`.
-                    // `read_unaligned` avoids any alignment assumptions on the OS-provided pointer.
-                    let data = unsafe { ptr::read_unaligned(ifa.ifa_data as *const libc::if_data) };
-                    let flags = ifa.ifa_flags as libc::c_int;
-
-                    entries.push(InterfaceBytes {
-                        name,
-                        rx_bytes: u64::from(data.ifi_ibytes),
-                        tx_bytes: u64::from(data.ifi_obytes),
-                        is_up: (flags & libc::IFF_UP) != 0,
-                        is_loopback: (flags & libc::IFF_LOOPBACK) != 0,
-                    });
-                }
+        let mut mib = [libc::CTL_NET, libc::PF_ROUTE, 0, 0, libc::NET_RT_IFLIST2, 0];
+        for _ in 0..3 {
+            let mut size = 0usize;
+            // SAFETY: the six-element MIB is live and a null oldp requests the byte count.
+            if unsafe {
+                libc::sysctl(
+                    mib.as_mut_ptr(),
+                    mib.len() as u32,
+                    ptr::null_mut(),
+                    &mut size,
+                    ptr::null_mut(),
+                    0,
+                )
+            } != 0
+            {
+                return Err(io::Error::last_os_error());
             }
-
-            cur = next;
+            let mut buf = vec![0u8; size];
+            // SAFETY: oldp is writable for size bytes, no new value is supplied.
+            if unsafe {
+                libc::sysctl(
+                    mib.as_mut_ptr(),
+                    mib.len() as u32,
+                    buf.as_mut_ptr().cast(),
+                    &mut size,
+                    ptr::null_mut(),
+                    0,
+                )
+            } == 0
+            {
+                buf.truncate(size);
+                return parse(&buf);
+            }
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ENOMEM) {
+                return Err(error);
+            }
         }
+        Err(io::Error::other("interface list kept growing"))
+    }
 
+    fn parse(mut buf: &[u8]) -> io::Result<Vec<InterfaceBytes>> {
+        let mut entries = Vec::new();
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "truncated routing message");
+        while !buf.is_empty() {
+            if buf.len() < 4 {
+                return Err(invalid());
+            }
+            let len = usize::from(u16::from_ne_bytes([buf[0], buf[1]]));
+            if len < 4 || len > buf.len() {
+                return Err(invalid());
+            }
+            let (msg, rest) = buf.split_at(len);
+            buf = rest;
+            if i32::from(msg[3]) != libc::RTM_IFINFO2 {
+                continue;
+            }
+            let link = msg
+                .get(size_of::<libc::if_msghdr2>()..)
+                .ok_or_else(invalid)?;
+            // SAFETY: the complete integer-only header was bounds checked above.
+            // Routing messages are variable length and may not be naturally aligned.
+            let hdr = unsafe { ptr::read_unaligned(msg.as_ptr().cast::<libc::if_msghdr2>()) };
+            if hdr.ifm_addrs & libc::RTA_IFP == 0 {
+                continue;
+            }
+            let name_start = offset_of!(libc::sockaddr_dl, sdl_data);
+            let name_len = usize::from(
+                *link
+                    .get(offset_of!(libc::sockaddr_dl, sdl_nlen))
+                    .ok_or_else(invalid)?,
+            );
+            let name = link
+                .get(..usize::from(link[0]))
+                .and_then(|s| s.get(name_start..name_start + name_len))
+                .ok_or_else(invalid)?;
+            entries.push(InterfaceBytes {
+                name: String::from_utf8_lossy(name).into_owned(),
+                rx_bytes: hdr.ifm_data.ifi_ibytes,
+                tx_bytes: hdr.ifm_data.ifi_obytes,
+                is_up: hdr.ifm_flags & libc::IFF_UP != 0,
+                is_loopback: hdr.ifm_flags & libc::IFF_LOOPBACK != 0,
+            });
+        }
         Ok(entries)
+    }
+
+    #[test]
+    fn counters_survive_four_gib_and_bad_lengths_are_rejected() {
+        let header = size_of::<libc::if_msghdr2>();
+        let len = header + offset_of!(libc::sockaddr_dl, sdl_data) + 3;
+        let mut msg = vec![0; len];
+        msg[..2].copy_from_slice(&(len as u16).to_ne_bytes());
+        msg[3] = libc::RTM_IFINFO2 as u8;
+        let addrs = offset_of!(libc::if_msghdr2, ifm_addrs);
+        msg[addrs..addrs + 4].copy_from_slice(&libc::RTA_IFP.to_ne_bytes());
+        let rx = offset_of!(libc::if_msghdr2, ifm_data.ifi_ibytes);
+        msg[rx..rx + 8].copy_from_slice(&(1u64 << 36).to_ne_bytes());
+        msg[header] = (len - header) as u8;
+        msg[header + offset_of!(libc::sockaddr_dl, sdl_nlen)] = 3;
+        msg[len - 3..].copy_from_slice(b"en0");
+        let entries = parse(&msg).unwrap();
+        assert_eq!(entries[0].name, "en0");
+        assert_eq!(entries[0].rx_bytes, 1u64 << 36);
+        assert!(parse(&msg[..len - 1]).is_err());
+        assert!(parse(&[0; 4]).is_err());
     }
 }
 

@@ -89,7 +89,7 @@ impl VmessCipher {
 /// 解析 UUID（接受带连字符或 32 位十六进制）。
 pub fn parse_uuid(raw: &str) -> NetResult<[u8; 16]> {
     let hex: String = raw.chars().filter(|c| *c != '-' && !c.is_whitespace()).collect();
-    if hex.len() != 32 {
+    if !raw.is_ascii() || hex.len() != 32 {
         return Err(NetError::Config(format!(
             "vmess uuid must be 32 hex chars, got {}",
             hex.len()
@@ -265,6 +265,8 @@ fn encode_address(target: &Target) -> NetResult<(u8, Vec<u8>)> {
     }
 }
 
+pub type HeaderParts = ([u8; 16], [u8; 16], u8, u64, Vec<u8>);
+
 /// 构造明文请求头。
 pub fn build_header(
     uuid: &[u8; 16],
@@ -273,7 +275,7 @@ pub fn build_header(
     target: &Target,
     now_unix: u64,
     seed: Seed<'_>,
-) -> NetResult<([u8; 16], [u8; 16], u8, u64, Vec<u8>)> {
+) -> NetResult<HeaderParts> {
     let mut back = [0u8; 1];
     seed(&mut back);
     let timestamp = now_unix.saturating_sub((back[0] % 15) as u64);
@@ -467,7 +469,7 @@ pub fn make_nonce(iv: &[u8; 16], counter: u16) -> [u8; 12] {
 pub struct BodyWriter {
     cipher: BodyCipher,
     iv: [u8; 16],
-    counter: u16,
+    counter: u32,
     masker: Option<Masker>,
 }
 
@@ -496,8 +498,10 @@ impl BodyWriter {
         if data.is_empty() {
             return Ok(Vec::new());
         }
-        let nonce = make_nonce(&self.iv, self.counter);
-        self.counter = self.counter.wrapping_add(1);
+        let counter = u16::try_from(self.counter)
+            .map_err(|_| NetError::Protocol("vmess write nonce exhausted".into()))?;
+        let nonce = make_nonce(&self.iv, counter);
+        self.counter += 1;
         let sealed = self.cipher.seal(&nonce, data)?;
 
         // 顺序与服务端一致：先取填充长度，再取长度掩码。
@@ -575,7 +579,7 @@ struct VmessReadState {
     plain: Vec<u8>,
     pos: usize,
     eof: bool,
-    counter: u16,
+    counter: u32,
     /// 响应方向的分块掩码（Option 0x04 时才有）。
     masker: Option<Masker>,
 }
@@ -679,6 +683,7 @@ impl VmessReadState {
         inner: &mut dyn StreamConn,
         max_wire_len: usize,
     ) -> io::Result<Option<Vec<u8>>> {
+        let counter = u16::try_from(self.counter).map_err(|_| err("vmess read nonce exhausted"))?;
         if !self.header_done {
             self.read_response_header(inner).await?;
             self.header_done = true;
@@ -698,8 +703,8 @@ impl VmessReadState {
         }
         let mut ciphertext = vec![0; len];
         read_exact_conn(inner, &mut ciphertext).await?;
-        let nonce = make_nonce(&self.resp_iv, self.counter);
-        self.counter = self.counter.wrapping_add(1);
+        let nonce = make_nonce(&self.resp_iv, counter);
+        self.counter += 1;
         self.read_cipher
             .open(&nonce, &ciphertext)
             .map(Some)
@@ -1131,6 +1136,7 @@ mod tests {
             parse_uuid("b831381d63244d53ad4f8cda48b30811").unwrap()
         );
         assert!(parse_uuid("short").is_err());
+        assert!(parse_uuid(&format!("界{}", "0".repeat(29))).is_err());
         assert!(parse_uuid("zz31381d63244d53ad4f8cda48b30811").is_err());
     }
 
@@ -1240,6 +1246,50 @@ mod tests {
         assert_eq!(header[34], OPTION);
         assert_eq!(header[36], 0x00, "reserved");
         assert_eq!(header[37], CMD_TCP);
+    }
+
+    #[tokio::test]
+    async fn tcp_nonce_stops_after_counter_65535_in_both_directions() {
+        let transport = znet_transport::MockTransport::new();
+        let endpoint = Endpoint::loopback(8800);
+        let mut listener = transport.listen(endpoint).await.unwrap();
+        let mut client = transport.dial(endpoint).await.unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        let cipher = VmessCipher::Aes128Gcm;
+        let key = [5; 16];
+        let iv = [6; 16];
+        let mut writer = BodyWriter::new(cipher, key, iv, OPTION);
+        writer.counter = 65535;
+        server
+            .write_all(&writer.encode(b"last").unwrap())
+            .await
+            .unwrap();
+        assert!(writer
+            .encode(b"overflow")
+            .unwrap_err()
+            .to_string()
+            .contains("nonce"));
+        let mut reader = VmessReadState {
+            read_cipher: BodyCipher::new(cipher, &key),
+            resp_key: key,
+            resp_iv: iv,
+            expect_v: 0,
+            header_done: true,
+            plain: vec![],
+            pos: 0,
+            eof: false,
+            counter: 65535,
+            masker: None,
+        };
+        let mut buf = [0; 4];
+        assert_eq!(reader.read_from(&mut *client, &mut buf).await.unwrap(), 4);
+        assert_eq!(&buf, b"last");
+        assert!(reader
+            .read_from(&mut *client, &mut buf)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("nonce"));
     }
 
     #[test]

@@ -27,6 +27,7 @@ const FLAG_RA: u16 = 0x0080;
 pub const RCODE_NOERROR: u16 = 0;
 /// 报文格式错误。
 pub const RCODE_FORMAT_ERROR: u16 = 1;
+pub const RCODE_SERVFAIL: u16 = 2;
 /// 域名不存在。
 pub const RCODE_NXDOMAIN: u16 = 3;
 

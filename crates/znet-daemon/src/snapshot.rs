@@ -298,6 +298,13 @@ fn sanitize_outbound(outbound: &OutboundConfig) -> Option<OutboundConfig> {
     }
 }
 
+fn local_process_rule(rule: &str) -> bool {
+    rule.split_once(',').is_some_and(|(kind, _)| {
+        kind.trim().eq_ignore_ascii_case("PROCESS-PATH")
+            || kind.trim().eq_ignore_ascii_case("PROCESS-PATH-REGEX")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -566,11 +573,4 @@ cidrs = ["192.168.9.0/24"]
         });
         assert!(crafted.apply(&source, ImportMode::Merge).is_err());
     }
-}
-
-fn local_process_rule(rule: &str) -> bool {
-    rule.split_once(',').is_some_and(|(kind, _)| {
-        kind.trim().eq_ignore_ascii_case("PROCESS-PATH")
-            || kind.trim().eq_ignore_ascii_case("PROCESS-PATH-REGEX")
-    })
 }

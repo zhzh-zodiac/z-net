@@ -115,6 +115,18 @@ impl<I: std::fmt::Debug> std::fmt::Debug for WsConn<I> {
 impl<I: StreamConn> WsConn<I> {
     /// 在已建立的流上完成 HTTP Upgrade 握手。
     pub async fn connect(mut inner: I, cfg: &WsConfig) -> NetResult<Self> {
+        if [&cfg.path, &cfg.host]
+            .iter()
+            .any(|s| s.chars().any(|c| c.is_ascii_control() || c.is_whitespace()))
+            || cfg.headers.iter().any(|(name, value)| {
+                http::HeaderName::from_bytes(name.as_bytes()).is_err()
+                    || http::HeaderValue::from_bytes(value.as_bytes()).is_err()
+            })
+        {
+            return Err(NetError::Protocol(
+                "invalid WebSocket request fields".into(),
+            ));
+        }
         let key = ws_key();
         let mut request = format!(
             "GET {} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\n",

@@ -497,6 +497,176 @@ extension _SettingsPageExt on _DashboardState {
     );
   }
 
+  Widget _autoStartCard(ZnetPalette palette) {
+    final status = _autoStartStatus;
+    final failed = _autoStartError != null || status?.hasUnknown == true;
+    final installed = status?.daemonInstalled ?? false;
+    final missing = status?.daemonInstallState == ServiceInstallState.notInstalled;
+    final locked = _busy || _installingUpdate || _autoStartLoading;
+    final editable = !locked &&
+        _autoStartError == null &&
+        widget.onSetAutoStart != null;
+    final guiEditable = editable &&
+        status != null &&
+        status.guiState != AutoStartState.unknown;
+    final label = switch (status) {
+      _ when _autoStartLoading => '检查中',
+      _ when failed => '状态异常',
+      null => '检查中',
+      AutoStartStatus(allEnabled: true) => '全部开启',
+      AutoStartStatus(isPartial: true) => '部分开启',
+      _ => '全部关闭',
+    };
+
+    Widget badge(String text, Color color, {Key? key}) => Container(
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+      decoration: BoxDecoration(
+        color: palette.surfaceHover,
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(color: palette.border),
+      ),
+      child: Text(text, key: key, style: TextStyle(fontSize: 11, color: color)),
+    );
+
+    Widget row(String title, ZnetSwitch toggle, {Widget? tag}) => Row(
+      children: [
+        Expanded(
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text(
+                title,
+                style: TextStyle(
+                  color: palette.textPrimary,
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              ?tag,
+            ],
+          ),
+        ),
+        toggle,
+      ],
+    );
+
+    Widget hint(String text, {bool warning = false}) => Padding(
+      padding: const EdgeInsets.only(top: 4),
+      child: Text(
+        text,
+        style: TextStyle(
+          fontSize: 11.5,
+          color: warning ? palette.amber : palette.textSecondary,
+        ),
+      ),
+    );
+
+    return _card(
+      Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          row(
+            '开机自动启动',
+            ZnetSwitch(
+              key: const Key('autostart-master-switch'),
+              value: status?.allEnabled ?? false,
+              onChanged: editable && installed && !failed
+                  ? (v) => _setAutoStart(daemon: v, gui: v)
+                  : null,
+            ),
+            tag: badge(
+              label,
+              failed ? palette.amber : palette.accent,
+              key: const Key('autostart-status-badge'),
+            ),
+          ),
+          if (missing)
+            hint('需先安装后台服务后才能一键管控两者（可单独开启下方桌面界面自启）'),
+          if (failed) ...[
+            hint(_autoStartError ?? '部分开机启动状态查询失败', warning: true),
+            TextButton(
+              key: const Key('autostart-retry'),
+              onPressed: locked ? null : () => _refreshAutoStart(),
+              child: const Text('重试'),
+            ),
+          ],
+          Divider(height: 24, color: palette.border),
+          row(
+            '后台服务（znetd）',
+            ZnetSwitch(
+              key: const Key('autostart-daemon-switch'),
+              value: status?.daemonEnabled ?? false,
+              onChanged: editable && installed &&
+                      status?.daemonState != AutoStartState.unknown
+                  ? (v) => _setAutoStart(daemon: v)
+                  : null,
+            ),
+            tag: badge(
+              installed ? '已安装' : missing ? '未安装' : '未知',
+              palette.textSecondary,
+            ),
+          ),
+          if (missing)
+            TextButton(
+              key: const Key('autostart-install-daemon'),
+              onPressed: locked || widget.onInstallService == null
+                  ? null
+                  : _installService,
+              child: const Text('安装后台服务'),
+            )
+          else if (status != null) ...[
+            if (!installed || status.daemonState == AutoStartState.unknown)
+              hint(status.daemonError ?? '后台服务状态查询失败', warning: true)
+            else if (status.daemonSystemDisabled)
+              hint('已安装（系统中禁用）', warning: true)
+            else
+              hint(status.daemonEnabled ? '已启用' : '已安装（手动）'),
+          ],
+          const SizedBox(height: 16),
+          row(
+            '桌面界面（GUI）',
+            ZnetSwitch(
+              key: const Key('autostart-gui-switch'),
+              value: status?.guiRegistered ?? false,
+              onChanged: guiEditable ? (v) => _setAutoStart(gui: v) : null,
+            ),
+          ),
+          if (status != null) ...[
+            if (status.guiState == AutoStartState.unknown)
+              hint(status.guiError ?? '桌面界面状态查询失败', warning: true),
+            if (status.guiPathMismatch) ...[
+              hint('当前启动路径：${status.guiTargetPath ?? '未知'}', warning: true),
+              TextButton(
+                key: const Key('autostart-gui-repair-path'),
+                onPressed: guiEditable ? () => _setAutoStart(gui: true) : null,
+                child: const Text('使用当前应用路径'),
+              ),
+            ],
+            if (status.guiDisabledBySystem) ...[
+              hint('系统已禁用桌面界面自启，请在系统设置中允许启动。', warning: true),
+              TextButton(
+                key: const Key('autostart-open-system-settings'),
+                onPressed: widget.onOpenAutoStartSettings == null
+                    ? null
+                    : _openAutoStartSettings,
+                child: const Text('打开系统设置'),
+              ),
+            ] else if (status.guiRegistered && !status.daemonEnabled)
+              hint('未开启后台服务自启，登录后将以非特权模式启动，开启接管时需授权。'),
+          ],
+          const SizedBox(height: 12),
+          Text(
+            '开机自启仅控制程序随系统启动；是否自动恢复流量接管由主控台总开关（auto_takeover）决定。'
+            '显式退出应用或在线更新会暂停外部服务接管；Windows 关闭窗口至托盘不受影响。',
+            style: TextStyle(fontSize: 11, color: palette.textMuted),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _settings() {
     final palette = ZnetColors.of(context);
     final debugLogging = _status['debug_logging'] == true;
@@ -508,6 +678,8 @@ extension _SettingsPageExt on _DashboardState {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _section('软件更新', _softwareUpdateCard()),
+        if (widget.onLoadAutoStart != null)
+          _section('开机启动', _autoStartCard(palette)),
         _section(
           '诊断日志',
           _card(
@@ -784,7 +956,11 @@ extension _SettingsPageExt on _DashboardState {
                     ZnetSwitch(
                       key: const Key('demo-switch'),
                       value: _demo,
-                      onChanged: widget.demoClient == null ? null : _switchDemo,
+                      onChanged: widget.demoClient == null ||
+                              _busy ||
+                              _installingUpdate
+                          ? null
+                          : _switchDemo,
                     ),
                   ],
                 ),

@@ -19,6 +19,9 @@ hex = "0.4"
 base64 = "0.22"
 url = "2"
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
 rcgen = "0.13"
 

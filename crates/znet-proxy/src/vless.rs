@@ -50,7 +50,7 @@ pub const FLOW_VISION_UDP443: &str = "xtls-rprx-vision-udp443";
 /// 解析标准 UUID 字符串（允许带或不带连字符）为 16 字节。
 pub fn parse_uuid(raw: &str) -> NetResult<[u8; 16]> {
     let hex: String = raw.chars().filter(|&c| c != '-').collect();
-    if hex.len() != 32 {
+    if !hex.is_ascii() || hex.len() != 32 {
         return Err(NetError::Config(format!("invalid vless uuid {raw:?}")));
     }
     let mut out = [0u8; 16];
@@ -345,7 +345,7 @@ impl VlessClient {
         })?;
 
         let sni = self.effective_sni();
-        let config = tls::client_config(self.skip_cert_verify, &self.alpn)?;
+        let config = tls::async_client_config(self.skip_cert_verify, &self.alpn).await?;
         let server_name = ServerName::try_from(sni.clone())
             .map_err(|_| NetError::Config(format!("invalid TLS SNI {sni:?}")))?;
         let mut tls_conn = rustls::ClientConnection::new(config, server_name)
@@ -357,10 +357,12 @@ impl VlessClient {
             flush_tls_writes(&mut tls_conn, &mut raw_write)
                 .await
                 .map_err(|e| NetError::Protocol(format!("TLS handshake write failed: {e}")))?;
-            if tls_conn.wants_read() {
-                read_one_tls_record(&mut raw_read, &mut raw_read_buf, &mut tls_conn)
+            if tls_conn.wants_read()
+                && !read_one_tls_record(&mut raw_read, &mut raw_read_buf, &mut tls_conn)
                     .await
-                    .map_err(|e| NetError::Protocol(format!("TLS handshake failed: {e}")))?;
+                    .map_err(|e| NetError::Protocol(format!("TLS handshake failed: {e}")))?
+            {
+                return Err(NetError::Protocol("EOF during Vision TLS handshake".into()));
             }
         }
         flush_tls_writes(&mut tls_conn, &mut raw_write)
@@ -744,6 +746,13 @@ enum UnpadState {
     Done,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum FeedResult {
+    NeedMore,
+    OutputReady,
+    SwitchDirect,
+}
+
 struct VisionUnpadder {
     state: UnpadState,
     pending_out: Vec<u8>,
@@ -758,9 +767,7 @@ impl VisionUnpadder {
     }
 
     /// 消费 `plain` 中尽量多的字节，把解包后的应用数据追加到 `self.pending_out`。
-    /// 若收到 `VISION_CMD_DIRECT`，返回 `true` 通知外层把读侧切到裸 TCP 直通。
-    fn feed(&mut self, uuid: &[u8; 16], plain: &mut Vec<u8>) -> bool {
-        let mut switch_direct = false;
+    fn feed(&mut self, uuid: &[u8; 16], plain: &mut Vec<u8>) -> FeedResult {
         loop {
             match self.state {
                 UnpadState::ExpectUuid => {
@@ -819,7 +826,9 @@ impl VisionUnpadder {
                         VISION_CMD_END => self.state = UnpadState::Done,
                         VISION_CMD_DIRECT => {
                             self.state = UnpadState::Done;
-                            switch_direct = true;
+                            // 先交付同一记录中的剩余明文，再由读半部交付预读的裸 TCP 字节。
+                            self.pending_out.append(plain);
+                            return FeedResult::SwitchDirect;
                         }
                         _ => self.state = UnpadState::Done,
                     }
@@ -833,7 +842,25 @@ impl VisionUnpadder {
                 }
             }
         }
-        switch_direct
+        if self.pending_out.is_empty() {
+            FeedResult::NeedMore
+        } else {
+            FeedResult::OutputReady
+        }
+    }
+
+    fn finish(&mut self, plain: &mut Vec<u8>) -> io::Result<()> {
+        match self.state {
+            UnpadState::ExpectUuid | UnpadState::Done => {
+                // 短于 UUID 的未填充响应。
+                self.pending_out.append(plain);
+                Ok(())
+            }
+            UnpadState::ExpectHeader | UnpadState::InFrame { .. } => Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated Vision frame",
+            )),
+        }
     }
 
     fn take_output(&mut self, buf: &mut [u8]) -> usize {
@@ -942,20 +969,15 @@ impl VisionReadHalf {
             if !self.response_read {
                 self.ensure_response_header().await?;
             }
-            if !self.tls_plain_buf.is_empty() {
-                if self.unpadder.feed(&self.uuid, &mut self.tls_plain_buf) {
-                    self.read_direct = true;
+            match self.unpadder.feed(&self.uuid, &mut self.tls_plain_buf) {
+                FeedResult::SwitchDirect => self.read_direct = true,
+                FeedResult::OutputReady => continue,
+                FeedResult::NeedMore => {
+                    if !self.pull_tls_plaintext().await? {
+                        self.unpadder.finish(&mut self.tls_plain_buf)?;
+                        return Ok(self.unpadder.take_output(buf));
+                    }
                 }
-                continue;
-            }
-            if !self.pull_tls_plaintext().await? {
-                if !self.tls_plain_buf.is_empty() {
-                    self.unpadder.pending_out.extend_from_slice(&self.tls_plain_buf);
-                    self.tls_plain_buf.clear();
-                    self.unpadder.state = UnpadState::Done;
-                    continue;
-                }
-                return Ok(0);
             }
         }
     }
@@ -1079,6 +1101,7 @@ mod tests {
         assert_eq!(a[0], 0x0c);
         assert_eq!(a[15], 0x98);
         assert!(parse_uuid("not-a-uuid").is_err());
+        assert!(parse_uuid(&format!("界{}", "0".repeat(29))).is_err());
     }
 
     #[test]
@@ -1109,7 +1132,7 @@ mod tests {
 
         // 非 TLS 首包：携带 UUID + END，后续直接透传。
         let mut wire = padder.encode(&uuid, b"GET / HTTP/1.1\r\n\r\n");
-        assert!(!unpadder.feed(&uuid, &mut wire));
+        assert_eq!(unpadder.feed(&uuid, &mut wire), FeedResult::OutputReady);
         let mut out = [0u8; 64];
         let n = unpadder.take_output(&mut out);
         assert_eq!(&out[..n], b"GET / HTTP/1.1\r\n\r\n");
@@ -1123,8 +1146,44 @@ mod tests {
         frame.extend_from_slice(&3u16.to_be_bytes());
         frame.extend_from_slice(b"hello");
         frame.extend_from_slice(&[0xaa, 0xbb, 0xcc]);
-        assert!(unpadder2.feed(&uuid, &mut frame));
+        assert_eq!(unpadder2.feed(&uuid, &mut frame), FeedResult::SwitchDirect);
         let n2 = unpadder2.take_output(&mut out);
         assert_eq!(&out[..n2], b"hello");
+    }
+
+    #[test]
+    fn vision_short_fragments_make_progress_in_two_feeds() {
+        let uuid = [42; 16];
+        let mut frames = uuid.to_vec();
+        frames.extend_from_slice(b"\x00\0\x01\0\x01a_\x02\0\x01\0\0btail");
+        for split in 1..=20 {
+            let mut decoder = VisionUnpadder::new();
+            let mut plain = frames[..split].to_vec();
+            assert_eq!(decoder.feed(&uuid, &mut plain), FeedResult::NeedMore);
+            assert_eq!(plain.len(), split % 16);
+            plain.extend_from_slice(&frames[split..]);
+            assert_eq!(decoder.feed(&uuid, &mut plain), FeedResult::SwitchDirect);
+            assert!(plain.is_empty());
+            assert_eq!(decoder.pending_out, b"abtail");
+        }
+    }
+
+    #[test]
+    fn vision_eof_in_header_content_or_padding_is_an_error() {
+        let uuid = [42; 16];
+        let frame = b"\x01\0\x02\0\x02ab__";
+        for end in 0..frame.len() {
+            let mut decoder = VisionUnpadder::new();
+            let mut plain = uuid.to_vec();
+            plain.extend_from_slice(&frame[..end]);
+            decoder.feed(&uuid, &mut plain);
+            assert_eq!(
+                decoder.finish(&mut plain).unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+        }
+        let mut decoder = VisionUnpadder::new();
+        decoder.finish(&mut b"short".to_vec()).unwrap();
+        assert_eq!(decoder.pending_out, b"short");
     }
 }

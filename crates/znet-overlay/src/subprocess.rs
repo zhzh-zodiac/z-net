@@ -33,10 +33,11 @@
 //!   `start` 会同步等 SOCKS5 端口可连（默认 10s），别在 tokio 的单线程 worker 上
 //!   反复调用。数据面本身仍是异步的。
 
-use std::io;
+use std::io::{self, Read};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -84,6 +85,7 @@ pub trait EasyTierCli: Send + Sync {
 pub struct ProcessEasyTierCli {
     bin: PathBuf,
     timeout: Duration,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl ProcessEasyTierCli {
@@ -92,6 +94,7 @@ impl ProcessEasyTierCli {
         Self {
             bin: bin.into(),
             timeout: DEFAULT_READINESS_TIMEOUT,
+            cancelled: Arc::default(),
         }
     }
 
@@ -110,6 +113,11 @@ impl ProcessEasyTierCli {
     /// 查询超时。
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    pub fn with_cancellation(mut self, cancelled: Arc<AtomicBool>) -> Self {
+        self.cancelled = cancelled;
         self
     }
 
@@ -133,28 +141,84 @@ impl ProcessEasyTierCli {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        let output = cmd.output().map_err(|err| {
-            NetError::Io(io::Error::new(
-                err.kind(),
-                format!(
-                    "failed to run {} {}: {err} (is easytier-cli installed?)",
-                    self.bin.display(),
-                    sub
-                ),
-            ))
-        })?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(NetError::Other(format!(
-                "easytier-cli {sub} exited with {}: {}",
-                output.status,
-                stderr.trim()
-            )));
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(NetError::Closed);
         }
-        let _ = self.timeout;
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        let mut child = cmd
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|err| {
+                NetError::Io(io::Error::new(
+                    err.kind(),
+                    format!(
+                        "failed to run {} {}: {err} (is easytier-cli installed?)",
+                        self.bin.display(),
+                        sub
+                    ),
+                ))
+            })?;
+
+        let started = Instant::now();
+        // Keep the deadline live even after the child exits: a descendant may hold a pipe.
+        let result = (|| {
+            let stdout = read_cli_pipe(child.stdout.take().unwrap())?;
+            let stderr = read_cli_pipe(child.stderr.take().unwrap())?;
+            loop {
+                if self.cancelled.load(Ordering::Acquire) {
+                    return Err(NetError::Closed);
+                }
+                if started.elapsed() >= self.timeout {
+                    return Err(NetError::Timeout(format!(
+                        "easytier-cli {sub} exceeded {:?}",
+                        self.timeout
+                    )));
+                }
+                if let Some(status) = child.try_wait()? {
+                    if stdout.is_finished() && stderr.is_finished() {
+                        let stdout = cli_bytes(stdout)?;
+                        let stderr = cli_bytes(stderr)?;
+                        if !status.success() {
+                            return Err(NetError::Other(format!(
+                                "easytier-cli {sub} exited with {status}: {}",
+                                String::from_utf8_lossy(&stderr).trim()
+                            )));
+                        }
+                        return Ok(String::from_utf8_lossy(&stdout).into_owned());
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        })();
+        if result.is_err() {
+            let _ = child.kill();
+            child.wait()?;
+        }
+        result
     }
+}
+
+const CLI_PIPE_LIMIT: u64 = 4 * 1024 * 1024;
+type CliReader = std::thread::JoinHandle<io::Result<Vec<u8>>>;
+
+fn read_cli_pipe(pipe: impl Read + Send + 'static) -> io::Result<CliReader> {
+    std::thread::Builder::new().spawn(move || {
+        let mut data = Vec::new();
+        pipe.take(CLI_PIPE_LIMIT + 1).read_to_end(&mut data)?;
+        if data.len() as u64 > CLI_PIPE_LIMIT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "easytier-cli output too large",
+            ));
+        }
+        Ok(data)
+    })
+}
+
+fn cli_bytes(reader: CliReader) -> io::Result<Vec<u8>> {
+    reader
+        .join()
+        .map_err(|_| io::Error::other("easytier-cli pipe reader panicked"))?
 }
 
 impl EasyTierCli for ProcessEasyTierCli {
@@ -678,7 +742,6 @@ fn wait_until_port_open(addr: SocketAddr, timeout: Duration, child: &mut Child) 
 }
 
 fn read_child_stderr(child: &mut Child) -> String {
-    use std::io::Read;
     let Some(mut stderr) = child.stderr.take() else {
         return String::new();
     };
@@ -782,3 +845,58 @@ impl OverlayDataPlane for SubprocessDataPlane {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod cli_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn script(body: &str) -> (tempfile::TempDir, ProcessEasyTierCli) {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("cli");
+        std::fs::write(&bin, format!("#!/bin/sh\necho $$ > \"$0.pid\"\n{body}\n")).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        (dir, ProcessEasyTierCli::new(bin))
+    }
+
+    #[test]
+    fn timeout_kills_and_reaps_cli() {
+        let (dir, cli) = script("while :; do :; done");
+        let started = Instant::now();
+        let result = cli
+            .with_timeout(Duration::from_secs(2))
+            .peer_json(&"127.0.0.1:1".parse().unwrap());
+        assert!(matches!(result, Err(NetError::Timeout(_))));
+        assert!(started.elapsed() < Duration::from_secs(6));
+        let pid = std::fs::read_to_string(dir.path().join("cli.pid")).unwrap();
+        assert!(!Command::new("kill")
+            .args(["-0", pid.trim()])
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
+
+    #[test]
+    fn cancels_running_cli() {
+        let (_dir, cli) = script("exec sleep 30");
+        let cancel = cli.cancelled.clone();
+        let task = std::thread::spawn(move || cli.peer_json(&"127.0.0.1:1".parse().unwrap()));
+        std::thread::sleep(Duration::from_millis(100));
+        cancel.store(true, Ordering::Release);
+        assert!(matches!(task.join().unwrap(), Err(NetError::Closed)));
+    }
+
+    #[test]
+    fn drains_both_pipes_and_rejects_oversize_output() {
+        let rpc = "127.0.0.1:1".parse().unwrap();
+        let (_dir, cli) = script("head -c 524288 /dev/zero >&2\nhead -c 524288 /dev/zero");
+        assert_eq!(cli.peer_json(&rpc).unwrap().len(), 524288);
+        let (_dir, cli) = script("exec head -c 5000000 /dev/zero");
+        assert!(cli
+            .peer_json(&rpc)
+            .unwrap_err()
+            .to_string()
+            .contains("too large"));
+    }
+}

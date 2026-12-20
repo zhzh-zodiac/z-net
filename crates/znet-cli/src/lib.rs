@@ -474,6 +474,7 @@ fn render_local_reset(
         report.succeeded,
         report.warnings.len()
     ));
+    lines.extend(report.warnings.iter().map(|warning| format!("  {warning}")));
     lines.join("\n")
 }
 

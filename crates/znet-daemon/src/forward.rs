@@ -23,12 +23,12 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use smoltcp::iface::SocketHandle;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore, SemaphorePermit};
 use znet_core::{Endpoint, NetError, NetResult, Outbound, ServerAddr, Target};
 use znet_proxy::anytls::AnyTlsClient;
 use znet_proxy::hysteria2::Hysteria2Client;
@@ -74,6 +74,7 @@ pub enum Line {
         proxy: ServerAddr,
         resolver: Option<Arc<dyn HostResolver>>,
         auth: Option<ProxyAuth>,
+        tls: bool,
     },
     /// AnyTLS 出口（TCP + UoT UDP），首期主用协议。
     AnyTls {
@@ -150,6 +151,34 @@ pub enum Line {
         up_mbps: Option<u32>,
         down_mbps: Option<u32>,
     },
+}
+
+pub(crate) type DirectFilter = fn(IpAddr) -> NetResult<()>;
+
+/// TCP 和 UDP 共用解析与校验逻辑，拨号时直接使用已校验的地址。
+async fn resolve_direct(
+    target: &Target,
+    resolver: Option<&dyn HostResolver>,
+    filter: Option<DirectFilter>,
+) -> NetResult<SocketAddr> {
+    let addr = match target {
+        Target::Ip(addr) => *addr,
+        Target::Domain { host, port } => {
+            if let (Some(check), Ok(ip)) = (filter, host.parse()) {
+                check(ip)?;
+            }
+            let resolver = resolver.ok_or_else(|| {
+                NetError::Unsupported(format!(
+                    "direct line cannot dial domain {host}:{port} without resolution"
+                ))
+            })?;
+            SocketAddr::new(resolver.resolve(host).await?, *port)
+        }
+    };
+    if let Some(check) = filter {
+        check(addr.ip())?;
+    }
+    Ok(addr)
 }
 
 struct DirectDiagnostics {
@@ -254,6 +283,7 @@ impl Line {
             proxy: proxy.into(),
             resolver: None,
             auth: None,
+            tls: false,
         }
     }
 
@@ -330,6 +360,7 @@ impl Line {
                 proxy: o.server.clone(),
                 resolver: Some(Arc::clone(&resolver)),
                 auth: optional_auth(&o.username, &o.password),
+                tls: o.tls,
             },
             Outbound::AnyTls(o) => Line::AnyTls {
                 transport,
@@ -432,13 +463,14 @@ impl Line {
 
     /// 建立一条到 `target` 的连接。
     pub async fn connect(&self, target: &Target) -> NetResult<BoxStreamConn> {
-        self.connect_observed(target, None).await
+        self.connect_observed(target, None, None).await
     }
 
     async fn connect_observed(
         &self,
         target: &Target,
         diagnostics: Option<(&DirectDiagnostics, &str)>,
+        filter: Option<DirectFilter>,
     ) -> NetResult<BoxStreamConn> {
         match self {
             Line::OverlayDirect { transport } => match target {
@@ -454,18 +486,10 @@ impl Line {
             Line::Direct {
                 transport,
                 resolver,
-            } => match target {
-                Target::Ip(addr) => dial_direct(transport.as_ref(), *addr, diagnostics).await,
-                Target::Domain { host, port } => {
-                    let resolver = resolver.as_ref().ok_or_else(|| {
-                        NetError::Unsupported(format!(
-                            "direct line cannot dial domain {host}:{port} without resolution"
-                        ))
-                    })?;
-                    let ip = resolver.resolve(host).await?;
-                    dial_direct(transport.as_ref(), SocketAddr::new(ip, *port), diagnostics).await
-                }
-            },
+            } => {
+                let addr = resolve_direct(target, resolver.as_deref(), filter).await?;
+                dial_direct(transport.as_ref(), addr, diagnostics).await
+            }
             Line::Socks5 {
                 transport,
                 proxy,
@@ -484,9 +508,11 @@ impl Line {
                 proxy,
                 resolver,
                 auth,
+                tls,
             } => {
                 let mut client =
-                    HttpConnectClient::new(Arc::clone(transport), proxy.clone(), auth.clone());
+                    HttpConnectClient::new(Arc::clone(transport), proxy.clone(), auth.clone())
+                        .with_tls(*tls);
                 if let Some(resolver) = resolver {
                     client = client.with_resolver(Arc::clone(resolver));
                 }
@@ -684,6 +710,15 @@ impl Line {
         target: &Target,
         logical_dest: SocketAddr,
     ) -> NetResult<BoxDatagram> {
+        self.connect_udp_filtered(target, logical_dest, None).await
+    }
+
+    pub(crate) async fn connect_udp_filtered(
+        &self,
+        target: &Target,
+        logical_dest: SocketAddr,
+        filter: Option<DirectFilter>,
+    ) -> NetResult<BoxDatagram> {
         match self {
             Line::OverlayDirect { transport } => {
                 let Target::Ip(remote) = target else {
@@ -703,17 +738,7 @@ impl Line {
                 transport,
                 resolver,
             } => {
-                let resolved = match target {
-                    Target::Ip(addr) => *addr,
-                    Target::Domain { host, port } => {
-                        let resolver = resolver.as_ref().ok_or_else(|| {
-                            NetError::Unsupported(format!(
-                                "direct line cannot dial domain {host}:{port} without resolution"
-                            ))
-                        })?;
-                        SocketAddr::new(resolver.resolve(host).await?, *port)
-                    }
-                };
+                let resolved = resolve_direct(target, resolver.as_deref(), filter).await?;
                 let local = if resolved.is_ipv4() {
                     SocketAddr::from(([0; 4], 0))
                 } else {
@@ -1396,12 +1421,33 @@ impl LineRouter {
         target: &Target,
         diagnostics: Option<&DirectDiagnostics>,
     ) -> NetResult<(String, BoxStreamConn)> {
+        self.dial_filtered(name, target, diagnostics, None).await
+    }
+
+    pub(crate) async fn dial_shared(
+        &self,
+        name: &str,
+        target: &Target,
+        filter: DirectFilter,
+    ) -> NetResult<(String, BoxStreamConn)> {
+        self.dial_filtered(Some(name), target, None, Some(filter))
+            .await
+    }
+
+    async fn dial_filtered(
+        &self,
+        name: Option<&str>,
+        target: &Target,
+        diagnostics: Option<&DirectDiagnostics>,
+        filter: Option<DirectFilter>,
+    ) -> NetResult<(String, BoxStreamConn)> {
         let requested = self.requested_name(name)?;
         if let Some(line) = self.lines.get(&requested) {
             let conn = line
                 .connect_observed(
                     target,
                     diagnostics.map(|context| (context, requested.as_str())),
+                    filter,
                 )
                 .await?;
             return Ok((requested, conn));
@@ -1422,7 +1468,11 @@ impl LineRouter {
                     continue;
                 };
                 match line
-                    .connect_observed(target, diagnostics.map(|context| (context, node.as_str())))
+                    .connect_observed(
+                        target,
+                        diagnostics.map(|context| (context, node.as_str())),
+                        filter,
+                    )
                     .await
                 {
                     Ok(conn) => return Ok((requested, conn)),
@@ -1448,7 +1498,11 @@ impl LineRouter {
             NetError::Config(format!("urltest node {node:?} is not a registered line"))
         })?;
         let conn = line
-            .connect_observed(target, diagnostics.map(|context| (context, node.as_str())))
+            .connect_observed(
+                target,
+                diagnostics.map(|context| (context, node.as_str())),
+                filter,
+            )
             .await?;
         Ok((requested, conn))
     }
@@ -1495,7 +1549,7 @@ impl LineRouter {
         Ok((name, line.connect_udp_target(target, logical_dest).await?))
     }
 
-    fn udp_line(&self, name: Option<&str>) -> NetResult<(String, &Line)> {
+    pub(crate) fn udp_line(&self, name: Option<&str>) -> NetResult<(String, &Line)> {
         let requested = self.requested_name(name)?;
         let node = self.resolve_node(&requested).ok_or_else(|| {
             NetError::Config(format!(
@@ -1563,18 +1617,59 @@ pub struct TcpRelayStats {
     pub dropped_syn_conn_limit: u64,
 }
 
+const TCP_QUEUE: usize = 32;
+const HALF_CLOSE_IDLE: Duration = Duration::from_secs(120);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(200);
+static TCP_BYTES: Semaphore = Semaphore::const_new(64 * 1024 * 1024);
+
+#[derive(Debug)]
+struct Chunk {
+    data: Vec<u8>,
+    // Includes partial writes and the chunk in write_all.
+    _budget: SemaphorePermit<'static>,
+}
+
+#[derive(Default)]
+struct WriterState {
+    done: AtomicBool,
+    progress: AtomicBool,
+}
+
 struct Session {
     id: ConnectionId,
     cancellation: Arc<Cancellation>,
     /// TUN -> 上游。
-    upstream_tx: mpsc::Sender<Vec<u8>>,
+    upstream_tx: Option<mpsc::Sender<Chunk>>,
+    client_fin: bool,
+    upstream_fin: bool,
+    fin_sent: bool,
+    unacked: usize,
+    writer: Arc<WriterState>,
+    last_activity: Instant,
     /// 上游 -> TUN。
-    inbound_rx: mpsc::Receiver<Vec<u8>>,
+    inbound_rx: mpsc::Receiver<Chunk>,
     /// 已经取到但还没写进 smoltcp 发送窗口的下行数据：(缓冲区, 已写入字节数)。
     ///
     /// smoltcp 的发送窗口只有 64KB，`send_to` 可能只写入一部分；剩下的部分
     /// 必须留到下一次 `drain_inbound` 继续写，否则 TLS/HTTPS 流会被截断。
-    pending_inbound: Option<(Vec<u8>, usize)>,
+    pending_inbound: Option<(Chunk, usize)>,
+}
+
+impl Session {
+    fn writer_done(&self) -> bool {
+        self.writer.done.load(Ordering::Acquire)
+    }
+
+    fn expired(&mut self, now: Instant) -> bool {
+        if !(self.client_fin || self.upstream_fin) {
+            return false;
+        }
+        if self.writer.progress.swap(false, Ordering::Relaxed) {
+            self.last_activity = now;
+        }
+        now.duration_since(self.last_activity) >= HALF_CLOSE_IDLE
+    }
 }
 
 /// TCP 侧数据面：`TcpTerminator` + 线路拨号 + 双向转发。
@@ -1591,6 +1686,10 @@ pub struct TcpRelay {
     scene_router: Option<Arc<crate::pipeline::SceneRouter>>,
     process_lookup_timeout: Duration,
     sessions: HashMap<SocketHandle, Session>,
+    // TIME-WAIT frees the handle before the last upstream write necessarily completes.
+    finishing: Vec<Session>,
+    scan: Vec<SocketHandle>,
+    reservations: std::collections::VecDeque<SemaphorePermit<'static>>,
     stats: TcpRelayStats,
     last_syn_limit_warn: Option<(Instant, znet_stack::tcp::TerminatorStats)>,
     established: Arc<AtomicU64>,
@@ -1599,7 +1698,7 @@ pub struct TcpRelay {
 
 impl Drop for TcpRelay {
     fn drop(&mut self) {
-        for session in self.sessions.values() {
+        for session in self.sessions.values().chain(&self.finishing) {
             session.cancellation.cancel();
             self.registry.remove(session.id);
         }
@@ -1619,6 +1718,9 @@ impl TcpRelay {
             scene_router: None,
             process_lookup_timeout: Duration::from_secs(10),
             sessions: HashMap::new(),
+            finishing: Vec::new(),
+            scan: Vec::new(),
+            reservations: Default::default(),
             stats: TcpRelayStats::default(),
             last_syn_limit_warn: None,
             established: Arc::new(AtomicU64::new(0)),
@@ -1682,7 +1784,7 @@ impl TcpRelay {
 
     /// 当前活跃连接数。
     pub fn active(&self) -> usize {
-        self.sessions.len()
+        self.sessions.len() + self.finishing.len()
     }
 
     /// 正在握手的监听数（诊断用）。
@@ -1693,6 +1795,11 @@ impl TcpRelay {
     /// 已建立的四元组（诊断）。
     pub fn established_tuples(&self) -> Vec<znet_stack::FourTuple> {
         self.terminator.established_tuples()
+    }
+
+    /// 一批 TUN 报文共用一次 pump。
+    pub fn feed(&mut self, packet: Vec<u8>) {
+        self.terminator.feed(packet);
     }
 
     /// 喂入一个 TUN 侧 IP 报文，返回需要写回 TUN 的报文。
@@ -1708,10 +1815,23 @@ impl TcpRelay {
     pub async fn pump(&mut self, now_millis: i64) -> NetResult<Vec<Vec<u8>>> {
         self.warn_syn_limits();
         let sessions = &self.sessions;
-        let events = self.terminator.poll_with(now_millis, |handle| {
-            sessions.get(&handle).is_none_or(|session| {
-                session.upstream_tx.is_closed() || session.upstream_tx.capacity() > 0
-            })
+        let now = Instant::now();
+        let reservations = &mut self.reservations;
+        let events = self.terminator.poll_with_budget(now_millis, |handle, len| {
+            if let Some(session) = sessions.get(&handle) {
+                if session
+                    .upstream_tx
+                    .as_ref()
+                    .is_none_or(|tx| tx.capacity() == 0 || tx.is_closed())
+                {
+                    return false;
+                }
+            }
+            let Ok(permit) = TCP_BYTES.try_acquire_many(len as u32) else {
+                return false;
+            };
+            reservations.push_back(permit);
+            true
         });
         for event in events {
             match event {
@@ -1719,25 +1839,48 @@ impl TcpRelay {
                     self.establish(handle, tuple);
                 }
                 TcpEvent::Data { handle, data } => {
-                    if let Some(session) = self.sessions.get(&handle) {
-                        let len = data.len() as u64;
-                        match session.upstream_tx.try_send(data) {
-                            Ok(()) => self.stats.bytes_up += len,
-                            Err(mpsc::error::TrySendError::Closed(_)) => self.teardown(handle),
-                            // poll_with emits one chunk per handle, and this is the only sender.
-                            Err(mpsc::error::TrySendError::Full(_)) => {
-                                unreachable!("TCP upstream capacity changed without a send");
-                            }
+                    let len = data.len();
+                    let chunk = Chunk {
+                        data,
+                        _budget: self.reservations.pop_front().expect("reserved TCP bytes"),
+                    };
+                    debug_assert_eq!(chunk._budget.num_permits(), len);
+                    if let Some(session) = self.sessions.get_mut(&handle) {
+                        // Only one sender and one reserved chunk per handle per poll.
+                        if session
+                            .upstream_tx
+                            .as_ref()
+                            .is_some_and(|tx| tx.try_send(chunk).is_ok())
+                        {
+                            self.stats.bytes_up += len as u64;
+                            session.last_activity = now;
+                        } else {
+                            self.teardown(handle);
                         }
                     }
                 }
+                TcpEvent::ReadClosed { handle } => {
+                    if let Some(session) = self.sessions.get_mut(&handle) {
+                        session.client_fin = true;
+                        session.upstream_tx.take();
+                        session.last_activity = now;
+                    }
+                }
                 TcpEvent::Closed { handle } => {
-                    self.teardown(handle);
+                    if let Some(session) = self.sessions.remove(&handle) {
+                        if session.client_fin && session.upstream_fin && !session.writer_done() {
+                            self.finishing.push(session);
+                        } else {
+                            self.finish(session);
+                        }
+                    }
                 }
             }
         }
-
-        self.drain_inbound();
+        debug_assert!(self.reservations.is_empty());
+        if self.drain_inbound(now) {
+            self.terminator.poll_egress();
+        }
         Ok(self.terminator.take_outgoing())
     }
 
@@ -1772,8 +1915,9 @@ impl TcpRelay {
 
     /// 登记连接并异步拨号，避免阻塞 TUN 报文循环。
     fn establish(&mut self, handle: SocketHandle, tuple: znet_stack::FourTuple) {
-        let (upstream_tx, upstream_rx) = mpsc::channel::<Vec<u8>>(256);
-        let (inbound_tx, inbound_rx) = mpsc::channel::<Vec<u8>>(256);
+        let (upstream_tx, upstream_rx) = mpsc::channel(TCP_QUEUE);
+        let (inbound_tx, inbound_rx) = mpsc::channel(TCP_QUEUE);
+        let writer = Arc::new(WriterState::default());
         let (id, cancellation) = if self.scene_router.is_some() {
             self.registry.register_pending(tuple.server.to_string())
         } else {
@@ -1797,7 +1941,13 @@ impl TcpRelay {
             Session {
                 id,
                 cancellation: Arc::clone(&cancellation),
-                upstream_tx,
+                upstream_tx: Some(upstream_tx),
+                client_fin: false,
+                upstream_fin: false,
+                fin_sent: false,
+                unacked: 0,
+                writer: writer.clone(),
+                last_activity: Instant::now(),
                 inbound_rx,
                 pending_inbound: None,
             },
@@ -1918,6 +2068,7 @@ impl TcpRelay {
                         spawn_writer(
                             write_half,
                             upstream_rx,
+                            writer,
                             Arc::clone(&cancellation),
                             metric_handle.clone(),
                         );
@@ -1979,7 +2130,10 @@ impl TcpRelay {
                     );
                 }
             }
-            // Dropping both channel ends makes drain_inbound close and unregister the session.
+            // No writer was started. Publish failure before waking the pump.
+            drop(upstream_rx);
+            drop(inbound_tx);
+            writer.done.store(true, Ordering::Release);
             dial_failures.fetch_add(1, Ordering::Relaxed);
         });
     }
@@ -1992,56 +2146,96 @@ impl TcpRelay {
 
     fn remove_session(&mut self, handle: SocketHandle) {
         if let Some(session) = self.sessions.remove(&handle) {
-            session.cancellation.cancel();
-            self.registry.remove(session.id);
-            self.stats.closed += 1;
+            self.finish(session);
         }
     }
 
-    /// 把上游下行数据写回 terminator。
-    fn drain_inbound(&mut self) {
-        let handles: Vec<SocketHandle> = self.sessions.keys().copied().collect();
-        'sessions: for handle in handles {
+    fn finish(&mut self, session: Session) {
+        session.cancellation.cancel();
+        self.registry.remove(session.id);
+        self.stats.closed += 1;
+    }
+
+    /// 返回是否需要在本轮发送下行数据或 FIN。
+    fn drain_inbound(&mut self, now: Instant) -> bool {
+        let mut dirty = false;
+        for i in (0..self.finishing.len()).rev() {
+            let session = &mut self.finishing[i];
+            if session.cancellation.is_cancelled() || session.writer_done() || session.expired(now)
+            {
+                let session = self.finishing.swap_remove(i);
+                self.finish(session);
+            }
+        }
+        self.scan.clear();
+        self.scan.extend(self.sessions.keys().copied());
+        while let Some(handle) = self.scan.pop() {
             let Some(session) = self.sessions.get_mut(&handle) else {
                 continue;
             };
-            loop {
-                // 先把上一次没写完的残余推完，再继续 `try_recv`。
-                if let Some((buf, offset)) = session.pending_inbound.take() {
-                    let n = self.terminator.send_to(handle, &buf[offset..]);
-                    self.stats.bytes_down += n as u64;
-                    if offset + n < buf.len() {
-                        // 发送窗口仍然满：保留剩余字节，本轮不再读取新数据。
-                        session.pending_inbound = Some((buf, offset + n));
-                        break;
-                    }
+            if session.cancellation.is_cancelled() {
+                self.teardown(handle);
+                continue;
+            }
+            if session
+                .upstream_tx
+                .as_ref()
+                .is_some_and(mpsc::Sender::is_closed)
+            {
+                // A failed dial never started a writer. Signal failure to the client.
+                if session.inbound_rx.is_closed() {
+                    self.terminator.close(handle);
+                    self.terminator.poll_egress();
                 }
-                match session.inbound_rx.try_recv() {
-                    Ok(chunk) => {
-                        let n = self.terminator.send_to(handle, &chunk);
-                        self.stats.bytes_down += n as u64;
-                        if n < chunk.len() {
-                            // smoltcp 发送窗口只有 64KB，未写入的部分必须留到下一轮，
-                            // 静默丢弃会直接截断 TLS 流。
-                            session.pending_inbound = Some((chunk, n));
+                self.teardown(handle);
+                continue;
+            }
+            // EOF can arrive with queued data and a zero client window. Start
+            // the idle timer immediately but defer FIN until every byte is queued.
+            if !session.upstream_fin && session.inbound_rx.is_closed() {
+                session.upstream_fin = true;
+                session.last_activity = now;
+            }
+            while !session.fin_sent {
+                let (chunk, offset) = match session.pending_inbound.take() {
+                    Some(pending) => pending,
+                    None => match session.inbound_rx.try_recv() {
+                        Ok(chunk) => (chunk, 0),
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            session.upstream_fin = true;
+                            session.fin_sent = true;
+                            session.last_activity = now;
+                            self.terminator.close(handle);
+                            dirty = true;
                             break;
                         }
-                    }
-                    Err(mpsc::error::TryRecvError::Empty) => break,
-                    Err(mpsc::error::TryRecvError::Disconnected) => {
-                        // 上游已经关闭；仍有残余数据时先冲干净再 FIN。
-                        self.terminator.close(handle);
-                        // Keep the socket alive to flush buffered bytes and finish the FIN handshake.
-                        self.remove_session(handle);
-                        continue 'sessions;
-                    }
+                    },
+                };
+                let n = self.terminator.send_to(handle, &chunk.data[offset..]);
+                if n > 0 {
+                    self.stats.bytes_down += n as u64;
+                    session.last_activity = now;
+                    dirty = true;
+                }
+                if offset + n < chunk.data.len() {
+                    session.pending_inbound = Some((chunk, offset + n));
+                    break;
                 }
             }
-            // The writer can exit independently of the reader, even with no new TUN data.
-            if session.upstream_tx.is_closed() {
+            if session.client_fin || session.upstream_fin {
+                // ACKs are progress too, especially after the last downstream write.
+                let queued = self.terminator.send_queue(handle);
+                if queued < session.unacked {
+                    session.last_activity = now;
+                }
+                session.unacked = queued;
+            }
+            if session.expired(now) {
                 self.teardown(handle);
             }
         }
+        dirty
     }
 }
 
@@ -2057,59 +2251,74 @@ fn split(conn: BoxStreamConn) -> Option<(BoxStreamConn, BoxStreamConn)> {
 
 fn spawn_writer(
     mut write_half: BoxStreamConn,
-    mut rx: mpsc::Receiver<Vec<u8>>,
+    mut rx: mpsc::Receiver<Chunk>,
+    writer: Arc<WriterState>,
     cancellation: Arc<Cancellation>,
     metric_handle: Option<crate::metrics::MetricHandle>,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            tokio::select! {
+            let chunk = tokio::select! {
+                biased;
                 _ = cancellation.cancelled() => break,
                 chunk = rx.recv() => match chunk {
-                    Some(chunk) => {
-                        let len = chunk.len() as u64;
-                        if write_half.write_all(&chunk).await.is_err() {
-                            break;
-                        }
-                        if let Some(handle) = &metric_handle {
-                            handle.add_up(len);
-                        }
-                    }
+                    Some(chunk) => chunk,
                     None => break,
                 },
+            };
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => break,
+                result = tokio::time::timeout(WRITE_TIMEOUT, write_half.write_all(&chunk.data)) => {
+                    if !matches!(result, Ok(Ok(()))) {
+                        cancellation.cancel();
+                        break;
+                    }
+                }
+            }
+            writer.progress.store(true, Ordering::Relaxed);
+            if let Some(handle) = &metric_handle {
+                handle.add_up(chunk.data.len() as u64);
             }
         }
-        let _ = write_half.shutdown().await;
-    });
+        drop(rx);
+        let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, write_half.shutdown()).await;
+        writer.done.store(true, Ordering::Release);
+    })
 }
 
 fn spawn_reader(
     mut read_half: BoxStreamConn,
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: mpsc::Sender<Chunk>,
     cancellation: Arc<Cancellation>,
     metric_handle: Option<crate::metrics::MetricHandle>,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut buf = vec![0u8; 16 * 1024];
         loop {
-            tokio::select! {
+            let n = tokio::select! {
+                biased;
                 _ = cancellation.cancelled() => break,
                 read = read_half.read(&mut buf) => match read {
                     Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if let Some(handle) = &metric_handle {
-                            handle.add_down(n as u64);
-                        }
-                        if tx.send(buf[..n].to_vec()).await.is_err() {
-                            break;
-                        }
-                    }
-                },
+                    Ok(n) => n,
+                }
+            };
+            if let Some(handle) = &metric_handle {
+                handle.add_down(n as u64);
+            }
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => break,
+                sent = async {
+                    let permit = TCP_BYTES.acquire_many(n as u32).await.expect("static TCP budget");
+                    tx.send(Chunk { data: buf[..n].to_vec(), _budget: permit }).await
+                } => if sent.is_err() { break; }
             }
         }
-        // 主动退出时也把写方向关掉，让上游看到 FIN。
-        let _ = read_half.shutdown().await;
-    });
+        drop(tx);
+        let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, read_half.shutdown()).await;
+    })
 }
 
 /// UDP 数据面：`UdpNat` 会话表。
@@ -2641,6 +2850,8 @@ mod tests {
     async fn cancelling_tls_udp_dials_closes_the_pending_tcp_connection() {
         use tokio::io::AsyncReadExt;
 
+        // Measure cancellation after ClientHello independently of cold OS trust-store I/O.
+        znet_proxy::tls::native_roots().await.unwrap();
         for protocol in ["anytls", "trojan", "vmess"] {
             tokio::time::timeout(Duration::from_secs(2), async {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3382,13 +3593,20 @@ mod tests {
         build_tcp(CLIENT, SERVER, 42_000, SERVER_PORT, seq, ack, control, data)
     }
 
+    fn test_chunk(data: &[u8]) -> Chunk {
+        Chunk {
+            data: data.to_vec(),
+            _budget: TCP_BYTES.try_acquire_many(data.len() as u32).unwrap(),
+        }
+    }
+
     // Complete a real TUN handshake, then control the upstream channels directly.
     fn relay_with_test_session() -> (
         TcpRelay,
         SocketHandle,
         u32,
-        mpsc::Receiver<Vec<u8>>,
-        mpsc::Sender<Vec<u8>>,
+        mpsc::Receiver<Chunk>,
+        mpsc::Sender<Chunk>,
     ) {
         let mut relay = TcpRelay::new(Arc::new(LineRouter::new()), registry().0);
         relay
@@ -3404,15 +3622,21 @@ mod tests {
         let [TcpEvent::Established { handle, .. }] = events.as_slice() else {
             panic!("expected an established TCP connection");
         };
-        let (upstream_tx, upstream_rx) = mpsc::channel(256);
-        let (inbound_tx, inbound_rx) = mpsc::channel(256);
+        let (upstream_tx, upstream_rx) = mpsc::channel(TCP_QUEUE);
+        let (inbound_tx, inbound_rx) = mpsc::channel(TCP_QUEUE);
         let (id, cancellation) = relay.registry.register(ConnectionRecord::new("test"));
         relay.sessions.insert(
             *handle,
             Session {
                 id,
                 cancellation,
-                upstream_tx,
+                upstream_tx: Some(upstream_tx),
+                client_fin: false,
+                upstream_fin: false,
+                fin_sent: false,
+                unacked: 0,
+                writer: Arc::default(),
+                last_activity: Instant::now(),
                 inbound_rx,
                 pending_inbound: None,
             },
@@ -3421,11 +3645,178 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn client_fin_drains_writer_and_still_accepts_response() {
+        use tokio::io::AsyncReadExt;
+        let (mut relay, handle, ack, rx, tx) = relay_with_test_session();
+        let (stream, mut peer) = tokio::io::duplex(64);
+        let s = &relay.sessions[&handle];
+        let writer = spawn_writer(
+            Box::new(znet_transport::WriteHalfConn(stream)),
+            rx,
+            s.writer.clone(),
+            s.cancellation.clone(),
+            None,
+        );
+        relay
+            .on_packet(
+                backpressure_packet(1001, Some(ack), TcpControl::Fin, b"request"),
+                3,
+            )
+            .await
+            .unwrap();
+        let mut bytes = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), peer.read_to_end(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        writer.await.unwrap();
+        assert_eq!(bytes, b"request");
+        assert!(relay.sessions[&handle].writer_done());
+        tx.send(test_chunk(b"response")).await.unwrap();
+        drop(tx);
+        let packets = relay.pump(4).await.unwrap();
+        assert!(packets.iter().any(|p| p.ends_with(b"response")));
+        assert!(relay.sessions[&handle].upstream_fin);
+    }
+
+    #[tokio::test]
+    async fn upstream_fin_keeps_writer_alive_through_time_wait() {
+        use tokio::io::AsyncReadExt;
+        let (mut relay, handle, ack, rx, tx) = relay_with_test_session();
+        drop(tx);
+        let packets = relay.pump(3).await.unwrap();
+        assert!(packets.iter().any(|p| p[33] & 1 == 1));
+        let s = &relay.sessions[&handle];
+        assert!(s.upstream_fin && !s.cancellation.is_cancelled());
+        let (stream, mut peer) = tokio::io::duplex(64);
+        let writer = spawn_writer(
+            Box::new(znet_transport::WriteHalfConn(stream)),
+            rx,
+            s.writer.clone(),
+            s.cancellation.clone(),
+            None,
+        );
+        let ack = ack.wrapping_add(1);
+        relay
+            .on_packet(
+                backpressure_packet(1001, Some(ack), TcpControl::None, b"more"),
+                4,
+            )
+            .await
+            .unwrap();
+        relay
+            .on_packet(
+                backpressure_packet(1005, Some(ack), TcpControl::Fin, b"tail"),
+                5,
+            )
+            .await
+            .unwrap();
+        let mut bytes = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), peer.read_to_end(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        writer.await.unwrap();
+        assert_eq!(bytes, b"moretail");
+        relay.pump(6).await.unwrap();
+        assert_eq!(relay.active(), 0);
+        assert!(relay.registry.is_empty());
+    }
+
+    #[tokio::test]
+    async fn client_ack_renews_half_close_deadline() {
+        let (mut relay, handle, ack, _rx, tx) = relay_with_test_session();
+        tx.try_send(test_chunk(b"reply")).unwrap();
+        drop(tx);
+        relay.pump(3).await.unwrap();
+        let session = relay.sessions.get_mut(&handle).unwrap();
+        assert_eq!(session.unacked, 5);
+        session.last_activity -= HALF_CLOSE_IDLE;
+        let packet = backpressure_packet(1001, Some(ack.wrapping_add(5)), TcpControl::None, &[]);
+        relay.on_packet(packet, 4).await.unwrap();
+        assert_eq!(relay.sessions[&handle].unacked, 0);
+    }
+
+    #[tokio::test]
+    async fn stalled_downlink_after_eof_is_reaped_without_sending_early_fin() {
+        let (mut relay, handle, _, _rx, tx) = relay_with_test_session();
+        for _ in 0..5 {
+            tx.try_send(test_chunk(&[0; 16384])).unwrap();
+        }
+        drop(tx);
+        relay.pump(3).await.unwrap();
+        let session = relay.sessions.get_mut(&handle).unwrap();
+        assert!(session.upstream_fin && !session.fin_sent);
+        assert!(session.pending_inbound.is_some());
+        session.last_activity -= HALF_CLOSE_IDLE;
+        relay.pump(4).await.unwrap();
+        assert_eq!(relay.active(), 0);
+        assert!(relay.registry.is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_half_closed_idle_sessions_expire() {
+        let (mut relay, handle, _ack, _rx, tx) = relay_with_test_session();
+        relay.sessions.get_mut(&handle).unwrap().last_activity -= HALF_CLOSE_IDLE;
+        relay.pump(3).await.unwrap();
+        assert_eq!(relay.active(), 1);
+        drop(tx);
+        relay.pump(4).await.unwrap();
+        assert_eq!(relay.active(), 1);
+        relay.sessions.get_mut(&handle).unwrap().last_activity -= HALF_CLOSE_IDLE;
+        relay.pump(5).await.unwrap();
+        assert_eq!(relay.active(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancellation_interrupts_blocked_writer_and_full_downlink() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut relay, handle, _, rx, tx) = relay_with_test_session();
+        let (stream, mut peer) = tokio::io::duplex(1);
+        let (read, write) = tokio::io::split(stream);
+        let s = &relay.sessions[&handle];
+        for _ in 0..TCP_QUEUE {
+            tx.try_send(test_chunk(b"x")).unwrap();
+        }
+        s.upstream_tx
+            .as_ref()
+            .unwrap()
+            .try_send(test_chunk(b"blocked"))
+            .unwrap();
+        let writer = spawn_writer(
+            Box::new(znet_transport::WriteHalfConn(write)),
+            rx,
+            s.writer.clone(),
+            s.cancellation.clone(),
+            None,
+        );
+        let reader = spawn_reader(
+            Box::new(znet_transport::ReadHalfConn(read)),
+            tx,
+            s.cancellation.clone(),
+            None,
+        );
+        tokio::time::timeout(Duration::from_secs(1), async {
+            peer.write_all(b"ab").await.unwrap();
+            assert_eq!(peer.read_u8().await.unwrap(), b'b');
+            s.cancellation.cancel();
+            // Keep the receive queue alive and full until both tasks have exited.
+            reader.await.unwrap();
+            writer.await.unwrap();
+        })
+        .await
+        .unwrap();
+        relay.pump(3).await.unwrap();
+        assert_eq!(relay.stats().bytes_down, 0);
+        assert!(relay.registry.is_empty());
+    }
+
+    #[tokio::test]
     async fn tcp_relay_applies_backpressure_until_upstream_consumes() {
         let (mut relay, handle, ack, mut upstream_rx, _inbound_tx) = relay_with_test_session();
         let mut expected = Vec::new();
         let mut seq = 1001;
-        for i in 0..256u16 {
+        for i in 0..TCP_QUEUE as u16 {
             let data = i.to_be_bytes();
             relay
                 .on_packet(
@@ -3437,7 +3828,7 @@ mod tests {
             seq += data.len() as u32;
             expected.extend_from_slice(&data);
         }
-        assert_eq!(upstream_rx.len(), 256);
+        assert_eq!(upstream_rx.len(), TCP_QUEUE);
 
         // Buffer more than one 16 KiB read while the channel has no slots.
         let tail: Vec<u8> = (0..24 * 1024).map(|i| (i % 251) as u8).collect();
@@ -3454,17 +3845,17 @@ mod tests {
         assert!(relay.sessions.contains_key(&handle));
         assert_eq!(relay.stats().bytes_up, expected.len() as u64);
 
-        let mut received = upstream_rx.try_recv().unwrap();
+        let mut received = upstream_rx.try_recv().unwrap().data;
         relay.pump(260).await.unwrap();
-        assert_eq!(upstream_rx.len(), 256);
+        assert_eq!(upstream_rx.len(), TCP_QUEUE);
         assert_eq!(relay.stats().bytes_up, (expected.len() + 16 * 1024) as u64);
         assert!(relay.sessions.contains_key(&handle));
 
         while let Ok(chunk) = upstream_rx.try_recv() {
-            received.extend(chunk);
+            received.extend(chunk.data);
         }
         relay.pump(261).await.unwrap();
-        received.extend(upstream_rx.try_recv().unwrap());
+        received.extend(upstream_rx.try_recv().unwrap().data);
         assert!(upstream_rx.try_recv().is_err());
         expected.extend(tail);
         assert_eq!(received, expected);
@@ -3476,8 +3867,13 @@ mod tests {
         let (mut relay, handle, _, upstream_rx, _inbound_tx) = relay_with_test_session();
         let session = &relay.sessions[&handle];
         let cancellation = Arc::clone(&session.cancellation);
-        for _ in 0..256 {
-            session.upstream_tx.try_send(vec![0]).unwrap();
+        for _ in 0..TCP_QUEUE {
+            session
+                .upstream_tx
+                .as_ref()
+                .unwrap()
+                .try_send(test_chunk(&[0]))
+                .unwrap();
         }
         relay.pump(3).await.unwrap();
         assert_eq!(relay.active(), 1);

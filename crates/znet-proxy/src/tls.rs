@@ -5,7 +5,9 @@
 //! 也可以是 EasyTier 虚拟 Socket，协议代码不需要区分。
 
 use std::io;
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
 
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -21,7 +23,59 @@ const BRIDGE_BUFFER: usize = 64 * 1024;
 const COPY_BUFFER: usize = 16 * 1024;
 
 /// TLS 跑在内存 duplex 上（另一端由拷贝任务接到 `StreamConn`）。
-pub type Bridge = tokio::io::DuplexStream;
+pub struct Bridge {
+    io: tokio::io::DuplexStream,
+    _guard: Arc<BridgeGuard>,
+    flushed: tokio::sync::oneshot::Receiver<io::Result<()>>,
+    closed: bool,
+}
+
+// Attached to the IO itself: the handshake and both split halves own its lifetime.
+// Neither task may hold a reference to this guard.
+struct BridgeGuard([tokio::task::JoinHandle<()>; 2]);
+
+impl Drop for BridgeGuard {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
+
+impl AsyncRead for Bridge {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Bridge {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        use std::future::Future;
+        if self.closed {
+            return Poll::Ready(Ok(()));
+        }
+        std::task::ready!(Pin::new(&mut self.io).poll_shutdown(cx))?;
+        // Drain the duplex before the last owner can abort the writer on graceful close.
+        let result = std::task::ready!(Pin::new(&mut self.flushed).poll(cx));
+        self.closed = true;
+        Poll::Ready(result.unwrap_or_else(|_| Err(io::ErrorKind::BrokenPipe.into())))
+    }
+}
+
 /// 本模块产出的 TLS 流类型。
 pub type TlsStream = tokio_rustls::client::TlsStream<Bridge>;
 
@@ -91,13 +145,16 @@ pub async fn open_tls(
         .dial(resolve_server(server, resolver.as_deref()).await?)
         .await?;
 
+    let config = async_client_config(skip_cert_verify, alpn).await?;
+    let server_name = ServerName::try_from(sni.to_owned())
+        .map_err(|_| NetError::Config(format!("invalid TLS SNI {sni:?}")))?;
     let (tls_side, bridge_side) = tokio::io::duplex(BRIDGE_BUFFER);
     let (mut read_half, mut write_half) = conn.split_conn().ok_or_else(|| {
         NetError::Unsupported("TLS requires a transport that supports split_conn".into())
     })?;
     let (mut bridge_rx, mut bridge_tx) = tokio::io::split(bridge_side);
 
-    tokio::spawn(async move {
+    let reader = tokio::spawn(async move {
         let mut buf = vec![0u8; COPY_BUFFER];
         loop {
             match read_half.read(&mut buf).await {
@@ -113,25 +170,27 @@ pub async fn open_tls(
         let _ = bridge_tx.shutdown().await;
     });
 
-    tokio::spawn(async move {
-        let mut buf = vec![0u8; COPY_BUFFER];
-        loop {
-            match bridge_rx.read(&mut buf).await {
-                Ok(0) => break,
-                Ok(n) => {
-                    if write_half.write_all(&buf[..n]).await.is_err() {
-                        break;
-                    }
+    let (notify, flushed) = tokio::sync::oneshot::channel();
+    let writer = tokio::spawn(async move {
+        let result = async {
+            let mut buf = vec![0u8; COPY_BUFFER];
+            loop {
+                let n = bridge_rx.read(&mut buf).await?;
+                if n == 0 {
+                    return write_half.shutdown().await;
                 }
-                Err(_) => break,
+                write_half.write_all(&buf[..n]).await?;
             }
-        }
-        let _ = write_half.shutdown().await;
+        }.await;
+        let _ = notify.send(result);
     });
 
-    let config = client_config(skip_cert_verify, alpn)?;
-    let server_name = ServerName::try_from(sni.to_owned())
-        .map_err(|_| NetError::Config(format!("invalid TLS SNI {sni:?}")))?;
+    let tls_side = Bridge {
+        io: tls_side,
+        _guard: Arc::new(BridgeGuard([reader, writer])),
+        flushed,
+        closed: false,
+    };
     TlsConnector::from(config)
         .connect(server_name, tls_side)
         .await
@@ -186,8 +245,17 @@ fn insecure_config(provider: Arc<rustls::crypto::CryptoProvider>) -> rustls::Cli
         .with_no_client_auth()
 }
 
-/// 使用系统根证书的配置。
-fn secure_config(provider: Arc<rustls::crypto::CryptoProvider>) -> NetResult<rustls::ClientConfig> {
+static NATIVE_ROOTS: OnceLock<Arc<rustls::RootCertStore>> = OnceLock::new();
+
+fn load_roots() -> NetResult<Arc<rustls::RootCertStore>> {
+    static LOADING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    if let Some(roots) = NATIVE_ROOTS.get() {
+        return Ok(roots.clone());
+    }
+    let _guard = LOADING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(roots) = NATIVE_ROOTS.get() {
+        return Ok(roots.clone());
+    }
     let mut roots = rustls::RootCertStore::empty();
     for cert in rustls_native_certs::load_native_certs().certs {
         let _ = roots.add(cert);
@@ -197,9 +265,65 @@ fn secure_config(provider: Arc<rustls::crypto::CryptoProvider>) -> NetResult<rus
             "no native root certificates found; self-signed nodes need skip-cert-verify".into(),
         ));
     }
+    Ok(NATIVE_ROOTS.get_or_init(|| Arc::new(roots)).clone())
+}
+
+/// Only successful loads are cached. Keep OS certificate APIs off async workers.
+pub async fn native_roots() -> NetResult<Arc<rustls::RootCertStore>> {
+    static INIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    if let Some(roots) = NATIVE_ROOTS.get() {
+        return Ok(roots.clone());
+    }
+    let _guard = INIT.lock().await;
+    if let Some(roots) = NATIVE_ROOTS.get() {
+        return Ok(roots.clone());
+    }
+    tokio::task::spawn_blocking(load_roots)
+        .await
+        .map_err(|err| NetError::Config(format!("loading system certificates: {err}")))?
+}
+
+pub async fn async_client_config(
+    skip_cert_verify: bool,
+    alpn: &[String],
+) -> NetResult<Arc<rustls::ClientConfig>> {
+    if !skip_cert_verify {
+        native_roots().await?;
+    }
+    client_config(skip_cert_verify, alpn)
+}
+
+fn secure_config(provider: Arc<rustls::crypto::CryptoProvider>) -> NetResult<rustls::ClientConfig> {
+    let roots = load_roots()?;
     Ok(rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|err| NetError::Config(format!("tls protocol versions: {err}")))?
         .with_root_certificates(roots)
         .with_no_client_auth())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelling_handshake_releases_both_bridge_halves() {
+        let transport = Arc::new(znet_transport::MockTransport::new());
+        let endpoint = znet_core::Endpoint::loopback(8443);
+        let mut listener = transport.listen(endpoint).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let setup = tokio::spawn(async move {
+                open_tls(transport, &endpoint.into(), None, "localhost", true, &[]).await
+            });
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 4096];
+            assert_ne!(peer.read(&mut buf).await.unwrap(), 0);
+            setup.abort();
+            assert!(matches!(setup.await, Err(err) if err.is_cancelled()));
+            while peer.read(&mut buf).await.unwrap() != 0 {}
+            // A detached reader would still hold the transport open for writes.
+            assert!(peer.write_all(b"late").await.is_err());
+        })
+        .await
+        .unwrap();
+    }
 }

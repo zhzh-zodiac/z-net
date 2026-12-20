@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -285,9 +286,35 @@ fn wildcard(remote: SocketAddr) -> SocketAddr {
     }
 }
 
+// Both the routing task and the shared cone socket can advance a flow's deadline.
+struct FlowActivity {
+    start: Instant,
+    elapsed_us: AtomicU64,
+}
+
+impl FlowActivity {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            start: Instant::now(),
+            elapsed_us: AtomicU64::new(0),
+        })
+    }
+
+    fn touch(&self, now: Instant) {
+        self.elapsed_us.fetch_max(
+            now.duration_since(self.start).as_micros() as u64,
+            Ordering::Relaxed,
+        );
+    }
+
+    fn last(&self) -> Instant {
+        self.start + Duration::from_micros(self.elapsed_us.load(Ordering::Relaxed))
+    }
+}
+
 struct UdpSession {
     uplink: mpsc::Sender<Vec<u8>>,
-    activity: Arc<Mutex<Instant>>,
+    activity: Arc<FlowActivity>,
     worker: tokio::task::JoinHandle<()>,
 }
 
@@ -364,7 +391,7 @@ impl UdpSessionTable {
                 if let Some(oldest) = self
                     .sessions
                     .iter()
-                    .min_by_key(|(_, s)| *s.activity.lock().unwrap_or_else(|e| e.into_inner()))
+                    .min_by_key(|(_, s)| s.activity.last())
                     .map(|(k, _)| *k)
                 {
                     self.sessions.remove(&oldest);
@@ -373,7 +400,7 @@ impl UdpSessionTable {
         }
         let (uplink, rx) = mpsc::channel(32);
         let _ = uplink.try_send(packet.payload);
-        let activity = Arc::new(Mutex::new(Instant::now()));
+        let activity = FlowActivity::new();
         let worker = tokio::spawn(udp_worker(
             key,
             Arc::clone(&self.transport),
@@ -400,7 +427,7 @@ async fn udp_worker(
     overlay: bool,
     replies: mpsc::Sender<Vec<u8>>,
     mut uplink: mpsc::Receiver<Vec<u8>>,
-    activity: Arc<Mutex<Instant>>,
+    activity: Arc<FlowActivity>,
     idle: Duration,
 ) {
     let endpoint = |addr: SocketAddr| {
@@ -442,7 +469,7 @@ async fn udp_worker(
             }
         }
         let now = Instant::now();
-        *activity.lock().unwrap_or_else(|e| e.into_inner()) = now;
+        activity.touch(now);
         deadline = now + idle;
     }
 }
@@ -497,6 +524,7 @@ enum ConeMsg {
 
 #[derive(Clone)]
 struct ConeFlow {
+    activity: Arc<FlowActivity>,
     id: u64,
     metric: Option<MetricHandle>,
     cancel: Arc<Cancellation>,
@@ -504,12 +532,13 @@ struct ConeFlow {
 
 struct ConePermission {
     flow: ConeFlow,
-    last_send: Instant,
+    last_activity: Instant,
 }
 
 impl ConePermission {
     fn allows_reply(&self, now: Instant) -> bool {
-        !self.flow.cancel.is_cancelled() && now.duration_since(self.last_send) < CONE_PERMISSION_TTL
+        !self.flow.cancel.is_cancelled()
+            && now.duration_since(self.last_activity) < CONE_PERMISSION_TTL
     }
 }
 
@@ -532,7 +561,6 @@ impl Drop for ConeSocketEntry {
 
 #[derive(Default)]
 struct DirectConePoolInner {
-    generation: u64,
     next_socket_id: u64,
     next_flow_id: u64,
     rejected_binds: u64,
@@ -555,16 +583,16 @@ impl DirectConePoolInner {
 }
 
 #[derive(Clone, Default)]
-struct DirectConePool(Arc<Mutex<DirectConePoolInner>>);
+struct DirectConePool(Arc<Mutex<DirectConePoolInner>>, Arc<AtomicU64>);
 
 impl DirectConePool {
     fn generation(&self) -> u64 {
-        self.0.lock().unwrap().generation
+        self.1.load(Ordering::Acquire)
     }
 
     fn clear(&self) {
         let mut inner = self.0.lock().unwrap();
-        inner.generation += 1;
+        self.1.fetch_add(1, Ordering::AcqRel);
         inner.sockets.clear();
     }
 
@@ -583,7 +611,7 @@ impl DirectConePool {
     ) -> Option<ConeSocketHandle> {
         let (mut pending, bind) = {
             let mut inner = self.0.lock().unwrap();
-            if inner.generation != generation || flow_cancel.is_cancelled() {
+            if self.generation() != generation || flow_cancel.is_cancelled() {
                 return None;
             }
             if let Some(entry) = inner.sockets.get(&key) {
@@ -724,7 +752,7 @@ impl ConeSocketWorker {
         let (uplink, rx) = mpsc::channel(CONE_UPLINK_QUEUE);
         {
             let mut inner = self.pool.0.lock().unwrap();
-            if inner.generation != self.generation {
+            if self.pool.generation() != self.generation {
                 return;
             }
             let Some(entry) = inner
@@ -767,14 +795,13 @@ impl ConeSocketWorker {
                         if !matches!(result, Ok(Ok(_))) || flow.cancel.is_cancelled() {
                             continue;
                         }
-                        let inner = self.pool.0.lock().unwrap();
-                        if inner.generation != self.generation || self.cancel.is_cancelled() {
+                        if self.pool.generation() != self.generation || self.cancel.is_cancelled() {
                             return;
                         }
                         let now = Instant::now();
                         let mut evicted = false;
                         permissions.retain(|addr, p| {
-                            let current = now.duration_since(p.last_send) < CONE_PERMISSION_TTL;
+                            let current = now.duration_since(p.last_activity) < CONE_PERMISSION_TTL;
                             if !current && self.diagnostics.is_some() {
                                 removed.remember(addr.ip(), now, Counter::PermissionExpired);
                             }
@@ -783,7 +810,7 @@ impl ConeSocketWorker {
                         if permissions.len() >= CONE_ALLOWED_IPS_PER_SOCKET
                             && !permissions.contains_key(&remote)
                         {
-                            let oldest = permissions.iter().min_by_key(|(_, p)| p.last_send)
+                            let oldest = permissions.iter().min_by_key(|(_, p)| p.last_activity)
                                 .map(|(remote, _)| remote.ip());
                             // Evict the IP together with its exact-port cancellation records.
                             if let Some(ip) = oldest {
@@ -803,8 +830,7 @@ impl ConeSocketWorker {
                             Arc::downgrade(&flow.cancel)
                                 as std::sync::Weak<dyn znet_daemon::diagnostics::FlowLiveness>
                         });
-                        permissions.insert(remote, ConePermission { flow, last_send: now });
-                        drop(inner);
+                        permissions.insert(remote, ConePermission { flow, last_activity: now });
                         if evicted {
                             record_counter(self.diagnostics.as_ref(), Counter::AllowedIpEvicted);
                         }
@@ -837,10 +863,11 @@ impl ConeSocketWorker {
                     }
                     let now = Instant::now();
                     let exact = permissions.get(&source);
-                    let allowed = !exact.is_some_and(|p| p.flow.cancel.is_cancelled())
+                    let exact_live = exact.is_some_and(|p| p.allows_reply(now));
+                    let allowed = exact_live || (!exact.is_some_and(|p| p.flow.cancel.is_cancelled())
                         && permissions.iter().any(|(addr, permission)| {
                             addr.ip() == source.ip() && permission.allows_reply(now)
-                        });
+                        }));
                     if let Some(observer) = &self.diagnostics {
                         if allowed {
                             stranger_run = None;
@@ -867,15 +894,17 @@ impl ConeSocketWorker {
                     }
                     if !allowed { continue; }
                     if let Ok(packet) = build_udp(source, self.key.client, &buf[..len]) {
-                        let inner = self.pool.0.lock().unwrap();
-                        if inner.generation != self.generation || self.cancel.is_cancelled() {
+                        if self.pool.generation() != self.generation || self.cancel.is_cancelled() {
                             return;
                         }
-                        if let Some(permission) = exact {
+                        if let Some(permission) = permissions.get_mut(&source) {
                             if permission.flow.cancel.is_cancelled() {
                                 continue;
                             }
-                            if permission.allows_reply(now) {
+                            if exact_live {
+                                // Never renew an IP-only match for another port.
+                                permission.flow.activity.touch(now);
+                                permission.last_activity = now;
                                 if let Some(metric) = &permission.flow.metric {
                                     metric.add_down(len as u64);
                                 }
@@ -1137,6 +1166,15 @@ impl RoutedUdpTable {
         }
     }
 
+    /// Swap out the receiver too. A worker racing the generation change can only
+    /// publish into the old channel, even if it already passed the atomic check.
+    pub(super) fn reset_network(&mut self) -> mpsc::Receiver<Vec<u8>> {
+        self.clear();
+        let (tx, rx) = mpsc::channel(self.replies.max_capacity());
+        self.replies = tx;
+        rx
+    }
+
     pub(super) fn update_routing(
         &mut self,
         router: Arc<LineRouter>,
@@ -1174,7 +1212,7 @@ impl RoutedUdpTable {
             if !session.registration.cancellation.is_cancelled() {
                 match session.io.uplink.try_send(packet.payload) {
                     Ok(()) => {
-                        *session.io.activity.lock().unwrap() = Instant::now();
+                        session.io.activity.touch(Instant::now());
                         return;
                     }
                     Err(mpsc::error::TrySendError::Full(_)) => return,
@@ -1217,7 +1255,7 @@ impl RoutedUdpTable {
                 let oldest = self
                     .sessions
                     .iter()
-                    .min_by_key(|(_, s)| *s.io.activity.lock().unwrap())
+                    .min_by_key(|(_, s)| s.io.activity.last())
                     .map(|(k, _)| *k);
                 if let Some(oldest) = oldest {
                     self.sessions.remove(&oldest);
@@ -1232,7 +1270,7 @@ impl RoutedUdpTable {
         let cleanup = RemoveUdpRegistration(Arc::clone(&registration));
         let (uplink, rx) = mpsc::channel(UDP_PENDING_PACKETS);
         let _ = uplink.try_send(packet.payload);
-        let activity = Arc::new(Mutex::new(Instant::now()));
+        let activity = FlowActivity::new();
         let pending = Arc::new(());
         let session_pending = Arc::downgrade(&pending);
         let worker = RoutedUdpWorker {
@@ -1289,7 +1327,7 @@ struct RoutedUdpWorker {
     scene_router: Arc<SceneRouter>,
     replies: mpsc::Sender<Vec<u8>>,
     last_fallback_log: Arc<Mutex<Option<Instant>>>,
-    activity: Arc<Mutex<Instant>>,
+    activity: Arc<FlowActivity>,
     idle: Duration,
 }
 
@@ -1441,10 +1479,10 @@ impl RoutedUdpWorker {
         };
         let mut last_path_sample = None;
         loop {
-            let deadline = *self.activity.lock().unwrap() + self.idle;
+            let deadline = self.activity.last() + self.idle;
             tokio::select! {
                 _ = tokio::time::sleep_until(deadline) => {
-                    if self.activity.lock().unwrap().elapsed() >= self.idle {
+                    if self.activity.last().elapsed() >= self.idle {
                         return;
                     }
                     continue;
@@ -1485,7 +1523,7 @@ impl RoutedUdpWorker {
                     }
                 }
             }
-            *self.activity.lock().unwrap() = Instant::now();
+            self.activity.touch(Instant::now());
         }
     }
 
@@ -1506,6 +1544,7 @@ impl RoutedUdpWorker {
         let mut handle = ConeFlowHandle {
             socket,
             flow: ConeFlow {
+                activity: self.activity.clone(),
                 id,
                 metric: registration.metric_handle(),
                 cancel: Arc::clone(&registration.cancellation),
@@ -1513,14 +1552,14 @@ impl RoutedUdpWorker {
             remote: self.key.remote,
         };
         loop {
-            let deadline = *self.activity.lock().unwrap() + self.idle;
+            let deadline = self.activity.last() + self.idle;
             let payload = tokio::select! {
                 payload = uplink.recv() => {
                     let Some(payload) = payload else { return; };
                     payload
                 }
                 _ = tokio::time::sleep_until(deadline) => {
-                    if self.activity.lock().unwrap().elapsed() >= self.idle {
+                    if self.activity.last().elapsed() >= self.idle {
                         return;
                     }
                     continue;
@@ -2389,6 +2428,7 @@ mod tests {
                     remote,
                     payload: TEST_PAYLOAD.to_vec(),
                     flow: ConeFlow {
+                        activity: FlowActivity::new(),
                         id,
                         cancel: cancel.clone(),
                         metric: Some(MetricHandle {
@@ -2499,7 +2539,7 @@ mod tests {
     #[tokio::test]
     async fn cone_clear_discards_queued_datagrams_from_old_socket() {
         let transport = Arc::new(MockTransport::new());
-        let (mut table, mut replies) =
+        let (mut table, previous_rx) =
             test_routed_table(Line::direct(transport.clone()), "IP-CIDR,192.0.2.0/24");
         let client = "10.0.0.1:50000".parse().unwrap();
         let remote = "192.0.2.10:1000".parse().unwrap();
@@ -2507,7 +2547,10 @@ mod tests {
         forward_test_packet(&mut table, client, remote);
         let old = recv_mock(&mut peer).await;
         peer.send_to(b"stale", old).await.unwrap();
-        table.clear();
+        let previous = table.replies.clone();
+        let mut replies = table.reset_network();
+        drop(previous_rx);
+        assert!(previous.try_send(b"late".to_vec()).is_err());
 
         forward_test_packet(&mut table, client, remote);
         let new = recv_mock(&mut peer).await;
@@ -2545,6 +2588,29 @@ mod tests {
         assert_cone_reply(&mut replies, remote, client, b"rebuilt").await;
         assert_eq!(transport.binds.load(Ordering::SeqCst), 2);
         assert_eq!(table.registry.snapshot().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exact_downlink_keeps_logical_flow_active_across_idle_deadlines() {
+        let transport = Arc::new(MockTransport::new());
+        let (mut table, mut replies) =
+            test_routed_table(Line::direct(transport.clone()), "IP-CIDR,192.0.2.0/24");
+        let client = "10.0.0.1:50000".parse().unwrap();
+        let remote = "192.0.2.10:1000".parse().unwrap();
+        let mut peer = transport.bind_udp(Endpoint::direct(remote)).await.unwrap();
+        forward_test_packet(&mut table, client, remote);
+        let mapping = recv_mock(&mut peer).await;
+        for _ in 0..5 {
+            tokio::time::advance(ROUTED_UDP_IDLE / 2).await;
+            peer.send_to(b"stream", mapping).await.unwrap();
+            assert_cone_reply(&mut replies, remote, client, b"stream").await;
+            table.purge_finished();
+            assert_eq!(table.sessions.len(), 1);
+        }
+        tokio::time::advance(ROUTED_UDP_IDLE).await;
+        tokio::task::yield_now().await;
+        table.purge_finished();
+        assert!(table.sessions.is_empty());
     }
 
     #[tokio::test(start_paused = true)]

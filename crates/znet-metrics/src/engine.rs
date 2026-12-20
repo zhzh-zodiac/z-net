@@ -25,6 +25,16 @@ const DOMAIN_MEM_CAP: usize = 2_000;
 const IP_MEM_CAP: usize = 1_000;
 const PROCESS_MEM_CAP: usize = 200;
 const PEER_MEM_CAP: usize = 100;
+const LIVE_IDLE_SECS: u64 = 300;
+const MEMORY_HOURLY_CAP: usize = 65_536;
+const MEMORY_BILLING_CAP: usize = 4096;
+const DIM_CAPS: [(MetricDimension, usize); 5] = [
+    (MetricDimension::Domain, DOMAIN_MEM_CAP),
+    (MetricDimension::RootDomain, DOMAIN_MEM_CAP),
+    (MetricDimension::Ip, IP_MEM_CAP),
+    (MetricDimension::Process, PROCESS_MEM_CAP),
+    (MetricDimension::Peer, PEER_MEM_CAP),
+];
 
 /// 当前各维度的活跃连接数（由 `ConnectionRegistry` 提供，避免重复维护）。
 #[derive(Debug, Default, Clone)]
@@ -91,11 +101,7 @@ impl DnsAtomics {
     fn snapshot(&self) -> DnsMetricsSnapshot {
         let count = self.latency_count.load(Ordering::Relaxed);
         let sum_us = self.latency_sum_us.load(Ordering::Relaxed);
-        let avg_ms = if count > 0 {
-            (sum_us / count) / 1000
-        } else {
-            0
-        };
+        let avg_ms = sum_us.checked_div(count).unwrap_or_default() / 1000;
         DnsMetricsSnapshot {
             queries: self.queries.load(Ordering::Relaxed),
             fake_ip_hits: self.fake_ip_hits.load(Ordering::Relaxed),
@@ -191,6 +197,14 @@ struct SessionDimKey {
     origin: TrafficOrigin,
 }
 
+#[derive(Default)]
+struct LiveSpeed {
+    rates: (u64, u64, u64, u64),
+    last_active: u64,
+}
+
+type LiveDimSpeeds = HashMap<(MetricDimension, String, String), LiveSpeed>;
+
 struct StateInner {
     last_if: Option<LayeredInterfaceBytes>,
     host_physical: LayerTrafficSummary,
@@ -208,7 +222,9 @@ struct StateInner {
     /// 本周期（1s）各维度流量累加，供 1s tick 刷新瞬时速度。
     tick_dim_deltas: HashMap<(MetricDimension, String, String), (u64, u64)>,
     /// 各维度实时速率（1s 刷新）。
-    live_dim_speeds: HashMap<(MetricDimension, String, String), (u64, u64, u64, u64)>, // (up, down, peak_up, peak_down)
+    live_dim_speeds: LiveDimSpeeds,
+    // Upper bounds between compactions. Only new keys increment them.
+    dim_counts: HashMap<MetricDimension, (usize, usize)>,
 
     /// 线路健康度。
     outbound_health: HashMap<String, OutboundHealth>,
@@ -224,6 +240,7 @@ struct StateInner {
     closed_conns: VecDeque<ClosedConnectionRecord>,
     /// 当前活跃小时桶时间戳。
     current_hour_ts: u64,
+    last_prune_hour: u64,
 }
 
 impl StateInner {
@@ -241,12 +258,14 @@ impl StateInner {
             session_dims: HashMap::new(),
             tick_dim_deltas: HashMap::new(),
             live_dim_speeds: HashMap::new(),
+            dim_counts: HashMap::new(),
             outbound_health: HashMap::new(),
             pending_minutely: HashMap::new(),
             pending_hourly: HashMap::new(),
             pending_billing: HashMap::new(),
             closed_conns: VecDeque::with_capacity(closed_cap.min(1024)),
             current_hour_ts: align_hour(now_ts),
+            last_prune_hour: 0,
         }
     }
 }
@@ -266,6 +285,8 @@ pub struct MetricsEngine {
 
     // L1 有界内存聚合态
     inner: Mutex<StateInner>,
+    // Lock order: flush_lock, then inner. Never hold inner across SQLite operations.
+    flush_lock: Mutex<()>,
 }
 
 impl MetricsEngine {
@@ -283,6 +304,7 @@ impl MetricsEngine {
             l0_scenes: RwLock::new(HashMap::new()),
             dns: DnsAtomics::default(),
             inner: Mutex::new(StateInner::new(now_ts, closed_cap)),
+            flush_lock: Mutex::new(()),
         }
     }
 
@@ -358,17 +380,21 @@ impl MetricsEngine {
         let outbound_str = meta.outbound.clone().unwrap_or_default();
 
         // 分钟表连接数
-        inner
-            .pending_minutely
-            .entry((min_ts, "proxy_total".into(), "all".into()))
-            .or_default()
-            .conn_count += 1;
-        if let Some(ob) = meta.outbound.as_deref().filter(|s| !s.is_empty()) {
+        if self.store.is_some() {
             inner
                 .pending_minutely
-                .entry((min_ts, "outbound".into(), ob.to_owned()))
+                .entry((min_ts, "proxy_total".into(), "all".into()))
                 .or_default()
                 .conn_count += 1;
+        }
+        if let Some(ob) = meta.outbound.as_deref().filter(|s| !s.is_empty()) {
+            if self.store.is_some() {
+                inner
+                    .pending_minutely
+                    .entry((min_ts, "outbound".into(), ob.to_owned()))
+                    .or_default()
+                    .conn_count += 1;
+            }
             Self::add_dim_conn(
                 &mut inner,
                 hour_ts,
@@ -379,11 +405,13 @@ impl MetricsEngine {
             );
         }
         if let Some(sc) = meta.scene.as_deref().filter(|s| !s.is_empty()) {
-            inner
-                .pending_minutely
-                .entry((min_ts, "scene".into(), sc.to_owned()))
-                .or_default()
-                .conn_count += 1;
+            if self.store.is_some() {
+                inner
+                    .pending_minutely
+                    .entry((min_ts, "scene".into(), sc.to_owned()))
+                    .or_default()
+                    .conn_count += 1;
+            }
             Self::add_dim_conn(
                 &mut inner,
                 hour_ts,
@@ -460,82 +488,93 @@ impl MetricsEngine {
         bytes_down: u64,
         now_ts: u64,
     ) {
-        if bytes_up == 0 && bytes_down == 0 {
-            return;
-        }
+        self.record_connection_batch(std::iter::once((meta, bytes_up, bytes_down)), now_ts);
+    }
+
+    /// One configuration snapshot, one aggregation lock and one capacity check per sample.
+    pub fn record_connection_batch<'a>(
+        &self,
+        deltas: impl IntoIterator<Item = (&'a ConnDimMeta, u64, u64)>,
+        now_ts: u64,
+    ) {
         let cfg = self.config();
         if !cfg.enabled {
             return;
         }
-        let mut inner = self.inner.lock().unwrap();
         let hour_ts = align_hour(now_ts);
-        let outbound_str = meta.outbound.clone().unwrap_or_default();
+        let mut inner = self.inner.lock().unwrap();
+        for (meta, bytes_up, bytes_down) in deltas {
+            if bytes_up == 0 && bytes_down == 0 {
+                continue;
+            }
+            let outbound_str = meta.outbound.as_deref().unwrap_or_default();
 
-        if cfg.record_domains {
-            let (domain_key, ip_key) = resolve_domain_and_ip(meta);
-            if let Some(dom) = domain_key {
-                let root = root_domain_of(&dom);
-                Self::add_dim_bytes(
-                    &mut inner,
-                    hour_ts,
-                    MetricDimension::Domain,
-                    &dom,
-                    &outbound_str,
-                    meta.origin,
-                    bytes_up,
-                    bytes_down,
-                );
-                if !root.is_empty() {
+            if cfg.record_domains {
+                let (domain_key, ip_key) = resolve_domain_and_ip(meta);
+                if let Some(dom) = domain_key {
+                    let root = root_domain_of(&dom);
                     Self::add_dim_bytes(
                         &mut inner,
                         hour_ts,
-                        MetricDimension::RootDomain,
-                        &root,
-                        &outbound_str,
+                        MetricDimension::Domain,
+                        &dom,
+                        outbound_str,
+                        meta.origin,
+                        bytes_up,
+                        bytes_down,
+                    );
+                    if !root.is_empty() {
+                        Self::add_dim_bytes(
+                            &mut inner,
+                            hour_ts,
+                            MetricDimension::RootDomain,
+                            &root,
+                            outbound_str,
+                            meta.origin,
+                            bytes_up,
+                            bytes_down,
+                        );
+                    }
+                }
+                if let Some(ip) = ip_key {
+                    Self::add_dim_bytes(
+                        &mut inner,
+                        hour_ts,
+                        MetricDimension::Ip,
+                        &ip,
+                        outbound_str,
                         meta.origin,
                         bytes_up,
                         bytes_down,
                     );
                 }
             }
-            if let Some(ip) = ip_key {
+            if cfg.record_processes {
+                if let Some(proc_name) = meta.process_name.as_deref().filter(|s| !s.is_empty()) {
+                    Self::add_dim_bytes(
+                        &mut inner,
+                        hour_ts,
+                        MetricDimension::Process,
+                        proc_name,
+                        outbound_str,
+                        meta.origin,
+                        bytes_up,
+                        bytes_down,
+                    );
+                }
+            }
+            if let Some(peer) = meta.peer.as_deref().filter(|s| !s.is_empty()) {
                 Self::add_dim_bytes(
                     &mut inner,
                     hour_ts,
-                    MetricDimension::Ip,
-                    &ip,
-                    &outbound_str,
+                    MetricDimension::Peer,
+                    peer,
+                    outbound_str,
                     meta.origin,
                     bytes_up,
                     bytes_down,
                 );
             }
-        }
-        if cfg.record_processes {
-            if let Some(proc_name) = meta.process_name.as_deref().filter(|s| !s.is_empty()) {
-                Self::add_dim_bytes(
-                    &mut inner,
-                    hour_ts,
-                    MetricDimension::Process,
-                    proc_name,
-                    &outbound_str,
-                    meta.origin,
-                    bytes_up,
-                    bytes_down,
-                );
-            }
-        }
-        if let Some(peer) = meta.peer.as_deref().filter(|s| !s.is_empty()) {
-            Self::add_dim_bytes(
-                &mut inner,
-                hour_ts,
-                MetricDimension::Peer,
-                peer,
-                &outbound_str,
-                meta.origin,
-                bytes_up,
-                bytes_down,
-            );
         }
         Self::enforce_memory_caps(&mut inner);
     }
@@ -737,11 +776,17 @@ impl MetricsEngine {
             down_bps: et_down,
         });
 
-        // 分钟表写入低基数总览层。
-        record_minutely(&mut inner, min_ts, "host_phys", "all", phys_up, phys_down);
-        record_minutely(&mut inner, min_ts, "proxy_total", "all", pt_up, pt_down);
-        record_minutely(&mut inner, min_ts, "easytier", "all", et_up, et_down);
+        for speed in inner.live_dim_speeds.values_mut() {
+            speed.rates.0 = 0;
+            speed.rates.1 = 0;
+        }
 
+        // 分钟表写入低基数总览层。
+        if self.store.is_some() {
+            record_minutely(&mut inner, min_ts, "host_phys", "all", phys_up, phys_down);
+            record_minutely(&mut inner, min_ts, "proxy_total", "all", pt_up, pt_down);
+            record_minutely(&mut inner, min_ts, "easytier", "all", et_up, et_down);
+        }
         // 4. 更新 Outbound & Scene L0 增量。
         for (ob, u, d) in ob_deltas {
             update_live_speed(
@@ -751,9 +796,12 @@ impl MetricsEngine {
                 "",
                 u,
                 d,
+                now_ts,
             );
             if u > 0 || d > 0 {
-                record_minutely(&mut inner, min_ts, "outbound", &ob, u, d);
+                if self.store.is_some() {
+                    record_minutely(&mut inner, min_ts, "outbound", &ob, u, d);
+                }
                 Self::add_dim_bytes(
                     &mut inner,
                     hour_ts,
@@ -764,7 +812,15 @@ impl MetricsEngine {
                     u,
                     d,
                 );
-                let bill = inner.pending_billing.entry(ob).or_default();
+                let bill_key = if self.store.is_none()
+                    && inner.pending_billing.len() >= MEMORY_BILLING_CAP - 1
+                    && !inner.pending_billing.contains_key(&ob)
+                {
+                    OTHER_BUCKET_KEY.to_owned()
+                } else {
+                    ob
+                };
+                let bill = inner.pending_billing.entry(bill_key).or_default();
                 bill.0 = bill.0.saturating_add(u);
                 bill.1 = bill.1.saturating_add(d);
             }
@@ -777,9 +833,12 @@ impl MetricsEngine {
                 "",
                 u,
                 d,
+                now_ts,
             );
             if u > 0 || d > 0 {
-                record_minutely(&mut inner, min_ts, "scene", &sc, u, d);
+                if self.store.is_some() {
+                    record_minutely(&mut inner, min_ts, "scene", &sc, u, d);
+                }
                 Self::add_dim_bytes(
                     &mut inner,
                     hour_ts,
@@ -795,16 +854,17 @@ impl MetricsEngine {
 
         // 5. 刷新其他维度（Domain / RootDomain / IP / Process / Peer）本秒瞬时速率。
         let tick_deltas = std::mem::take(&mut inner.tick_dim_deltas);
-        // 先将本秒无增量的非 Outbound/Scene 维度速率归零。
-        for ((dim, _, _), entry) in inner.live_dim_speeds.iter_mut() {
-            if !matches!(dim, MetricDimension::Outbound | MetricDimension::Scene) {
-                entry.0 = 0;
-                entry.1 = 0;
-            }
-        }
         for ((dim, key, outbound), (u, d)) in tick_deltas {
             if !matches!(dim, MetricDimension::Outbound | MetricDimension::Scene) {
-                update_live_speed(&mut inner.live_dim_speeds, dim, &key, &outbound, u, d);
+                update_live_speed(
+                    &mut inner.live_dim_speeds,
+                    dim,
+                    &key,
+                    &outbound,
+                    u,
+                    d,
+                    now_ts,
+                );
             }
         }
 
@@ -814,18 +874,81 @@ impl MetricsEngine {
             Self::compress_hour_top_n(&mut inner, prev_hour, DEFAULT_HOURLY_TOP_N);
             inner.current_hour_ts = hour_ts;
         }
+        Self::trim_live(&mut inner.live_dim_speeds, now_ts);
+        Self::enforce_memory_caps(&mut inner);
+        if self.store.is_none() {
+            // No queries span more than 30 days. Keep recent buckets when cardinality spikes.
+            let oldest = align_hour(now_ts.saturating_sub(30 * 86400));
+            if inner.last_prune_hour != hour_ts {
+                inner
+                    .pending_hourly
+                    .retain(|key, _| key.bucket_ts >= oldest);
+                inner.last_prune_hour = hour_ts;
+            }
+            if inner.pending_hourly.len() > MEMORY_HOURLY_CAP {
+                let mut entries: Vec<_> = inner.pending_hourly.drain().collect();
+                entries.select_nth_unstable_by_key(MEMORY_HOURLY_CAP, |(k, _)| {
+                    std::cmp::Reverse(k.bucket_ts)
+                });
+                inner
+                    .pending_hourly
+                    .extend(entries.into_iter().take(MEMORY_HOURLY_CAP));
+            }
+        }
+    }
+
+    fn trim_live(map: &mut LiveDimSpeeds, now: u64) {
+        map.retain(|_, v| now.saturating_sub(v.last_active) < LIVE_IDLE_SECS);
+        let mut counts = HashMap::new();
+        for (dim, _, _) in map.keys() {
+            *counts.entry(*dim).or_insert(0usize) += 1;
+        }
+        for (dim, count) in counts {
+            let cap = DIM_CAPS
+                .iter()
+                .find(|(d, _)| *d == dim)
+                .map_or(MEMORY_BILLING_CAP, |x| x.1);
+            if count <= cap {
+                continue;
+            }
+            let mut keys: Vec<_> = map
+                .iter()
+                .filter(|(k, _)| k.0 == dim)
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        v.last_active,
+                        v.rates.0.saturating_add(v.rates.1),
+                    )
+                })
+                .collect();
+            keys.select_nth_unstable_by_key(cap, |(_, ts, rate)| std::cmp::Reverse((*ts, *rate)));
+            for (key, _, _) in keys.into_iter().skip(cap) {
+                map.remove(&key);
+            }
+        }
     }
 
     /// 将内存中尚未落盘的分钟/小时/计费增量单事务刷入 SQLite。
     pub fn flush_to_store(&self, now_ts: u64) -> Result<(), String> {
+        let _guard = self.flush_lock.lock().unwrap();
+        self.flush_locked(now_ts)
+    }
+
+    fn flush_locked(&self, now_ts: u64) -> Result<(), String> {
         let Some(store) = &self.store else {
             return Ok(());
         };
-        let batch = {
+        let (minutes, hours, bills) = {
             let mut inner = self.inner.lock().unwrap();
-            let minutely = inner
-                .pending_minutely
-                .drain()
+            (
+                std::mem::take(&mut inner.pending_minutely),
+                std::mem::take(&mut inner.pending_hourly),
+                std::mem::take(&mut inner.pending_billing),
+            )
+        };
+        let batch = {
+            let minutely = minutes.into_iter()
                 .map(|((bucket_ts, scope_type, scope_key), acc)| MinutelyDelta {
                     bucket_ts,
                     scope_type,
@@ -837,9 +960,7 @@ impl MetricsEngine {
                     conn_count: acc.conn_count,
                 })
                 .collect();
-            let hourly = inner
-                .pending_hourly
-                .drain()
+            let hourly = hours.into_iter()
                 .map(|(k, acc)| HourlyDelta {
                     bucket_ts: k.bucket_ts,
                     dim_type: k.dim_type,
@@ -852,9 +973,7 @@ impl MetricsEngine {
                     fail_count: acc.fail_count,
                 })
                 .collect();
-            let billing = inner
-                .pending_billing
-                .drain()
+            let billing = bills.into_iter()
                 .map(|(outbound, (bytes_up, bytes_down))| OutboundBillingDelta {
                     outbound,
                     bytes_up,
@@ -868,12 +987,51 @@ impl MetricsEngine {
                 billing,
             }
         };
-        store.flush_batch(&batch).map_err(|e| e.to_string())
+        if let Err(error) = store.flush_batch(&batch) {
+            // reset cannot interleave with the drain or rollback. New samples can.
+            let mut inner = self.inner.lock().unwrap();
+            for row in batch.minutely {
+                let acc = inner
+                    .pending_minutely
+                    .entry((row.bucket_ts, row.scope_type, row.scope_key))
+                    .or_default();
+                acc.bytes_up = acc.bytes_up.saturating_add(row.bytes_up);
+                acc.bytes_down = acc.bytes_down.saturating_add(row.bytes_down);
+                acc.conn_count = acc.conn_count.saturating_add(row.conn_count);
+                acc.peak_up_bps = acc.peak_up_bps.max(row.peak_up_bps);
+                acc.peak_down_bps = acc.peak_down_bps.max(row.peak_down_bps);
+            }
+            for row in batch.hourly {
+                let acc = inner
+                    .pending_hourly
+                    .entry(HourlyKey {
+                        bucket_ts: row.bucket_ts,
+                        dim_type: row.dim_type,
+                        dim_key: row.dim_key,
+                        outbound: row.outbound,
+                        origin: row.origin,
+                    })
+                    .or_default();
+                acc.bytes_up = acc.bytes_up.saturating_add(row.bytes_up);
+                acc.bytes_down = acc.bytes_down.saturating_add(row.bytes_down);
+                acc.conn_count = acc.conn_count.saturating_add(row.conn_count);
+                acc.fail_count = acc.fail_count.saturating_add(row.fail_count);
+            }
+            for row in batch.billing {
+                let bill = inner.pending_billing.entry(row.outbound).or_default();
+                bill.0 = bill.0.saturating_add(row.bytes_up);
+                bill.1 = bill.1.saturating_add(row.bytes_down);
+            }
+            Self::enforce_memory_caps(&mut inner);
+            return Err(error.to_string());
+        }
+        Ok(())
     }
 
     /// 执行定时维护：先刷盘，再 Rollup + TTL 清理 + 磁盘硬配额保护 + 增量 Vacuum。
     pub fn run_maintenance(&self, now_ts: u64) -> Result<(), String> {
-        self.flush_to_store(now_ts)?;
+        let _guard = self.flush_lock.lock().unwrap();
+        self.flush_locked(now_ts)?;
         let Some(store) = &self.store else {
             return Ok(());
         };
@@ -891,8 +1049,8 @@ impl MetricsEngine {
         active_connections: usize,
     ) -> OverviewSnapshot {
         let cfg = self.config();
-        let inner = self.inner.lock().unwrap();
         let db_size_bytes = self.store.as_ref().map(|s| s.db_size_bytes()).unwrap_or(0);
+        let inner = self.inner.lock().unwrap();
         OverviewSnapshot {
             ts: now_ts,
             enabled: cfg.enabled,
@@ -927,6 +1085,10 @@ impl MetricsEngine {
         now_ts: u64,
         active: &ActiveDimCounts,
     ) -> BreakdownResponse {
+        // Read the persisted and pending halves of a flush consistently.
+        let flush = (self.store.is_some()
+            && (query.range != TimeRange::Session || query.dim == MetricDimension::Outbound))
+            .then(|| self.flush_lock.lock().unwrap());
         let outbound_filter = query
             .outbound
             .as_deref()
@@ -957,8 +1119,9 @@ impl MetricsEngine {
                 }
             }
             let inner = self.inner.lock().unwrap();
+            let since = query.range.since(now_ts);
             for (k, acc) in &inner.pending_hourly {
-                if k.dim_type != query.dim {
+                if k.bucket_ts < since || k.dim_type != query.dim {
                     continue;
                 }
                 if let Some(ob) = outbound_filter {
@@ -1031,6 +1194,7 @@ impl MetricsEngine {
             }
         }
 
+        drop(flush);
         // 3. 合成实时速率、活跃连接数、健康度与占比。
         let total_up: u64 = merged.values().map(|v| v.bytes_up).sum();
         let total_down: u64 = merged.values().map(|v| v.bytes_down).sum();
@@ -1040,7 +1204,8 @@ impl MetricsEngine {
         // peaks are the maximum observed on any one line, not a sum of unrelated peaks.
         let mut all_speeds: HashMap<&str, (u64, u64, u64, u64)> = HashMap::new();
         if outbound_filter.is_none() || query.dim == MetricDimension::Outbound {
-            for ((dim, key, _), &(up, down, peak_up, peak_down)) in &inner.live_dim_speeds {
+            for ((dim, key, _), speed) in &inner.live_dim_speeds {
+                let (up, down, peak_up, peak_down) = speed.rates;
                 if *dim != query.dim {
                     continue;
                 }
@@ -1061,7 +1226,7 @@ impl MetricsEngine {
                             inner
                                 .live_dim_speeds
                                 .get(&(query.dim, key.clone(), ob.to_owned()))
-                                .copied()
+                                .map(|v| v.rates)
                                 .unwrap_or_default()
                         } else {
                             all_speeds.get(key.as_str()).copied().unwrap_or_default()
@@ -1108,6 +1273,7 @@ impl MetricsEngine {
             })
             .collect();
 
+        drop(inner);
         items.sort_by(|a, b| match query.sort {
             BreakdownSort::Total => b.total_bytes.cmp(&a.total_bytes),
             BreakdownSort::Speed => (b.up_bps + b.down_bps).cmp(&(a.up_bps + a.down_bps)),
@@ -1157,6 +1323,7 @@ impl MetricsEngine {
         key: Option<&str>,
         now_ts: u64,
     ) -> Result<ResetReport, String> {
+        let _guard = self.flush_lock.lock().unwrap();
         {
             let mut inner = self.inner.lock().unwrap();
             match target {
@@ -1182,6 +1349,7 @@ impl MetricsEngine {
                     inner.ring_proxy.clear();
                     inner.ring_easytier.clear();
                     inner.session_dims.clear();
+                    inner.dim_counts.clear();
                     inner.tick_dim_deltas.clear();
                     inner.live_dim_speeds.clear();
                     inner.outbound_health.clear();
@@ -1223,7 +1391,10 @@ impl MetricsEngine {
                 outbound: outbound.to_owned(),
                 origin,
             })
-            .or_default();
+            .or_insert_with(|| {
+                inner.dim_counts.entry(dim).or_default().0 += 1;
+                Default::default()
+            });
         s.conn_count = s.conn_count.saturating_add(1);
         if s.primary_outbound.is_none() && !outbound.is_empty() {
             s.primary_outbound = Some(outbound.to_owned());
@@ -1238,7 +1409,10 @@ impl MetricsEngine {
                 outbound: outbound.to_owned(),
                 origin,
             })
-            .or_default()
+            .or_insert_with(|| {
+                inner.dim_counts.entry(dim).or_default().1 += 1;
+                Default::default()
+            })
             .conn_count += 1;
     }
 
@@ -1261,7 +1435,10 @@ impl MetricsEngine {
                 outbound: outbound.to_owned(),
                 origin,
             })
-            .or_default();
+            .or_insert_with(|| {
+                inner.dim_counts.entry(dim).or_default().0 += 1;
+                Default::default()
+            });
         s.bytes_up = s.bytes_up.saturating_add(bytes_up);
         s.bytes_down = s.bytes_down.saturating_add(bytes_down);
         if s.primary_outbound.is_none() && !outbound.is_empty() {
@@ -1284,22 +1461,36 @@ impl MetricsEngine {
                 outbound: outbound.to_owned(),
                 origin,
             })
-            .or_default();
+            .or_insert_with(|| {
+                inner.dim_counts.entry(dim).or_default().1 += 1;
+                Default::default()
+            });
         h.bytes_up = h.bytes_up.saturating_add(bytes_up);
         h.bytes_down = h.bytes_down.saturating_add(bytes_down);
     }
 
     /// 高基数内存熔断：超过软上限时将低流量尾部 25% 合并至 `_other`，保证内存恒定有界。
     fn enforce_memory_caps(inner: &mut StateInner) {
-        for (dim, cap) in [
-            (MetricDimension::Domain, DOMAIN_MEM_CAP),
-            (MetricDimension::RootDomain, DOMAIN_MEM_CAP),
-            (MetricDimension::Ip, IP_MEM_CAP),
-            (MetricDimension::Process, PROCESS_MEM_CAP),
-            (MetricDimension::Peer, PEER_MEM_CAP),
-        ] {
-            Self::evict_session_dim_if_needed(&mut inner.session_dims, dim, cap);
-            Self::evict_hourly_dim_if_needed(&mut inner.pending_hourly, dim, cap);
+        for (dim, cap) in DIM_CAPS {
+            let Some(counts) = inner.dim_counts.get_mut(&dim) else {
+                continue;
+            };
+            if counts.0 > cap {
+                Self::evict_session_dim_if_needed(&mut inner.session_dims, dim, cap);
+                counts.0 = inner
+                    .session_dims
+                    .keys()
+                    .filter(|k| k.dim_type == dim && k.dim_key != OTHER_BUCKET_KEY)
+                    .count();
+            }
+            if counts.1 > cap {
+                Self::evict_hourly_dim_if_needed(&mut inner.pending_hourly, dim, cap);
+                counts.1 = inner
+                    .pending_hourly
+                    .keys()
+                    .filter(|k| k.dim_type == dim && k.dim_key != OTHER_BUCKET_KEY)
+                    .count();
+            }
         }
     }
 
@@ -1318,7 +1509,7 @@ impl MetricsEngine {
             .filter(|(k, _)| k.dim_type == dim && k.dim_key != OTHER_BUCKET_KEY)
             .map(|(k, v)| (k.clone(), v.bytes_up.saturating_add(v.bytes_down)))
             .collect();
-        entries.sort_by(|a, b| b.1.cmp(&a.1));
+        entries.sort_by_key(|entry| std::cmp::Reverse(entry.1));
         for (k, _) in entries.into_iter().skip(target_keep) {
             if let Some(removed) = map.remove(&k) {
                 let other = map
@@ -1352,7 +1543,7 @@ impl MetricsEngine {
             .filter(|(k, _)| k.dim_type == dim && k.dim_key != OTHER_BUCKET_KEY)
             .map(|(k, v)| (k.clone(), v.bytes_up.saturating_add(v.bytes_down)))
             .collect();
-        entries.sort_by(|a, b| b.1.cmp(&a.1));
+        entries.sort_by_key(|entry| std::cmp::Reverse(entry.1));
         for (k, _) in entries.into_iter().skip(target_keep) {
             if let Some(removed) = map.remove(&k) {
                 let other = map
@@ -1392,7 +1583,7 @@ impl MetricsEngine {
             if entries.len() <= top_n {
                 continue;
             }
-            entries.sort_by(|a, b| b.1.cmp(&a.1));
+            entries.sort_by_key(|entry| std::cmp::Reverse(entry.1));
             for (k, _) in entries.into_iter().skip(top_n) {
                 if let Some(removed) = inner.pending_hourly.remove(&k) {
                     let other = inner
@@ -1475,16 +1666,22 @@ fn record_minutely(
 }
 
 fn update_live_speed(
-    map: &mut HashMap<(MetricDimension, String, String), (u64, u64, u64, u64)>,
+    map: &mut LiveDimSpeeds,
     dim: MetricDimension,
     key: &str,
     outbound: &str,
     up: u64,
     down: u64,
+    now_ts: u64,
 ) {
+    if up == 0 && down == 0 {
+        return;
+    }
     let e = map
         .entry((dim, key.to_owned(), outbound.to_owned()))
-        .or_insert((0, 0, 0, 0));
+        .or_default();
+    e.last_active = now_ts;
+    let e = &mut e.rates;
     e.0 = up;
     e.1 = down;
     e.2 = e.2.max(up);
@@ -1849,6 +2046,163 @@ mod tests {
         let ov2 = engine.overview(t0 + 2, 60, 1);
         assert_eq!(ov2.host_physical.down_bps, 0);
         assert_eq!(ov2.host_physical.bytes_down, 10_000);
+    }
+
+    #[test]
+    fn live_speeds_are_bounded_zeroed_and_expired() {
+        let engine = MetricsEngine::new(MetricsConfig::default(), None);
+        let now = now_unix_secs();
+        let metas: Vec<_> = (0..DOMAIN_MEM_CAP * 2)
+            .map(|i| ConnDimMeta {
+                domain: Some(format!("{i}.example.org")),
+                ..Default::default()
+            })
+            .collect();
+        engine.record_connection_batch(metas.iter().map(|m| (m, 1, 2)), now);
+        engine.tick_1s(now, None);
+        let count = || {
+            engine
+                .inner
+                .lock()
+                .unwrap()
+                .live_dim_speeds
+                .keys()
+                .filter(|k| k.0 == MetricDimension::Domain)
+                .count()
+        };
+        assert_eq!(count(), DOMAIN_MEM_CAP);
+        engine.tick_1s(now + 1, None);
+        assert!(engine
+            .inner
+            .lock()
+            .unwrap()
+            .live_dim_speeds
+            .values()
+            .all(|v| v.rates.0 == 0 && v.rates.1 == 0 && v.rates.2 > 0));
+        engine.tick_1s(now + LIVE_IDLE_SECS, None);
+        assert_eq!(count(), 0);
+    }
+
+    #[test]
+    fn memory_only_keeps_billing_and_recent_hours_without_minute_rows() {
+        let engine = MetricsEngine::new(MetricsConfig::default(), None);
+        let start = super::super::store::align_day(now_unix_secs());
+        let meta = ConnDimMeta {
+            outbound: Some("line".into()),
+            scene: Some("scene".into()),
+            ..Default::default()
+        };
+        let handle = engine.handle_for(
+            ConnTraffic::new(),
+            Some("line"),
+            Some("scene"),
+            TrafficOrigin::Local,
+        );
+        for i in 0..(24 * 40) {
+            let now = start + i * 3600;
+            engine.record_connection_opened(&meta, now);
+            handle.add_up(1);
+            engine.tick_1s(now, None);
+        }
+        let inner = engine.inner.lock().unwrap();
+        assert!(inner.pending_minutely.is_empty());
+        assert!(inner.pending_hourly.len() <= 2 * (30 * 24 + 1));
+        assert_eq!(inner.pending_billing["line"], (960, 0));
+        drop(inner);
+        let today = bd(
+            &engine,
+            MetricDimension::Outbound,
+            TimeRange::Today,
+            None,
+            start + 959 * 3600,
+        );
+        assert_eq!(today.total_bytes_up, 24);
+        assert_eq!(today.items[0].billing_bytes_up, Some(960));
+    }
+
+    #[test]
+    fn failed_transaction_merges_concurrent_samples_and_serializes_reset() {
+        use std::time::{Duration, Instant};
+        for reset in [false, true] {
+            let store = Arc::new(MetricsStore::open_in_memory().unwrap());
+            let engine = Arc::new(MetricsEngine::new(
+                MetricsConfig::default(),
+                Some(store.clone()),
+            ));
+            let now = align_minute(now_unix_secs());
+            let meta = ConnDimMeta {
+                outbound: Some("A".into()),
+                ..Default::default()
+            };
+            let handle =
+                engine.handle_for(ConnTraffic::new(), Some("A"), None, TrafficOrigin::Local);
+            engine.record_connection_opened(&meta, now);
+            handle.add_up(10);
+            handle.add_down(2);
+            engine.tick_1s(now, None);
+            // Block after draining, then fail the final statement of the SQLite transaction.
+            let conn = store.test_connection();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_bill BEFORE INSERT ON outbound_billing_counters
+                BEGIN SELECT RAISE(ABORT, 'test rollback'); END;",
+            )
+            .unwrap();
+            std::thread::scope(|scope| {
+                let flush = scope.spawn(|| engine.flush_to_store(now));
+                let start = Instant::now();
+                while !engine.inner.lock().unwrap().pending_billing.is_empty() {
+                    assert!(start.elapsed() < Duration::from_secs(5));
+                    std::thread::yield_now();
+                }
+                assert!(engine.flush_lock.try_lock().is_err());
+                engine.record_connection_opened(&meta, now);
+                handle.add_up(4);
+                handle.add_down(6);
+                engine.tick_1s(now + 1, None);
+                let concurrent =
+                    reset.then(|| scope.spawn(|| engine.reset(ResetTarget::All, None, now)));
+                drop(conn);
+                assert!(flush.join().unwrap().is_err());
+                if let Some(task) = concurrent {
+                    task.join().unwrap().unwrap();
+                }
+            });
+            let inner = engine.inner.lock().unwrap();
+            if reset {
+                assert!(
+                    inner.pending_billing.is_empty()
+                        && inner.pending_hourly.is_empty()
+                        && inner.pending_minutely.is_empty()
+                );
+            } else {
+                assert_eq!(inner.pending_billing["A"], (14, 8));
+                let m = &inner.pending_minutely[&(now, "outbound".into(), "A".into())];
+                assert_eq!(
+                    (
+                        m.bytes_up,
+                        m.bytes_down,
+                        m.peak_up_bps,
+                        m.peak_down_bps,
+                        m.conn_count
+                    ),
+                    (14, 8, 10, 6, 2)
+                );
+                let h = inner.pending_hourly.values().next().unwrap();
+                assert_eq!((h.bytes_up, h.bytes_down, h.conn_count), (14, 8, 2));
+            }
+            drop(inner);
+            store
+                .test_connection()
+                .execute_batch("DROP TRIGGER fail_bill")
+                .unwrap();
+            engine.flush_to_store(now).unwrap();
+            let billing = store.load_billing_counters().unwrap();
+            if reset {
+                assert!(billing.is_empty());
+            } else {
+                assert_eq!(billing["A"].bytes_up, 14);
+            }
+        }
     }
 
     #[test]

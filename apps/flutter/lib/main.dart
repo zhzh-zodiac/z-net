@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 
 import 'app.dart';
+import 'auto_start.dart';
 import 'daemon_client.dart';
 import 'daemon_launcher.dart';
 import 'mock_daemon_client.dart';
@@ -12,7 +13,8 @@ Future<void> main() async {
   final String? configured = Platform.environment['ZNET_SOCKET'];
   final String? endpoint;
   final DaemonClient client;
-  if (configured != null && configured.trim().isNotEmpty) {
+  final isCustomEndpoint = configured != null && configured.trim().isNotEmpty;
+  if (isCustomEndpoint) {
     endpoint = configured.trim();
     client = createDaemonClient(endpoint);
   } else {
@@ -24,7 +26,7 @@ Future<void> main() async {
 
   final DaemonLauncher? launcher = endpoint == null
       ? null
-      : DaemonLauncher(endpoint: endpoint);
+      : DaemonLauncher(endpoint: endpoint, isCustomEndpoint: isCustomEndpoint);
   if (launcher != null) {
     try {
       await launcher.ensureRunning(client);
@@ -34,11 +36,20 @@ Future<void> main() async {
   }
 
   final supportsServices = Platform.isWindows || Platform.isMacOS;
+  final autoStart = launcher != null && supportsServices
+      ? AutoStartManager(launcher: launcher)
+      : null;
   runApp(
     ZnetApp(
       client: client,
       demoClient: MockDaemonClient(),
       launcher: launcher,
+      onLoadAutoStart: autoStart?.loadStatus,
+      onSetAutoStart: autoStart == null
+          ? null
+          : ({bool? daemon, bool? gui}) =>
+                autoStart.setAutoStart(daemon: daemon, gui: gui),
+      onOpenAutoStartSettings: autoStart?.openSystemSettings,
       onEnsureDaemon: launcher == null
           ? null
           : () => launcher.ensureRunning(client),

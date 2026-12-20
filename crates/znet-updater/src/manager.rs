@@ -46,8 +46,7 @@ impl UpdateConfig {
             return Err("invalid update channel/interval".into());
         }
         for raw in std::iter::once(&self.feed_url).chain(&self.fallback_urls) {
-            let u = Url::parse(raw).map_err(|e| e.to_string())?;
-            verify::url(raw, &u)?;
+            verify::feed_url(raw)?;
         }
         Ok(())
     }
@@ -91,13 +90,41 @@ impl Default for Snapshot {
         }
     }
 }
+/// Snapshot 只用于展示，下载只接受与验签时的源绑定的清单。
+#[derive(Clone)]
+struct VerifiedManifest {
+    manifest: Manifest,
+    feed: Url,
+}
+
+impl VerifiedManifest {
+    fn verify(
+        bytes: &[u8],
+        sig: Option<&str>,
+        key: &str,
+        feed: Url,
+        channel: &str,
+    ) -> Result<Self> {
+        verify::signature(bytes, sig, key)?;
+        let manifest = Manifest::parse(bytes)?;
+        if manifest.channel != channel {
+            return Err("manifest channel mismatch".into());
+        }
+        for asset in manifest.platforms.values() {
+            verify::url(&asset.url, &feed)?;
+        }
+        Ok(Self { manifest, feed })
+    }
+}
+
 #[derive(Clone)]
 pub struct Manager {
     inner: Arc<Mutex<Snapshot>>,
     cancel: Arc<AtomicBool>,
     busy: Arc<AtomicBool>,
     directory: PathBuf,
-    feed: Arc<Mutex<Option<Url>>>,
+    verified: Arc<Mutex<Option<VerifiedManifest>>>,
+    public_key: Arc<str>,
     client: Option<Client>,
 }
 struct Busy(Arc<AtomicBool>);
@@ -113,7 +140,8 @@ impl Manager {
             cancel: Arc::new(AtomicBool::new(false)),
             busy: Arc::new(AtomicBool::new(false)),
             directory,
-            feed: Arc::new(Mutex::new(None)),
+            verified: Arc::new(Mutex::new(None)),
+            public_key: PUBLIC_KEY.into(),
             client: None,
         }
     }
@@ -131,6 +159,7 @@ impl Manager {
         }
         let _busy = Busy(self.busy.clone());
         persist()?;
+        *self.verified.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.edit(|s| {
             let last = s.last_check;
             *s = Snapshot::default();
@@ -139,6 +168,8 @@ impl Manager {
         Ok(())
     }
     pub fn start_check(&self, config: UpdateConfig) -> Result<()> {
+        config.validate()?;
+        verify::require_key(&self.public_key)?;
         let busy = self.begin("checking")?;
         let manager = self.clone();
         tokio::spawn(async move {
@@ -149,6 +180,7 @@ impl Manager {
         Ok(())
     }
     pub fn start_download(&self, platform: Option<String>) -> Result<()> {
+        verify::require_key(&self.public_key)?;
         let busy = self.begin("downloading")?;
         let manager = self.clone();
         tokio::spawn(async move {
@@ -209,6 +241,7 @@ impl Manager {
         self.failure(result)
     }
     async fn check_inner(&self, config: &UpdateConfig) -> Result<Snapshot> {
+        *self.verified.lock().unwrap_or_else(|e| e.into_inner()) = None;
         config.validate()?;
         if !config.enabled {
             return Err("updates disabled".into());
@@ -222,49 +255,15 @@ impl Manager {
             s.downloaded = 0;
             s.total = 0;
         });
+        verify::require_key(&self.public_key)?;
         let client = self.client.clone().unwrap_or_default();
         let mut last = "no feed".to_owned();
         for raw in
             std::iter::once(config.feed()).chain(config.fallback_urls.iter().map(String::as_str))
         {
             self.cancelled()?;
-            let feed = Url::parse(raw).map_err(|e| e.to_string())?;
-            let result = async {
-                let bytes = client.bytes(raw, &feed, 1024 * 1024).await?;
-                let mut signature_url = feed.clone();
-                signature_url.set_path(&format!("{}.sig", feed.path()));
-                let sig = client.bytes(signature_url.as_str(), &feed, 4096).await;
-                let signature_present = sig.is_ok();
-                let sig = sig.as_ref().ok().and_then(|b| std::str::from_utf8(b).ok());
-                let signed = verify::signature(&bytes, sig, PUBLIC_KEY)?;
-                let manifest = Manifest::parse(&bytes)?;
-                if manifest.channel != config.channel {
-                    return Err("manifest channel mismatch".into());
-                }
-                for asset in manifest.platforms.values() {
-                    verify::url(&asset.url, &feed)?;
-                }
-                let newer = verify::newer(&manifest.version, VERSION)?;
-                self.cancelled()?;
-                *self.feed.lock().unwrap_or_else(|e| e.into_inner()) = Some(feed);
-                self.edit(|s| {
-                    s.state = if newer { "available" } else { "up-to-date" }.into();
-                    s.total = platform(std::env::consts::OS, std::env::consts::ARCH, false)
-                        .ok()
-                        .and_then(|key| manifest.platforms.get(key))
-                        .map(|a| a.size)
-                        .unwrap_or(0);
-                    s.manifest = Some(manifest);
-                    s.signature_verified = signed;
-                    s.signature_present = signature_present;
-                    s.last_check = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs();
-                });
-                Ok(self.snapshot())
-            }
-            .await;
+            let feed = verify::feed_url(raw)?;
+            let result = self.check_feed(&client, feed, &config.channel).await;
             match result {
                 Ok(s) => return Ok(s),
                 Err(e) => last = e,
@@ -272,14 +271,51 @@ impl Manager {
         }
         Err(last)
     }
+    async fn check_feed(&self, client: &Client, feed: Url, channel: &str) -> Result<Snapshot> {
+        let bytes = client.bytes(feed.as_str(), &feed, 1024 * 1024).await?;
+        let mut signature_url = feed.clone();
+        signature_url.set_path(&format!("{}.sig", feed.path()));
+        let sig = client
+            .bytes(signature_url.as_str(), &feed, 4096)
+            .await
+            .map_err(|e| format!("manifest signature download failed: {e}"))?;
+        let sig = std::str::from_utf8(&sig).map_err(|_| "invalid manifest signature encoding")?;
+        let verified =
+            VerifiedManifest::verify(&bytes, Some(sig), &self.public_key, feed, channel)?;
+        let manifest = verified.manifest.clone();
+        let newer = verify::newer(&manifest.version, VERSION)?;
+        self.cancelled()?;
+        *self.verified.lock().unwrap_or_else(|e| e.into_inner()) = Some(verified);
+        self.edit(|s| {
+            s.state = if newer { "available" } else { "up-to-date" }.into();
+            s.total = platform(std::env::consts::OS, std::env::consts::ARCH, false)
+                .ok()
+                .and_then(|key| manifest.platforms.get(key))
+                .map(|a| a.size)
+                .unwrap_or(0);
+            s.manifest = Some(manifest);
+            s.signature_verified = true;
+            s.signature_present = true;
+            s.last_check = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+        });
+        Ok(self.snapshot())
+    }
     pub async fn download(&self, requested: Option<&str>) -> Result<Snapshot> {
         let _busy = self.begin("downloading")?;
         let result = self.download_inner(requested).await;
         self.failure(result)
     }
     async fn download_inner(&self, requested: Option<&str>) -> Result<Snapshot> {
-        let snapshot = self.snapshot();
-        let manifest = snapshot.manifest.ok_or("check for updates first")?;
+        verify::require_key(&self.public_key)?;
+        let VerifiedManifest { manifest, feed } = self
+            .verified
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or("check for updates first")?;
         if !verify::newer(&manifest.version, VERSION)? {
             return Err("refusing same version or downgrade".into());
         }
@@ -300,12 +336,6 @@ impl Manager {
             .platforms
             .get(key)
             .ok_or("release has no asset for this platform")?;
-        let feed = self
-            .feed
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .ok_or("missing verified feed")?;
         if !self.directory.exists() {
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
@@ -436,30 +466,24 @@ fn is_macos_root_temp_dir(path: &Path) -> bool {
 
 /// 判断目录自身及其完整祖先链（直到 `/`）是否都可被其他用户穿越，且为真实目录。
 /// 任一祖先权限缺失、元数据读取失败或不是目录都返回 `false`（保守处理）。
+#[cfg(unix)]
 fn is_world_traversable_dir(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let Ok(meta) = std::fs::metadata(path) else {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_dir() {
+        return false;
+    }
+    for ancestor in path.ancestors() {
+        let Ok(meta) = std::fs::metadata(ancestor) else {
             return false;
         };
-        if !meta.is_dir() {
+        if !meta.is_dir() || meta.permissions().mode() & 0o001 == 0 {
             return false;
         }
-        for ancestor in path.ancestors() {
-            let Ok(meta) = std::fs::metadata(ancestor) else {
-                return false;
-            };
-            if !meta.is_dir() || meta.permissions().mode() & 0o001 == 0 {
-                return false;
-            }
-        }
-        true
     }
-    #[cfg(not(unix))]
-    {
-        path.is_dir()
-    }
+    true
 }
 
 #[cfg(unix)]
@@ -548,33 +572,43 @@ mod tests {
         let Ok(key) = platform(std::env::consts::OS, std::env::consts::ARCH, false) else {
             return;
         };
+        use ring::signature::{Ed25519KeyPair, KeyPair};
         let directory = default_staging();
-        let manager = Manager::new(directory.clone());
-        manager.edit(|s| {
-            s.manifest = Some(Manifest {
+        let routes = BTreeMap::from([("/asset".into(), response(b"fixture"))]);
+        let (client, feed, handle) = server(routes).await;
+        let signing = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+        let mut manager = Manager::new(directory.clone()).with_client(client);
+        manager.public_key = hex::encode(signing.public_key().as_ref()).into();
+        let install = |path: &str, sha256: String| {
+            let manifest = Manifest {
                 schema_version: 1,
                 version: "999999.0.0".into(),
                 tag: "v999999.0.0".into(),
                 channel: "stable".into(),
                 pub_date: "".into(),
                 notes: "".into(),
-                platforms: BTreeMap::new(),
-            });
-        });
-        let routes = BTreeMap::from([("/asset".into(), response(b"fixture"))]);
-        let (client, feed2, handle) = server(routes).await;
-        let manager = manager.with_client(client);
-        *manager.feed.lock().unwrap() = Some(feed2.clone());
-        manager.edit(|s| {
-            s.manifest.as_mut().unwrap().platforms.insert(
-                key.into(),
-                crate::manifest::Asset {
-                    url: feed2.join("/asset").unwrap().into(),
-                    sha256: hex::encode(Sha256::digest(b"fixture")),
-                    size: 7,
-                },
-            );
-        });
+                platforms: BTreeMap::from([(
+                    key.into(),
+                    crate::manifest::Asset {
+                        url: feed.join(path).unwrap().into(),
+                        sha256,
+                        size: 7,
+                    },
+                )]),
+            };
+            let bytes = serde_json::to_vec(&manifest).unwrap();
+            let sig = hex::encode(signing.sign(&bytes).as_ref());
+            let verified = VerifiedManifest::verify(
+                &bytes,
+                Some(&sig),
+                &manager.public_key,
+                feed.clone(),
+                "stable",
+            )
+            .unwrap();
+            *manager.verified.lock().unwrap() = Some(verified);
+        };
+        install("/asset", hex::encode(Sha256::digest(b"fixture")));
         let ready = manager.download(None).await.unwrap();
         assert_eq!(ready.state, "ready");
         assert_eq!(
@@ -584,30 +618,14 @@ mod tests {
         let again = manager.download(None).await.unwrap();
         assert_eq!(ready.path, again.path);
         std::fs::remove_file(ready.path.unwrap()).unwrap();
-        manager.edit(|s| {
-            s.manifest
-                .as_mut()
-                .unwrap()
-                .platforms
-                .get_mut(key)
-                .unwrap()
-                .sha256 = "0".repeat(64);
-        });
+        install("/asset", "0".repeat(64));
         assert!(manager
             .download(None)
             .await
             .unwrap_err()
             .contains("SHA-256"));
         assert_eq!(manager.snapshot().state, "failed");
-        manager.edit(|s| {
-            s.manifest
-                .as_mut()
-                .unwrap()
-                .platforms
-                .get_mut(key)
-                .unwrap()
-                .url = feed2.join("/slow").unwrap().into();
-        });
+        install("/slow", "0".repeat(64));
         manager.start_download(None).unwrap();
         assert!(manager.start_download(None).is_err());
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
@@ -660,26 +678,62 @@ mod feed_tests {
     use std::collections::BTreeMap;
     #[tokio::test]
     async fn manifest_check_and_missing_signature_policy() {
-        let bytes=serde_json::to_vec(&serde_json::json!({"schema_version":1,"version":"999999.0.0","tag":"v999999.0.0","channel":"stable","pub_date":"2026-12-14T00:00:00Z","notes":"notes","platforms":{"linux-x86_64":{"url":"https://github.com/Alioth-AI/z-net/asset","size":1,"sha256":"a".repeat(64)}}})).unwrap();
-        let (client, feed, handle) =
-            server(BTreeMap::from([("/latest.json".into(), response(&bytes))])).await;
-        let manager = Manager::new(default_staging()).with_client(client);
-        let result = manager
-            .check(&UpdateConfig {
-                feed_url: feed.into(),
-                ..Default::default()
-            })
-            .await;
-        if PUBLIC_KEY.is_empty() {
-            let snapshot = result.unwrap();
-            assert_eq!(snapshot.state, "available");
-            assert!(!snapshot.signature_verified);
-            assert!(!snapshot.signature_present);
-            assert!(snapshot.last_check > 0);
-        } else {
-            assert!(result.unwrap_err().contains("signature"));
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1, "version": "999999.0.0", "tag": "v999999.0.0",
+            "channel": "stable", "pub_date": "2026-12-14T00:00:00Z", "notes": "notes",
+            "platforms": {"linux-x86_64": {
+                "url": "https://github.com/Alioth-AI/z-net/asset",
+                "size": 1,
+                "sha256": "a".repeat(64)
+            }}
+        }))
+        .unwrap();
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let key = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+        let mut manager = Manager::new(default_staging());
+        manager.public_key = hex::encode(key.public_key().as_ref()).into();
+        for data in [None, Some(b"tampered".as_slice()), Some(bytes.as_slice())] {
+            let mut routes = BTreeMap::from([("/latest.json".into(), response(&bytes))]);
+            if let Some(data) = data {
+                let sig = hex::encode(key.sign(data).as_ref());
+                routes.insert("/latest.json.sig".into(), response(sig.as_bytes()));
+            }
+            let (client, feed, handle) = server(routes).await;
+            let result = manager.check_feed(&client, feed, "stable").await;
+            handle.abort();
+            if data == Some(bytes.as_slice()) {
+                let snapshot = result.unwrap();
+                assert!(snapshot.signature_verified && snapshot.signature_present);
+                assert_eq!(snapshot.state, "available");
+                manager.configure(|| Ok(())).unwrap();
+            } else {
+                assert!(result.unwrap_err().contains("signature"));
+            }
+            assert!(manager
+                .download(None)
+                .await
+                .unwrap_err()
+                .contains("check for updates"));
         }
-        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn no_key_allows_startup_but_blocks_all_update_entry_points() {
+        let mut manager = Manager::new(default_staging());
+        manager.public_key = "".into();
+        let config = UpdateConfig::default();
+        config.validate().unwrap();
+        let message = "updater public key is not configured";
+        assert_eq!(manager.check(&config).await.unwrap_err(), message);
+        assert_eq!(manager.download(None).await.unwrap_err(), message);
+        assert_eq!(manager.start_check(config).unwrap_err(), message);
+        assert_eq!(manager.start_download(None).unwrap_err(), message);
+        assert!(UpdateConfig {
+            fallback_urls: vec!["https://evil.test/latest.json".into()],
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
     }
 
     #[test]

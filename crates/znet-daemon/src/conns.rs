@@ -659,9 +659,10 @@ impl ConnectionRegistry {
                 .collect()
         };
         let ts = if now_ts == 0 { now_unix_secs() } else { now_ts };
-        for (meta, du, dd) in pending_batch {
-            metrics.record_connection_bytes(&meta, du, dd, ts);
-        }
+        metrics.record_connection_batch(
+            pending_batch.iter().map(|(meta, du, dd)| (meta, *du, *dd)),
+            ts,
+        );
     }
 
     /// 统计当前各维度的活跃连接数（供 `metrics-breakdown` 使用）。
@@ -777,6 +778,7 @@ impl ConnectionRegistry {
                 }
             })
             .collect();
+        drop(inner);
         out.sort_by_key(|snapshot| snapshot.id);
         out
     }

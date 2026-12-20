@@ -144,12 +144,15 @@ impl RouteSpec {
     /// 目标参数：`/32`（IPv4）与 `/128`（IPv6）用 `-host`，其余用 `-net`。
     fn target_args(&self) -> Vec<String> {
         let full = if self.cidr.addr().is_ipv4() { 32 } else { 128 };
-        let mut args = vec![if self.cidr.prefix_len() == full {
-            "-host".to_owned()
+        let mut args = Vec::new();
+        if self.cidr.addr().is_ipv6() {
+            args.push("-inet6".to_owned());
+        }
+        if self.cidr.prefix_len() == full {
+            args.extend(["-host".to_owned(), self.cidr.addr().to_string()]);
         } else {
-            "-net".to_owned()
-        }];
-        args.push(self.cidr.to_string());
+            args.extend(["-net".to_owned(), self.cidr.to_string()]);
+        }
         args
     }
 
@@ -679,12 +682,17 @@ destination: default
         let v4 = RouteSpec::new(net("10.144.0.9/32"), RouteKind::Virtual, "utun2");
         assert_eq!(
             v4.add_command().display_line(),
-            "route -n add -host 10.144.0.9/32 -interface utun2"
+            "route -n add -host 10.144.0.9 -interface utun2"
+        );
+        let subnet = RouteSpec::new(net("fd00::/64"), RouteKind::Virtual, "utun2");
+        assert_eq!(
+            subnet.delete_command().display_line(),
+            "route -n delete -inet6 -net fd00::/64 -interface utun2"
         );
         let v6 = RouteSpec::new(net("fd00::9/128"), RouteKind::Virtual, "utun2");
         assert_eq!(
             v6.add_command().display_line(),
-            "route -n add -host fd00::9/128 -interface utun2"
+            "route -n add -inet6 -host fd00::9 -interface utun2"
         );
     }
 

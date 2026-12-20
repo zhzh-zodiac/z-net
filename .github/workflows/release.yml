@@ -409,7 +409,13 @@ jobs:
         env:
           ZNET_UPDATER_PRIVATE_KEY: ${{ secrets.ZNET_UPDATER_PRIVATE_KEY }}
           RELEASE_VERSION: ${{ steps.meta.outputs.tag_name }}
-        run: python3 scripts/generate-update-manifest.py --version "$RELEASE_VERSION" --assets release-assets
+        run: |
+          : "${ZNET_UPDATER_PUBLIC_KEY:?Missing updater public key}"
+          : "${ZNET_UPDATER_PRIVATE_KEY:?Missing updater signing key}"
+          [[ "$ZNET_UPDATER_PUBLIC_KEY" =~ [^[:space:]] ]]
+          manifest=$(python3 scripts/generate-update-manifest.py --version "$RELEASE_VERSION" --assets release-assets)
+          test -s "$manifest"
+          test -s "$manifest.sig"
 
       - name: Create or update GitHub Release (private)
         if: startsWith(github.ref, 'refs/tags/v')
@@ -449,8 +455,7 @@ jobs:
         shell: bash
         run: |
           gh release view beta || gh release create beta --prerelease --title "Beta update feed"
-          gh release upload beta release-assets/beta.json --clobber
-          if [[ -f release-assets/beta.json.sig ]]; then gh release upload beta release-assets/beta.json.sig --clobber; fi
+          gh release upload beta release-assets/beta.json release-assets/beta.json.sig --clobber
 
       - name: Publish rolling beta feed (public)
         if: startsWith(github.ref, 'refs/tags/v') && steps.meta.outputs.prerelease == 'true' && steps.meta.outputs.has_public_pat == 'true'
@@ -459,5 +464,4 @@ jobs:
         shell: bash
         run: |
           gh release view beta --repo Alioth-AI/z-net || gh release create beta --repo Alioth-AI/z-net --prerelease --title "Beta update feed"
-          gh release upload beta --repo Alioth-AI/z-net release-assets/beta.json --clobber
-          if [[ -f release-assets/beta.json.sig ]]; then gh release upload beta --repo Alioth-AI/z-net release-assets/beta.json.sig --clobber; fi
+          gh release upload beta --repo Alioth-AI/z-net release-assets/beta.json release-assets/beta.json.sig --clobber

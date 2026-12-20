@@ -11,11 +11,267 @@ typedef DaemonCommandRunner =
 /// Automatically locates and launches the bundled/local `znetd` backend on
 /// desktop platforms so double-clicking the app works out of the box.
 class DaemonLauncher {
-  DaemonLauncher({required this.endpoint, DaemonCommandRunner? commandRunner})
-    : _commandRunner = commandRunner ?? Process.run;
+  DaemonLauncher({
+    required this.endpoint,
+    this.isCustomEndpoint = false,
+    DaemonCommandRunner? commandRunner,
+    bool? isMacOS,
+    bool? isWindows,
+    Map<String, String>? environment,
+    this.macosDaemonPlistPath = '/Library/LaunchDaemons/com.znet.daemon.plist',
+  }) : commandRunner = commandRunner ?? Process.run,
+       isMacOS = isMacOS ?? (isWindows != true && Platform.isMacOS),
+       isWindows = isWindows ?? (isMacOS != true && Platform.isWindows),
+       environment = environment ?? Platform.environment;
 
   String endpoint;
-  final DaemonCommandRunner _commandRunner;
+  final bool isCustomEndpoint, isMacOS, isWindows;
+  final String macosDaemonPlistPath;
+  final Map<String, String> environment;
+  final DaemonCommandRunner commandRunner;
+  DaemonCommandRunner get _commandRunner => commandRunner;
+
+  String systemCommand(String name) {
+    final root = environment['SystemRoot'] ?? r'C:\Windows';
+    if (name == 'explorer.exe') return '$root\\explorer.exe';
+    final path = name == 'powershell.exe'
+        ? r'WindowsPowerShell\v1.0\powershell.exe'
+        : name;
+    return '$root\\System32\\$path';
+  }
+
+  static String macosHelperSetAutoStartCommand({required bool enabled}) =>
+      'test -f /Library/LaunchDaemons/com.znet.daemon.plist && '
+      '/bin/launchctl ${enabled ? "enable" : "disable"} system/com.znet.daemon';
+
+  static String windowsServiceSetAutoStartCommand({required bool enabled}) =>
+      r'''
+$ErrorActionPreference = 'Stop';
+try {
+  $p = Start-Process "$env:SystemRoot\System32\sc.exe" -Verb RunAs -WindowStyle Hidden -PassThru -Wait -ArgumentList @('config','ZNetDaemon','start=','MODE');
+  exit $p.ExitCode
+} catch {
+  for ($e = $_.Exception; $null -ne $e; $e = $e.InnerException) {
+    if ($e -is [ComponentModel.Win32Exception] -and $e.NativeErrorCode -eq 1223) { exit 1223 }
+  }
+  throw
+}
+'''
+          .replaceFirst('MODE', enabled ? 'auto' : 'demand');
+
+  Future<bool> setDaemonAutoStart({required bool enabled}) async {
+    try {
+      final ProcessResult result;
+      if (isMacOS) {
+        final command = macosHelperSetAutoStartCommand(enabled: enabled);
+        result = await _commandRunner('/usr/bin/osascript', [
+          '-e',
+          'do shell script "/bin/bash -c ${_shQuote(command)}" with administrator privileges',
+        ]);
+      } else if (isWindows) {
+        result = await _commandRunner(systemCommand('powershell.exe'), [
+          '-NoProfile',
+          '-Command',
+          windowsServiceSetAutoStartCommand(enabled: enabled),
+        ]);
+      } else {
+        throw const DaemonException('当前平台不支持开机自启');
+      }
+      if (result.exitCode == 0) return true;
+      if (isMacOS
+          ? result.stderr.toString().trimRight().endsWith('(-128)')
+          : result.exitCode == 1223) {
+        return false;
+      }
+      throw DaemonException(
+        '后台服务自启设置失败 (${result.exitCode}): ${result.stderr}',
+      );
+    } on DaemonException {
+      rethrow;
+    } catch (e) {
+      throw DaemonException('后台服务自启设置失败: $e');
+    }
+  }
+
+  static bool launchDisabled(String output, String label) {
+    final block = RegExp(
+      r'^\s*disabled services\s*=\s*\{([^{}]*)\}\s*$',
+    ).firstMatch(output);
+    if (block == null) throw const FormatException('无法识别 launchctl 输出');
+    bool? disabled;
+    for (final line in const LineSplitter().convert(block[1]!)) {
+      if (line.trim().isEmpty) continue;
+      final entry = RegExp(
+        r'^\s*"([^"]+)"\s*=>\s*(enabled|disabled|true|false)\s*$',
+      ).firstMatch(line);
+      if (entry == null) throw const FormatException('无效的 launchctl 状态');
+      if (entry[1] == label) {
+        if (disabled != null) throw const FormatException('重复的 launchctl 状态');
+        disabled = entry[2] == 'disabled' || entry[2] == 'true';
+      }
+    }
+    return disabled ?? false;
+  }
+
+  // Null means the corresponding query failed, even if installation was confirmed.
+  Future<({bool? installed, bool? enabled, bool systemDisabled, String? error})>
+  probeDaemonAutoStart() async {
+    bool? installed;
+    const absent = (
+      installed: false,
+      enabled: false,
+      systemDisabled: false,
+      error: null,
+    );
+    try {
+      if (isMacOS) {
+        final type = await FileSystemEntity.type(
+          macosDaemonPlistPath,
+          followLinks: false,
+        );
+        if (type == FileSystemEntityType.notFound) return absent;
+        if (type != FileSystemEntityType.file) {
+          throw const DaemonException('后台服务 plist 文件异常');
+        }
+        installed = true;
+        final result = await _commandRunner('/bin/launchctl', [
+          'print-disabled',
+          'system',
+        ]);
+        if (result.exitCode != 0) {
+          throw DaemonException(
+            'launchctl (${result.exitCode}): ${result.stderr}',
+          );
+        }
+        return (
+          installed: true,
+          enabled: !launchDisabled(result.stdout.toString(), 'com.znet.daemon'),
+          systemDisabled: false,
+          error: null,
+        );
+      }
+      if (!isWindows) throw const DaemonException('当前平台不支持开机自启');
+      final result = await _commandRunner(systemCommand('sc.exe'), [
+        'qc',
+        'ZNetDaemon',
+      ]);
+      if (result.exitCode == 1060) return absent;
+      if (result.exitCode != 0) {
+        throw DaemonException('sc qc (${result.exitCode}): ${result.stderr}');
+      }
+      installed = true;
+      var mode = RegExp(
+        r'^\s*START_TYPE\s*:\s*([0-4])\b',
+        multiLine: true,
+      ).firstMatch(result.stdout.toString())?[1];
+      if (mode == null) {
+        final reg = await _commandRunner(systemCommand('reg.exe'), [
+          'query',
+          r'HKLM\SYSTEM\CurrentControlSet\Services\ZNetDaemon',
+          '/v',
+          'Start',
+        ]);
+        if (reg.exitCode == 0) {
+          mode = RegExp(
+            r'^\s*Start\s+REG_DWORD\s+0x0*([234])\s*$',
+            multiLine: true,
+            caseSensitive: false,
+          ).firstMatch(reg.stdout.toString())?[1];
+        }
+      }
+      if (!const ['2', '3', '4'].contains(mode)) {
+        throw const DaemonException('无法识别后台服务启动类型');
+      }
+      return (
+        installed: true,
+        enabled: mode == '2',
+        systemDisabled: mode == '4',
+        error: null,
+      );
+    } catch (e) {
+      return (
+        installed: installed,
+        enabled: null,
+        systemDisabled: false,
+        error: e.toString(),
+      );
+    }
+  }
+
+  Future<bool> probeDaemonDisabledForReinstall() async {
+    final state = await probeDaemonAutoStart();
+    return state.installed == true && state.enabled == false;
+  }
+
+  Future<bool> waitForServiceReadyIfExpected(
+    DaemonClient client, {
+    Duration timeout = const Duration(seconds: 5),
+    Duration pollInterval = const Duration(milliseconds: 250),
+  }) async {
+    if (isCustomEndpoint) return false;
+    try {
+      if (isMacOS) {
+        if (client is! UdsDaemonClient ||
+            !await File(macosDaemonPlistPath).exists()) {
+          return false;
+        }
+        final result = await _commandRunner('/bin/launchctl', [
+          'print',
+          'system/com.znet.daemon',
+        ]);
+        if (result.exitCode != 0) return false;
+        client.path = endpoint = macosHelperSocket;
+      } else if (isWindows) {
+        final result = await _commandRunner(systemCommand('sc.exe'), [
+          'query',
+          'ZNetDaemon',
+        ]);
+        if (result.exitCode != 0 ||
+            !RegExp(
+              r'^\s*STATE\s*:\s*[24]\b',
+              multiLine: true,
+            ).hasMatch(result.stdout.toString())) {
+          return false;
+        }
+      } else {
+        return false;
+      }
+    } on ProcessException {
+      return false;
+    }
+    final timer = Stopwatch()..start();
+    while (timer.elapsed < timeout) {
+      if (await _isAlive(
+        client,
+      ).timeout(timeout - timer.elapsed, onTimeout: () => false)) {
+        break;
+      }
+      final remaining = timeout - timer.elapsed;
+      if (remaining <= Duration.zero) break;
+      await Future<void>.delayed(
+        remaining < pollInterval ? remaining : pollInterval,
+      );
+    }
+    return true;
+  }
+
+  static const _restoreAutoStart = r'''
+restore_disabled=0
+cleanup_autostart() {
+  local rc=$?
+  trap - EXIT
+  if [[ $restore_disabled -eq 1 ]]; then
+    if ! /bin/launchctl disable system/com.znet.daemon; then
+      echo 'Failed to restore disabled auto-start state' >&2
+      exit 1
+    fi
+  fi
+  exit "$rc"
+}
+trap cleanup_autostart EXIT
+restore_disabled=1
+''';
+
   Process? _ownedProcess;
   TcpDaemonClient? _ownedTcpClient;
 
@@ -122,14 +378,12 @@ class DaemonLauncher {
   static String _shQuote(String value) =>
       "'${value.replaceAll("'", "'\\''")}'";
 
-  static String _appleScriptQuote(String value) =>
-      value.replaceAll('\\', '\\\\').replaceAll('"', '\\"');
-
   /// Script run by the single elevated shell child process on macOS.
   static String macosHelperInstallScript(
     String daemonPath,
     String configPath, {
     int? controlUid,
+    bool autoStart = true,
   }) {
     final daemon = _shQuote(daemonPath);
     final config = _shQuote(configPath);
@@ -205,7 +459,7 @@ PLIST
 chown root:wheel "\$plist"
 chmod 644 "\$plist"
 
-launchctl enable system/com.znet.daemon 2>/dev/null || true
+${autoStart ? '' : _restoreAutoStart}/bin/launchctl enable system/com.znet.daemon
 bootstrapped=0
 for ((i=0; i<6; i++)); do
   if launchctl bootstrap system "\$plist" 2>/dev/null; then
@@ -229,7 +483,10 @@ exit 1
   }
 
   /// Installs or repairs the macOS root launchd helper after one admin prompt.
-  Future<bool> installMacosHelper(DaemonClient client) async {
+  Future<bool> installMacosHelper(
+    DaemonClient client, {
+    bool? autoStart,
+  }) async {
     if (!Platform.isMacOS) return false;
     final daemonPath = _findDaemonBinary();
     if (daemonPath == null) return false;
@@ -240,6 +497,7 @@ exit 1
       final script = macosHelperInstallScript(
         daemonPath,
         configPath,
+        autoStart: autoStart ?? !await probeDaemonDisabledForReinstall(),
         controlUid: int.parse(
           (await _commandRunner('/usr/bin/id', [
             '-u',
@@ -274,8 +532,9 @@ exit 1
   /// Script run by the single elevated PowerShell child process.
   static String windowsServiceInstallScript(
     String daemonPath,
-    String configPath,
-  ) {
+    String configPath, {
+    bool autoStart = true,
+  }) {
     final daemon = _psQuote(daemonPath);
     final config = _psQuote(configPath);
     return '''
@@ -390,7 +649,7 @@ if (Test-Path -LiteralPath \$tokenPath) {
 [IO.File]::Move(\$tokenStage, \$tokenPath)
 \$binPath = '"{0}" --service --config "{1}" --socket tcp://127.0.0.1:17777' -f \$daemon, \$target
 # The default SCM account for New-Service is LocalSystem.
-New-Service -Name ZNetDaemon -BinaryPathName \$binPath -DisplayName 'z-net daemon' -StartupType Automatic | Out-Null
+New-Service -Name ZNetDaemon -BinaryPathName \$binPath -DisplayName 'z-net daemon' -StartupType ${autoStart ? 'Automatic' : 'Manual'} | Out-Null
 Invoke-Sc @('failure', 'ZNetDaemon', 'reset=', '86400', 'actions=', 'restart/5000/restart/10000/restart/30000')
 foreach (\$rule in @(
   @{ Name = 'z-net daemon (znetd)'; Program = \$daemon },
@@ -416,7 +675,10 @@ $_windowsErrorHandler
   }
 
   /// Installs or repairs the SYSTEM daemon after one UAC approval.
-  Future<bool> installWindowsService(DaemonClient client) async {
+  Future<bool> installWindowsService(
+    DaemonClient client, {
+    bool? autoStart,
+  }) async {
     if (!Platform.isWindows) return false;
     final daemonPath = _findDaemonBinary();
     if (daemonPath == null) return false;
@@ -426,7 +688,11 @@ $_windowsErrorHandler
     DaemonException? installError;
     try {
       if (await _runWindowsElevated(
-        windowsServiceInstallScript(daemonPath, configPath),
+        windowsServiceInstallScript(
+          daemonPath,
+          configPath,
+          autoStart: autoStart ?? !await probeDaemonDisabledForReinstall(),
+        ),
         passControlUserSid: true,
       )) {
         if (client is TcpDaemonClient) {
@@ -622,6 +888,32 @@ rm -rf /usr/local/libexec/znet
     );
   }
 
+  /// Keep the script as data until the elevated PowerShell receives it.
+  static String windowsElevationCommand(
+    String source, {
+    bool passControlUserSid = false,
+    String? errorLogPath,
+  }) {
+    final body = [
+      '& {\n$source\n}',
+      if (errorLogPath != null) " -ErrorLogPath '${_psQuote(errorLogPath)}'",
+    ].join();
+    final payload = base64Encode(utf8.encode(body));
+    return [
+      r"$ErrorActionPreference = 'Stop';",
+      r'$body = [Text.Encoding]::UTF8.GetString('
+          "[Convert]::FromBase64String('$payload'));",
+      if (passControlUserSid)
+        r"$body += ' -ControlUserSid ' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value;",
+      r'$encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($body));',
+      r"try { $p = Start-Process (Join-Path $PSHOME 'powershell.exe') -Verb RunAs -WindowStyle Hidden "
+          r"-PassThru -Wait -ArgumentList @('-NoProfile','-EncodedCommand',$encoded); } catch { "
+          r'for ($e = $_.Exception; $null -ne $e; $e = $e.InnerException) { '
+          r'if ($e -is [ComponentModel.Win32Exception] -and $e.NativeErrorCode -eq 1223) { exit 1223 } '
+          r'}; throw }; exit $p.ExitCode',
+    ].join();
+  }
+
   Future<bool> _runWindowsElevated(
     String source, {
     bool passControlUserSid = false,
@@ -629,27 +921,13 @@ rm -rf /usr/local/libexec/znet
   }) async {
     final tempDir = await Directory.systemTemp.createTemp('znet-service-');
     try {
-      final script = File('${tempDir.path}\\service.ps1');
       final errorLog = File('${tempDir.path}\\service-error.txt');
-      await script.writeAsBytes([0xEF, 0xBB, 0xBF, ...utf8.encode(source)]);
-      // Start-Process joins ArgumentList into one command line.
-      final scriptArgument = _psQuote('"${script.path}"');
-      final errorLogArgument = _psQuote('"${errorLog.path}"');
-      final command = [
-        r"$ErrorActionPreference = 'Stop';",
-        if (passControlUserSid)
-          r'$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value;',
-        r'try { $p = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden '
-            r"-PassThru -Wait -ArgumentList @('-NoProfile','-ExecutionPolicy',"
-            "'Bypass','-File','$scriptArgument'",
-        if (passControlUserSid) r",'-ControlUserSid',$sid",
-        if (passErrorLog) ",'-ErrorLogPath','$errorLogArgument'",
-        r'); } catch { '
-            r'for ($e = $_.Exception; $null -ne $e; $e = $e.InnerException) { '
-            r'if ($e -is [ComponentModel.Win32Exception] -and $e.NativeErrorCode -eq 1223) { exit 1223 } '
-            r'}; throw }; exit $p.ExitCode',
-      ].join();
-      final result = await _commandRunner('powershell.exe', [
+      final command = windowsElevationCommand(
+        source,
+        passControlUserSid: passControlUserSid,
+        errorLogPath: passErrorLog ? errorLog.path : null,
+      );
+      final result = await _commandRunner(systemCommand('powershell.exe'), [
         '-NoProfile',
         '-Command',
         command,
@@ -672,26 +950,22 @@ rm -rf /usr/local/libexec/znet
   }
 
   Future<bool> _runMacosElevated(String source) async {
-    final tempDir = await Directory.systemTemp.createTemp('znet-macos-helper-');
-    try {
-      final script = File('${tempDir.path}/helper.sh');
-      await script.writeAsString(source);
-      final escapedPath = _appleScriptQuote(script.path);
-      final appleScript =
-          'do shell script "/bin/bash " & quoted form of "$escapedPath" '
-          'with administrator privileges';
-      final result = await _commandRunner('osascript', ['-e', appleScript]);
-      if (result.exitCode == 0) return true;
-      final stderr = result.stderr.toString().trim();
-      if (stderr.endsWith('(-128)')) return false;
-      throw DaemonException(
-        stderr.isEmpty
-            ? 'osascript exited with code ${result.exitCode}'
-            : stderr,
-      );
-    } finally {
-      await _deleteElevationDirectory(tempDir);
-    }
+    const appleScript = '''
+on run argv
+  do shell script "/bin/bash -c " & quoted form of (item 1 of argv) with administrator privileges
+end run
+''';
+    final result = await _commandRunner('/usr/bin/osascript', [
+      '-e',
+      appleScript,
+      source,
+    ]);
+    if (result.exitCode == 0) return true;
+    final stderr = result.stderr.toString().trim();
+    if (stderr.endsWith('(-128)')) return false;
+    throw DaemonException(
+      stderr.isEmpty ? 'osascript exited with code ${result.exitCode}' : stderr,
+    );
   }
 
   Future<void> _deleteElevationDirectory(Directory tempDir) async {
@@ -749,13 +1023,13 @@ exit 0
   /// hung or crashed.
   Future<bool> emergencyResetNetworkElevated() async {
     try {
-      if (Platform.isWindows) {
+      if (isWindows) {
         return await _runWindowsElevated(
           windowsNetworkResetScript(),
           passErrorLog: false,
         );
       }
-      if (Platform.isMacOS) {
+      if (isMacOS) {
         return await _runMacosElevated(macosNetworkResetScript());
       }
       return false;
@@ -836,6 +1110,9 @@ auto_takeover = false
   Future<void> ensureRunning(DaemonClient client) async {
     if (!Platform.isWindows && !Platform.isMacOS && !Platform.isLinux) return;
     if (await _isAlive(client)) return;
+    if (!isCustomEndpoint && await waitForServiceReadyIfExpected(client)) {
+      return;
+    }
 
     final executable = _findDaemonBinary();
     if (executable == null) return;
@@ -923,40 +1200,79 @@ auto_takeover = false
   /// Stops an owned daemon or pauses takeover on an external service.
   void dispose() => unawaited(shutdownGracefully());
 
-  /// Restores the network before the app exits.
-  ///
-  /// On a TCP endpoint the daemon is asked to shut down over the control
-  /// socket and we wait for it to exit, so `znetd` can restore Windows routes
-  /// and NRPT rules before Flutter tears down. Other endpoints, or a daemon
-  /// that ignores the request, are killed.
-  Future<void> shutdownGracefully() async {
+  static Future<void> _waitUntilRestored(
+    Future<Map<String, dynamic>> Function() status,
+  ) async {
+    final elapsed = Stopwatch()..start();
+    while (elapsed.elapsed < const Duration(seconds: 45)) {
+      final current = await status();
+      final error = current['restore_error'];
+      if (error != null || current['phase'] == 'restore-failed') {
+        throw DaemonException('网络恢复失败 ${error ?? ''}');
+      }
+      if (current['takeover'] == false &&
+          (current['phase'] == 'paused' || current['phase'] == 'stopped')) {
+        return;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+    }
+    throw TimeoutException('等待后台服务恢复网络超时');
+  }
+
+  /// A runtime-only pause preserves auto_takeover for the next launch.
+  static Future<void> stopOwnedDaemon(
+    Future<Object?> Function(String) request, {
+    bool forUpdate = false,
+  }) async {
+    try {
+      await request('pause-takeover');
+      await _waitUntilRestored(
+        () async => DaemonProtocol.object(await request('status')),
+      );
+    } catch (_) {
+      // An update requires positive confirmation. On normal exit an older
+      // daemon can still restore on shutdown within the longer exit window.
+      if (forUpdate) rethrow;
+    }
+    await request('shutdown');
+  }
+
+  Future<void> shutdownGracefully({bool forUpdate = false}) async {
     final process = _ownedProcess;
     final tcpClient = _ownedTcpClient;
-    _ownedProcess = null;
-    _ownedTcpClient = null;
     if (process == null) {
       try {
-        await createDaemonClient(
+        final client = createDaemonClient(
           endpoint,
           timeout: const Duration(seconds: 2),
-        ).setTakeover(false);
+        );
+        await client.setTakeover(false);
+        if (forUpdate) await _waitUntilRestored(client.status);
       } catch (_) {
+        if (forUpdate) rethrow;
         // The external service may already be stopped.
       }
       return;
     }
-    if (tcpClient == null) {
-      process.kill();
-      return;
+    final request = tcpClient?.request ?? UdsDaemonClient(endpoint).request;
+    try {
+      await stopOwnedDaemon(
+        (command) => request(command, const {}, const Duration(seconds: 3)),
+        forUpdate: forUpdate,
+      );
+    } catch (_) {
+      if (forUpdate) rethrow;
+      // Shutdown may close the socket before the response arrives.
     }
     try {
-      await tcpClient.request('shutdown', const {}, const Duration(seconds: 2));
-      await process.exitCode.timeout(const Duration(seconds: 6));
-    } catch (_) {
+      await process.exitCode.timeout(const Duration(seconds: 45));
+    } on TimeoutException {
+      if (forUpdate) rethrow;
       process.kill();
-    } finally {
-      tcpClient.runtimeToken = null;
     }
+    tcpClient?.runtimeToken = null;
+    _ownedProcess = null;
+    _ownedTcpClient = null;
   }
 
   Future<bool> _isAlive(DaemonClient client) async {

@@ -15,7 +15,7 @@
 //! 也可以是 EasyTier 虚拟 Socket，协议代码一行都不用改。
 
 use super::session::{SessionTasks, INBOUND_FRAMES};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, RwLock};
 
 use rustls::pki_types::ServerName;
 use sha2::{Digest, Sha256};
@@ -225,7 +225,7 @@ impl AnyTlsClient {
             let _ = bridge_done.send(result);
         });
 
-        let config = self.tls_config()?;
+        let config = self.tls_config().await?;
         let server_name = ServerName::try_from(self.sni.clone())
             .map_err(|_| NetError::Config(format!("invalid anytls SNI {:?}", self.sni)))?;
         let connector = TlsConnector::from(config);
@@ -251,95 +251,9 @@ impl AnyTlsClient {
         Ok((tls, tasks, bridge_shutdown))
     }
 
-    fn tls_config(&self) -> NetResult<Arc<rustls::ClientConfig>> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let mut config = if self.skip_cert_verify {
-            insecure_config(provider)
-        } else {
-            secure_config(provider)?
-        };
-        config.alpn_protocols = self
-            .alpn
-            .iter()
-            .map(|protocol| protocol.as_bytes().to_vec())
-            .collect();
-        Ok(Arc::new(config))
+    async fn tls_config(&self) -> NetResult<Arc<rustls::ClientConfig>> {
+        crate::tls::async_client_config(self.skip_cert_verify, &self.alpn).await
     }
-}
-
-/// 跳过证书校验的配置（仅供显式 `skip-cert-verify` 的节点使用）。
-fn insecure_config(provider: Arc<rustls::crypto::CryptoProvider>) -> rustls::ClientConfig {
-    #[derive(Debug)]
-    struct NoVerify(Arc<rustls::crypto::CryptoProvider>);
-
-    impl rustls::client::danger::ServerCertVerifier for NoVerify {
-        fn verify_server_cert(
-            &self,
-            _end_entity: &rustls::pki_types::CertificateDer<'_>,
-            _intermediates: &[rustls::pki_types::CertificateDer<'_>],
-            _server_name: &rustls::pki_types::ServerName<'_>,
-            _ocsp: &[u8],
-            _now: rustls::pki_types::UnixTime,
-        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-            Ok(rustls::client::danger::ServerCertVerified::assertion())
-        }
-
-        fn verify_tls12_signature(
-            &self,
-            _message: &[u8],
-            _cert: &rustls::pki_types::CertificateDer<'_>,
-            _dss: &rustls::DigitallySignedStruct,
-        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-        }
-
-        fn verify_tls13_signature(
-            &self,
-            _message: &[u8],
-            _cert: &rustls::pki_types::CertificateDer<'_>,
-            _dss: &rustls::DigitallySignedStruct,
-        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-        }
-
-        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-            self.0.signature_verification_algorithms.supported_schemes()
-        }
-    }
-
-    rustls::ClientConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()
-        .expect("ring provider supports the default protocol versions")
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(NoVerify(provider)))
-        .with_no_client_auth()
-}
-
-/// 使用系统根证书的配置。
-fn secure_config(provider: Arc<rustls::crypto::CryptoProvider>) -> NetResult<rustls::ClientConfig> {
-    static NATIVE_ROOTS: OnceLock<Result<Arc<rustls::RootCertStore>, String>> = OnceLock::new();
-    let roots = NATIVE_ROOTS
-        .get_or_init(|| {
-            let mut roots = rustls::RootCertStore::empty();
-            for cert in rustls_native_certs::load_native_certs().certs {
-                // 个别坏证书不应让整条线路不可用。
-                let _ = roots.add(cert);
-            }
-            if roots.is_empty() {
-                return Err(
-                    "no native root certificates found; self-signed nodes need skip-cert-verify"
-                        .into(),
-                );
-            }
-            Ok(Arc::new(roots))
-        })
-        .as_ref()
-        .map_err(|err| NetError::Config(err.clone()))?;
-    Ok(rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|err| NetError::Config(format!("tls protocol versions: {err}")))?
-        .with_root_certificates(Arc::clone(roots))
-        .with_no_client_auth())
 }
 
 /// 把目标编码成 SOCKS5 风格地址（`ATYP + addr + port(BE)`）。
@@ -381,11 +295,13 @@ mod tests {
 
     #[tokio::test]
     async fn cancelling_tls_setup_closes_the_underlying_transport() {
+        let transport = Arc::new(znet_transport::MockTransport::new());
+        let endpoint = Endpoint::loopback(8443);
+        let mut listener = transport.listen(endpoint).await.unwrap();
+        let client = AnyTlsClient::new(transport, endpoint, "secret");
+        // 首次加载系统根证书不计入取消握手的时限。
+        client.tls_config().await.unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            let transport = Arc::new(znet_transport::MockTransport::new());
-            let endpoint = Endpoint::loopback(8443);
-            let mut listener = transport.listen(endpoint).await.unwrap();
-            let client = AnyTlsClient::new(transport, endpoint, "secret");
             let setup = tokio::spawn(async move {
                 client
                     .connect(&Target::Ip("192.0.2.1:443".parse().unwrap()))

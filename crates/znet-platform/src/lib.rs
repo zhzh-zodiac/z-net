@@ -82,6 +82,11 @@ pub fn emergency_reset_commands() -> Vec<SystemCommand> {
 
 /// 按当前编译目标平台执行无状态强制网络还原。
 pub fn emergency_reset_network(runner: &mut dyn CommandRunner) -> NetworkResetReport {
+    #[cfg(target_os = "macos")]
+    {
+        macos::emergency_reset(runner)
+    }
+    #[cfg(not(target_os = "macos"))]
     run_best_effort(&emergency_reset_commands(), runner)
 }
 

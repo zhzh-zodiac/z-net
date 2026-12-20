@@ -222,6 +222,39 @@ void main() {
     });
   }
 
+  test(
+    'owned daemon waits for restoration without persisting takeover',
+    () async {
+      final commands = <String>[];
+      var polls = 0;
+      await DaemonLauncher.stopOwnedDaemon((command) async {
+        commands.add(command);
+        if (command == 'status') {
+          return ++polls == 1
+              ? {'phase': 'restoring', 'takeover': false}
+              : {'phase': 'paused', 'takeover': false};
+        }
+        return {};
+      });
+      expect(commands, ['pause-takeover', 'status', 'status', 'shutdown']);
+    },
+  );
+
+  test(
+    'failed restoration keeps the owned daemon available for retry',
+    () async {
+      final commands = <String>[];
+      await expectLater(
+        DaemonLauncher.stopOwnedDaemon((command) async {
+          commands.add(command);
+          return {'phase': 'restore-failed', 'restore_error': 'NRPT'};
+        }, forUpdate: true),
+        throwsA(isA<DaemonException>()),
+      );
+      expect(commands, ['pause-takeover', 'status']);
+    },
+  );
+
   test('external TCP daemon receives pause request on graceful exit', () async {
     final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     final received = <String>[];
@@ -283,4 +316,203 @@ void main() {
     expect(mac, contains('route -n delete -net 0.0.0.0/1'));
     expect(mac, contains('dscacheutil -flushcache'));
   });
+
+  test('manual installs restore disabled even on failing exits', () async {
+    final script = DaemonLauncher.macosHelperInstallScript(
+      'bin',
+      'cfg',
+      autoStart: false,
+    );
+    final start = script.indexOf('restore_disabled=0');
+    final enable = script.indexOf(
+      '/bin/launchctl enable system/com.znet.daemon\n',
+    );
+    expect(start, greaterThan(0));
+    expect(
+      script.indexOf('trap cleanup_autostart EXIT'),
+      inInclusiveRange(start, enable - 1),
+    );
+    expect(enable, lessThan(script.indexOf('launchctl bootstrap')));
+    expect(
+      script,
+      contains('if ! /bin/launchctl disable system/com.znet.daemon; then'),
+    );
+    expect(
+      DaemonLauncher.macosHelperInstallScript('bin', 'cfg'),
+      isNot(contains('cleanup_autostart')),
+    );
+    expect(
+      DaemonLauncher.windowsServiceInstallScript(
+        'bin',
+        'cfg',
+        autoStart: false,
+      ),
+      contains('-StartupType Manual'),
+    );
+    expect(
+      DaemonLauncher.windowsServiceInstallScript('bin', 'cfg'),
+      contains('-StartupType Automatic'),
+    );
+    if (Platform.isWindows) return;
+    final trap = script
+        .substring(start, enable)
+        .replaceAll('/bin/launchctl disable system/com.znet.daemon', 'restore');
+    for (final end in ['exit 0', 'false', 'exit 9']) {
+      final result = await Process.run('/bin/bash', [
+        '-c',
+        'set -eu\nrestore() { echo restored; }\n$trap\n$end',
+      ]);
+      expect(result.stdout, 'restored\n');
+      expect(
+        result.exitCode,
+        end == 'exit 0'
+            ? 0
+            : end == 'false'
+            ? 1
+            : 9,
+      );
+    }
+    final failure = await Process.run('/bin/bash', [
+      '-c',
+      'restore() { return 1; }\n$trap\nexit 0',
+    ]);
+    expect(failure.exitCode, 1);
+    expect(failure.stderr, contains('Failed to restore'));
+  });
+
+  test('fixed inline elevation, cancellation and errors', () async {
+    for (final mac in [true, false]) {
+      var code = 0;
+      var error = '';
+      var enabled = true;
+      final launcher = DaemonLauncher(
+        endpoint: '',
+        isMacOS: mac,
+        isWindows: !mac,
+        environment: {},
+        commandRunner: (cmd, args) async {
+          if (mac) {
+            expect(cmd, '/usr/bin/osascript');
+            expect(args.first, '-e');
+            final expected =
+                'test -f /Library/LaunchDaemons/com.znet.daemon.plist && /bin/launchctl ${enabled ? "enable" : "disable"} system/com.znet.daemon';
+            expect(
+              DaemonLauncher.macosHelperSetAutoStartCommand(enabled: enabled),
+              expected,
+            );
+            expect(
+              args.last,
+              'do shell script "/bin/bash -c \'$expected\'" with administrator privileges',
+            );
+          } else {
+            expect(
+              cmd,
+              r'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe',
+            );
+            expect(args.take(2), ['-NoProfile', '-Command']);
+            expect(args.last, contains(enabled ? "'auto'" : "'demand'"));
+            expect(args.last, contains(r'exit $p.ExitCode'));
+            expect(args.last, contains('NativeErrorCode -eq 1223'));
+            expect(args.last, contains('exit 1223'));
+            expect(args.last, isNot(contains('.ps1')));
+          }
+          return ProcessResult(1, code, '', error);
+        },
+      );
+      expect(await launcher.setDaemonAutoStart(enabled: enabled), true);
+      enabled = false;
+      code = mac ? 1 : 1223;
+      error = 'cancelled (-128)\n';
+      expect(await launcher.setDaemonAutoStart(enabled: enabled), false);
+      code = 5;
+      error = '(-128) extra';
+      await expectLater(
+        launcher.setDaemonAutoStart(enabled: enabled),
+        throwsA(isA<DaemonException>()),
+      );
+    }
+  });
+
+  test(
+    'Windows pending and running reserve endpoint even at timeout',
+    () async {
+      for (final state in [1, 2, 4, 1060]) {
+        final launcher = DaemonLauncher(
+          endpoint: 'tcp',
+          isWindows: true,
+          commandRunner: (cmd, args) async {
+            expect(args, ['query', 'ZNetDaemon']);
+            return ProcessResult(
+              1,
+              state == 1060 ? 1060 : 0,
+              ' STATE : $state',
+              '',
+            );
+          },
+        );
+        final client = _ProbeClient();
+        expect(
+          await launcher.waitForServiceReadyIfExpected(
+            client,
+            timeout: Duration.zero,
+          ),
+          [2, 4].contains(state),
+        );
+        expect(client.calls, 0);
+      }
+    },
+  );
+
+  test(
+    'loaded macOS service owns socket through timeout and ensureRunning',
+    () async {
+      final dir = Directory.systemTemp.createTempSync('znet-wait-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final plist = File('${dir.path}/service.plist')..createSync();
+      var loaded = false;
+      var queries = 0;
+      DaemonLauncher launcher({bool custom = false}) => DaemonLauncher(
+        endpoint: 'initial',
+        isMacOS: true,
+        isCustomEndpoint: custom,
+        macosDaemonPlistPath: plist.path,
+        commandRunner: (cmd, args) async {
+          queries++;
+          expect(args, ['print', 'system/com.znet.daemon']);
+          return ProcessResult(1, loaded ? 0 : 1, '', '');
+        },
+      );
+      final client = _ProbeClient();
+      final app = launcher();
+      expect(await app.waitForServiceReadyIfExpected(client), false);
+      loaded = true;
+      expect(
+        await launcher(custom: true).waitForServiceReadyIfExpected(client),
+        false,
+      );
+      expect(queries, 1);
+      expect(client.path, 'initial');
+      expect(
+        await app.waitForServiceReadyIfExpected(client, timeout: Duration.zero),
+        true,
+      );
+      expect(client.path, DaemonLauncher.macosHelperSocket);
+      expect(app.endpoint, client.path);
+      await launcher().ensureRunning(client);
+      expect(client.calls, 2);
+      expect(queries, 3);
+      await app.ensureRunning(client);
+      expect(queries, 3);
+    },
+  );
+}
+
+class _ProbeClient extends UdsDaemonClient {
+  _ProbeClient() : super('initial');
+  int calls = 0;
+  @override
+  Future<Map<String, dynamic>> status() async {
+    if (++calls < 2) throw const DaemonException('starting');
+    return {};
+  }
 }

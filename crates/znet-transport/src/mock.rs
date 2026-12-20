@@ -55,7 +55,7 @@ impl MockState {
     fn alloc_client_addr(&mut self) -> SocketAddr {
         let port = self.next_client_port.max(40_000);
         // 40000..=65535 循环；真实测试里不可能用尽。
-        self.next_client_port = if port >= u16::MAX { 40_000 } else { port + 1 };
+        self.next_client_port = if port == u16::MAX { 40_000 } else { port + 1 };
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
     }
 

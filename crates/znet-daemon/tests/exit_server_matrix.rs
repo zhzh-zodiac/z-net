@@ -11,11 +11,11 @@
 //! - 上游 `split_conn() == None` 时必须在**成功应答之前**回 SOCKS5 失败码，
 //!   不能“先回 `0x00` 再断开”制造假成功。
 //!
-//! 所有监听端口都是 `127.0.0.1:0` 动态分配，进程内链路用 `MockTransport`
+//! 真实监听端口由 `127.0.0.1:0` 动态分配，进程内目标用 `MockTransport`
 //! 的独立虚拟网，因此并发跑 `cargo test` 不会冲突。
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -89,7 +89,10 @@ async fn echo_roundtrip(conn: &mut BoxStreamConn, payload: &[u8]) {
 
 /// 在 mock 虚拟网上起一个回显服务端，返回真实绑定地址与任务句柄。
 async fn mock_echo_server(mock: &MockTransport) -> (SocketAddr, JoinHandle<()>) {
-    let mut listener = mock.listen_addr(loopback_port0()).await.expect("bind echo");
+    let mut listener = mock
+        .listen_addr(([192, 0, 2, 9], 0).into())
+        .await
+        .expect("bind echo");
     let addr = local_addr(&listener);
     let task = tokio::spawn(async move {
         loop {
@@ -205,6 +208,60 @@ fn domain(host: &str, port: u16) -> Target {
 // ============================================== 场景 A1：Direct 出站
 
 #[tokio::test]
+async fn shared_direct_rejects_local_addresses_even_after_dns() {
+    let mock = Arc::new(MockTransport::new());
+    let mut router = LineRouter::new();
+    let local: SocketAddr = "127.0.0.2:8000".parse().unwrap();
+    let metadata: SocketAddr = "169.254.169.254:80".parse().unwrap();
+    let _local = mock.listen_addr(local).await.unwrap();
+    let _metadata = mock.listen_addr(metadata).await.unwrap();
+    router.insert(
+        "direct",
+        Line::Direct {
+            transport: mock.clone(),
+            resolver: Some(Arc::new(StaticHostResolver::new([(
+                "internal.test".into(),
+                metadata.ip(),
+            )]))),
+        },
+    );
+    let (addr, server) = spawn_exit_on_mock(
+        &mock,
+        router,
+        "direct",
+        Arc::new(ConnectionRegistry::new()),
+        &[],
+    )
+    .await;
+    let client = Socks5Client::no_auth(mock, Endpoint::direct(addr));
+    for target in [
+        Target::Ip(local),
+        Target::Ip(metadata),
+        domain("internal.test", 80),
+    ] {
+        assert!(tokio::time::timeout(IO_TIMEOUT, client.connect(&target))
+            .await
+            .unwrap()
+            .is_err());
+    }
+    server.abort();
+}
+
+#[test]
+fn http_line_preserves_proxy_tls_setting() {
+    let mut http = znet_core::HttpOutbound::new("proxy", Endpoint::loopback(8443));
+    for tls in [false, true] {
+        http.tls = tls;
+        let line = Line::from_outbound(
+            Arc::new(MockTransport::new()),
+            &znet_core::Outbound::Http(http.clone()),
+        )
+        .unwrap();
+        assert!(matches!(line, Line::Http { tls: enabled, .. } if enabled == tls));
+    }
+}
+
+#[tokio::test]
 async fn direct_outbound_roundtrips_and_records_traffic() {
     let mock = MockTransport::new();
     let (echo_addr, echo_task) = mock_echo_server(&mock).await;
@@ -217,7 +274,7 @@ async fn direct_outbound_roundtrips_and_records_traffic() {
             transport: Arc::clone(&transport),
             resolver: Some(Arc::new(StaticHostResolver::new([(
                 "echo.matrix".to_string(),
-                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                echo_addr.ip(),
             )]))),
         },
     );
@@ -941,7 +998,7 @@ async fn unsplittable_upstream_is_rejected_before_success_reply() {
     read_exact_stream(&mut client, &mut method).await;
     assert_eq!(method, [5, 0], "exit must accept no-auth");
 
-    let mut request = vec![5, 1, 0, 1, 127, 0, 0, 1];
+    let mut request = vec![5, 1, 0, 1, 192, 0, 2, 9];
     request.extend_from_slice(&echo_addr.port().to_be_bytes());
     client
         .write_all(&request)

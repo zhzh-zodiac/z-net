@@ -501,7 +501,7 @@ pub async fn scheduled_refresh(state: std::sync::Arc<DaemonState>) {
                     .subscriptions()
                     .get(&sub.id)
                     .map(|c| c.fetched_at_millis),
-                crate::pipeline::now_millis() as i64,
+                crate::pipeline::now_millis(),
             ) {
                 continue;
             }

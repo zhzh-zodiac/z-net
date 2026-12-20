@@ -371,8 +371,12 @@ impl Runtime {
         let process = if config.daemon.process_matching {
             #[cfg(target_os = "windows")]
             let resolver: Arc<dyn ProcessResolver> =
-                Arc::new(znet_platform::windows::WindowsProcessResolver::new(
-                    Arc::new(znet_platform::windows::SystemIpHelper),
+                Arc::new(znet_platform::CachedProcessResolver::new(
+                    Arc::new(znet_platform::windows::WindowsProcessResolver::new(
+                        Arc::new(znet_platform::windows::SystemIpHelper),
+                    )),
+                    std::time::Duration::from_secs(3),
+                    1024,
                 ));
             #[cfg(not(target_os = "windows"))]
             let resolver: Arc<dyn ProcessResolver> = Arc::new(MacProcessResolver::new());
@@ -712,9 +716,12 @@ impl ProxyHttpProber {
     }
 }
 impl Prober for ProxyHttpProber {
+    fn limit(&self) -> Option<&tokio::sync::Semaphore> {
+        Some(&self.limit)
+    }
+
     fn probe<'a>(&'a self, node: &'a str) -> BoxFuture<'a, NetResult<std::time::Duration>> {
         Box::pin(async move {
-            let _permit = self.limit.acquire().await.map_err(|_| NetError::Closed)?;
             let line = self
                 .lines
                 .get(node)
@@ -865,8 +872,7 @@ mod tests {
     }
 
     fn config() -> ZnetConfig {
-        let toml = format!(
-            r#"
+        let toml = r#"
 [network]
 instance_name = "test"
 network_name = "net"
@@ -899,9 +905,8 @@ port = 1080
 name = "atrust"
 port = 1081
 upstream_outbound = "atrust"
-"#
-        );
-        ZnetConfig::parse(&toml).unwrap()
+"#;
+        ZnetConfig::parse(toml).unwrap()
     }
 
     #[test]

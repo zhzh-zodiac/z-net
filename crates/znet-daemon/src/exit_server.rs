@@ -105,6 +105,20 @@ async fn reply(conn: &mut BoxStreamConn, code: u8) -> io::Result<()> {
     conn.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]).await
 }
 
+fn check_shared_direct(ip: IpAddr) -> znet_core::NetResult<()> {
+    let ip = ip.to_canonical();
+    let link_local = match ip {
+        IpAddr::V4(ip) => ip.is_link_local(),
+        IpAddr::V6(ip) => ip.is_unicast_link_local(),
+    };
+    if ip.is_loopback() || ip.is_unspecified() || link_local {
+        return Err(znet_core::NetError::InvalidTarget(
+            "shared direct exit rejects local addresses".into(),
+        ));
+    }
+    Ok(())
+}
+
 async fn request(conn: &mut BoxStreamConn) -> io::Result<(u8, Target)> {
     let mut header = [0; 4];
     read_exact(conn, &mut header).await?;
@@ -151,10 +165,7 @@ async fn request(conn: &mut BoxStreamConn) -> io::Result<(u8, Target)> {
     let port = u16::from_be_bytes(port);
     let target = match ip {
         Some(ip) => Target::Ip(SocketAddr::new(ip, port)),
-        None => Target::Domain {
-            host: name.unwrap(),
-            port,
-        },
+        None => Target::domain(name.unwrap(), port).map_err(|_| io::ErrorKind::InvalidData)?,
     };
     Ok((header[1], target))
 }
@@ -205,7 +216,7 @@ async fn serve_routed_connection(
     })
     .await??;
     if command == CMD_UDP_ASSOCIATE {
-        return serve_udp(client, peer, target, router, exit, udp).await;
+        return serve_udp(client, peer, target, router, exit, udp, deadline).await;
     }
     let dial_started = std::time::Instant::now();
     let router = router.read().unwrap().clone();
@@ -219,7 +230,10 @@ async fn serve_routed_connection(
     let dial = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Ok(()),
-        result = router.router.dial_before(Some(&exit.outbound), &target, deadline) => result,
+        result = tokio::time::timeout_at(
+            deadline,
+            router.router.dial_shared(&exit.outbound, &target, check_shared_direct),
+        ) => result.map_err(io::Error::from).and_then(|r| r.map_err(io::Error::other)),
     };
     let upstream = match dial {
         Ok((_, conn)) => conn,
@@ -309,6 +323,7 @@ async fn serve_udp(
     router: SharedRouter,
     exit: &RoutedExit,
     udp: UdpRelay,
+    deadline: tokio::time::Instant,
 ) -> io::Result<()> {
     if !router
         .read()
@@ -316,24 +331,24 @@ async fn serve_udp(
         .router
         .supports_udp(Some(&exit.outbound))
     {
-        reply(&mut client, 7).await?;
+        tokio::time::timeout_at(deadline, reply(&mut client, 7)).await??;
         return Err(io::ErrorKind::Unsupported.into());
     }
     let Target::Ip(expected) = target else {
-        return reply(&mut client, 2).await;
+        return tokio::time::timeout_at(deadline, reply(&mut client, 2)).await?;
     };
     if !expected.ip().is_unspecified() && expected.ip() != peer {
-        return reply(&mut client, 2).await;
+        return tokio::time::timeout_at(deadline, reply(&mut client, 2)).await?;
     }
     let Ok(_permit) = exit.udp_limits.associations.try_acquire() else {
-        return reply(&mut client, 1).await;
+        return tokio::time::timeout_at(deadline, reply(&mut client, 1)).await?;
     };
-    let relay = tokio::time::timeout(HANDSHAKE_TIMEOUT, udp.transport.bind_udp(udp.bind)).await;
-    let Ok(Ok(relay)) = relay else {
-        return reply(&mut client, 1).await;
+    let relay = tokio::time::timeout_at(deadline, udp.transport.bind_udp(udp.bind)).await?;
+    let Ok(relay) = relay else {
+        return tokio::time::timeout_at(deadline, reply(&mut client, 1)).await?;
     };
     let Some(local) = relay.local_endpoint().filter(|local| local.port() != 0) else {
-        return reply(&mut client, 1).await;
+        return tokio::time::timeout_at(deadline, reply(&mut client, 1)).await?;
     };
     let ip = if local.ip().is_unspecified() {
         udp.bind.ip()
@@ -357,7 +372,7 @@ async fn serve_udp(
     };
     tokio::select! {
         _ = cancel.cancelled() => return Ok(()),
-        result = client.write_all(&response) => result?,
+        result = tokio::time::timeout_at(deadline, client.write_all(&response)) => result??,
     }
 
     let mut control = [0; 1];
@@ -522,9 +537,10 @@ async fn relay_udp_target(
         Target::Domain { port, .. } => SocketAddr::from(([0, 0, 0, 0], *port)),
     };
     let endpoint = Endpoint::direct(logical_dest);
-    let (_, mut upstream) = tokio::time::timeout(
+    let (_, line) = router.udp_line(Some(&outbound)).map_err(io::Error::other)?;
+    let mut upstream = tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
-        router.dial_udp_target(Some(&outbound), &target, logical_dest),
+        line.connect_udp_filtered(&target, logical_dest, Some(check_shared_direct)),
     )
     .await?
     .map_err(io::Error::other)?;
@@ -1282,6 +1298,160 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shared_direct_filters_literals_and_dns_for_tcp_and_udp_only() {
+        for raw in [
+            "127.0.0.1",
+            "127.42.1.2",
+            "::1",
+            "0.0.0.0",
+            "::",
+            "169.254.169.254",
+            "fe80::1",
+            "febf::2",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.1.1",
+            "::ffff:0.0.0.0",
+        ] {
+            let ip: IpAddr = raw.parse().unwrap();
+            let mock = Arc::new(MockTransport::new());
+            let addr = SocketAddr::new(ip, 8080);
+            let _listener = mock.listen_addr(addr).await.unwrap();
+            let mut router = LineRouter::new();
+            router.insert(
+                "alias",
+                Line::Direct {
+                    transport: mock,
+                    resolver: Some(Arc::new(znet_transport::StaticHostResolver::new([(
+                        "host.test".into(),
+                        ip,
+                    )]))),
+                },
+            );
+            for target in [Target::Ip(addr), Target::domain("host.test", 8080).unwrap()] {
+                assert!(
+                    matches!(
+                        router
+                            .dial_shared("alias", &target, check_shared_direct)
+                            .await,
+                        Err(znet_core::NetError::InvalidTarget(_))
+                    ),
+                    "{target} -> {ip}"
+                );
+                let (tx, rx) = mpsc::channel(1);
+                drop(tx);
+                let (responses, _) = mpsc::channel(1);
+                let result = relay_udp_target(
+                    Arc::new(router.clone()),
+                    "alias".into(),
+                    target,
+                    Endpoint::loopback(1),
+                    rx,
+                    responses,
+                )
+                .await;
+                assert!(result.unwrap_err().to_string().contains("shared direct"));
+            }
+            // 普通本机线路仍然能够连接同一目标。
+            router.dial(Some("alias"), &Target::Ip(addr)).await.unwrap();
+            router.dial_udp(Some("alias"), addr).await.unwrap();
+        }
+        for allowed in ["192.0.2.1", "192.168.1.1", "fec0::1", "fd00::1"] {
+            check_shared_direct(allowed.parse().unwrap()).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn socks_request_rejects_domain_controls() {
+        let net = MockTransport::new();
+        let addr = "127.0.0.1:8080".parse().unwrap();
+        let mut listener = net.listen_addr(addr).await.unwrap();
+        for byte in [b'\r', b'\n', 0, 1, b' ', b'\t', 127] {
+            let mut client = net.dial_addr(addr).await.unwrap();
+            let (mut conn, _) = listener.accept().await.unwrap();
+            client
+                .write_all(&[5, 1, 0, 3, 2, b'a', byte, 0, 80])
+                .await
+                .unwrap();
+            assert_eq!(
+                request(&mut conn).await.unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
+
+    struct Stalled;
+    impl Transport for Stalled {
+        fn name(&self) -> &str {
+            "stalled"
+        }
+        fn dial(&self, _: Endpoint) -> BoxFuture<'_, znet_core::NetResult<BoxStreamConn>> {
+            unreachable!()
+        }
+        fn listen(&self, _: Endpoint) -> BoxFuture<'_, znet_core::NetResult<BoxStreamAcceptor>> {
+            unreachable!()
+        }
+        fn bind_udp(&self, _: Endpoint) -> BoxFuture<'_, znet_core::NetResult<BoxDatagram>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn udp_handshake_deadline_covers_bind_and_both_reply_paths() {
+        let net = Arc::new(MockTransport::new());
+        let mut router = LineRouter::new();
+        router.insert("direct", Line::direct_with_dns_list(net.clone(), vec![]));
+        let exit = RoutedExit {
+            id: "test".into(),
+            outbound: "direct".into(),
+            registry: Arc::new(ConnectionRegistry::new()),
+            udp_limits: UdpLimits::default(),
+        };
+        let addr = "127.0.0.1:8080".parse().unwrap();
+        let mut listener = net.listen_addr(addr).await.unwrap();
+        for phase in ["bind", "success", "reject"] {
+            let _client = net.dial_addr(addr).await.unwrap();
+            let (mut conn, _) = listener.accept().await.unwrap();
+            // 填满 mock 双工流，让握手回包无法完成。
+            let _ = tokio::time::timeout(
+                Duration::from_millis(1),
+                conn.write_all(&vec![0; 1024 * 1024]),
+            )
+            .await
+            .unwrap_err();
+            let target = if phase == "reject" {
+                "192.0.2.1:1"
+            } else {
+                "0.0.0.0:0"
+            };
+            let udp = UdpRelay {
+                transport: if phase == "bind" {
+                    Arc::new(Stalled)
+                } else {
+                    net.clone()
+                },
+                bind: Endpoint::loopback(0),
+            };
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(20);
+            let result = tokio::time::timeout(
+                Duration::from_secs(1),
+                serve_udp(
+                    conn,
+                    addr.ip(),
+                    Target::Ip(target.parse().unwrap()),
+                    test_router(router.clone()),
+                    &exit,
+                    udp,
+                    deadline,
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            assert!(exit.registry.snapshot().is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn pending_tcp_setup_is_registered_and_can_be_cancelled_or_timed_out() {
         for cancel in [false, true] {
             tokio::time::timeout(Duration::from_secs(3), async {
@@ -1673,7 +1843,7 @@ mod tests {
 
             // MockTransport keeps port registrations after listener drop.
             let mesh = Arc::new(MeshMock(MockTransport::new()));
-            let target_addr: SocketAddr = "127.0.0.1:34567".parse().unwrap();
+            let target_addr: SocketAddr = "192.0.2.9:34567".parse().unwrap();
             let mut echo = outbound.listen_addr(target_addr).await.unwrap();
             let echo_task = tokio::spawn(async move {
                 let (mut conn, _) = echo.accept().await.unwrap();
@@ -1707,7 +1877,7 @@ mod tests {
     #[tokio::test]
     async fn routed_socks5_and_peer_acl() {
         let mock = MockTransport::new();
-        let echo_addr: SocketAddr = "127.0.0.1:34569".parse().unwrap();
+        let echo_addr: SocketAddr = "192.0.2.9:34569".parse().unwrap();
         let proxy_addr: SocketAddr = "127.0.0.1:34568".parse().unwrap();
         let mut echo = mock.listen_addr(echo_addr).await.unwrap();
         let echo_task = tokio::spawn(async move {
@@ -1795,7 +1965,7 @@ mod tests {
                 continue;
             }
             client
-                .write_all(&[5, 1, 0, 1, 127, 0, 0, 1, 135, 9])
+                .write_all(&[5, 1, 0, 1, 192, 0, 2, 9, 135, 9])
                 .await
                 .unwrap();
             let mut reply_bytes = [0; 10];
@@ -1814,7 +1984,7 @@ mod tests {
     #[tokio::test]
     async fn socks5_ipv4_and_domain_connect_echo() {
         let mock = MockTransport::new();
-        let echo_addr: SocketAddr = "127.0.0.1:34567".parse().unwrap();
+        let echo_addr: SocketAddr = "192.0.2.9:34567".parse().unwrap();
         let mut echo = mock.listen_addr(echo_addr).await.unwrap();
         let echo_task = tokio::spawn(async move {
             loop {
@@ -1840,8 +2010,8 @@ mod tests {
             Line::Direct {
                 transport,
                 resolver: Some(Arc::new(znet_transport::StaticHostResolver::new([(
-                    "localhost".into(),
-                    Ipv4Addr::LOCALHOST.into(),
+                    "echo.test".into(),
+                    echo_addr.ip(),
                 )]))),
             },
         );
@@ -1860,10 +2030,10 @@ mod tests {
             let mut request = vec![5, 1, 0];
             if domain {
                 request.extend_from_slice(&[3, 9]);
-                request.extend_from_slice(b"localhost");
+                request.extend_from_slice(b"echo.test");
             } else {
                 request.push(1);
-                request.extend_from_slice(&[127, 0, 0, 1]);
+                request.extend_from_slice(&[192, 0, 2, 9]);
             }
             request.extend_from_slice(&echo_addr.port().to_be_bytes());
             client.write_all(&request).await.unwrap();

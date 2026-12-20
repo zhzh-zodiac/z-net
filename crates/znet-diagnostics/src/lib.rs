@@ -534,9 +534,11 @@ impl Path {
     }
 }
 
+type RoutedPath = (Arc<str>, Option<Arc<str>>, bool, Path);
+
 #[derive(Default)]
 struct ClientPaths {
-    routed: Option<(Arc<str>, Option<Arc<str>>, bool, Path)>,
+    routed: Option<RoutedPath>,
     cone: Option<(u64, Path)>,
 }
 
@@ -747,7 +749,7 @@ impl Store {
         let process: String = process.chars().take(128).collect();
         let at = window.last_seen.max(self.window_index * WINDOW);
         self.signal(
-            AlertCode::UdpPortSpray, scope.clone(), at, true, true, None,
+            (AlertCode::UdpPortSpray, scope.clone()), at, true, true, None,
             Some(format!(
                 "Direct UDP to {} from {process}: {} datagrams rejected across {ports}{suffix} destination ports",
                 key.target, window.rejected
@@ -811,8 +813,7 @@ impl Store {
                     && (immediate || matches!(counter, Counter::PendingLimit | Counter::PoolNoIdle))
                 {
                     self.signal(
-                        ConePoolPressure,
-                        "udp".into(),
+                        (ConePoolPressure, "udp".into()),
                         at,
                         immediate,
                         true,
@@ -823,8 +824,7 @@ impl Store {
             }
             Observation::AdfBurst { client } => {
                 self.signal(
-                    AdfBlockedInbound,
-                    client.to_string(),
+                    (AdfBlockedInbound, client.to_string()),
                     at,
                     true,
                     false,
@@ -881,8 +881,7 @@ impl Store {
                         rule.healthy = 0;
                         // Retain a verified one-off repair for inspection without notifying.
                         self.signal(
-                            RouteOrDnsHijacked,
-                            scope.to_string(),
+                            (RouteOrDnsHijacked, scope.to_string()),
                             at,
                             repeated,
                             true,
@@ -945,8 +944,7 @@ impl Store {
                 recently_removed,
             } if !(is_udp && port == 443) => {
                 self.signal(
-                    FakeIpMappingMissing,
-                    client.ip().to_string(),
+                    (FakeIpMappingMissing, client.ip().to_string()),
                     at,
                     false,
                     recently_removed,
@@ -962,7 +960,7 @@ impl Store {
         &mut self,
         client: SocketAddr,
         at: u64,
-        routed: Option<(Arc<str>, Option<Arc<str>>, bool, Path)>,
+        routed: Option<RoutedPath>,
         cone: Option<(u64, Path)>,
     ) {
         if self.paths.len() >= CAPACITY && !self.paths.contains_key(&client) {
@@ -1003,8 +1001,7 @@ impl Store {
                     "{owner} sent Fake-IP UDP for {domain} and used Direct Cone socket {socket}"
                 );
                 self.signal(
-                    AlertCode::StunPathSplit,
-                    format!("{scope_owner}/{domain}"),
+                    (AlertCode::StunPathSplit, format!("{scope_owner}/{domain}")),
                     at,
                     true,
                     confirmed,
@@ -1017,8 +1014,7 @@ impl Store {
 
     fn signal(
         &mut self,
-        code: AlertCode,
-        scope: String,
+        (code, scope): (AlertCode, String),
         at: u64,
         immediate: bool,
         confirmed: bool,
@@ -1312,8 +1308,7 @@ mod tests {
     fn lifecycle_snapshots_distinguish_activation_upgrade_and_recovery() {
         let mut store = Store::new(0);
         store.signal(
-            AlertCode::ConePoolPressure,
-            "udp".into(),
+            (AlertCode::ConePoolPressure, "udp".into()),
             0,
             true,
             true,
@@ -1340,8 +1335,7 @@ mod tests {
         assert_eq!(events[0].state, AlertState::Recovered);
 
         store.signal(
-            AlertCode::ConePoolPressure,
-            "udp".into(),
+            (AlertCode::ConePoolPressure, "udp".into()),
             WINDOW * 3,
             true,
             true,

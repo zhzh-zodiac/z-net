@@ -264,29 +264,16 @@ mod system {
         ))
     }
     fn table(proto: SocketProto, family: u32) -> Result<Vec<u8>, PlatformError> {
-        let mut size = 0u32;
-        let call = |ptr, size: &mut u32| unsafe {
-            // SAFETY: IP Helper writes at most `size` bytes into the supplied buffer.
-            match proto {
-                SocketProto::Tcp => GetExtendedTcpTable(ptr, size, 0, family, 5, 0),
-                SocketProto::Udp => GetExtendedUdpTable(ptr, size, 0, family, 1, 0),
+        crate::windows::network::read_ip_table(|ptr, size| {
+            // SAFETY: read_ip_table passes null for sizing or an aligned output
+            // buffer of at least *size bytes and keeps size writable throughout.
+            unsafe {
+                match proto {
+                    SocketProto::Tcp => GetExtendedTcpTable(ptr, size, 0, family, 5, 0),
+                    SocketProto::Udp => GetExtendedUdpTable(ptr, size, 0, family, 1, 0),
+                }
             }
-        };
-        let rc = call(ptr::null_mut(), &mut size);
-        if rc != 122 {
-            return Err(PlatformError::Io(std::io::Error::from_raw_os_error(
-                rc as i32,
-            )));
-        }
-        let mut bytes = vec![0u8; size as usize];
-        let rc = call(bytes.as_mut_ptr().cast(), &mut size);
-        if rc != 0 {
-            return Err(PlatformError::Io(std::io::Error::from_raw_os_error(
-                rc as i32,
-            )));
-        }
-        bytes.truncate(size as usize);
-        Ok(bytes)
+        })
     }
     fn rows<T: Copy>(bytes: &[u8]) -> Result<Vec<T>, PlatformError> {
         if bytes.len() < 4 {

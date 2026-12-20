@@ -17,7 +17,7 @@ pub fn render(data: &Value) -> String {
         if data["signature_verified"] == true {
             "Signature verified\n"
         } else {
-            "Manifest unsigned (HTTPS + SHA-256)\n"
+            "No verified manifest\n"
         },
         data["path"]
             .as_str()
@@ -247,10 +247,17 @@ mod tests {
             "--channel",
             "beta",
             "--feed-url",
-            "https://mirror.test/latest.json"
+            znet_updater::BETA_FEED
         ])
         .is_ok());
         assert!(crate::parse_args(["update", "apply", "--channel", "bad"]).is_err());
+        assert!(crate::parse_args([
+            "update",
+            "check",
+            "--feed-url",
+            "https://mirror.test/latest.json"
+        ])
+        .is_err());
         assert!(
             crate::parse_args(["update", "apply", "--feed-url", "http://mirror.test"]).is_err()
         );

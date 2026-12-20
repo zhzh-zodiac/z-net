@@ -307,7 +307,7 @@ mod tests {
             Some(Endpoint::overlay(ip("10.144.0.3"), 1080))
         );
 
-        let conn: BoxStreamConn = Box::new(crate::mock::MockStream::new());
+        let conn: BoxStreamConn = Box::<crate::mock::MockStream>::default();
         let target = znet_core::Target::domain("intranet.corp", 443).unwrap();
         assert!(plane.enqueue_inbound(1080, conn, target.clone()));
 

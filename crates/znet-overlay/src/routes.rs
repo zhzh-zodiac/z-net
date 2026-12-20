@@ -268,7 +268,7 @@ impl OverlayRoutes {
     /// 按优先级稳定排序后的路由，用于路由下发。
     pub fn sorted(&self) -> Vec<SubnetRoute> {
         let mut out = self.routes.clone();
-        out.sort_by(|a, b| b.sort_key().cmp(&a.sort_key()));
+        out.sort_by_key(|route| std::cmp::Reverse(route.sort_key()));
         out
     }
 

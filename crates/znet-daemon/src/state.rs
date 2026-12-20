@@ -14,6 +14,7 @@
 
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ipnet::IpNet;
@@ -22,6 +23,39 @@ use znet_core::{NetError, NetResult, Outbound, SceneRuleGroup};
 use znet_overlay::{OverlayRoutes, PeerInfo, SubnetRoute};
 
 use crate::conns::{ConnectionRecord, ConnectionRegistry, ConnectionSnapshot, DnsCachePurge};
+
+/// 宿主机设置只能从 daemon 启动配置继承，不能由控制面 Reload 重新指定。
+#[derive(Debug, PartialEq, Eq)]
+struct HostSettings {
+    easytier_bin: Option<PathBuf>,
+    socket: Option<PathBuf>,
+    easytier_socks5_port: Option<u16>,
+    db_path: String,
+    web_listen: Option<String>,
+    raw_toml: Option<String>,
+}
+
+impl HostSettings {
+    fn from_config(config: &crate::config::ZnetConfig) -> Self {
+        Self {
+            easytier_bin: config.daemon.easytier_bin.clone(),
+            socket: config.daemon.socket.clone(),
+            easytier_socks5_port: config.daemon.easytier_socks5_port,
+            db_path: config.metrics.db_path.clone(),
+            web_listen: config.metrics.web_listen.clone(),
+            raw_toml: config.network.raw_toml.clone(),
+        }
+    }
+
+    fn apply(self, config: &mut crate::config::ZnetConfig) {
+        config.daemon.easytier_bin = self.easytier_bin;
+        config.daemon.socket = self.socket;
+        config.daemon.easytier_socks5_port = self.easytier_socks5_port;
+        config.metrics.db_path = self.db_path;
+        config.metrics.web_listen = self.web_listen;
+        config.network.raw_toml = self.raw_toml;
+    }
+}
 
 fn default_true() -> bool {
     true
@@ -427,11 +461,13 @@ pub struct DaemonState {
     pub updater: znet_updater::Manager,
     pub diagnostics: Arc<crate::diagnostics::DiagnosticsAggregator>,
     inner: Mutex<Inner>,
+    published_epoch: AtomicU64,
     registry: Arc<ConnectionRegistry>,
     metrics: Mutex<Arc<crate::metrics::MetricsEngine>>,
     /// 运行期装配（规则引擎 / 线路 / URLTest / 共享）；`--dry-run` 也会挂一个。
     runtime: Arc<Mutex<Option<Arc<crate::runtime::Runtime>>>>,
     overlay_transport: crate::runtime::OverlaySlot,
+    overlay_changed: tokio::sync::Notify,
     speedtest_lock: Arc<tokio::sync::Semaphore>,
     config_path: Option<PathBuf>,
     mutation: Mutex<()>,
@@ -468,8 +504,9 @@ impl DaemonState {
             diagnostics: Arc::new(
                 crate::diagnostics::DiagnosticsAggregator::with_audit_sink(Arc::new(|line| {
                     crate::logging::audit("diag", line);
-                })),
-            ),
+                }),
+            )),
+            published_epoch: AtomicU64::new(0),
             inner: Mutex::new(Inner {
                 phase: Phase::Stopped,
                 tun: None,
@@ -503,6 +540,7 @@ impl DaemonState {
             metrics: Mutex::new(metrics),
             runtime,
             overlay_transport: Default::default(),
+            overlay_changed: Default::default(),
             speedtest_lock: Arc::new(tokio::sync::Semaphore::new(1)),
             updater,
             config_path: None,
@@ -622,16 +660,19 @@ impl DaemonState {
     /// 重建失败时**旧运行期保持不变**（与 `RuleEngine::reload` 同一语义）。
     pub fn reload_config(&self, config: &crate::config::ZnetConfig) -> NetResult<ReloadOutcome> {
         let _guard = self.mutation.lock().unwrap();
-        self.apply_config(config, false, None)
+        let mut candidate = config.clone();
+        if let Some(runtime) = self.runtime() {
+            HostSettings::from_config(runtime.config()).apply(&mut candidate);
+        }
+        self.apply_config(candidate, false, None)
     }
 
     fn apply_config(
         &self,
-        config: &crate::config::ZnetConfig,
+        mut config: crate::config::ZnetConfig,
         persist: bool,
         scene: Option<&str>,
     ) -> NetResult<ReloadOutcome> {
-        let mut config = config.clone();
         if let Some(path) = &self.config_path {
             config.source_path = Some(path.clone());
         }
@@ -775,7 +816,13 @@ impl DaemonState {
             }) {
                 inner.overlay_generation += 1;
             }
-            inner.epoch += 1;
+            self.advance_epoch(&mut inner);
+        }
+        if current
+            .as_ref()
+            .is_some_and(|r| r.config().network != config.network)
+        {
+            self.overlay_changed.notify_one();
         }
         Ok(ReloadOutcome {
             epoch: self.epoch(),
@@ -879,7 +926,8 @@ impl DaemonState {
 
     fn persist(&self, config: &crate::config::ZnetConfig) -> NetResult<()> {
         if let Some(path) = &self.config_path {
-            if let Some(auto_takeover) = self.inner.lock().unwrap().auto_takeover_override {
+            let override_value = { self.inner.lock().unwrap().auto_takeover_override };
+            if let Some(auto_takeover) = override_value {
                 let mut to_save = config.clone();
                 to_save.daemon.auto_takeover = auto_takeover;
                 to_save.save_atomic(path)?;
@@ -926,7 +974,7 @@ impl DaemonState {
         if config.daemon.auto_takeover != prev_auto_takeover {
             self.inner.lock().unwrap().auto_takeover_override = None;
         }
-        self.apply_config(&config, true, scene)
+        self.apply_config(config, true, scene)
     }
 
     pub fn add_fake_ip_filter(&self, pattern: &str) -> NetResult<(String, bool)> {
@@ -1052,7 +1100,7 @@ impl DaemonState {
             let scene_groups_changed = config.scene_groups != runtime.config().scene_groups;
             let scope = format!("@subscriptions:{}", ids.join(","));
             self.apply_config(
-                &config,
+                config.clone(),
                 true,
                 (!scene_groups_changed).then_some(scope.as_str()),
             )
@@ -1125,6 +1173,9 @@ impl DaemonState {
         // An in-flight takeover or recovery may finish after Shutdown was accepted.
         if inner.phase != Phase::Stopping || phase == Phase::Stopped {
             inner.phase = phase;
+            if phase == Phase::Stopping {
+                self.overlay_changed.notify_one();
+            }
         }
     }
 
@@ -1174,6 +1225,14 @@ impl DaemonState {
     pub fn retain_failed_restore(&self, error: String, restore: RestoreAction) {
         *self.pending_restore.lock().unwrap() = Some(restore);
         self.set_restore_error(Some(error));
+    }
+
+    /// UI-owned daemon is about to exit. Keep the persisted preference and its pending override.
+    pub fn pause_takeover(&self) {
+        let _intent = self.takeover_intent.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap();
+        Self::set_takeover_intent(&mut inner, false);
+        inner.restore_retry_pending = inner.restore_error.is_some();
     }
 
     /// 设置接管开关，返回设置前的值。
@@ -1283,7 +1342,12 @@ impl DaemonState {
         inner.peers_config = peers;
         inner.subnets_config = subnets;
         inner.overlay_generation += 1;
+        self.overlay_changed.notify_one();
         inner.overlay_generation
+    }
+
+    pub async fn overlay_changed(&self) {
+        self.overlay_changed.notified().await;
     }
 
     /// 当前组网配置世代。
@@ -1368,7 +1432,7 @@ impl DaemonState {
         }
         if inner.exit.as_deref() != Some(name) {
             inner.exit = Some(name.to_owned());
-            inner.epoch += 1;
+            self.advance_epoch(&mut inner);
             drop(inner);
             // 切出口会影响所有出站：断开全部存量长连接并刷新系统 DNS 缓存。
             if self.registry.converge_all() == 0 {
@@ -1421,7 +1485,7 @@ impl DaemonState {
             let scene_id = scene.id.clone();
             let enabled_now = scene.enabled;
             if changed {
-                inner.epoch += 1;
+                self.advance_epoch(&mut inner);
             }
             (scene_id, changed, enabled_now, inner.epoch)
         };
@@ -1528,7 +1592,12 @@ impl DaemonState {
 
     /// 配置世代。
     pub fn epoch(&self) -> u64 {
-        self.inner.lock().unwrap().epoch
+        self.published_epoch.load(Ordering::Acquire)
+    }
+
+    fn advance_epoch(&self, inner: &mut Inner) {
+        inner.epoch += 1;
+        self.published_epoch.store(inner.epoch, Ordering::Release);
     }
 
     /// 路由清单（已按优先级排序）。
@@ -1607,6 +1676,8 @@ impl DaemonState {
     /// 生成 `status` 报告。
     pub fn status(&self) -> StatusReport {
         let connections = self.registry.len();
+        let runtime = self.runtime();
+        let scene_groups = self.scene_groups(false, false);
         let inner = self.inner.lock().unwrap();
         let mut report = StatusReport {
             diagnostics: None,
@@ -1629,37 +1700,37 @@ impl DaemonState {
             peers: inner.peers.clone(),
             routes: inner.routes.iter().map(RouteEntry::from_route).collect(),
             scenes: inner.scenes.clone(),
-            scene_groups: self.scene_groups(false, false),
+            scene_groups,
             connections,
             epoch: inner.epoch,
             takeover: inner.takeover_active,
-            instance_name: self
-                .runtime()
+            instance_name: runtime
+                .as_ref()
                 .map(|runtime| runtime.config().network.instance_name.clone())
                 .or_else(|| inner.instance_name.clone()),
             network_name: inner.network_name.clone(),
             peers_config: inner.peers_config.clone(),
             subnets_config: inner.subnets_config.clone(),
             overlay_running: inner.overlay_running,
-            overlay_enabled: self
-                .runtime()
+            overlay_enabled: runtime
+                .as_ref()
                 .is_none_or(|runtime| runtime.config().network.enabled),
-            disable_sym_hole_punching: self
-                .runtime()
+            disable_sym_hole_punching: runtime
+                .as_ref()
                 .is_none_or(|runtime| runtime.config().network.disable_sym_hole_punching),
-            latency_first: self
-                .runtime()
+            latency_first: runtime
+                .as_ref()
                 .is_some_and(|runtime| runtime.config().network.latency_first),
-            enable_kcp_proxy: self
-                .runtime()
+            enable_kcp_proxy: runtime
+                .as_ref()
                 .is_some_and(|runtime| runtime.config().network.enable_kcp_proxy),
-            enable_exit_node: self
-                .runtime()
+            enable_exit_node: runtime
+                .as_ref()
                 .is_some_and(|runtime| runtime.config().network.enable_exit_node),
-            shared_exits: self.runtime().map_or_else(Vec::new, |runtime| {
+            shared_exits: runtime.as_ref().map_or_else(Vec::new, |runtime| {
                 runtime.config().daemon.shared_exits.clone()
             }),
-            sharing_acl: self.runtime().map_or_else(Default::default, |runtime| {
+            sharing_acl: runtime.as_ref().map_or_else(Default::default, |runtime| {
                 SharingAclStatus::from(&runtime.config().sharing.acl)
             }),
             overlay_error: inner.overlay_error.clone(),
@@ -1979,6 +2050,40 @@ mod tests {
             &net("192.168.1.0/24"),
             IpAddr::V4(Ipv4Addr::new(192, 168, 2, 5))
         ));
+    }
+
+    #[test]
+    fn reload_preserves_all_host_settings_before_validation() {
+        let mut config =
+            crate::config::ZnetConfig::parse(include_str!("../../../examples/znet.example.toml"))
+                .unwrap();
+        config.daemon.easytier_bin = Some("trusted/core".into());
+        config.daemon.socket = Some("trusted/control".into());
+        config.daemon.easytier_socks5_port = Some(17782);
+        config.metrics.db_path = "trusted/metrics.db".into();
+        config.metrics.web_listen = Some("127.0.0.1:17780".into());
+        config.network.raw_toml = Some("instance_name = 'trusted'".into());
+        let host = HostSettings::from_config(&config);
+        let runtime = crate::runtime::Runtime::build(
+            config.clone(),
+            Arc::new(znet_transport::MockTransport::new()),
+        )
+        .unwrap();
+        let state = DaemonState::new().with_runtime(Arc::new(runtime));
+        config.daemon.easytier_bin = Some("other/core".into());
+        config.daemon.socket = None;
+        config.daemon.easytier_socks5_port = Some(0);
+        config.metrics.db_path = "other.db".into();
+        config.metrics.web_listen = Some("invalid listener".into());
+        config.network.raw_toml = Some("invalid toml".into());
+        config.daemon.debug_logging = !config.daemon.debug_logging;
+        state.reload_config(&config).unwrap();
+        let runtime = state.runtime().unwrap();
+        assert_eq!(HostSettings::from_config(runtime.config()), host);
+        assert_eq!(
+            runtime.config().daemon.debug_logging,
+            config.daemon.debug_logging
+        );
     }
 
     #[test]

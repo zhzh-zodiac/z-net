@@ -49,7 +49,7 @@ pub fn is_fake_ip(ip: IpAddr) -> bool {
 pub enum DnsDecision {
     /// 分配/复用了假 IP，`response` 是可直接写回客户端的完整 DNS 响应。
     FakeIp { ip: Ipv4Addr, response: Vec<u8> },
-    /// 返回空答案（当前用于 AAAA）：让客户端立刻回落到 A 查询。
+    /// 无答案响应（包括地址耗尽时的 SERVFAIL）。
     EmptyAnswer { response: Vec<u8> },
     /// 命中白名单或非 A/AAAA 查询：不接管，交给真实 DNS 解析。
     Bypass,
@@ -148,7 +148,15 @@ impl FakeIpDns {
 
         match query.qtype {
             TYPE_A => {
-                let ip = self.pool.allocate(&query.name, now_millis)?;
+                let ip = match self.pool.allocate(&query.name, now_millis) {
+                    Ok(ip) => ip,
+                    Err(StackError::FakeIpExhausted) => {
+                        return Ok(DnsDecision::EmptyAnswer {
+                            response: encode_empty_response(&query, message::RCODE_SERVFAIL),
+                        })
+                    }
+                    Err(err) => return Err(err),
+                };
                 let response = encode_a_response(&query, ip, self.ttl_secs);
                 Ok(DnsDecision::FakeIp { ip, response })
             }
@@ -323,7 +331,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_cache_drops_forward_and_reverse_mappings() {
+    fn clear_cache_keeps_outstanding_reverse_leases() {
         let mut dns = dns();
         let ip = dns
             .handle_query(&build_a_query(1, "flush.example"), 0)
@@ -331,7 +339,7 @@ mod tests {
             .fake_ip()
             .unwrap();
         assert_eq!(dns.clear_cache(), 1);
-        assert!(dns.lookup_domain(IpAddr::V4(ip)).is_none());
+        assert_eq!(dns.lookup_domain(IpAddr::V4(ip)), Some("flush.example"));
         assert!(dns.lookup_ip("flush.example", 0).is_none());
     }
 

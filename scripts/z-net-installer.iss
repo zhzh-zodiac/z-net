@@ -53,3 +53,16 @@ Name: "{autodesktop}\z-net"; Filename: "{app}\z-net.exe"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\z-net.exe"; Description: "Launch z-net"; Flags: nowait postinstall
+
+[Code]
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+const
+  RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+var
+  Command: String;
+begin
+  if CurUninstallStep = usUninstall then
+    if RegQueryStringValue(HKCU, RunKey, 'z-net', Command) then
+      if CompareText(Trim(Command), ExpandConstant('"{app}\z-net.exe"')) = 0 then
+        RegDeleteValue(HKCU, RunKey, 'z-net');
+end;

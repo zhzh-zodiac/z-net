@@ -6,6 +6,7 @@ import 'dart:ui' show AppExitResponse;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'auto_start.dart';
 import 'browser_tabs.dart';
 import 'updater_applier.dart';
 import 'update_widgets.dart';
@@ -31,6 +32,9 @@ class ZnetApp extends StatefulWidget {
     this.demoClient,
     this.launcher,
     this.onEnsureDaemon,
+    this.onLoadAutoStart,
+    this.onSetAutoStart,
+    this.onOpenAutoStartSettings,
     this.onInstallService,
     this.onStopService,
     this.onUninstallService,
@@ -41,6 +45,10 @@ class ZnetApp extends StatefulWidget {
   final DaemonClient? demoClient;
   final DaemonLauncher? launcher;
   final Future<void> Function()? onEnsureDaemon;
+  final Future<AutoStartStatus> Function()? onLoadAutoStart;
+  final Future<AutoStartChangeResult> Function({bool? daemon, bool? gui})?
+  onSetAutoStart;
+  final Future<void> Function()? onOpenAutoStartSettings;
   final Future<bool> Function()? onInstallService;
   final Future<bool> Function()? onStopService;
   final Future<bool> Function()? onUninstallService;
@@ -90,6 +98,9 @@ class _ZnetAppState extends State<ZnetApp> {
       demoClient: widget.demoClient,
       launcher: widget.launcher,
       onEnsureDaemon: widget.onEnsureDaemon,
+      onLoadAutoStart: widget.onLoadAutoStart,
+      onSetAutoStart: widget.onSetAutoStart,
+      onOpenAutoStartSettings: widget.onOpenAutoStartSettings,
       onInstallService: widget.onInstallService,
       onStopService: widget.onStopService,
       onUninstallService: widget.onUninstallService,
@@ -107,6 +118,9 @@ class Dashboard extends StatefulWidget {
     this.demoClient,
     this.launcher,
     this.onEnsureDaemon,
+    this.onLoadAutoStart,
+    this.onSetAutoStart,
+    this.onOpenAutoStartSettings,
     this.onInstallService,
     this.onStopService,
     this.onUninstallService,
@@ -118,6 +132,10 @@ class Dashboard extends StatefulWidget {
   final DaemonClient? demoClient;
   final DaemonLauncher? launcher;
   final Future<void> Function()? onEnsureDaemon;
+  final Future<AutoStartStatus> Function()? onLoadAutoStart;
+  final Future<AutoStartChangeResult> Function({bool? daemon, bool? gui})?
+  onSetAutoStart;
+  final Future<void> Function()? onOpenAutoStartSettings;
   final Future<bool> Function()? onInstallService;
   final Future<bool> Function()? onStopService;
   final Future<bool> Function()? onUninstallService;
@@ -136,6 +154,12 @@ class _DashboardState extends State<Dashboard> {
   bool _demo = false;
   bool _loading = true;
   bool _busy = false;
+  bool _installingUpdate = false;
+  AutoStartStatus? _autoStartStatus;
+  bool _autoStartLoading = false;
+  String? _autoStartError;
+  int _autoStartGeneration = 0;
+  AppLifecycleListener? _resumeListener;
   bool? _takeoverPendingTarget;
   bool _testing = false;
   String? _speedtestRunningKey;
@@ -261,6 +285,7 @@ class _DashboardState extends State<Dashboard> {
   }
 
   Future<void> _installUpdate() async {
+    if (_busy || _installingUpdate) return;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (c) => AlertDialog(
@@ -278,23 +303,28 @@ class _DashboardState extends State<Dashboard> {
         ],
       ),
     );
-    if (confirmed != true) return;
-    await _updateAction(() async {
-      final latest = await _client.updateStatus();
-      if (latest['state'] != 'ready' || latest['path'] is! String) {
-        throw StateError('更新包尚未就绪');
-      }
-      final asset = latest['manifest']['platforms'][latest['platform']] as Map;
-      await UpdaterApplier.apply(
-        latest['path'] as String,
-        expectedPlatform: latest['platform'] as String?,
-        sha256: asset['sha256'] as String,
-        size: asset['size'] as int,
-        beforeExit: () async {
-          await widget.launcher?.shutdownGracefully();
-        },
-      );
-    });
+    if (!mounted || confirmed != true || _busy || _installingUpdate) return;
+    setState(() => _installingUpdate = true);
+    try {
+      await _updateAction(() async {
+        final latest = await _client.updateStatus();
+        if (latest['state'] != 'ready' || latest['path'] is! String) {
+          throw StateError('更新包尚未就绪');
+        }
+        final asset = latest['manifest']['platforms'][latest['platform']] as Map;
+        await UpdaterApplier.apply(
+          latest['path'] as String,
+          expectedPlatform: latest['platform'] as String?,
+          sha256: asset['sha256'] as String,
+          size: asset['size'] as int,
+          beforeExit: () async {
+            await widget.launcher?.shutdownGracefully(forUpdate: true);
+          },
+        );
+      });
+    } finally {
+      if (mounted) setState(() => _installingUpdate = false);
+    }
   }
 
   void _showUpdateDetails() {
@@ -338,6 +368,14 @@ class _DashboardState extends State<Dashboard> {
   @override
   void initState() {
     super.initState();
+    if (widget.onLoadAutoStart != null) unawaited(_refreshAutoStart());
+    _resumeListener = AppLifecycleListener(
+      onResume: () {
+        if (_page == 3 && widget.onLoadAutoStart != null) {
+          unawaited(_refreshAutoStart(silent: true));
+        }
+      },
+    );
     _helperOutdated = widget.launcher?.isMacosHelperOutdated() ?? false;
     _refresh();
     _updateStartup = Timer(
@@ -371,6 +409,7 @@ class _DashboardState extends State<Dashboard> {
 
   @override
   void dispose() {
+    _resumeListener?.dispose();
     _poll?.cancel();
     _updateStartup?.cancel();
     _ruleInput.dispose();
@@ -783,7 +822,78 @@ class _DashboardState extends State<Dashboard> {
     }
   }
 
+  void _selectPage(int index) {
+    setState(() => _page = index);
+    if (index == 2 || index == 3) unawaited(_refreshMetrics());
+    if (index == 3) unawaited(_refreshAutoStart(silent: true));
+  }
+
+  Future<bool> _changeService(Future<bool> Function() action) async {
+    try {
+      return await action();
+    } finally {
+      if (mounted) unawaited(_refreshAutoStart(silent: true));
+    }
+  }
+
+  Future<void> _refreshAutoStart({bool silent = false}) async {
+    final load = widget.onLoadAutoStart;
+    if (load == null) return;
+    final gen = ++_autoStartGeneration;
+    if (!silent || _autoStartStatus == null) {
+      setState(() => _autoStartLoading = true);
+    }
+    try {
+      final status = await load();
+      if (!mounted || gen != _autoStartGeneration) return;
+      setState(() {
+        _autoStartStatus = status;
+        _autoStartError = null;
+        _autoStartLoading = false;
+      });
+    } catch (error) {
+      if (!mounted || gen != _autoStartGeneration) return;
+      setState(() {
+        _autoStartError = '查询开机启动状态失败：$error';
+        _autoStartLoading = false;
+      });
+    }
+  }
+
+  Future<void> _setAutoStart({bool? daemon, bool? gui}) async {
+    if (_busy || widget.onSetAutoStart == null || _installingUpdate) return;
+    setState(() => _busy = true);
+    try {
+      final result = await widget.onSetAutoStart!(daemon: daemon, gui: gui);
+      if (!mounted) return;
+      setState(() {
+        ++_autoStartGeneration;
+        _autoStartStatus = result.status;
+        _autoStartError = null;
+        _autoStartLoading = false;
+      });
+      _toast(
+        result.cancelled
+            ? '已取消授权'
+            : result.error ?? result.message ?? '开机自启设置已更新',
+      );
+    } catch (error) {
+      _toast('开机自启设置失败：$error');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _openAutoStartSettings() async {
+    try {
+      await widget.onOpenAutoStartSettings?.call();
+    } catch (error) {
+      _toast('打开系统设置失败：$error');
+    }
+  }
+
   Future<void> _switchDemo(bool value) async {
+    if (_busy || _installingUpdate) return;
     if (value && widget.demoClient == null) return;
     ++_version;
     ++_metricsGeneration;
@@ -886,7 +996,7 @@ class _DashboardState extends State<Dashboard> {
               takeoverError?.toLowerCase().contains('administrator') == true);
       if (shouldInstallService && widget.onInstallService != null) {
         _toast('正在请求管理员权限安装后台服务（仅需一次）...');
-        final installed = await widget.onInstallService!();
+        final installed = await _changeService(widget.onInstallService!);
         if (!mounted) return;
         if (!installed) {
           failed = true;
@@ -974,7 +1084,7 @@ class _DashboardState extends State<Dashboard> {
     setState(() => _busy = true);
     _toast('正在请求管理员权限安装后台服务（仅需一次）...');
     try {
-      final installed = await widget.onInstallService!();
+      final installed = await _changeService(widget.onInstallService!);
       if (!mounted) return;
       await _refresh(silent: true);
       if (!mounted) return;
@@ -1022,7 +1132,7 @@ class _DashboardState extends State<Dashboard> {
     if (_busy || action == null) return;
     setState(() => _busy = true);
     try {
-      final succeeded = await action();
+      final succeeded = await _changeService(action);
       if (!mounted) return;
       if (succeeded && !_demo) {
         ++_version;
@@ -1271,10 +1381,7 @@ class _DashboardState extends State<Dashboard> {
                 ),
                 child: NavigationBar(
                   selectedIndex: _page,
-                  onDestinationSelected: (index) {
-                    setState(() => _page = index);
-                    if (index == 2 || index == 3) unawaited(_refreshMetrics());
-                  },
+                  onDestinationSelected: _selectPage,
                   destinations: List.generate(
                     4,
                     (index) => NavigationDestination(
@@ -1502,10 +1609,7 @@ class _DashboardState extends State<Dashboard> {
         borderRadius: BorderRadius.circular(10),
         child: InkWell(
           borderRadius: BorderRadius.circular(10),
-          onTap: () {
-            setState(() => _page = index);
-            if (index == 2 || index == 3) unawaited(_refreshMetrics());
-          },
+          onTap: () => _selectPage(index),
           child: AnimatedContainer(
             duration: const Duration(milliseconds: 160),
             curve: Curves.easeOutCubic,
@@ -1819,7 +1923,9 @@ class _DashboardState extends State<Dashboard> {
                 OutlinedButton(onPressed: _refresh, child: const Text('重试')),
                 if (widget.demoClient != null)
                   FilledButton(
-                    onPressed: () => _switchDemo(true),
+                    onPressed: _busy || _installingUpdate
+                        ? null
+                        : () => _switchDemo(true),
                     child: const Text('体验演示'),
                   ),
               ],

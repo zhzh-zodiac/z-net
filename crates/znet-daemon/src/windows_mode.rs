@@ -8,7 +8,9 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use ipnet::IpNet;
 use tokio::sync::mpsc;
@@ -21,8 +23,8 @@ use znet_platform::windows::{
     WindowsRoutePlan, WindowsTakeoverPlan, WintunDevice,
 };
 use znet_platform::{
-    ipv4_bypass_cidrs, CommandPair, CommandRunner, NetworkMonitor, SystemRunner, Takeover,
-    MAX_PACKET_LEN,
+    ipv4_bypass_cidrs, CommandExecutor, CommandPair, CommandRunner, NetworkMonitor, SystemCommand,
+    SystemExecutor, SystemRunner, Takeover, MAX_PACKET_LEN,
 };
 
 use super::tun_common::{proxy_virtual_routes, FAKE_DNS_IP, PROXY_TUN_IPV4, PROXY_TUN_PREFIX};
@@ -173,7 +175,7 @@ impl PlatformBackend for WindowsBackend {
                     .gateway
                     .or_else(|| physical_gateway(physical_index))
                 {
-                    let output = windows_ipv4_route_table()
+                    let output = windows_ipv4_route_table(&AtomicBool::new(false))
                         .map_err(|e| format!("read Windows IPv4 route table: {e}"))?;
                     let existing = parse_windows_route_prefixes(&output, physical_index);
                     pairs.extend(
@@ -246,7 +248,14 @@ impl PlatformBackend for WindowsBackend {
         _tun_name: &str,
         config: &ZnetConfig,
         active_physical: Option<&PhysicalEndpoint>,
+        stop: &AtomicBool,
     ) -> HealthCheck {
+        if stop.load(Ordering::Acquire) {
+            return HealthCheck::Healthy;
+        }
+        let repair = |cmd: &SystemCommand| {
+            SystemExecutor.run_cancellable(&cmd.program, &cmd.args, Duration::from_secs(10), stop)
+        };
         // 1) 物理网卡变化时热刷新 IP_UNICAST_IF 与上游物理 DNS，不断开 Wintun。
         if let Some(latest) = self.probe_physical() {
             let changed = match active_physical {
@@ -267,6 +276,7 @@ impl PlatformBackend for WindowsBackend {
             return HealthCheck::Healthy;
         };
         let missing = check_missing_windows_routes(
+            stop,
             wintun_index,
             config.dns.enabled,
             config.daemon.capture_internet,
@@ -281,9 +291,13 @@ impl PlatformBackend for WindowsBackend {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             for pair in &pairs {
-                let _ = SystemRunner.run(&pair.apply);
+                if stop.load(Ordering::Acquire) {
+                    return HealthCheck::Healthy;
+                }
+                let _ = repair(&pair.apply);
             }
             let remaining = check_missing_windows_routes(
+                stop,
                 wintun_index,
                 config.dns.enabled,
                 config.daemon.capture_internet,
@@ -302,26 +316,31 @@ impl PlatformBackend for WindowsBackend {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         if let Some(plan) = dns {
-            match windows_dns_health(wintun_index) {
+            match windows_dns_health(wintun_index, stop) {
                 Ok((true, true, true)) => {}
                 Ok((nrpt_ok, managed_ok, adapter_ok)) => {
                     let pairs = plan.pairs();
                     // Repair only z-net's own rule and adapter. The takeover journal
                     // already holds the original adapter DNS settings for rollback.
-                    let mut runner = SystemRunner;
+                    if stop.load(Ordering::Acquire) {
+                        return HealthCheck::Healthy;
+                    }
                     if !managed_ok
                         && pairs[0]
                             .restore
                             .as_ref()
-                            .is_some_and(|cmd| runner.run(cmd).is_ok())
+                            .is_some_and(|cmd| repair(cmd).is_ok())
                     {
-                        let _ = runner.run(&pairs[0].apply);
+                        let _ = repair(&pairs[0].apply);
                     }
                     if !adapter_ok {
-                        let _ = runner.run(&pairs[1].apply);
+                        let _ = repair(&pairs[1].apply);
                     }
                     let msg = format!("Windows DNS drift on index {wintun_index} (effective NRPT .: {nrpt_ok}, z-net rule: {managed_ok}, adapter: {adapter_ok})");
-                    if matches!(windows_dns_health(wintun_index), Ok((true, true, true))) {
+                    if matches!(
+                        windows_dns_health(wintun_index, stop),
+                        Ok((true, true, true))
+                    ) {
                         healed.push(msg);
                     } else {
                         mismatches.push(format!("{msg}; repair could not be verified"));
@@ -342,16 +361,32 @@ impl PlatformBackend for WindowsBackend {
     }
 }
 
-fn windows_dns_health(index: u32) -> Result<(bool, bool, bool), String> {
+fn health_powershell(
+    script: &str,
+    stop: &AtomicBool,
+) -> Result<String, znet_platform::PlatformError> {
+    SystemExecutor.run_cancellable(
+        "powershell.exe",
+        &[
+            "-NoProfile".into(),
+            "-NonInteractive".into(),
+            "-Command".into(),
+            script.into(),
+        ],
+        Duration::from_secs(15),
+        stop,
+    )
+}
+
+fn windows_dns_health(index: u32, stop: &AtomicBool) -> Result<(bool, bool, bool), String> {
+    if stop.load(Ordering::Acquire) {
+        return Err("cancelled".into());
+    }
     let adapter = znet_platform::windows::probe_adapter_snapshot(index)
         .map_err(|error| format!("read Wintun DNS on index {index}: {error}"))?;
     let script = "$ErrorActionPreference = 'Stop';         $effective = Get-DnsClientNrptPolicy -Effective | Where-Object { $_.Namespace -contains '.' };         $managed = Get-DnsClientNrptRule | Where-Object { $_.Comment -eq 'z-net-managed' -and $_.Namespace -contains '.' };         Write-Output ('effective=' + ($effective.NameServers -join ','));         Write-Output ('managed=' + ($managed.NameServers -join ','));";
-    let output = znet_platform::macos::route::run_network_command_with_timeout(
-        "powershell.exe",
-        &["-NoProfile", "-NonInteractive", "-Command", script],
-        std::time::Duration::from_secs(15),
-    )
-    .map_err(|error| format!("read effective Windows NRPT policy: {error}"))?;
+    let output = health_powershell(script, stop)
+        .map_err(|error| format!("read effective Windows NRPT policy: {error}"))?;
     let expected_dns = FAKE_DNS_IP.to_string();
     let matches = |key: &str| {
         output
@@ -393,24 +428,29 @@ fn physical_gateway(index: u32) -> Option<Ipv4Addr> {
     output.trim().parse().ok()
 }
 
-fn windows_ipv4_route_table() -> Result<String, znet_platform::PlatformError> {
-    znet_platform::macos::route::run_network_command(
+fn windows_ipv4_route_table(stop: &AtomicBool) -> Result<String, znet_platform::PlatformError> {
+    SystemExecutor.run_cancellable(
         "netsh",
-        &["interface", "ipv4", "show", "route", "store=active"],
+        &["interface", "ipv4", "show", "route", "store=active"].map(String::from),
+        Duration::from_secs(3),
+        stop,
     )
 }
 
 fn check_missing_windows_routes(
+    stop: &AtomicBool,
     wintun_index: u32,
     dns_enabled: bool,
     capture_internet: bool,
 ) -> Vec<&'static str> {
     let mut missing = Vec::new();
-    if dns_enabled && fake_dns_route_index().is_some_and(|index| index != i64::from(wintun_index)) {
+    if dns_enabled
+        && fake_dns_route_index(stop).is_some_and(|index| index != i64::from(wintun_index))
+    {
         missing.push("198.18.0.1");
     }
     if capture_internet {
-        if let Ok(output) = windows_ipv4_route_table() {
+        if let Ok(output) = windows_ipv4_route_table(stop) {
             let prefixes = parse_windows_route_prefixes(&output, wintun_index);
             for prefix in ["0.0.0.0/1", "128.0.0.0/1"] {
                 if !prefixes.contains(&prefix.parse().expect("valid capture prefix")) {
@@ -422,13 +462,9 @@ fn check_missing_windows_routes(
     missing
 }
 
-fn fake_dns_route_index() -> Option<i64> {
+fn fake_dns_route_index(stop: &AtomicBool) -> Option<i64> {
     let script = "$r = Find-NetRoute -RemoteIPAddress '198.18.0.1' -ErrorAction SilentlyContinue | Select-Object -First 1; if ($r) { $r.InterfaceIndex } else { -1 }";
-    let Ok(output) = znet_platform::macos::route::run_network_command_with_timeout(
-        "powershell.exe",
-        &["-NoProfile", "-NonInteractive", "-Command", script],
-        std::time::Duration::from_secs(15),
-    ) else {
+    let Ok(output) = health_powershell(script, stop) else {
         return None;
     };
     output.trim().parse().ok()
@@ -470,4 +506,37 @@ pub(super) fn physical_dns_upstreams(index: u32) -> Vec<SocketAddr> {
         }
     }
     servers
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_health_skips_adapter_and_nrpt_probes() {
+        let stop = AtomicBool::new(true);
+        assert_eq!(windows_dns_health(0, &stop).unwrap_err(), "cancelled");
+        assert!(health_powershell("throw 'must not execute'", &stop)
+            .unwrap_err()
+            .to_string()
+            .contains("cancelled"));
+    }
+
+    #[test]
+    fn shutdown_interrupts_powershell() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let signal = stop.clone();
+        let started = std::time::Instant::now();
+        let task =
+            std::thread::spawn(move || health_powershell("Start-Sleep -Seconds 15", &signal));
+        std::thread::sleep(Duration::from_millis(300));
+        stop.store(true, Ordering::Release);
+        assert!(task
+            .join()
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+            .contains("cancelled"));
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
 }

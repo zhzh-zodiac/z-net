@@ -71,6 +71,11 @@ impl CommandPair {
 
 /// 执行外部命令的抽象。
 pub trait CommandRunner {
+    /// DNS recovery reads and verifies a privileged journal. Never run it implicitly in a dry run.
+    fn restore_macos_dns(&mut self) -> Result<(), String> {
+        Err("macOS DNS recovery unavailable".into())
+    }
+
     /// 执行一条命令；失败时返回错误（不得 panic）。
     fn run(&mut self, command: &SystemCommand) -> Result<(), PlatformError>;
 }
@@ -116,6 +121,10 @@ impl DryRun {
 }
 
 impl CommandRunner for DryRun {
+    fn restore_macos_dns(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
     fn run(&mut self, command: &SystemCommand) -> Result<(), PlatformError> {
         if !self.failed_once && self.fail_at == Some(self.executed.len()) {
             self.failed_once = true;
@@ -137,6 +146,11 @@ impl CommandRunner for DryRun {
 pub struct SystemRunner;
 
 impl CommandRunner for SystemRunner {
+    #[cfg(target_os = "macos")]
+    fn restore_macos_dns(&mut self) -> Result<(), String> {
+        crate::macos::reset::restore_and_verify_dns()
+    }
+
     fn run(&mut self, command: &SystemCommand) -> Result<(), PlatformError> {
         use crate::process::{CommandExecutor, SystemExecutor};
         let result = SystemExecutor.run(&command.program, &command.args);
@@ -442,7 +456,7 @@ mod tests {
         let error = takeover.apply_pairs(&pairs, &mut TimedOut).unwrap_err();
         assert!(error.to_string().contains("rollback also failed"));
         let expected = pairs[0].restore.as_ref().unwrap();
-        assert_eq!(takeover.restore_plan(), [expected.clone()]);
+        assert_eq!(takeover.restore_plan(), std::slice::from_ref(expected));
         let mut runner = DryRun::new();
         takeover.restore(&mut runner).unwrap();
         assert_eq!(runner.executed(), std::slice::from_ref(expected));

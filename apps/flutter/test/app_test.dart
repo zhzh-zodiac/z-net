@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:znet_flutter/app.dart';
+import 'package:znet_flutter/auto_start.dart';
 import 'package:znet_flutter/daemon_client.dart';
 import 'package:znet_flutter/mock_daemon_client.dart';
 import 'package:znet_flutter/theme.dart';
@@ -173,6 +174,289 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
   }
+
+  group('开机启动', () {
+    const off = AutoStartStatus(
+      daemonInstallState: ServiceInstallState.installed,
+      daemonState: AutoStartState.disabled,
+      guiRegistered: false,
+      guiState: AutoStartState.disabled,
+    );
+    const on = AutoStartStatus(
+      daemonInstallState: ServiceInstallState.installed,
+      daemonState: AutoStartState.enabled,
+      guiRegistered: true,
+      guiState: AutoStartState.enabled,
+    );
+
+    Finder control(String name) => find.byKey(Key('autostart-$name'));
+
+    ZnetSwitch toggle(WidgetTester tester, String name) =>
+        tester.widget<ZnetSwitch>(control('$name-switch'));
+
+    void expectBadge(WidgetTester tester, String label) {
+      expect(tester.widget<Text>(control('status-badge')).data, label);
+    }
+
+    Future<void> tap(WidgetTester tester, String name) async {
+      final target = control(name);
+      await tester.ensureVisible(target);
+      await tester.pumpAndSettle();
+      await tester.tap(target);
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> open(
+      WidgetTester tester, {
+      Future<AutoStartStatus> Function()? load,
+      Future<AutoStartChangeResult> Function({bool? daemon, bool? gui})? change,
+      Future<bool> Function()? install,
+      Future<void> Function()? settings,
+    }) async {
+      size(tester);
+      await tester.pumpWidget(
+        ZnetApp(
+          client: MockDaemonClient(),
+          demoClient: MockDaemonClient(),
+          onLoadAutoStart: load,
+          onSetAutoStart: change,
+          onInstallService: install,
+          onOpenAutoStartSettings: settings,
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('同步与设置'));
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('无探测回调时隐藏卡片', (tester) async {
+      await open(tester);
+      expect(find.text('软件更新'), findsWidgets);
+      expect(find.text('开机启动'), findsNothing);
+      expect(control('master-switch'), findsNothing);
+    });
+
+    testWidgets('未安装时允许单独开启 GUI，安装完成后刷新', (tester) async {
+      var installed = false;
+      var registered = false;
+      await open(
+        tester,
+        load: () async => installed
+            ? on
+            : AutoStartStatus(
+                daemonInstallState: ServiceInstallState.notInstalled,
+                daemonState: AutoStartState.disabled,
+                guiRegistered: registered,
+                guiState: registered
+                    ? AutoStartState.enabled
+                    : AutoStartState.disabled,
+              ),
+        change: ({daemon, gui}) async {
+          expect((daemon, gui), (null, true));
+          registered = true;
+          return const AutoStartChangeResult(
+            AutoStartStatus(
+              daemonInstallState: ServiceInstallState.notInstalled,
+              daemonState: AutoStartState.disabled,
+              guiRegistered: true,
+              guiState: AutoStartState.enabled,
+            ),
+          );
+        },
+        install: () async {
+          installed = true;
+          return true;
+        },
+      );
+      expect(toggle(tester, 'master').onChanged, isNull);
+      expect(toggle(tester, 'daemon').onChanged, isNull);
+      expect(control('install-daemon'), findsOneWidget);
+      await tap(tester, 'gui-switch');
+      expect(registered, isTrue);
+      expect(toggle(tester, 'gui').value, isTrue);
+      await tester.pump(const Duration(seconds: 4));
+      await tester.pumpAndSettle();
+      await tap(tester, 'install-daemon');
+      expect(installed, isTrue);
+      expect(control('install-daemon'), findsNothing);
+      expect(toggle(tester, 'daemon').onChanged, isNotNull);
+      expectBadge(tester, '全部开启');
+    });
+
+    for (final daemonOnly in [true, false]) {
+      testWidgets('仅 ${daemonOnly ? 'daemon' : 'GUI'} 开启时总开关先全开再全关',
+          (tester) async {
+        final calls = <(bool?, bool?)>[];
+        await open(
+          tester,
+          load: () async => AutoStartStatus(
+            daemonInstallState: ServiceInstallState.installed,
+            daemonState: daemonOnly
+                ? AutoStartState.enabled
+                : AutoStartState.disabled,
+            guiRegistered: !daemonOnly,
+            guiState: daemonOnly
+                ? AutoStartState.disabled
+                : AutoStartState.enabled,
+          ),
+          change: ({daemon, gui}) async {
+            calls.add((daemon, gui));
+            return AutoStartChangeResult(daemon == true ? on : off);
+          },
+        );
+        expectBadge(tester, '部分开启');
+        expect(toggle(tester, 'master').value, isFalse);
+        await tap(tester, 'master-switch');
+        expectBadge(tester, '全部开启');
+        expect(toggle(tester, 'master').value, isTrue);
+        await tap(tester, 'master-switch');
+        expect(calls, [(true, true), (false, false)]);
+        expectBadge(tester, '全部关闭');
+      });
+    }
+
+    testWidgets('修复旧路径只修改 GUI', (tester) async {
+      final calls = <(bool?, bool?)>[];
+      await open(
+        tester,
+        load: () async => const AutoStartStatus(
+          daemonInstallState: ServiceInstallState.installed,
+          daemonState: AutoStartState.enabled,
+          guiRegistered: true,
+          guiState: AutoStartState.enabled,
+          guiPathMismatch: true,
+          guiTargetPath: '/old/z-net.app',
+        ),
+        change: ({daemon, gui}) async {
+          calls.add((daemon, gui));
+          return const AutoStartChangeResult(on);
+        },
+      );
+      expect(find.textContaining('/old/z-net.app'), findsOneWidget);
+      expect(find.text('使用当前应用路径'), findsOneWidget);
+      await tap(tester, 'gui-repair-path');
+      expect(calls, [(null, true)]);
+      expect(control('gui-repair-path'), findsNothing);
+    });
+
+    testWidgets('系统禁用时可打开设置并清理 GUI 注册', (tester) async {
+      var opened = false;
+      final calls = <(bool?, bool?)>[];
+      await open(
+        tester,
+        load: () async => const AutoStartStatus(
+          daemonInstallState: ServiceInstallState.installed,
+          daemonState: AutoStartState.disabled,
+          guiRegistered: true,
+          guiState: AutoStartState.disabled,
+          guiDisabledBySystem: true,
+        ),
+        settings: () async {
+          opened = true;
+        },
+        change: ({daemon, gui}) async {
+          calls.add((daemon, gui));
+          return const AutoStartChangeResult(off);
+        },
+      );
+      final warning = find.textContaining('系统已禁用桌面界面自启');
+      expect(
+        tester.widget<Text>(warning).style?.color,
+        ZnetColors.of(tester.element(warning)).amber,
+      );
+      await tap(tester, 'open-system-settings');
+      expect(opened, isTrue);
+      expect(toggle(tester, 'gui').value, isTrue);
+      await tap(tester, 'gui-switch');
+      expect(calls, [(null, false)]);
+      expect(toggle(tester, 'gui').value, isFalse);
+    });
+
+    testWidgets('等待授权时互斥，取消后恢复操作', (tester) async {
+      final result = Completer<AutoStartChangeResult>();
+      await open(
+        tester,
+        load: () async => off,
+        change: ({daemon, gui}) => result.future,
+      );
+      await tap(tester, 'daemon-switch');
+      expect(toggle(tester, 'master').onChanged, isNull);
+      expect(toggle(tester, 'gui').onChanged, isNull);
+      final demo = find.byKey(const Key('demo-switch'));
+      expect(tester.widget<ZnetSwitch>(demo).onChanged, isNull);
+      result.complete(const AutoStartChangeResult(off, cancelled: true));
+      await tester.pumpAndSettle();
+      expect(find.text('已取消授权'), findsOneWidget);
+      expect(toggle(tester, 'daemon').onChanged, isNotNull);
+      expect(tester.widget<ZnetSwitch>(demo).onChanged, isNotNull);
+    });
+
+    testWidgets('加载失败和未知状态均可重试', (tester) async {
+      var attempt = 0;
+      await open(
+        tester,
+        load: () async {
+          if (attempt == 0) throw StateError('探测失败');
+          if (attempt == 1) {
+            return const AutoStartStatus(
+              daemonInstallState: ServiceInstallState.unknown,
+              daemonState: AutoStartState.unknown,
+              daemonError: '服务查询失败',
+              guiRegistered: false,
+              guiState: AutoStartState.unknown,
+              guiError: '登录项查询失败',
+            );
+          }
+          return off;
+        },
+        change: ({daemon, gui}) async => const AutoStartChangeResult(on),
+      );
+      expectBadge(tester, '状态异常');
+      expect(find.textContaining('探测失败'), findsOneWidget);
+      expect(toggle(tester, 'master').onChanged, isNull);
+      attempt++;
+      await tap(tester, 'retry');
+      expectBadge(tester, '状态异常');
+      expect(find.text('服务查询失败'), findsOneWidget);
+      expect(find.text('登录项查询失败'), findsOneWidget);
+      for (final name in ['master', 'daemon', 'gui']) {
+        expect(toggle(tester, name).onChanged, isNull);
+      }
+      attempt++;
+      await tap(tester, 'retry');
+      expect(control('retry'), findsNothing);
+      expectBadge(tester, '全部关闭');
+      expect(toggle(tester, 'master').onChanged, isNotNull);
+    });
+
+    testWidgets('过期的启动探测不会覆盖进入设置后的结果', (tester) async {
+      final first = Completer<AutoStartStatus>();
+      var loads = 0;
+      await open(
+        tester,
+        load: () => ++loads == 1 ? first.future : Future.value(on),
+      );
+      expectBadge(tester, '全部开启');
+      first.complete(off);
+      await tester.pumpAndSettle();
+      expectBadge(tester, '全部开启');
+    });
+
+    testWidgets('静默探测晚于设置完成时保留变更结果', (tester) async {
+      final pending = Completer<AutoStartStatus>();
+      var loads = 0;
+      await open(
+        tester,
+        load: () => ++loads == 1 ? Future.value(off) : pending.future,
+        change: ({daemon, gui}) async => const AutoStartChangeResult(on),
+      );
+      await tap(tester, 'master-switch');
+      expectBadge(tester, '全部开启');
+      pending.complete(off);
+      await tester.pumpAndSettle();
+      expectBadge(tester, '全部开启');
+    });
+  });
 
   Future<void> openPeerExit(WidgetTester tester) async {
     await tester.tap(find.byKey(const Key('add-outbound')));

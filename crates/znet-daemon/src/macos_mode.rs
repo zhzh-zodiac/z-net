@@ -33,7 +33,7 @@ use znet_platform::{
 
 use super::tun_common::{proxy_virtual_routes, FAKE_DNS_IP, PROXY_TUN_IPV4, PROXY_TUN_PREFIX};
 use super::tun_runner::{
-    HealthCheck, PacketWriter, PhysicalEndpoint, PlatformBackend, TakeoverSession,
+    HealthCheck, PacketReceiver, PacketWriter, PhysicalEndpoint, PlatformBackend, TakeoverSession,
 };
 
 /// 探测当前活跃物理网卡及接口索引（供 `main.rs` 启动初始化使用）。
@@ -46,11 +46,26 @@ pub(super) fn physical_dns_upstreams() -> Vec<SocketAddr> {
     znet_platform::macos::physical_dns_upstreams()
 }
 
-struct MacTunWriter(Arc<TunDevice>);
+struct MacTunWriter {
+    tun: Arc<TunDevice>,
+    dropped: std::sync::atomic::AtomicU64,
+}
 
 impl PacketWriter for MacTunWriter {
     fn write_packet(&self, packet: &[u8]) -> Result<(), String> {
-        self.0.write_packet(packet).map_err(|err| err.to_string())
+        match self.tun.write_packet(packet) {
+            Err(err) if znet_platform::macos::tun::is_transient_write_error(&err) => {
+                let count = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+                if count.is_power_of_two() {
+                    logging::warn(
+                        "utun",
+                        format!("dropped {count} packets on utun write errors: {err}"),
+                    );
+                }
+                Ok(())
+            }
+            result => result.map_err(|err| err.to_string()),
+        }
     }
 }
 
@@ -121,34 +136,6 @@ fn recover_dns() -> Result<(), String> {
         })
 }
 
-pub(super) fn reset_dns() -> Result<(), String> {
-    recover_dns()?;
-    // Legacy daemons may have left the fake address without a saved snapshot.
-    // Report these services without guessing what their original DNS was.
-    let services = znet_platform::macos::route::run_network_command(
-        "networksetup",
-        &["-listallnetworkservices"],
-    )
-    .map_err(|err| err.to_string())?;
-    let mut warnings = Vec::new();
-    for service in znet_platform::macos::parse_networksetup_services(&services) {
-        match snapshot_service_dns(&service) {
-            Ok(servers) if servers.contains(&IpAddr::V4(FAKE_DNS_IP)) => {
-                warnings.push(format!(
-                    "{service} contains takeover DNS without a recoverable snapshot"
-                ));
-            }
-            Ok(_) => {}
-            Err(err) => warnings.push(format!("{service}: {err}")),
-        }
-    }
-    if warnings.is_empty() {
-        Ok(())
-    } else {
-        Err(warnings.join("; "))
-    }
-}
-
 pub(super) struct MacosBackend {
     startup_physical_device: Option<String>,
     reader: Mutex<Option<UtunReader>>,
@@ -169,7 +156,7 @@ impl MacosBackend {
         &self,
         state: &DaemonState,
         open: impl FnOnce() -> Result<TunDevice, String>,
-    ) -> Result<Option<mpsc::Receiver<Result<Vec<u8>, String>>>, String> {
+    ) -> Result<Option<PacketReceiver>, String> {
         let mut reader = self.reader.lock().unwrap_or_else(|e| e.into_inner());
         if reader.as_ref().is_some_and(|reader| {
             !reader.failed.load(Ordering::Acquire)
@@ -216,6 +203,10 @@ impl MacosBackend {
     }
 }
 
+fn physical_changed(previous: Option<&PhysicalEndpoint>, latest: &PhysicalEndpoint) -> bool {
+    previous.is_none_or(|prev| prev.name != latest.name || prev.gateway != latest.gateway)
+}
+
 impl PlatformBackend for MacosBackend {
     fn label(&self) -> &'static str {
         "macOS"
@@ -226,10 +217,7 @@ impl PlatformBackend for MacosBackend {
         Some(Arc::new(MacNetworkMonitor::new()))
     }
 
-    fn prepare_startup(
-        &self,
-        state: &DaemonState,
-    ) -> Result<Option<mpsc::Receiver<Result<Vec<u8>, String>>>, String> {
+    fn prepare_startup(&self, state: &DaemonState) -> Result<Option<PacketReceiver>, String> {
         if !znet_platform::tun_available() {
             return Err("real TUN is not available on this platform; use --dry-run".into());
         }
@@ -243,7 +231,7 @@ impl PlatformBackend for MacosBackend {
     fn refresh_persistent_reader(
         &self,
         state: &DaemonState,
-    ) -> Result<Option<mpsc::Receiver<Result<Vec<u8>, String>>>, String> {
+    ) -> Result<Option<PacketReceiver>, String> {
         self.ensure_reader(state, || {
             TunDevice::open(None).map_err(|err| format!("open utun (need root): {err}"))
         })
@@ -259,6 +247,10 @@ impl PlatformBackend for MacosBackend {
             gateway,
             dns_upstreams,
         })
+    }
+
+    fn requires_physical_for_capture(&self) -> bool {
+        true
     }
 
     fn platform_takeover_config_changed(&self, installed: &ZnetConfig, next: &ZnetConfig) -> bool {
@@ -450,7 +442,10 @@ impl PlatformBackend for MacosBackend {
 
         Ok(TakeoverSession::new(
             tun.name().to_owned(),
-            Arc::new(MacTunWriter(tun)),
+            Arc::new(MacTunWriter {
+                tun,
+                dropped: Default::default(),
+            }),
             active_physical,
             None,
             false,
@@ -463,18 +458,17 @@ impl PlatformBackend for MacosBackend {
         tun_name: &str,
         config: &ZnetConfig,
         active_physical: Option<&PhysicalEndpoint>,
+        _stop: &AtomicBool,
     ) -> HealthCheck {
         if let Some(latest) = self.probe_physical() {
-            if let Some(prev) = active_physical {
-                if prev.name != latest.name || prev.gateway != latest.gateway {
-                    return HealthCheck::NeedReapply {
-                        reason: format!(
-                            "physical endpoint changed: ({}, {:?}) -> ({}, {:?})",
-                            prev.name, prev.gateway, latest.name, latest.gateway
-                        ),
-                        next_physical: Some(latest),
-                    };
-                }
+            if physical_changed(active_physical, &latest) {
+                return HealthCheck::NeedReapply {
+                    reason: format!(
+                        "physical endpoint changed to ({}, {:?})",
+                        latest.name, latest.gateway
+                    ),
+                    next_physical: Some(latest),
+                };
             }
         }
 
@@ -580,6 +574,20 @@ impl PlatformBackend for MacosBackend {
 mod tests {
     use super::*;
     use std::io;
+
+    #[test]
+    fn capture_waits_for_physical_and_reapplies_on_first_endpoint() {
+        let backend = MacosBackend::new(Some("stale0".into()));
+        assert!(backend.requires_physical_for_capture());
+        let ep = PhysicalEndpoint {
+            name: "en0".into(),
+            index: None,
+            gateway: None,
+            dns_upstreams: vec![],
+        };
+        assert!(physical_changed(None, &ep));
+        assert!(!physical_changed(Some(&ep), &ep));
+    }
 
     #[test]
     fn reader_retries_transient_errors_and_reports_terminal_failure() {

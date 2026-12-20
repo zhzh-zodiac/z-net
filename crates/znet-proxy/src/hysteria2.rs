@@ -238,7 +238,7 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
     }
 }
 
-fn hysteria2_tls_config(skip_cert_verify: bool) -> NetResult<rustls::ClientConfig> {
+async fn hysteria2_tls_config(skip_cert_verify: bool) -> NetResult<rustls::ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut config = if skip_cert_verify {
         rustls::ClientConfig::builder_with_provider(provider.clone())
@@ -248,15 +248,7 @@ fn hysteria2_tls_config(skip_cert_verify: bool) -> NetResult<rustls::ClientConfi
             .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
             .with_no_client_auth()
     } else {
-        let mut roots = rustls::RootCertStore::empty();
-        for cert in rustls_native_certs::load_native_certs().certs {
-            let _ = roots.add(cert);
-        }
-        if roots.is_empty() {
-            return Err(NetError::Config(
-                "no native root certificates found; self-signed nodes need skip-cert-verify".into(),
-            ));
-        }
+        let roots = crate::tls::native_roots().await?;
         rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|e| NetError::Config(format!("tls protocol versions: {e}")))?
@@ -624,7 +616,7 @@ impl Hysteria2Client {
     }
 
     async fn establish(&self, server: SocketAddr, sni: &str) -> NetResult<Established> {
-        let tls = hysteria2_tls_config(self.skip_cert_verify)?;
+        let tls = hysteria2_tls_config(self.skip_cert_verify).await?;
         let quic_cfg = QuicClientConfig::try_from(tls)
             .map_err(|e| NetError::Config(format!("QUIC TLS config failed: {e}")))?;
         let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_cfg));
@@ -708,12 +700,7 @@ impl Hysteria2Client {
             )));
         }
         // 必须把认证响应的 body 读完，否则 h3 层会认为该流未结束。
-        loop {
-            match stream.recv_data().await {
-                Ok(Some(_)) => continue,
-                _ => break,
-            }
-        }
+        while let Ok(Some(_)) = stream.recv_data().await {}
 
         let udp_enabled = response
             .headers()
@@ -1059,9 +1046,9 @@ mod tests {
         assert!(summary.contains("obfs=salamander"));
     }
 
-    #[test]
-    fn tls_config_sets_h3_alpn() {
-        let config = hysteria2_tls_config(true).unwrap();
+    #[tokio::test]
+    async fn tls_config_sets_h3_alpn() {
+        let config = hysteria2_tls_config(true).await.unwrap();
         assert_eq!(config.alpn_protocols, vec![ALPN_H3.to_vec()]);
     }
 
