@@ -545,14 +545,14 @@ void main() {
       ),
       containsPair('type', 'anytls'),
     );
-    await tester.ensureVisible(
-      find.byKey(const Key('delete-outbound-custom-socks')),
-    );
+    await tester.ensureVisible(find.byKey(const Key('more-custom-socks')));
+    await tester.tap(find.byKey(const Key('more-custom-socks')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('delete-outbound-custom-socks')));
     await tester.pumpAndSettle();
-    await tester.ensureVisible(
-      find.byKey(const Key('delete-outbound-custom-tls')),
-    );
+    await tester.ensureVisible(find.byKey(const Key('more-custom-tls')));
+    await tester.tap(find.byKey(const Key('more-custom-tls')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('delete-outbound-custom-tls')));
     await tester.pumpAndSettle();
     expect(
@@ -589,36 +589,21 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('ordinary exit changes only through the default button', (
-    tester,
-  ) async {
+  testWidgets('ordinary exit changes by tapping the row', (tester) async {
     size(tester, 920, 900);
     final client = MockDaemonClient();
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
-    final initialExit = (await client.status())['exit'];
     final row = find.byKey(const Key('exit-row-docker-atrust'));
     final name = find.descendant(of: row, matching: find.text('docker-atrust'));
-    final action = find.byKey(const Key('exit-docker-atrust'));
     await tester.ensureVisible(row);
     await tester.pumpAndSettle();
+    final position = tester.getTopLeft(row);
     await tester.tap(name);
-    await tester.tapAt(tester.getTopLeft(row) + const Offset(4, 4));
-    await tester.pumpAndSettle();
-    expect((await client.status())['exit'], initialExit);
-
-    expect(
-      find.descendant(of: action, matching: find.text('设为默认')),
-      findsOneWidget,
-    );
-    await tester.tap(action);
     await tester.pumpAndSettle();
     expect((await client.status())['exit'], 'docker-atrust');
-    expect(action, findsNothing);
-    expect(
-      find.descendant(of: row, matching: find.text('当前默认')),
-      findsOneWidget,
-    );
+    expect(tester.getTopLeft(row), position);
+    expect(find.descendant(of: row, matching: find.text('设为默认')), findsNothing);
     expect(tester.takeException(), isNull);
   });
 

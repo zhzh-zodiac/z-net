@@ -181,6 +181,7 @@ pub fn request_for(command: &Command) -> Option<Request> {
         }),
         Command::Bench { rounds } => Some(Request::Bench { rounds: *rounds }),
         Command::UrlTest { group } => Some(Request::UrlTest {
+            nodes: None,
             group: group.clone(),
         }),
         Command::Reload { .. } => Some(Request::Reload { config: None }),

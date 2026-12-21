@@ -49,6 +49,7 @@ void main() {
     desktop(tester);
     await tester.pumpWidget(ZnetApp(client: _PartialRefreshClient()));
     await tester.pumpAndSettle();
+    await tap(tester, find.byKey(const Key('more-sub:demo')));
     await tap(tester, find.byKey(const Key('manage-subscription-demo')));
     await tap(tester, find.text('刷新订阅'));
 
@@ -65,21 +66,20 @@ void main() {
     final client = MockDaemonClient();
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
-    expect(find.textContaining('SUB · 3 节点'), findsOneWidget);
+    final row = find.byKey(const Key('exit-row-sub:demo'));
+    final action = find.byKey(const Key('exit-sub:demo'));
+    expect(
+      find.descendant(of: row, matching: find.text('AnyTLS 订阅')),
+      findsOneWidget,
+    );
     expect(
       find.byKey(const Key('subscription-node-sub:demo/hk-01')),
       findsNothing,
     );
-    expect(find.byKey(const Key('exit-sub:demo:hk')), findsNothing);
-    final initialExit = (await client.status())['exit'];
-    final row = find.byKey(const Key('exit-row-sub:demo'));
-    final action = find.byKey(const Key('exit-sub:demo'));
-    await tap(tester, find.textContaining('SUB · 3 节点'));
-    await tester.tapAt(tester.getTopLeft(row) + const Offset(4, 4));
-    await tester.pumpAndSettle();
-    expect((await client.status())['exit'], initialExit);
-
-    await tap(tester, action);
+    await tap(
+      tester,
+      find.descendant(of: action, matching: find.text('AnyTLS 订阅')),
+    );
     expect((await client.status())['exit'], 'sub:demo');
     expect(action, findsNothing);
     expect(
@@ -96,6 +96,7 @@ void main() {
       final client = MockDaemonClient();
       await tester.pumpWidget(ZnetApp(client: client));
       await tester.pumpAndSettle();
+      await tap(tester, find.byKey(const Key('more-sub:demo')));
       await tap(tester, find.byKey(const Key('manage-subscription-demo')));
       expect(find.textContaining('GiB · 到期'), findsOneWidget);
       expect(
@@ -211,9 +212,18 @@ void main() {
     expect(find.text('AnyTLS 订阅 · 选择节点'), findsOneWidget);
     expect(find.text('策略范围'), findsOneWidget);
     expect(find.textContaining('当前默认出口为「直连」'), findsOneWidget);
-    expect(find.text('第二订阅'), findsNothing);
+    expect(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.text('第二订阅'),
+      ),
+      findsNothing,
+    );
     expect(find.byKey(const Key('target-option-direct')), findsNothing);
-    expect(find.byKey(const Key('target-option-sub:second/hk-01')), findsNothing);
+    expect(
+      find.byKey(const Key('target-option-sub:second/hk-01')),
+      findsNothing,
+    );
     await tap(tester, find.byKey(const Key('target-option-sub:demo/hk-01')));
     expect((await client.status())['exit'], 'Direct');
     expect(find.text('当前默认：直连'), findsOneWidget);
@@ -249,7 +259,10 @@ void main() {
     expect(find.byKey(const Key('target-source-sub:second')), findsOneWidget);
     await tap(tester, find.byKey(const Key('target-source-sub:demo')));
     expect(find.text('📌 跟随订阅锁定（全部）'), findsOneWidget);
-    expect(find.byKey(const Key('target-option-sub:second/hk-01')), findsNothing);
+    expect(
+      find.byKey(const Key('target-option-sub:second/hk-01')),
+      findsNothing,
+    );
     await tester.pumpWidget(const SizedBox());
   });
 
@@ -303,6 +316,7 @@ void main() {
     await tap(tester, find.widgetWithText(ChoiceChip, '全部'));
     expect(find.textContaining('此处仅调整本订阅节点'), findsOneWidget);
     await tap(tester, find.text('取消'));
+    await tap(tester, find.byKey(const Key('more-sub:demo')));
     await tap(tester, find.byKey(const Key('manage-subscription-demo')));
     expect(find.text('✓ 当前默认出口'), findsOneWidget);
     expect(find.text('新加坡 · ⚡ 自动选优（当前最快：新加坡 01 · 46 ms）'), findsOneWidget);
@@ -321,6 +335,7 @@ void main() {
     final client = _LegacySelectionClient();
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
+    await tap(tester, find.byKey(const Key('more-sub:demo')));
     await tap(tester, find.byKey(const Key('manage-subscription-demo')));
     final node = find.byKey(const Key('subscription-node-sub:demo/hk-01'));
     final auto = find.byKey(const Key('subscription-node-auto'));

@@ -590,6 +590,58 @@ impl Runtime {
         Some(view_of(name, test))
     }
 
+    pub async fn run_urltest_selected(
+        &self,
+        group: Option<&str>,
+        nodes: Option<&[String]>,
+    ) -> NetResult<Vec<UrlTestView>> {
+        let Some(nodes) = nodes.filter(|n| !n.is_empty()) else {
+            return self.run_urltest(group).await;
+        };
+        let outbounds = self.all_outbounds()?;
+        let known: std::collections::HashSet<_> = outbounds.iter().map(|o| o.name()).collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut selected = Vec::new();
+        for name in nodes {
+            if !known.contains(name.as_str()) {
+                return Err(NetError::Config(format!("unknown outbound {name:?}")));
+            }
+            if seen.insert(name) {
+                selected.push(name.clone());
+            }
+        }
+        for name in &selected {
+            self.latency_cache.remove(name);
+        }
+        Ok(vec![self.probe_nodes(selected, outbounds).await?])
+    }
+
+    async fn probe_nodes(
+        &self,
+        nodes: Vec<String>,
+        outbounds: Vec<Outbound>,
+    ) -> NetResult<UrlTestView> {
+        let prober = Arc::new(ProxyHttpProber::new(
+            Arc::clone(&self.transport),
+            outbounds,
+            self.split_proxy_resolver.clone(),
+            "http://www.gstatic.com/generate_204",
+            Arc::clone(&self.probe_limit),
+        )?);
+        let test = UrlTest::new(
+            nodes,
+            prober,
+            UrlTestConfig {
+                interval: UrlTestConfig::default().interval,
+                timeout: std::time::Duration::from_secs(3),
+                max_failures: UrlTestConfig::default().max_failures,
+            },
+        )
+        .with_latency_cache(Arc::clone(&self.latency_cache));
+        test.run_once().await;
+        Ok(view_of("outbounds", &test))
+    }
+
     /// 并发探测指定组（`None` 表示全部组），返回探测后的快照。
     pub async fn run_urltest(&self, group: Option<&str>) -> NetResult<Vec<UrlTestView>> {
         let names: Vec<String> = match group {
@@ -609,6 +661,11 @@ impl Runtime {
             let Some(test) = self.urltests.get(&name) else {
                 continue;
             };
+            if group.is_some() {
+                for node in test.snapshot().nodes {
+                    self.latency_cache.remove(&node.name);
+                }
+            }
             test.run_once().await;
             out.push(view_of(&name, test));
         }
@@ -627,25 +684,7 @@ impl Runtime {
                 .filter(|name| !covered.contains(name.as_str()))
                 .collect();
             if !uncovered.is_empty() {
-                let prober = Arc::new(ProxyHttpProber::new(
-                    Arc::clone(&self.transport),
-                    self.all_outbounds()?,
-                    self.split_proxy_resolver.clone(),
-                    "http://www.gstatic.com/generate_204",
-                    Arc::clone(&self.probe_limit),
-                )?);
-                let test = UrlTest::new(
-                    uncovered,
-                    prober,
-                    UrlTestConfig {
-                        interval: UrlTestConfig::default().interval,
-                        timeout: std::time::Duration::from_secs(3),
-                        max_failures: UrlTestConfig::default().max_failures,
-                    },
-                )
-                .with_latency_cache(Arc::clone(&self.latency_cache));
-                test.run_once().await;
-                out.push(view_of("outbounds", &test));
+                out.push(self.probe_nodes(uncovered, self.all_outbounds()?).await?);
             }
         }
         Ok(out)
@@ -984,6 +1023,96 @@ upstream_outbound = "atrust"
             .unwrap();
         assert_eq!(route.outbound, "atrust");
         assert_eq!(route.scene.as_deref(), Some("company"));
+    }
+
+    #[tokio::test]
+    async fn selected_node_does_not_probe_siblings() {
+        let rt = Runtime::build(config(), Arc::new(MockTransport::new())).unwrap();
+        let views = rt
+            .run_urltest_selected(Some("auto"), Some(&["atrust".into()]))
+            .await
+            .unwrap();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].nodes.len(), 1);
+        assert_eq!(views[0].nodes[0].name, "atrust");
+        assert!(rt.latency_cache().get("atrust").is_some());
+        assert!(rt.latency_cache().get("direct").is_none());
+    }
+
+    #[tokio::test]
+    async fn selected_nodes_are_deduplicated() {
+        let rt = Runtime::build(config(), Arc::new(MockTransport::new())).unwrap();
+        let views = rt
+            .run_urltest_selected(
+                None,
+                Some(&["direct".into(), "atrust".into(), "direct".into()]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(views[0].nodes.len(), 2);
+        for name in ["direct", "atrust"] {
+            assert!(rt.latency_cache().get(name).is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_node_rejects_entire_batch() {
+        let rt = Runtime::build(config(), Arc::new(MockTransport::new())).unwrap();
+        rt.latency_cache().insert(
+            "atrust",
+            znet_proxy::urltest::NodeLatency {
+                latency_ms: Some(9999),
+                available: true,
+                tested_at_millis: crate::pipeline::now_millis(),
+            },
+        );
+        assert!(rt
+            .run_urltest_selected(None, Some(&["atrust".into(), "bad".into()]))
+            .await
+            .is_err());
+        assert_eq!(
+            rt.latency_cache().get("atrust").and_then(|e| e.latency_ms),
+            Some(9999)
+        );
+    }
+
+    #[tokio::test]
+    async fn selected_node_bypasses_latency_cache() {
+        let rt = Runtime::build(config(), Arc::new(MockTransport::new())).unwrap();
+        rt.latency_cache().insert(
+            "atrust",
+            znet_proxy::urltest::NodeLatency {
+                latency_ms: Some(9999),
+                available: true,
+                tested_at_millis: crate::pipeline::now_millis(),
+            },
+        );
+        let views = rt
+            .run_urltest_selected(None, Some(&["atrust".into()]))
+            .await
+            .unwrap();
+        assert_eq!(views[0].nodes[0].name, "atrust");
+        assert_ne!(views[0].nodes[0].latency_ms, Some(9999));
+        assert_ne!(
+            rt.latency_cache().get("atrust").and_then(|e| e.latency_ms),
+            Some(9999)
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_group_bypasses_latency_cache() {
+        let rt = Runtime::build(config(), Arc::new(MockTransport::new())).unwrap();
+        rt.latency_cache().insert(
+            "direct",
+            znet_proxy::urltest::NodeLatency {
+                latency_ms: Some(9999),
+                available: true,
+                tested_at_millis: crate::pipeline::now_millis(),
+            },
+        );
+        let views = rt.run_urltest(Some("auto")).await.unwrap();
+        let direct = views[0].nodes.iter().find(|n| n.name == "direct").unwrap();
+        assert_ne!(direct.latency_ms, Some(9999));
     }
 
     #[test]

@@ -426,6 +426,43 @@ void main() {
     },
   );
 
+  test('urltest sends optional nodes and preserves group requests', () async {
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(server.close);
+    final requests = <dynamic>[];
+    server.listen((socket) async {
+      requests.add(
+        jsonDecode(
+          await utf8.decoder.bind(socket).transform(const LineSplitter()).first,
+        ),
+      );
+      socket.writeln('{"ok":true,"data":{"groups":[]}}');
+      await socket.flush();
+      socket.destroy();
+    });
+    final client = TcpDaemonClient('127.0.0.1', server.port);
+    await client.urltest(nodes: ['a', 'b']);
+    await client.urltest(group: 'auto');
+    await client.urltest();
+    expect(requests, [
+      {
+        'cmd': 'url-test',
+        'nodes': ['a', 'b'],
+      },
+      {'cmd': 'url-test', 'group': 'auto'},
+      {'cmd': 'url-test'},
+    ]);
+    final mock = MockDaemonClient();
+    final result = await mock.urltest(nodes: ['Direct', 'docker-atrust']);
+    expect(result['groups'].single['nodes'].map((n) => n['name']), [
+      'Direct',
+      'docker-atrust',
+    ]);
+    await expectLater(
+      mock.urltest(nodes: ['missing']),
+      throwsA(isA<DaemonException>()),
+    );
+  });
   test('mock exit, URLTest, reload and errors', () async {
     final client = MockDaemonClient();
     expect((await client.urltest())['triggered'], true);

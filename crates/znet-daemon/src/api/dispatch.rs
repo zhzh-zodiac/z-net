@@ -168,7 +168,10 @@ fn handle_scoped(state: &DaemonState, request: &Request, scope: ControlScope) ->
             "accepted": true,
         })),
         // 同步路径只返回缓存快照；真正触发探测走 [`handle_async`]。
-        Request::UrlTest { group } => match state.runtime() {
+        Request::UrlTest {
+            nodes: Some(nodes), ..
+        } if !nodes.is_empty() => Response::err("node probing requires async dispatch"),
+        Request::UrlTest { group, .. } => match state.runtime() {
             Some(runtime) => {
                 let names = match group {
                     Some(name) => vec![name.clone()],
@@ -475,11 +478,14 @@ async fn handle_async_scoped(
         }
         return Response::ok(data);
     }
-    if let Request::UrlTest { group } = request {
+    if let Request::UrlTest { group, nodes } = request {
         let Some(runtime) = state.runtime() else {
             return Response::err("urltest requires a runtime (start znetd with --config)");
         };
-        return match runtime.run_urltest(group.as_deref()).await {
+        return match runtime
+            .run_urltest_selected(group.as_deref(), nodes.as_deref())
+            .await
+        {
             Ok(views) => Response::ok(json!({
                 "triggered": true,
                 "groups": views.iter().map(urltest_json).collect::<Vec<_>>(),

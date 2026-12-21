@@ -300,6 +300,8 @@ pub enum Request {
     /// URLTest：触发（可选单个组）并返回测速快照。
     UrlTest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        nodes: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         group: Option<String>,
     },
     /// 热重载配置；`config` 是完整 TOML 文本（CLI 读取文件后发送）。

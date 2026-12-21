@@ -362,6 +362,11 @@ extension _ConsolePageExt on _DashboardState {
         .toList();
     final seen = rows.map((row) => '${row['name']}').toSet();
     final referenced = <String>{
+      if (_status['urltest_groups'] is List)
+        ...List<String>.from(_status['urltest_groups'])
+      else
+        for (final g in _groups)
+          if (g['name'] != 'outbounds') '${g['name']}',
       ..._scenes.map((scene) => '${scene['outbound']}'),
       if (_status['exit'] is String) _status['exit'] as String,
     };
@@ -379,7 +384,6 @@ extension _ConsolePageExt on _DashboardState {
   }
 
   List<Map<String, dynamic>> get _targetLines => [
-    for (final group in _groups) {'name': group['name'], 'type': 'urltest'},
     for (final group in _sceneGroups)
       for (final scene in group.scenes)
         if (scene.outbound != 'direct')
@@ -427,6 +431,12 @@ extension _ConsolePageExt on _DashboardState {
 
   Widget _outboundPanel() => _card(
     OutboundPanel(
+      paused: _status['phase'] == 'paused',
+      onProbe: _runTest,
+      peerNames: {
+        for (final p in DaemonProtocol.objects(_status['peers'] ?? []))
+          "${p['vip'] ?? p['virtualIp']}": "${p['hostname'] ?? ''}",
+      },
       currentExit: _status['exit'] as String?,
       rows: _routeRows,
       groups: _groups,

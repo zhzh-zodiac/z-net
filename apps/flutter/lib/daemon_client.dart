@@ -279,7 +279,7 @@ abstract class DaemonClient {
   Future<List<Map<String, dynamic>>> conns();
   Future<List<Map<String, dynamic>>> netRoutes();
   Future<Map<String, dynamic>> exitSet(String outbound);
-  Future<Map<String, dynamic>> urltest({String? group});
+  Future<Map<String, dynamic>> urltest({String? group, List<String>? nodes});
   Future<Map<String, dynamic>> reload(String config);
   Future<Map<String, dynamic>> exportSnapshot();
   Future<Map<String, dynamic>> importSnapshot(
@@ -591,9 +591,13 @@ mixin _Commands implements DaemonClient {
   Future<Map<String, dynamic>> exitSet(String outbound) async =>
       DaemonProtocol.object(await request('exit-set', {'outbound': outbound}));
   @override
-  Future<Map<String, dynamic>> urltest({String? group}) async {
+  Future<Map<String, dynamic>> urltest({
+    String? group,
+    List<String>? nodes,
+  }) async {
     final fields = <String, Object?>{};
     if (group != null) fields['group'] = group;
+    if (nodes != null) fields['nodes'] = nodes;
     return DaemonProtocol.object(
       await request('url-test', fields, const Duration(seconds: 60)),
     );

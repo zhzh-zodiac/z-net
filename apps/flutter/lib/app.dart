@@ -742,7 +742,8 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
         dim: 'outbound',
         range: 'session',
         sort: 'total',
-        limit: 50,
+        // Zero disables ranking truncation for the console's live filter.
+        limit: _page == 0 ? 0 : 50,
       );
       final items = DaemonProtocol.objects(ob['items'] ?? const []);
       outboundMap = {
@@ -810,16 +811,21 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
     }
   }
 
-  Future<void> _runTest() async {
+  Future<void> _runTest({String? group, List<String>? nodes}) async {
     if (_busy) return;
     setState(() {
       _busy = true;
       _testing = true;
     });
     try {
-      final result = await _client.urltest();
+      final result = await _client.urltest(group: group, nodes: nodes);
       if (!mounted) return;
-      setState(() => _groups = DaemonProtocol.objects(result['groups']));
+      final fresh = DaemonProtocol.objects(result['groups']);
+      setState(
+        () => _groups = group == null && nodes == null
+            ? fresh
+            : mergeProbeResults(_groups, fresh),
+      );
       await _refresh(silent: true);
       _toast('测速已完成');
     } catch (error) {

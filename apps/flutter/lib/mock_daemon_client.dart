@@ -82,7 +82,10 @@ class MockDaemonClient implements DaemonClient {
         mode: r['mode'],
         node: r['node'],
       ),
-      'url-test' => target.urltest(group: r['group']),
+      'url-test' => target.urltest(
+        group: r['group'],
+        nodes: (r['nodes'] as List?)?.cast<String>(),
+      ),
       'metrics-overview' => target.metricsOverview(
         seriesSecs: r['series_secs'],
       ),
@@ -718,6 +721,7 @@ class MockDaemonClient implements DaemonClient {
 
   @override
   Future<Map<String, dynamic>> status() async => {
+    'urltest_groups': ['AnyTLS-URLTest'],
     'phase': _takeover ? 'running' : 'paused',
     'takeover': _takeover,
     'debug_logging': _debugLogging,
@@ -1019,7 +1023,40 @@ class MockDaemonClient implements DaemonClient {
   }
 
   @override
-  Future<Map<String, dynamic>> urltest({String? group}) async {
+  Future<Map<String, dynamic>> urltest({
+    String? group,
+    List<String>? nodes,
+  }) async {
+    if (nodes != null && nodes.isNotEmpty) {
+      final known = {
+        for (final o in _outbounds) o['name'],
+        for (final s in _subscriptions)
+          if (s['enabled'] == true)
+            for (final n in DaemonProtocol.objects(s['nodes']))
+              n['outbound_name'],
+      };
+      for (final name in nodes) {
+        if (!known.contains(name)) {
+          throw DaemonException('unknown outbound: $name');
+        }
+      }
+      testRuns++;
+      final results = [
+        for (final name in nodes.toSet())
+          _nodes.where((n) => n['name'] == name).firstOrNull ??
+              {'name': name, 'latency_ms': 24, 'available': true},
+      ];
+      return {
+        'triggered': true,
+        'groups': [
+          {
+            'name': 'outbounds',
+            'nodes': results,
+            'fastest': results.first['name'],
+          },
+        ],
+      };
+    }
     if (group != null &&
         group != 'AnyTLS-URLTest' &&
         !_isSubscriptionGroup(group)) {
@@ -1045,12 +1082,13 @@ class MockDaemonClient implements DaemonClient {
                   {...n, 'name': n['outbound_name']},
               ],
             },
-        {
-          'name': 'AnyTLS-URLTest',
-          'fastest': 'AnyTLS · 新加坡',
-          'tested_at_millis': DateTime.now().millisecondsSinceEpoch,
-          'nodes': _nodes.map((n) => Map<String, dynamic>.from(n)).toList(),
-        },
+        if (group == null || group == 'AnyTLS-URLTest')
+          {
+            'name': 'AnyTLS-URLTest',
+            'fastest': 'AnyTLS · 新加坡',
+            'tested_at_millis': DateTime.now().millisecondsSinceEpoch,
+            'nodes': _nodes.map((n) => Map<String, dynamic>.from(n)).toList(),
+          },
       ],
     };
   }
@@ -1549,7 +1587,7 @@ class MockDaemonClient implements DaemonClient {
       if (ob.isNotEmpty) 'outbound': ob,
       'total_bytes_up': totalUp,
       'total_bytes_down': totalDown,
-      'items': rawItems.take(limit).toList(),
+      'items': limit == 0 ? rawItems : rawItems.take(limit).toList(),
     };
   }
 

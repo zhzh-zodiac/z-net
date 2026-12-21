@@ -194,6 +194,9 @@ pub struct StatusReport {
     pub tun_available: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit: Option<String>,
+    /// Configured policies in display order, independent of probe history.
+    #[serde(default)]
+    pub urltest_groups: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peers: Vec<PeerInfo>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1904,6 +1907,10 @@ impl DaemonState {
             platform: Self::platform().to_owned(),
             tun_available: inner.tun_available,
             exit: inner.exit.clone(),
+            urltest_groups: runtime
+                .iter()
+                .flat_map(|r| r.config().urltest.iter().map(|g| g.name.clone()))
+                .collect(),
             peers: inner.peers.clone(),
             routes: inner.routes.iter().map(RouteEntry::from_route).collect(),
             scenes: inner.scenes.clone(),
