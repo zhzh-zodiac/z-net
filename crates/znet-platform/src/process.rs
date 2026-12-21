@@ -277,6 +277,22 @@ pub trait CommandExecutor: Send + Sync {
     }
 }
 
+fn spawn_retrying_busy(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+    const MAX_ATTEMPTS: usize = 8;
+    for attempt in 0..MAX_ATTEMPTS {
+        match cmd.spawn() {
+            Err(err)
+                if err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && attempt + 1 < MAX_ATTEMPTS =>
+            {
+                std::thread::sleep(Duration::from_millis(10 * (attempt as u64 + 1)));
+            }
+            other => return other,
+        }
+    }
+    unreachable!()
+}
+
 /// 真实系统执行器。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemExecutor;
@@ -306,13 +322,13 @@ impl CommandExecutor for SystemExecutor {
         // Anonymous files avoid pipe backpressure and EOF waits on inherited handles.
         let mut stdout = tempfile::tempfile()?;
         let mut stderr = tempfile::tempfile()?;
-        let mut child = Command::new(program)
-            .args(args)
+        let mut cmd = Command::new(program);
+        cmd.args(args)
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .stdout(stdout.try_clone()?)
-            .stderr(stderr.try_clone()?)
-            .spawn()?;
+            .stderr(stderr.try_clone()?);
+        let mut child = spawn_retrying_busy(&mut cmd)?;
         let started = Instant::now();
         let status = loop {
             let remaining = timeout.saturating_sub(started.elapsed());

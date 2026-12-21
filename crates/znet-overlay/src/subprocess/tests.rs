@@ -473,8 +473,9 @@ fn start_reports_child_stderr_when_it_dies_immediately() {
         "easytier-core",
         "#!/bin/sh\necho 'network name is invalid' >&2\nexit 3\n",
     );
+    // 端口 1 属于保留端口，不会被并发测试的 `127.0.0.1:0` 临时端口分配撞上。
     let provider = SubprocessEasyTierProvider::new(&core)
-        .with_socks5(SocketAddr::new(IpAddr::from([127, 0, 0, 1]), free_port()))
+        .with_socks5(SocketAddr::new(IpAddr::from([127, 0, 0, 1]), 1))
         .with_readiness_timeout(Duration::from_secs(5));
 
     let err = provider.start(&config(free_port())).unwrap_err();
@@ -494,8 +495,8 @@ fn start_times_out_and_kills_child_when_port_never_opens() {
         "easytier-core",
         "#!/bin/sh\nwhile true; do sleep 0.1; done\n",
     );
-    // 没有任何进程监听这个端口。
-    let dead_port = free_port();
+    // 没有任何进程监听这个保留端口，且不会被并发测试的临时端口分配占用。
+    let dead_port = 1;
     let provider = SubprocessEasyTierProvider::new(&core)
         .with_socks5(SocketAddr::new(IpAddr::from([127, 0, 0, 1]), dead_port))
         .with_readiness_timeout(Duration::from_millis(500));
@@ -946,8 +947,8 @@ async fn listen_tcp_is_explicitly_unsupported() {
 
 #[tokio::test]
 async fn connect_tcp_reports_unreachable_portal() {
-    // 端口没开：必须是连接错误而不是挂死。
-    let dead = SocketAddr::new(IpAddr::from([127, 0, 0, 1]), free_port());
+    // 端口没开：使用保留端口 1 避免与并发测试的临时端口分配冲突，必须是连接错误而不是挂死。
+    let dead = SocketAddr::new(IpAddr::from([127, 0, 0, 1]), 1);
     let plane = SubprocessDataPlane::new(dead, Duration::from_millis(300));
     let err = plane
         .connect_tcp("10.144.0.2:80".parse().unwrap())

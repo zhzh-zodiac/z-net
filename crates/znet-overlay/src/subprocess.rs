@@ -144,10 +144,7 @@ impl ProcessEasyTierCli {
         if self.cancelled.load(Ordering::Acquire) {
             return Err(NetError::Closed);
         }
-        let mut child = cmd
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+        let mut child = spawn_retrying_busy(cmd.stdout(Stdio::piped()).stderr(Stdio::piped()))
             .map_err(|err| {
                 NetError::Io(io::Error::new(
                     err.kind(),
@@ -200,6 +197,24 @@ impl ProcessEasyTierCli {
 
 const CLI_PIPE_LIMIT: u64 = 4 * 1024 * 1024;
 type CliReader = std::thread::JoinHandle<io::Result<Vec<u8>>>;
+
+/// 在 Linux 上，当多线程同时写入可执行脚本并 `fork()` 其他子进程时，内核可能在
+/// `fork..exec` 的极短窗口内返回 `ETXTBSY` (`ExecutableFileBusy`)；短暂退避重试即可消除。
+fn spawn_retrying_busy(cmd: &mut Command) -> io::Result<Child> {
+    const MAX_ATTEMPTS: usize = 8;
+    for attempt in 0..MAX_ATTEMPTS {
+        match cmd.spawn() {
+            Err(err)
+                if err.kind() == io::ErrorKind::ExecutableFileBusy
+                    && attempt + 1 < MAX_ATTEMPTS =>
+            {
+                std::thread::sleep(Duration::from_millis(10 * (attempt as u64 + 1)));
+            }
+            other => return other,
+        }
+    }
+    unreachable!()
+}
 
 fn read_cli_pipe(pipe: impl Read + Send + 'static) -> io::Result<CliReader> {
     std::thread::Builder::new().spawn(move || {
@@ -426,7 +441,7 @@ impl EasyTierProvider for SubprocessEasyTierProvider {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        let mut child = cmd.spawn().map_err(|err| {
+        let mut child = spawn_retrying_busy(&mut cmd).map_err(|err| {
             NetError::Io(io::Error::new(
                 err.kind(),
                 format!(
@@ -866,7 +881,10 @@ mod cli_tests {
         let result = cli
             .with_timeout(Duration::from_secs(2))
             .peer_json(&"127.0.0.1:1".parse().unwrap());
-        assert!(matches!(result, Err(NetError::Timeout(_))));
+        assert!(
+            matches!(result, Err(NetError::Timeout(_))),
+            "expected Timeout, got {result:?}"
+        );
         assert!(started.elapsed() < Duration::from_secs(6));
         let pid = std::fs::read_to_string(dir.path().join("cli.pid")).unwrap();
         assert!(!Command::new("kill")
@@ -884,7 +902,11 @@ mod cli_tests {
         let task = std::thread::spawn(move || cli.peer_json(&"127.0.0.1:1".parse().unwrap()));
         std::thread::sleep(Duration::from_millis(100));
         cancel.store(true, Ordering::Release);
-        assert!(matches!(task.join().unwrap(), Err(NetError::Closed)));
+        let result = task.join().unwrap();
+        assert!(
+            matches!(result, Err(NetError::Closed)),
+            "expected Closed, got {result:?}"
+        );
     }
 
     #[test]
