@@ -8,16 +8,27 @@ import 'package:flutter/services.dart';
 
 import 'auto_start.dart';
 import 'browser_tabs.dart';
-import 'updater_applier.dart';
-import 'update_widgets.dart';
 import 'daemon_client.dart';
 import 'daemon_launcher.dart';
-import 'metrics_widgets.dart';
-import 'theme.dart';
 import 'mesh_topology.dart';
-import 'scene_rule_lookup.dart';
+import 'metrics_widgets.dart';
+import 'pages/console/diagnostics.dart';
+import 'pages/console/domain_lookup_dialog.dart';
+import 'pages/console/hero_card.dart';
+import 'pages/console/outbound_dialog.dart';
+import 'pages/console/outbound_panel.dart';
+import 'pages/console/scene_cards.dart';
+import 'pages/console/scene_drafts.dart';
+import 'pages/console/scene_editor.dart';
+import 'pages/console/scene_group_drawer.dart';
 import 'subscription_ui.dart';
 import 'target_picker.dart';
+import 'theme.dart';
+import 'update_widgets.dart';
+import 'updater_applier.dart';
+import 'widgets/badges.dart';
+import 'widgets/dispose_on_unmount.dart';
+import 'widgets/znet_logo_mark.dart';
 
 part 'pages/capture_sheet.dart';
 part 'pages/console_page.dart';
@@ -148,7 +159,6 @@ class Dashboard extends StatefulWidget {
 }
 
 class _DashboardState extends State<Dashboard> {
-  static const int _defaultPeerExitPort = 10801;
   final _scaffold = GlobalKey<ScaffoldState>();
   late DaemonClient _client = widget.client;
   bool _demo = false;
@@ -212,13 +222,8 @@ class _DashboardState extends State<Dashboard> {
   Map<String, dynamic>? _editing;
   String? _inspectedSceneGroup;
   Future<SceneGroupSummary>? _sceneGroupDetails;
-  Future<_SubSceneDraft>? _subSceneEditor;
-  String _draftId = '';
-  String _draftName = '';
-  bool _draftEnabled = false;
-  String _draftOutbound = '';
-  String _draftRuleType = 'DOMAIN-SUFFIX';
-  List<String> _draftRules = [];
+  Future<SubSceneDraft>? _subSceneEditor;
+  final _sceneDraft = SceneDraft();
   final _ruleInput = TextEditingController();
   final _connSearchController = TextEditingController();
   Timer? _poll;
@@ -311,7 +316,8 @@ class _DashboardState extends State<Dashboard> {
         if (latest['state'] != 'ready' || latest['path'] is! String) {
           throw StateError('更新包尚未就绪');
         }
-        final asset = latest['manifest']['platforms'][latest['platform']] as Map;
+        final asset =
+            latest['manifest']['platforms'][latest['platform']] as Map;
         await UpdaterApplier.apply(
           latest['path'] as String,
           expectedPlatform: latest['platform'] as String?,
@@ -1202,88 +1208,6 @@ class _DashboardState extends State<Dashboard> {
       _status['phase'] == 'running' ||
       _status['phase'] == 'paused';
 
-  List<String> get _outbounds {
-    final names = <String>{
-      ..._lines.map((line) => '${line['name']}'),
-      ..._scenes.map((scene) => '${scene['outbound']}'),
-      if (_status['exit'] is String) _status['exit'] as String,
-    };
-    names.remove('null');
-    return names.toList();
-  }
-
-  bool _isBuiltinLine(Map<String, dynamic> line) => line['type'] == 'direct';
-
-  String _protocolTag(Map<String, dynamic> line) => switch ('${line['type']}') {
-    'direct' => 'DIRECT',
-    'socks5' => 'SOCKS5',
-    'http' => 'HTTP',
-    'anytls' => 'ANYTLS',
-    'peer-exit' => 'PEER',
-    'urltest' => 'URLTEST',
-    final other => other.toUpperCase(),
-  };
-
-  /// 线路第二行的地址 / 描述。
-  String _lineAddress(Map<String, dynamic> line) {
-    if (line['type'] == 'urltest') {
-      final group = _groupOf('${line['name']}');
-      final fastest = group?['fastest'];
-      return fastest == null ? '自动选择最快节点' : '自动选择 · 最快 $fastest';
-    }
-    if (line['type'] == 'direct') return '直连 · 不经过任何代理';
-    if (line['type'] == 'peer-exit') {
-      return '${line['peer'] ?? ''}:${line['port'] ?? ''}';
-    }
-    return '${line['server'] ?? ''}';
-  }
-
-  Map<String, dynamic>? _groupOf(String name) {
-    for (final group in _groups) {
-      if ('${group['name']}' == name) return group;
-    }
-    return null;
-  }
-
-  /// URLTest 结果按节点名索引：有数值表示测得的延迟，`null` 表示已探测但
-  /// 不可用（失败 / 超时），键不存在表示尚未测速。
-  Map<String, num?> get _nodeLatency {
-    final map = <String, num?>{};
-    for (final group in _groups) {
-      for (final node in DaemonProtocol.objects(group['nodes'] ?? [])) {
-        final name = '${node['name']}';
-        final ms = node['latency_ms'];
-        map[name] = node['available'] != false && ms is num ? ms : null;
-      }
-    }
-    return map;
-  }
-
-  /// 一体化「默认出口与线路」的固定顺序行：配置里的 outbound 在前，
-  /// 场景 / 默认出口引用的 URLTest 组补在末尾；永远不因选中而跳位。
-  List<Map<String, dynamic>> get _routeRows {
-    final rows = _lines
-        .where((l) => l['type'] != 'subscription')
-        .map(Map<String, dynamic>.from)
-        .toList();
-    final seen = rows.map((row) => '${row['name']}').toSet();
-    final referenced = <String>{
-      ..._scenes.map((scene) => '${scene['outbound']}'),
-      if (_status['exit'] is String) _status['exit'] as String,
-    };
-    for (final name in referenced) {
-      if (name.isEmpty ||
-          name == 'null' ||
-          name.startsWith('sub:') ||
-          seen.contains(name)) {
-        continue;
-      }
-      seen.add(name);
-      rows.add({'name': name, 'type': 'urltest'});
-    }
-    return rows;
-  }
-
   int get _peerCount => DaemonProtocol.objects(_status['peers'] ?? []).length;
 
   int _activeFor(Object? sceneId) =>
@@ -1597,7 +1521,7 @@ class _DashboardState extends State<Dashboard> {
         ),
       ],
     ),
-    child: CustomPaint(painter: _ZnetLogoMarkPainter(accent: palette.accent)),
+    child: CustomPaint(painter: ZnetLogoMarkPainter(accent: palette.accent)),
   );
 
   Widget _navItem(int index, ZnetPalette palette, int? count) {
@@ -1825,10 +1749,7 @@ class _DashboardState extends State<Dashboard> {
               ),
               const SizedBox(width: 8),
               Expanded(
-                child: Align(
-                  alignment: Alignment.centerRight,
-                  child: action,
-                ),
+                child: Align(alignment: Alignment.centerRight, child: action),
               ),
             ],
           ],
@@ -1840,44 +1761,10 @@ class _DashboardState extends State<Dashboard> {
     );
   }
 
-  Widget _pill(String text, Color color) => Container(
-    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-    decoration: BoxDecoration(
-      color: color.withValues(alpha: 0.13),
-      borderRadius: BorderRadius.circular(20),
-      border: Border.all(color: color.withValues(alpha: 0.28)),
-    ),
-    child: Text(
-      text,
-      style: TextStyle(
-        color: color,
-        fontSize: 10,
-        fontWeight: FontWeight.w600,
-        letterSpacing: 0.1,
-      ),
-    ),
-  );
+  Widget _pill(String text, Color color) => statusPill(text, color);
 
-  Widget _microTag(String text, Color color, {Color? border, Color? fill}) {
-    final palette = ZnetColors.of(context);
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
-      decoration: BoxDecoration(
-        color: fill ?? palette.surfaceHover,
-        borderRadius: BorderRadius.circular(5),
-        border: Border.all(color: border ?? palette.border),
-      ),
-      child: Text(
-        text,
-        style: monoStyle(
-          fontSize: 9,
-          fontWeight: FontWeight.w600,
-          letterSpacing: 0.3,
-          color: color,
-        ),
-      ),
-    );
-  }
+  Widget _microTag(String text, Color color, {Color? border, Color? fill}) =>
+      microTag(ZnetColors.of(context), text, color, border: border, fill: fill);
 
   Widget _offline() {
     final palette = ZnetColors.of(context);
@@ -1937,101 +1824,4 @@ class _DashboardState extends State<Dashboard> {
   }
 
   void _updateState(VoidCallback fn) => setState(fn);
-}
-
-/// Disposes text controllers only once the route subtree is actually removed,
-/// so the slide-over's exit transition never touches a disposed controller.
-class _DisposeOnUnmount extends StatefulWidget {
-  const _DisposeOnUnmount({required this.controllers, required this.child});
-
-  final List<TextEditingController> controllers;
-  final Widget child;
-
-  @override
-  State<_DisposeOnUnmount> createState() => _DisposeOnUnmountState();
-}
-
-class _DisposeOnUnmountState extends State<_DisposeOnUnmount> {
-  @override
-  void dispose() {
-    for (final controller in widget.controllers) {
-      controller.dispose();
-    }
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) => widget.child;
-}
-
-/// Precision geometric "Z" routing node mark matching the z-net app icon.
-class _ZnetLogoMarkPainter extends CustomPainter {
-  const _ZnetLogoMarkPainter({required this.accent});
-
-  final Color accent;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final w = size.width;
-    final h = size.height;
-
-    final railPaint = Paint()
-      ..color = const Color(0xFFF1F5F9)
-      ..style = PaintingStyle.fill
-      ..isAntiAlias = true;
-
-    final beamPaint = Paint()
-      ..color = accent
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = w * 0.115
-      ..strokeCap = StrokeCap.round
-      ..isAntiAlias = true;
-
-    final nodeRingPaint = Paint()
-      ..color = accent
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = w * 0.08
-      ..isAntiAlias = true;
-
-    final nodeCorePaint = Paint()
-      ..color = const Color(0xFF0E131D)
-      ..style = PaintingStyle.fill
-      ..isAntiAlias = true;
-
-    // Top horizontal rail (left-chamfered)
-    final topRail = RRect.fromLTRBR(
-      w * 0.22,
-      h * 0.24,
-      w * 0.56,
-      h * 0.37,
-      Radius.circular(w * 0.03),
-    );
-    canvas.drawRRect(topRail, railPaint);
-
-    // Bottom horizontal rail (180-degree symmetric)
-    final bottomRail = RRect.fromLTRBR(
-      w * 0.44,
-      h * 0.63,
-      w * 0.78,
-      h * 0.76,
-      Radius.circular(w * 0.03),
-    );
-    canvas.drawRRect(bottomRail, railPaint);
-
-    // Emerald diagonal routing beam
-    final topNode = Offset(w * 0.70, h * 0.305);
-    final bottomNode = Offset(w * 0.30, h * 0.695);
-    canvas.drawLine(bottomNode, topNode, beamPaint);
-
-    // Dual hollow circular node terminals
-    final nodeRadius = w * 0.095;
-    for (final center in [topNode, bottomNode]) {
-      canvas.drawCircle(center, nodeRadius, nodeCorePaint);
-      canvas.drawCircle(center, nodeRadius, nodeRingPaint);
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant _ZnetLogoMarkPainter oldDelegate) =>
-      oldDelegate.accent != accent;
 }

@@ -196,7 +196,7 @@ extension _CaptureSheetExt on _DashboardState {
       barrierLabel: '一键捕获分流',
       barrierColor: Colors.black.withValues(alpha: 0.45),
       transitionDuration: const Duration(milliseconds: 200),
-      pageBuilder: (dialogContext, _, _) => _DisposeOnUnmount(
+      pageBuilder: (dialogContext, _, _) => DisposeOnUnmount(
         controllers: [nameController, searchController],
         child: StatefulBuilder(
           builder: (dialogContext, setDialogState) {

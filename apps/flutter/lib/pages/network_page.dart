@@ -42,7 +42,7 @@ extension _NetworkPageExt on _DashboardState {
       barrierLabel: '配置组网',
       barrierColor: Colors.black.withValues(alpha: 0.45),
       transitionDuration: const Duration(milliseconds: 200),
-      pageBuilder: (dialogContext, _, _) => _DisposeOnUnmount(
+      pageBuilder: (dialogContext, _, _) => DisposeOnUnmount(
         controllers: [
           instanceNameController,
           nameController,
