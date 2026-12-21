@@ -1,0 +1,59 @@
+# z-net
+
+z-net 将 **虚拟组网（EasyTier）** 与 **多线路分流代理（全 Rust 自研协议栈）** 整合进统一体验，覆盖 **macOS / Windows 桌面客户端** 与 **Linux 无头出口节点（Headless Exit Node）**。
+
+## 核心能力
+
+- **双 TUN 解耦架构**：托管官方 `easytier-core` 原生虚拟网卡承载 P2P 互访与子网路由；独立的 `z-net` 代理 TUN（`100.127.255.1/30`）承载 Fake-IP DNS 与多线路分流，两者生命周期完全独立，零双层 `smoltcp` 损耗。
+- **多线路并行分流与场景开关**：支持同时挂载 `Direct`、本机服务（如 `docker-atrust`）、组网对端/旁路由代理及外部代理订阅（SOCKS5 / HTTP / AnyTLS / Shadowsocks / Trojan / VMess / Hysteria2 / VLESS + `URLTest`），按域名 / IP / 进程路径分流，并支持一键场景热切换与存量连接收敛。
+- **共享出口与组网测速**：支持将本机线路共享给组网内其他设备（带 `ExitAcl` 白名单与 RFC 1929 凭据校验），并内置虚拟内网节点间测速（`VIP:10799`）。
+- **可观测、自愈与在线更新**：内置 SQLite WAL 流量指标、CLI `top` 与只读 Web 监控面板、分层健康自诊断预警、切网/休眠自动恢复、开机自启管控及 Ed25519 签名校验的跨平台在线更新。
+
+## 平台支持
+
+| 平台 | 形态 | 说明 |
+| --- | --- | --- |
+| **macOS (arm64)** | Flutter App + `znetd` + `znet-cli`（`.dmg` / `.tar.gz`） | `utun` + 特权 helper + `libproc` 进程分流 |
+| **Windows (x64)** | Flutter App + `znetd` + `znet-cli`（Inno Setup 安装器 / 便携 `.zip`） | Wintun + SCM SYSTEM 服务 + NRPT DNS |
+| **Linux (x86_64)** | Headless 出口节点（`znetd` + `znet-cli` + 只读 Web 面板） | 不接管宿主机路由，专注组网与共享出口 |
+| **iOS** | 规划中 | 因 50 MB 内存限制与子进程约束，另行设计轻量方案 |
+
+## 快速开始（开发与验证）
+
+### 环境要求
+
+- Rust `1.85+`（Edition 2021）
+- Flutter `3.44+`（仅桌面端 UI 开发需要）
+
+### 常用命令
+
+```bash
+# 校验配置
+cargo run -p znet-cli -- validate --config examples/znet.example.toml
+
+# 非特权空跑（不改系统路由/DNS）
+cargo run -p znet-daemon -- --config examples/znet.example.toml --dry-run
+
+# 运行 Rust 工作区测试
+cargo test --workspace
+
+# 运行 Flutter 静态分析与测试
+cd apps/flutter && flutter analyze --no-fatal-infos && flutter test
+```
+
+各平台打包与服务安装脚本位于 [`scripts/`](./scripts/)，配置示例见 [`examples/znet.example.toml`](./examples/znet.example.toml) 与 [`examples/znet.linux-exit.example.toml`](./examples/znet.linux-exit.example.toml)。
+
+## 文档索引
+
+- 系统架构（唯一真相）：[`ARCHITECTURE.md`](./ARCHITECTURE.md)
+- 整体实施规划：[`PLAN.md`](./PLAN.md)
+- UI / UX 设计规范：[`UI-DESIGN.md`](./UI-DESIGN.md)
+- 在线更新设计：[`docs/ONLINE-UPDATE-DESIGN.md`](./docs/ONLINE-UPDATE-DESIGN.md)
+- 组网节点测速设计：[`docs/SPEEDTEST-DESIGN.md`](./docs/SPEEDTEST-DESIGN.md)
+- 开机自启设计：[`docs/AUTO-START-DESIGN.md`](./docs/AUTO-START-DESIGN.md)
+- 未决事项与合规边界：[`OPEN-QUESTIONS.md`](./OPEN-QUESTIONS.md)
+
+## 使用边界与免责声明
+
+- 本软件定位为**个人/团队合法私有组网与多线路网络管理工具**，明确**不提供任何抗检测、流量混淆或规避网络监管的特性**，也不内置公共商业中继服务。
+- **严禁在政务外网、涉密网络、受管企业内网或明确禁止私有隧道的校园网/专网环境中使用本软件**。使用者须严格遵守所在国家/地区法律法规及所属机构的网络安全管理规定，因违规使用产生的法律与合规责任由使用者自行承担。

@@ -1,6 +1,6 @@
 # z-net 系统架构文档
 
-> 本文档为 z-net 当前架构的唯一真相（同步至 `v0.0.13` 之后的 11-crate 双 TUN 解耦实现）。历史增量设计稿已归档至 [`docs/archive/`](./docs/archive/README.md)。
+> 本文档为 z-net 当前架构的唯一真相（同步至 `v0.0.30` 的 12-crate 双 TUN 解耦实现）。历史增量设计稿已归档至 [`docs/archive/`](./docs/archive/README.md)。
 
 ## 1. 目标与边界
 
@@ -93,25 +93,26 @@ flowchart LR
 
 ---
 
-## 3. Cargo Workspace 与模块边界（11 个 Crate）
+## 3. Cargo Workspace 与模块边界（12 个 Crate）
 
 workspace 级默认 `unsafe_code = "forbid"`，仅在 `znet-platform` 与 `znet-transport` 的系统调用边界局部放开并要求 `unsafe_op_in_unsafe_fn = "deny"`。
 
 | Crate | 核心职责 | 不负责 |
 | --- | --- | --- |
-| `znet-core` | 纯契约类型（`Endpoint` / `Target` / `Outbound` / `SceneRuleGroup` / `NetError`），零 I/O | 任何平台、网络或状态 |
+| `znet-core` | 纯契约类型（`Endpoint` / `Target` / `Outbound` / `SceneRuleGroup` / `NetError` 与保留端口常量），零 I/O | 任何平台、网络或状态 |
 | `znet-transport` | 唯一传输接缝 `Transport` trait（`dial` / `listen` / `bind_udp`）与 `OsTransport` / `MockTransport` | EasyTier 与代理协议语义 |
 | `znet-overlay` | 官方 `easytier-core` 子进程托管、`easytier-cli` JSON 解析、`OverlayOsTransport` 防环路传输桥接 | 分流规则与代理协议 |
 | `znet-platform` | macOS `utun` + `libproc` 进程识别 + 路由/DNS 接管与逆序还原；Windows Wintun + IP Helper + NRPT + SCM 服务；Linux 接口/DNS 探测；切网与休眠唤醒监听 | 代理协议与配置持久化 |
 | `znet-stack` | 完整四元组 `smoltcp`（v0.14）TCP 终结器（含接收窗口背压）、UDP NAT 编解码、内置 Fake-IP DNS（`198.18.0.0/15`）与 `fake-ip-filter` | 上游拨号与规则评估 |
 | `znet-proxy` | 全量自研出站协议（SOCKS5 TCP+UDP、HTTP CONNECT、AnyTLS TCP+UoT v2、SS AEAD、Trojan、VMess AEAD、Hysteria2 QUIC/H3、VLESS）、规则引擎（域名/IP/进程/场景开关）、`URLTest`、出口多端口分发与 `ExitAcl` | TUN、系统路由与配置落盘 |
 | `znet-sub` | 远端订阅拉取（SSRF 防护、重定向/分块/大小上限）、YAML/JSON/base64/URI 解析、区域分组与本地私有缓存 | 运行期热替换与数据面 |
-| `znet-metrics` | 无锁原子计数 + 120s 波形 RingBuffer + SQLite WAL 分层持久化（分钟/小时/天、TTL 与磁盘配额保护） | HTTP 服务与守护进程状态机 |
+| `znet-metrics` | 无锁原子计数 + 120s 波形 RingBuffer + SQLite WAL 分层持久化（分钟/小时/天、分线路下钻、TTL 与磁盘配额保护） | HTTP 服务与守护进程状态机 |
 | `znet-diagnostics` | 有界非阻塞观测采集器、异常聚合与告警状态机（`Observing → Active → Recovered`）、STUN 路径分裂 / Cone 池压力 / Direct 故障 / UDP 端口扫频告警 | 平台巡检实现与日志落盘 |
-| `znet-daemon` | `znetd` 常驻进程编排：双 TUN 数据面主循环、Direct UDP Cone NAT（EIM+ADF）与端口扇出护栏、连接注册表与收敛、控制面（UDS / Windows HMAC TCP）、订阅定时刷新、配置快照同步、共享出口与只读 Web 监控面板 | 底层协议编解码、指标存储与告警聚合细节 |
-| `znet-cli` | 命令行客户端（`args` / `client` / `render` 三段隔离），支持 `status`、`net`、`scene`、`exit`、`sub`、`conns`、`top`、`diagnostics`、`bench` 等 | 守护进程业务逻辑 |
+| `znet-updater` | 跨平台在线更新核心：SemVer 比较、Manifest 解析、Ed25519 签名与 SHA-256 流式校验、轻量 `rustls` HTTPS 下载器、更新状态机与 Linux 原子替换/回滚 | 桌面端提权重启 UI 与 daemon 控制面 |
+| `znet-daemon` | `znetd` 常驻进程编排：双 TUN 数据面主循环、Direct UDP Cone NAT（EIM+ADF）与端口扇出护栏、连接注册表与收敛、内置组网节点测速（`10799`）、控制面（UDS / Windows HMAC TCP）、订阅定时刷新、在线更新调度、配置快照同步、共享出口与只读 Web 监控面板 | 底层协议编解码、指标存储与告警聚合细节 |
+| `znet-cli` | 命令行客户端（`args` / `client` / `render` / `update`），支持 `status`、`net`（含 `speedtest`）、`scene`、`exit`、`sub`、`conns`、`metrics` / `top`、`diagnostics`、`update`、`bench` 等 | 守护进程业务逻辑 |
 
-UI 层位于 `apps/flutter/`（零第三方包依赖的 Flutter 桌面客户端），经控制面 JSON-Lines 协议与 `znetd` 通信。
+UI 层位于 `apps/flutter/`（仅依赖 `crypto` 的极简 Flutter 桌面客户端），经控制面 JSON-Lines 协议与 `znetd` 通信，涵盖主控台、组网拓扑与节点测速、实时连接与域名反查场景、流量统计下钻、软件在线更新及桌面端开机自启管控。
 
 ---
 
@@ -130,6 +131,12 @@ UI 层位于 `apps/flutter/`（零第三方包依赖的 Flutter 桌面客户端�
   - 切换场景或出口时通过 `ConnectionRegistry` 主动取消受影响的存量长连接并刷新系统 DNS 缓存。
 - **切网与休眠唤醒恢复**：
   - 平台网络监听事件（macOS 路由/睡眠唤醒、Windows `NotifyIpInterfaceChange`/电源唤醒）驱动 `RecoverySupervisor`，自动刷新 `OsTransport` 物理网卡绑定、重绑 `OverlayOsTransport` 接口索引、清理陈旧会话并按需重下发路由/DNS。
+- **内置组网节点测速（`DEFAULT_SPEEDTEST_PORT = 10799`）**：
+  - macOS / Windows / Linux Headless 在组网获得 VIP 后自动监听 `VIP:10799`（仅放行已知对端 VIP，支持会话并发锁与断连取消），经 `OverlayOsTransport` 直测 EasyTier 虚拟内网 RTT/抖动与多流上下行带宽，不经过代理栈（详见 [`docs/SPEEDTEST-DESIGN.md`](./docs/SPEEDTEST-DESIGN.md)）。
+- **跨平台在线更新（`znet-updater`）**：
+  - 支持 `stable` / `beta` 通道、Ed25519 签名校验（配置公钥时强制 fail-closed）、HTTPS 域名白名单、SHA-256 流式校验与活动代理出口回退拨号；macOS / Windows 桌面端经独立安装器平滑替换，Linux Headless 支持备份、原子替换与健康检查失败自动回滚（详见 [`docs/ONLINE-UPDATE-DESIGN.md`](./docs/ONLINE-UPDATE-DESIGN.md)）。
+- **桌面端开机自启管控**：
+  - 以操作系统真实状态为唯一事实来源（macOS LaunchDaemon + User LaunchAgent、Windows SCM Service + `HKCU\...\Run`），支持后台服务与 GUI 独立开关且不中断当前网络会话（详见 [`docs/AUTO-START-DESIGN.md`](./docs/AUTO-START-DESIGN.md)）。
 - **安全与信任边界**：
   - **控制面**：Unix 使用受控权限 UDS；Windows 回环 TCP 强制校验 `is_loopback` 并采用 32 字节密钥的 HMAC 挑战-响应鉴权。
   - **共享出口**：`exit_server` 仅监听 EasyTier 实时 VIP，统一走 `ExitAcl`（默认 fail-closed 仅回环，可配对端 VIP 白名单与 SOCKS5 RFC 1929 凭据）。
@@ -148,3 +155,15 @@ UI 层位于 `apps/flutter/`（零第三方包依赖的 Flutter 桌面客户端�
 | **进程分流** | 原生 `libproc` + TTL 缓存 | IP Helper API | 不适用 | — |
 | **防环路** | `IP_BOUND_IF` | `IP_UNICAST_IF` | 多网卡/策略路由直连 | — |
 | **UI / 运维** | Flutter App + `znet-cli` | Flutter App + `znet-cli` | `znet-cli`（含 `top`）+ 内嵌只读 Web 面板 | — |
+
+---
+
+## 6. 专题设计文档索引
+
+- 整体实施规划：[`PLAN.md`](./PLAN.md)
+- UI / UX 设计规范：[`UI-DESIGN.md`](./UI-DESIGN.md)
+- 在线更新方案与实现：[`docs/ONLINE-UPDATE-DESIGN.md`](./docs/ONLINE-UPDATE-DESIGN.md) · [`docs/ONLINE-UPDATE-IMPLEMENTATION.md`](./docs/ONLINE-UPDATE-IMPLEMENTATION.md)
+- 组网节点间测速设计：[`docs/SPEEDTEST-DESIGN.md`](./docs/SPEEDTEST-DESIGN.md)
+- 桌面端开机自启设计：[`docs/AUTO-START-DESIGN.md`](./docs/AUTO-START-DESIGN.md)
+- 未决事项与合规决策：[`OPEN-QUESTIONS.md`](./OPEN-QUESTIONS.md)
+- 历史归档设计稿：[`docs/archive/README.md`](./docs/archive/README.md)

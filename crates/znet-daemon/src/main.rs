@@ -1,17 +1,16 @@
-//! `znetd` —— z-net 常驻守护进程入口（Wave 2.5 分组 A）。
+//! `znetd` —— z-net 常驻守护进程入口。
 //!
 //! 用法：
 //!
 //! ```text
-//! znetd --config <path> [--dry-run] [--service] [--socket <path>]
+//! znetd --config <path> [--dry-run] [--service] [--socket <path>] [--web-listen <addr>]
 //! ```
 //!
-//! - **默认（真实模式）**：打开 macOS `utun`、下发路由与 DNS、跑单 TUN 数据面，
-//!   收到 `SIGINT` / `SIGTERM` 时**逆序回滚**（`Takeover::restore`）后再退出。
+//! - **默认（真实模式）**：桌面端采用双 TUN 解耦架构（托管官方 `easytier-core` 原生 TUN +
+//!   `z-net` 代理 TUN），下发路由与 DNS 并在收到 `SIGINT` / `SIGTERM` 时**逆序回滚**
+//!   （`Takeover::restore`）；Linux 无头模式仅托管 `easytier-core`、运行共享出口与监控。
 //! - **`--dry-run`**：不需要 root、不碰系统状态；完整跑一遍配置校验与运行期装配，
-//!   打开 UDS 控制面供 `znet-cli` 查询 / 触发 URLTest / 热重载。
-//!
-//! 真实模式通过 EasyTier 子进程的 SOCKS5 门户拨号；其门户不支持入站监听。
+//!   打开本地控制面供 `znet-cli` 查询、测速与热重载。
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -47,9 +46,6 @@ use znet_overlay::{
     EasyTierConfig, EasyTierProvider, OverlayOsTransport, OverlayTransport, PeerInfo,
     SubprocessEasyTierProvider, SubnetRoute,
 };
-#[cfg(windows)]
-#[cfg(not(target_os = "windows"))]
-use znet_platform::SystemRunner;
 use znet_platform::{DnsPlan, RoutePlan, TakeoverPlan};
 use znet_transport::{BoxStreamAcceptor, OsTransport, Transport};
 

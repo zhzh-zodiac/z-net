@@ -40,5 +40,5 @@ pub use subprocess::{
 };
 pub use transport::{OverlayOsTransport, OverlayTransport, OVERLAY_TRANSPORT_NAME};
 
-/// 架构要求的 EasyTier 目标版本。
-pub const EASYTIER_TARGET_VERSION: &str = "2.7";
+/// CI 打包与默认兼容的 EasyTier 目标版本（同步 `.github/workflows/release.yml`）。
+pub const EASYTIER_TARGET_VERSION: &str = "2.6.4";
