@@ -34,8 +34,8 @@ pub use message::{
     CLASS_IN, DNS_HEADER_LEN, RCODE_FORMAT_ERROR, RCODE_NXDOMAIN, TYPE_A, TYPE_AAAA,
 };
 pub use pool::{
-    normalize_domain, FakeIpPool, DEFAULT_MAX_ENTRIES, DEFAULT_TTL_SECS, FAKE_IP_ADDRESS_COUNT,
-    FAKE_IP_BASE, FAKE_IP_PREFIX_LEN, MAX_TTL_SECS, MIN_TTL_SECS,
+    is_allocatable_fake_ip, normalize_domain, FakeIpPool, DEFAULT_MAX_ENTRIES, DEFAULT_TTL_SECS,
+    FAKE_IP_ADDRESS_COUNT, FAKE_IP_BASE, FAKE_IP_PREFIX_LEN, MAX_TTL_SECS, MIN_TTL_SECS,
 };
 
 /// 判定 IP 是否位于内置 DNS 分配的 Fake-IP 网段（`198.18.0.0/15`）。
@@ -173,6 +173,14 @@ impl FakeIpDns {
     pub fn lookup_domain(&self, ip: IpAddr) -> Option<&str> {
         match ip {
             IpAddr::V4(v4) => self.pool.lookup_domain(v4),
+            IpAddr::V6(_) => None,
+        }
+    }
+
+    /// 数据面反查并刷新 LRU，保持 DNS 租约到期时间不变。
+    pub fn lookup_domain_touch(&mut self, ip: IpAddr) -> Option<&str> {
+        match ip {
+            IpAddr::V4(v4) => self.pool.lookup_domain_touch(v4),
             IpAddr::V6(_) => None,
         }
     }

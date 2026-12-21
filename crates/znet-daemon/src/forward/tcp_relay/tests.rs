@@ -735,6 +735,149 @@ async fn tcp_relay_closes_when_line_cannot_dial() {
     assert!(!outgoing.is_empty());
 }
 
+fn fake_ip_relay(dns: Arc<crate::pipeline::SharedDns>, line: Line) -> TcpRelay {
+    use crate::pipeline::SceneRouter;
+    use znet_proxy::rules::{RuleEngine, RuleTable};
+
+    let mut router = LineRouter::new();
+    router.insert("direct", line);
+    router.set_default("direct");
+    let scene_router = SceneRouter::with_optional_process(
+        Arc::new(RuleEngine::new(RuleTable::compile(&[], None).unwrap())),
+        None,
+        dns,
+    );
+    let (registry, _) = registry();
+    TcpRelay::new(Arc::new(router), registry).with_scene_router(Arc::new(scene_router))
+}
+
+async fn connect_fake_ip(relay: &mut TcpRelay, ip: Ipv4Addr, port: u16, now: i64) {
+    let [a, b, c, d] = ip.octets();
+    let packet = |seq, ack, control| {
+        build_tcp(
+            CLIENT,
+            (a, b, c, d),
+            port,
+            SERVER_PORT,
+            seq,
+            ack,
+            control,
+            &[],
+        )
+    };
+    let before = relay.stats();
+    let syn = packet(1000, None, TcpControl::Syn);
+    let outgoing = relay.on_packet(syn, now).await.unwrap();
+    let (_, seq) = syn_ack_of(&outgoing[0]);
+    let ack = packet(1001, Some(seq.wrapping_add(1)), TcpControl::None);
+    relay.on_packet(ack, now + 1).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while relay.stats().dial_failures == before.dial_failures
+            && relay.stats().established == before.established
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("TCP dial must finish promptly");
+}
+
+#[tokio::test]
+async fn unknown_tcp_fake_ip_reports_missing_and_closes_without_dialing() {
+    use crate::diagnostics::{AlertCode, AlertConfidence, DiagnosticsAggregator};
+
+    // 末地址也可分配。让错误的直拨一定能成功，以区分拒绝拨号和拨号失败。
+    let ip = Ipv4Addr::new(198, 19, 255, 255);
+    let transport = Arc::new(MockTransport::new());
+    let mut listener = transport
+        .listen_addr((ip, SERVER_PORT).into())
+        .await
+        .unwrap();
+    let dns = Arc::new(crate::pipeline::SharedDns::with_settings(3, 16, &[]));
+    let diagnostics = Arc::new(DiagnosticsAggregator::default());
+    let mut relay = fake_ip_relay(dns, Line::direct(transport));
+    relay.set_diagnostics(diagnostics.observer(), Arc::from("en0"), true);
+
+    // 同一客户端的三个独立连接达到 FakeIpMappingMissing 的告警阈值。
+    for i in 0..3 {
+        let now = i64::from(i) * 10;
+        connect_fake_ip(&mut relay, ip, 42_000 + i, now).await;
+        assert!(relay.sessions.values().all(Session::writer_done));
+        relay.pump(now + 2).await.unwrap();
+        assert_eq!(relay.active(), 0);
+        assert!(relay.registry.is_empty());
+    }
+    assert!(tokio::time::timeout(Duration::ZERO, listener.accept())
+        .await
+        .is_err());
+    assert_eq!(relay.stats().dial_failures, 3);
+    assert_eq!(relay.stats().established, 0);
+    assert_eq!(relay.stats().closed, 3);
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(alert) = diagnostics.summary().top_alerts.first() {
+                assert_eq!(alert.code, AlertCode::FakeIpMappingMissing);
+                assert_eq!(alert.scope, "10.0.0.2");
+                assert_eq!(alert.occurrences, 3);
+                assert_eq!(alert.confidence, AlertConfidence::Suspected);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("missing Fake-IP observations must reach diagnostics");
+}
+
+#[tokio::test]
+async fn invalid_tcp_fake_ip_domain_cannot_fall_back_to_ip_without_diagnostics() {
+    let dns = Arc::new(crate::pipeline::SharedDns::with_settings(3, 16, &[]));
+    let ip = dns
+        .handle_query(&znet_stack::dns::build_a_query(1, "bad name.example"), 0)
+        .unwrap()
+        .fake_ip()
+        .unwrap();
+    let transport = Arc::new(MockTransport::new());
+    let mut listener = transport
+        .listen_addr((ip, SERVER_PORT).into())
+        .await
+        .unwrap();
+    let mut relay = fake_ip_relay(dns, Line::direct(transport));
+    connect_fake_ip(&mut relay, ip, 42_000, 1).await;
+    assert!(tokio::time::timeout(Duration::ZERO, listener.accept())
+        .await
+        .is_err());
+    assert_eq!(relay.stats().dial_failures, 1);
+    relay.pump(3).await.unwrap();
+    assert!(relay.registry.is_empty());
+}
+
+#[tokio::test]
+async fn tcp_fake_ip_uses_domain_on_default_line_even_without_a_matching_rule() {
+    let dns = Arc::new(crate::pipeline::SharedDns::with_settings(3, 16, &[]));
+    let host = "service.example";
+    let ip = dns
+        .handle_query(&znet_stack::dns::build_a_query(1, host), 0)
+        .unwrap()
+        .fake_ip()
+        .unwrap();
+    let transport = Arc::new(MockTransport::new());
+    let real = "192.0.2.10:443".parse::<SocketAddr>().unwrap();
+    let _listener = transport.listen_addr(real).await.unwrap();
+    let resolver = znet_transport::StaticHostResolver::new([(host.into(), real.ip())]);
+    let line = Line::Direct {
+        transport,
+        resolver: Some(Arc::new(resolver)),
+    };
+    let mut relay = fake_ip_relay(dns, line);
+    connect_fake_ip(&mut relay, ip, 42_000, 1).await;
+    assert_eq!(relay.stats().established, 1);
+    let records = relay.registry.snapshot();
+    assert_eq!(records[0].domain.as_deref(), Some(host));
+    assert_eq!(records[0].dst_ip, Some(ip.to_string()));
+}
+
 #[tokio::test]
 async fn process_lookup_timeout_falls_back_and_forwards_tcp() {
     use crate::pipeline::{SceneRouter, SharedDns};

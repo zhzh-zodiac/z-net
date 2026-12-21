@@ -152,6 +152,42 @@ fn toggling_scene_reroutes_outstanding_fake_ip_leases_until_expiry() {
     assert!(dns.lookup_domain(IpAddr::V4(ip)).is_none());
 }
 
+#[test]
+fn renewed_fake_ip_reroutes_across_scene_changes_without_clearing_pool() {
+    let mut dns = FakeIpDns::new();
+    let name = "vpn.corp.example";
+    let query = build_a_query(1, name);
+    let ip = dns.handle_query(&query, 0).unwrap().fake_ip().unwrap();
+    let engine =
+        RuleEngine::new(RuleTable::compile(&[company_group(true)], Some("direct".into())).unwrap());
+    let outbound = |dns: &mut FakeIpDns| {
+        let host = dns.lookup_domain_touch(IpAddr::V4(ip)).unwrap();
+        assert_eq!(host, name);
+        engine
+            .evaluate(&MatchContext::domain(host))
+            .unwrap()
+            .outbound
+    };
+    assert_eq!(outbound(&mut dns), "docker-atrust");
+
+    let after_ttl = i64::from(dns.ttl_secs()) * 1000 + 1;
+    assert_eq!(dns.lookup_ip(name, after_ttl), None);
+    assert_eq!(
+        dns.handle_query(&query, after_ttl).unwrap().fake_ip(),
+        Some(ip)
+    );
+    assert_eq!(dns.pool().len(), 1);
+
+    // 只热更新规则，已发给客户端的地址应立即按当前场景选路。
+    for (enabled, expected) in [(false, "direct"), (true, "docker-atrust")] {
+        engine
+            .reload(&[company_group(enabled)], Some("direct".into()))
+            .unwrap();
+        assert_eq!(dns.lookup_ip(name, after_ttl), Some(ip));
+        assert_eq!(outbound(&mut dns), expected);
+    }
+}
+
 fn expect_connect_error(result: Result<Box<dyn znet_transport::StreamConn>, NetError>) -> NetError {
     match result {
         Ok(_) => panic!("expected the request to fail"),

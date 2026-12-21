@@ -1046,10 +1046,13 @@ impl Store {
         });
         alert.occurrences = alert.occurrences.saturating_add(1);
         alert.last_seen_millis = wall;
+        let recovered = alert.state == AlertState::Recovered;
+        if recovered {
+            alert.state = AlertState::Observing;
+        }
         if confirmed {
             alert.confidence = AlertConfidence::Confirmed;
-        }
-        if code == AlertCode::StunPathSplit && !confirmed {
+        } else if recovered || code == AlertCode::StunPathSplit {
             alert.confidence = AlertConfidence::Suspected;
         }
         if action.is_some() || code == AlertCode::StunPathSplit {
@@ -1865,6 +1868,40 @@ mod tests {
             alert(&store, AlertCode::FakeIpMappingMissing).state,
             AlertState::Recovered
         );
+    }
+
+    #[test]
+    fn fake_ip_missing_resets_confidence_after_recovery() {
+        use AlertCode::FakeIpMappingMissing;
+
+        let mut store = Store::new(0);
+        let missing = |recently_removed| Observation::FakeIpMissing {
+            client: "10.0.0.2:9876".parse().unwrap(),
+            port: 443,
+            is_udp: false,
+            recently_removed,
+        };
+        for at in 1..=3 {
+            store.ingest(at, missing(at == 1));
+        }
+        let first = alert(&store, FakeIpMappingMissing);
+        assert_eq!(first.state, AlertState::Active);
+        assert_eq!(first.confidence, AlertConfidence::Confirmed);
+        store.tick(3 * WINDOW);
+        assert_eq!(
+            alert(&store, FakeIpMappingMissing).state,
+            AlertState::Recovered
+        );
+
+        store.ingest(3 * WINDOW + 1, missing(false));
+        let observing = alert(&store, FakeIpMappingMissing);
+        assert_eq!(observing.state, AlertState::Observing);
+        assert_eq!(observing.confidence, AlertConfidence::Suspected);
+        store.ingest(3 * WINDOW + 2, missing(false));
+        store.ingest(3 * WINDOW + 3, missing(false));
+        let next = alert(&store, FakeIpMappingMissing);
+        assert_eq!(next.state, AlertState::Active);
+        assert_eq!(next.confidence, AlertConfidence::Suspected);
     }
 
     #[test]

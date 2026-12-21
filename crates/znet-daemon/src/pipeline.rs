@@ -15,7 +15,7 @@
 //! 完整跑通「内网域名 -> fake-ip -> 反查 -> 公司内网场景 -> SOCKS5 ATYP=3」。
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -97,16 +97,14 @@ impl SharedDns {
         observer: Option<&crate::diagnostics::Observer>,
     ) -> Option<String> {
         let (domain, observation) = {
-            let dns = self.dns.lock().expect("fake-ip dns lock poisoned");
-            let domain = dns.lookup_domain(remote.ip()).map(str::to_owned);
+            let mut dns = self.dns.lock().expect("fake-ip dns lock poisoned");
+            let domain = dns.lookup_domain_touch(remote.ip()).map(str::to_owned);
             let observation = match remote.ip() {
                 IpAddr::V4(ip)
                     if observer.is_some()
                         && domain.is_none()
                         && !(is_udp && remote.port() == 443)
-                        && znet_stack::dns::is_fake_ip(remote.ip())
-                        && ip > Ipv4Addr::new(198, 18, 0, 1)
-                        && ip < Ipv4Addr::new(198, 19, 255, 255) =>
+                        && znet_stack::dns::is_allocatable_fake_ip(remote.ip()) =>
                 {
                     Some(crate::diagnostics::Observation::FakeIpMissing {
                         client,
@@ -318,16 +316,14 @@ impl SceneRouter {
         }
     }
 
-    pub fn observe_tcp_fake_ip(
+    /// 为同一条 TCP 连接的选路和拨号一次性取得域名。
+    pub fn lookup_tcp_fake_ip(
         &self,
         client: SocketAddr,
         remote: SocketAddr,
-        observer: &crate::diagnostics::Observer,
-    ) {
-        if znet_stack::dns::is_fake_ip(remote.ip()) {
-            self.dns
-                .lookup_flow_domain(client, remote, false, Some(observer));
-        }
+        observer: Option<&crate::diagnostics::Observer>,
+    ) -> Option<String> {
+        self.dns.lookup_flow_domain(client, remote, false, observer)
     }
 
     /// 执行一次分流。

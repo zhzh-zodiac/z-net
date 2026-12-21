@@ -1,7 +1,7 @@
 //! TCP 终结、会话生命周期和双向转发。
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -376,19 +376,40 @@ impl TcpRelay {
         let established = Arc::clone(&self.established);
         let dial_failures = Arc::clone(&self.dial_failures);
         tokio::spawn(async move {
-            let remote = Target::Ip(tuple.server);
-            let mut target = remote.clone();
+            // No writer was started. Publish failure before waking the pump.
+            let fail_dial = |upstream_rx, inbound_tx| {
+                drop(upstream_rx);
+                drop(inbound_tx);
+                writer.done.store(true, Ordering::Release);
+                dial_failures.fetch_add(1, Ordering::Relaxed);
+            };
+            let mut route_target = Target::Ip(tuple.server);
             if let Some(scene_router) = scene_router {
-                if let Some((observer, _, true)) = &diagnostics {
-                    scene_router.observe_tcp_fake_ip(tuple.client, tuple.server, observer);
+                if znet_stack::dns::is_allocatable_fake_ip(tuple.server.ip()) {
+                    let observer = diagnostics
+                        .as_ref()
+                        .and_then(|(observer, _, enabled)| enabled.then_some(observer));
+                    // 进程查询期间映射可能被淘汰，选路和拨号必须使用同一个域名。
+                    let Some(target) = scene_router
+                        .lookup_tcp_fake_ip(tuple.client, tuple.server, observer)
+                        .and_then(|host| Target::domain(host, tuple.server.port()).ok())
+                    else {
+                        crate::logging::debug(
+                            "tcp",
+                            format!("missing or invalid Fake-IP mapping for {}", tuple.server),
+                        );
+                        fail_dial(upstream_rx, inbound_tx);
+                        return;
+                    };
+                    route_target = target;
                 }
-                let route = match scene_router.decide_without_process(&remote, tuple.server) {
+                let route = match scene_router.decide_without_process(&route_target, tuple.server) {
                     Some(route) => route,
                     None => tokio::select! {
                         biased;
                         _ = cancellation.cancelled() => return,
                         route = scene_router.decide_with_process_timeout(
-                            &remote,
+                            &route_target,
                             tuple.client,
                             tuple.server,
                             znet_platform::SocketProto::Tcp,
@@ -396,37 +417,21 @@ impl TcpRelay {
                         ) => route,
                     },
                 };
-                let mut resolved_domain: Option<String> = None;
-                let mut resolved_process: Option<String> = None;
-                let mut resolved_rule: Option<String> = None;
-                if let Some(route) = route {
-                    scene = route.scene.or(scene);
-                    resolved_process = route.process;
-                    resolved_rule = route.rule;
-                    if let Some(domain) = route.domain {
-                        resolved_domain = Some(domain.clone());
-                        if router
-                            .kind_of(&route.outbound)
-                            .is_some_and(|kind| kind != "direct")
-                            || matches!(tuple.server.ip(), IpAddr::V4(ip) if ip.octets()[0] == 198 && ip.octets()[1] & 0xfe == 18)
-                        {
-                            target = Target::domain(domain, tuple.server.port()).unwrap_or(remote);
-                        }
-                    }
-                    line = Some(route.outbound);
-                }
-
-                let mut record = ConnectionRecord::new(target.to_string())
+                let mut record = ConnectionRecord::new(route_target.to_string())
                     .with_protocol("tcp")
                     .with_dst_ip(tuple.server.ip().to_string());
-                if let Some(dom) = resolved_domain {
-                    record = record.with_domain(dom);
+                if let Target::Domain { host, .. } = &route_target {
+                    record = record.with_domain(host);
                 }
-                if let Some(proc_name) = resolved_process {
-                    record = record.with_process(proc_name);
-                }
-                if let Some(rule) = resolved_rule {
-                    record = record.with_rule(rule);
+                if let Some(route) = route {
+                    scene = route.scene.or(scene);
+                    if let Some(proc_name) = route.process {
+                        record = record.with_process(proc_name);
+                    }
+                    if let Some(rule) = route.rule {
+                        record = record.with_rule(rule);
+                    }
+                    line = Some(route.outbound);
                 }
                 if let Some(sc) = scene {
                     record = record.with_scene(sc);
@@ -448,10 +453,10 @@ impl TcpRelay {
             });
             let dial = tokio::time::timeout_at(
                 deadline,
-                router.dial_observed(line.as_deref(), &target, diagnostics.as_ref()),
+                router.dial_observed(line.as_deref(), &route_target, diagnostics.as_ref()),
             );
             let requested_line = line.clone();
-            let target_display = target.to_string();
+            let target_display = route_target.to_string();
             let result = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => return,
@@ -543,11 +548,7 @@ impl TcpRelay {
                     );
                 }
             }
-            // No writer was started. Publish failure before waking the pump.
-            drop(upstream_rx);
-            drop(inbound_tx);
-            writer.done.store(true, Ordering::Release);
-            dial_failures.fetch_add(1, Ordering::Relaxed);
+            fail_dial(upstream_rx, inbound_tx);
         });
     }
 
