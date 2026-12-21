@@ -55,9 +55,10 @@ Name: "{autodesktop}\z-net"; Filename: "{app}\z-net.exe"; Tasks: desktopicon
 Filename: "{app}\z-net.exe"; Description: "Launch z-net"; Flags: nowait postinstall
 
 [Code]
-procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 const
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Command: String;
 begin
