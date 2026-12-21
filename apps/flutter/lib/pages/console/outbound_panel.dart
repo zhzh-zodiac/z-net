@@ -9,6 +9,7 @@ import '../../widgets/badges.dart';
 class OutboundPanel extends StatelessWidget {
   const OutboundPanel({
     super.key,
+    this.readOnly = false,
     required this.currentExit,
     required this.rows,
     required this.groups,
@@ -25,6 +26,7 @@ class OutboundPanel extends StatelessWidget {
     required this.onManage,
   });
 
+  final bool readOnly;
   final String? currentExit;
   final List<Map<String, dynamic>> rows;
   final List<Map<String, dynamic>> groups;
@@ -53,34 +55,39 @@ class OutboundPanel extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Padding(
-          padding: const EdgeInsets.only(left: 14),
-          child: Row(
-            children: [
-              Expanded(
-                child: Text(
-                  '当前默认：$defaultLabel',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 12, color: palette.textSecondary),
+        if (!readOnly)
+          Padding(
+            padding: const EdgeInsets.only(left: 14),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    '当前默认：$defaultLabel',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: palette.textSecondary,
+                    ),
+                  ),
                 ),
-              ),
-              TextButton.icon(
-                key: const Key('import-subscription'),
-                onPressed: onImport,
-                icon: const Icon(Icons.playlist_add, size: 16),
-                label: const Text('导入订阅'),
-              ),
-            ],
+                TextButton.icon(
+                  key: const Key('import-subscription'),
+                  onPressed: onImport,
+                  icon: const Icon(Icons.playlist_add, size: 16),
+                  label: const Text('导入订阅'),
+                ),
+              ],
+            ),
           ),
-        ),
-        for (final sub in subscriptions.where((s) => s['enabled'] == true))
-          _subscriptionRow(context, sub),
+        if (!readOnly)
+          for (final sub in subscriptions.where((s) => s['enabled'] == true))
+            _subscriptionRow(context, sub),
         if (rows.isEmpty)
           Padding(
             padding: const EdgeInsets.all(16),
             child: Text(
-              '暂无可用线路，点击右上角新增',
+              readOnly ? '暂无可用线路' : '暂无可用线路，点击右上角新增',
               style: TextStyle(fontSize: 11.5, color: palette.textMuted),
             ),
           ),
@@ -166,7 +173,8 @@ class OutboundPanel extends StatelessWidget {
     final line = entry.value;
     final name = '${line['name']}';
     final selected = currentExit == name;
-    final deletable = !_isBuiltinLine(line) && line['type'] != 'urltest';
+    final deletable =
+        !readOnly && !_isBuiltinLine(line) && line['type'] != 'urltest';
     final measured = latency.containsKey(name);
     final ms = latency[name];
     final latencyText = !measured
@@ -229,7 +237,7 @@ class OutboundPanel extends StatelessWidget {
                     ),
                   ),
                 ),
-                _defaultExitAction(name, selected, palette),
+                if (!readOnly) _defaultExitAction(name, selected, palette),
                 SizedBox(
                   width: 30,
                   child: deletable

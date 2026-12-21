@@ -8,7 +8,7 @@ use super::handlers::{
     update_response, urltest_json,
 };
 use super::network::{apply_net_join, reset_network, reset_network_async, JoinRequest};
-use super::{routing, Request, Response};
+use super::{remote, routing, ControlScope, Request, Response};
 use crate::state::DaemonState;
 
 /// 处理一条请求。
@@ -16,14 +16,25 @@ use crate::state::DaemonState;
 /// 永不 panic：所有失败都转成 `ok=false` 的响应，因为 daemon 不能因为一条
 /// 畸形命令就崩掉整条隧道。
 pub fn handle(state: &DaemonState, request: &Request) -> Response {
+    handle_scoped(state, request, ControlScope::Local)
+}
+fn handle_scoped(state: &DaemonState, request: &Request, scope: ControlScope) -> Response {
     match request {
+        Request::RemoteControlInit { .. } | Request::RemoteControlSet { .. } => {
+            remote::configure(state, request)
+        }
+        Request::RemoteControlExchange { .. } => Response::err("exchange requires async dispatch"),
+        Request::UpdateApply => remote::apply(state),
+        Request::Status if scope == ControlScope::Remote => Response::ok(state.remote_status()),
         Request::SubscriptionList
         | Request::SubscriptionUpsert { .. }
         | Request::SubscriptionDelete { .. }
         | Request::SubscriptionRefresh { .. }
         | Request::SubscriptionSelect { .. }
         | Request::SubscriptionSetImportRules { .. }
-        | Request::SubscriptionImportText { .. } => crate::subscriptions::handle(state, request),
+        | Request::SubscriptionImportText { .. } => {
+            crate::subscriptions::handle_scoped(state, request, scope)
+        }
         Request::Status => {
             let mut value = serde_json::to_value(state.status()).unwrap_or_default();
             value["version"] = json!(znet_updater::VERSION);
@@ -109,9 +120,9 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
         Request::DeleteSceneGroup { id } => routing::delete_scene_group(state, id),
         Request::OutboundList => routing::list_outbounds(state),
         Request::SharingAclSet { acl, keep_password } => {
-            routing::set_sharing_acl(state, acl, *keep_password)
+            routing::set_sharing_acl(state, acl, *keep_password, scope)
         }
-        Request::SharedExitUpsert { exit } => routing::upsert_shared_exit(state, exit),
+        Request::SharedExitUpsert { exit } => routing::upsert_shared_exit(state, exit, scope),
         Request::SharedExitDelete { id } => routing::delete_shared_exit(state, id),
         Request::PeerExitsDiscover { peer } => Response::ok(json!({"peer": peer, "exits": []})),
         Request::UpsertOutbound { outbound } => routing::upsert_outbound(state, outbound),
@@ -422,6 +433,16 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
 ///
 /// `server` 用这个入口；其它命令仍然走同步的 [`handle`]，保持既有行为不变。
 pub async fn handle_async(state: &DaemonState, request: &Request) -> Response {
+    handle_async_scoped(state, request, ControlScope::Local).await
+}
+async fn handle_async_scoped(
+    state: &DaemonState,
+    request: &Request,
+    scope: ControlScope,
+) -> Response {
+    if let Request::RemoteControlExchange { .. } = request {
+        return remote::exchange(state, request).await;
+    }
     if matches!(request, Request::NetSpeedtest { .. }) {
         return handle_speedtest(state, request).await;
     }
@@ -429,25 +450,30 @@ pub async fn handle_async(state: &DaemonState, request: &Request) -> Response {
         request,
         Request::SubscriptionRefresh { .. } | Request::SubscriptionUpsert { refresh: true, .. }
     ) {
-        return crate::subscriptions::refresh(state, request).await;
+        return crate::subscriptions::refresh_scoped(state, request, scope).await;
     }
     if let Request::PeerExitsDiscover { peer } = request {
-        let exits = if state.status().overlay_running {
-            if let Some(transport) = state.overlay_transport() {
-                crate::exit_server::discover_peer_exits(
-                    transport.as_ref(),
-                    *peer,
-                    std::time::Duration::from_secs(2),
-                )
-                .await
-                .unwrap_or_default()
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
+        if !state.status().overlay_running {
+            return Response::ok(json!({"peer":peer,"exits":[]}));
+        }
+        let Some(transport) = state.overlay_transport() else {
+            return Response::err("overlay transport unavailable");
         };
-        return Response::ok(json!({"peer": peer, "exits": exits}));
+        let catalog = match crate::exit_server::discover_peer_exits(
+            transport.as_ref(),
+            *peer,
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        {
+            Ok(c) => c,
+            Err(e) => return Response::err(format!("peer discovery failed: {e}")),
+        };
+        let mut data = json!({"peer":peer,"exits":catalog.exits});
+        if let Some(port) = catalog.remote_control_port {
+            data["remote_control_port"] = json!(port)
+        }
+        return Response::ok(data);
     }
     if let Request::UrlTest { group } = request {
         let Some(runtime) = state.runtime() else {
@@ -461,7 +487,7 @@ pub async fn handle_async(state: &DaemonState, request: &Request) -> Response {
             Err(err) => Response::err(err.to_string()),
         };
     }
-    handle(state, request)
+    handle_scoped(state, request, scope)
 }
 
 /// 供 `server` 入口使用：异步命令直接执行，同步命令（含可能持锁写盘/编译规则的配置变更）
@@ -475,11 +501,52 @@ pub(super) async fn handle_with_audit(
     request: Request,
     write_audit: impl FnOnce(String),
 ) -> Response {
+    audited(state, request, ControlScope::Local, write_audit).await
+}
+pub(crate) async fn scoped(
+    state: std::sync::Arc<DaemonState>,
+    mut request: Request,
+    scope: ControlScope,
+) -> Response {
+    if scope == ControlScope::Local {
+        return handle_async_shared(state, request).await;
+    }
+    let update = matches!(
+        request,
+        Request::UpdateStatus
+            | Request::UpdateCheck
+            | Request::UpdateDownload { .. }
+            | Request::UpdateCancel
+    );
+    if let Request::UpdateDownload { platform } = &mut request {
+        *platform = None
+    }
+    if let Request::SubscriptionImportText { import_rules, .. } = &mut request {
+        *import_rules = Some(false)
+    }
+    let mut result = audited(state.clone(), request, scope, |line| {
+        crate::logging::audit("remote", line)
+    })
+    .await;
+    if update && result.ok {
+        return Response::ok(state.remote_update_status());
+    }
+    if let Some(serde_json::Value::Object(map)) = &mut result.data {
+        map.remove("log_path");
+    }
+    result
+}
+async fn audited(
+    state: std::sync::Arc<DaemonState>,
+    request: Request,
+    scope: ControlScope,
+    write_audit: impl FnOnce(String),
+) -> Response {
     let Some((cmd, parameter)) = audit_request(&request) else {
-        return dispatch_shared(state, request).await;
+        return dispatch_shared(state, request, scope).await;
     };
     let start = std::time::Instant::now();
-    let response = dispatch_shared(state, request).await;
+    let response = dispatch_shared(state, request, scope).await;
     let mut event = json!({
         "cmd": cmd,
         "result": if response.ok { "ok" } else { "err" },
@@ -504,7 +571,11 @@ pub(super) async fn handle_with_audit(
     response
 }
 
-async fn dispatch_shared(state: std::sync::Arc<DaemonState>, request: Request) -> Response {
+async fn dispatch_shared(
+    state: std::sync::Arc<DaemonState>,
+    request: Request,
+    scope: ControlScope,
+) -> Response {
     if matches!(
         request,
         Request::UpdateCheck | Request::UpdateDownload { .. }
@@ -548,15 +619,16 @@ async fn dispatch_shared(state: std::sync::Arc<DaemonState>, request: Request) -
 
     let is_async_cmd = matches!(
         request,
-        Request::SubscriptionRefresh { .. }
+        Request::RemoteControlExchange { .. }
+            | Request::SubscriptionRefresh { .. }
             | Request::SubscriptionUpsert { refresh: true, .. }
             | Request::PeerExitsDiscover { .. }
             | Request::UrlTest { .. }
     );
     if is_async_cmd {
-        return handle_async(&state, &request).await;
+        return handle_async_scoped(&state, &request, scope).await;
     }
-    tokio::task::spawn_blocking(move || handle(&state, &request))
+    tokio::task::spawn_blocking(move || handle_scoped(&state, &request, scope))
         .await
         .unwrap_or_else(|err| Response::err(format!("control command task failed: {err}")))
 }
@@ -565,6 +637,10 @@ type AuditParameter = (&'static str, bool);
 
 fn audit_request(request: &Request) -> Option<(&'static str, Option<AuditParameter>)> {
     match request {
+        Request::RemoteControlInit { .. } => Some(("remote-control-init", None)),
+        Request::RemoteControlSet { .. } => Some(("remote-control-set", None)),
+        Request::RemoteControlExchange { .. } => Some(("remote-control-exchange", None)),
+        Request::UpdateApply => Some(("update-apply", None)),
         Request::UpdateCheck | Request::UpdateStatus => None,
         Request::UpdateDownload { .. } => Some(("update-download", None)),
         Request::UpdateCancel => Some(("update-cancel", None)),

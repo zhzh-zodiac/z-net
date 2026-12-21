@@ -203,6 +203,15 @@ class SceneGroupSummary {
 }
 
 abstract class DaemonClient {
+  Future<Object?> remoteControlExchange({
+    required String peer,
+    required int port,
+    required String token,
+    required Map<String, dynamic> request,
+    Duration connectTimeout = const Duration(seconds: 8),
+    Duration requestTimeout = const Duration(seconds: 15),
+  });
+  Future<Map<String, dynamic>> updateApply();
   Future<Map<String, dynamic>> updateCheck();
   Future<Map<String, dynamic>> updateStatus();
   Future<Map<String, dynamic>> updateDownload({String? platform});
@@ -343,10 +352,15 @@ bool _controlProofMatches(Hmac mac, String proof, String message) {
 }
 
 /// Base JSON-Lines socket client shared by UDS (macOS/Linux) and loopback TCP (Windows).
-abstract class _SocketDaemonClient implements DaemonClient {
-  _SocketDaemonClient({this.timeout = const Duration(seconds: 5)});
-  final Duration timeout;
-
+mixin _Commands implements DaemonClient {
+  Future<Object?> request(
+    String command, [
+    Map<String, Object?> fields = const {},
+    Duration? requestTimeout,
+  ]);
+  @override
+  Future<Map<String, dynamic>> updateApply() async =>
+      DaemonProtocol.object(await request('update-apply'));
   @override
   Future<Map<String, dynamic>> updateCheck() async =>
       DaemonProtocol.object(await request('update-check'));
@@ -372,98 +386,6 @@ abstract class _SocketDaemonClient implements DaemonClient {
   ) async => DaemonProtocol.object(
     await request('update-config-set', {'config': config}),
   );
-
-  Future<Socket> connectSocket();
-
-  String? get controlToken => null;
-
-  Future<Object?> request(
-    String command, [
-    Map<String, Object?> fields = const {},
-    Duration? requestTimeout,
-  ]) async {
-    final Socket socket;
-    try {
-      socket = await connectSocket();
-    } catch (error) {
-      if (command == 'reset-network') {
-        throw DaemonUnavailableException(error.toString());
-      }
-      rethrow;
-    }
-    final lines = StreamIterator(
-      socket
-          .cast<List<int>>()
-          .transform(utf8.decoder)
-          .transform(const LineSplitter()),
-    );
-    try {
-      return await (() async {
-        final token = controlToken;
-        String? challenge;
-        Hmac? mac;
-        final request = DaemonProtocol.encode(command, fields);
-        if (token == null) {
-          socket.write(request);
-        } else {
-          final greeting = await lines.moveNext()
-              ? _controlChallenge.firstMatch(lines.current)
-              : null;
-          mac = Hmac(sha256, utf8.encode(token));
-          challenge = greeting?.group(2);
-          if (challenge == null ||
-              !_controlProofMatches(
-                mac,
-                greeting!.group(1)!,
-                'challenge:$challenge\n$challenge',
-              )) {
-            throw const FormatException(
-              'Control challenge authentication failed',
-            );
-          }
-          final proof = mac.convert(
-            utf8.encode('request:$challenge\n${request.trimRight()}'),
-          );
-          socket.write('$proof $request');
-        }
-        await socket.flush();
-        if (!await lines.moveNext()) {
-          throw const FormatException('Daemon closed the control connection');
-        }
-        var response = lines.current;
-        if (mac == null && _controlChallenge.hasMatch(response)) {
-          throw const FormatException(
-            'TCP daemon requires ZNET_CONTROL_TOKEN or access to the Windows service token',
-          );
-        }
-        if (mac != null) {
-          if (response.length < 65 || response[64] != ' ') {
-            throw const FormatException(
-              'Control response authentication failed',
-            );
-          }
-          final proof = response.substring(0, 64);
-          response = response.substring(65);
-          if (!_controlProofMatches(
-            mac,
-            proof,
-            'response:$challenge\n$response',
-          )) {
-            throw const FormatException(
-              'Control response authentication failed',
-            );
-          }
-        }
-        return DaemonProtocol.decode(
-          response,
-          includeFailureData: command == 'reset-network',
-        );
-      })().timeout(requestTimeout ?? timeout);
-    } finally {
-      socket.destroy();
-      await lines.cancel();
-    }
-  }
 
   @override
   Future<List<Map<String, dynamic>>> subscriptionList() async =>
@@ -632,7 +554,9 @@ abstract class _SocketDaemonClient implements DaemonClient {
   @override
   Future<Map<String, dynamic>> discoverPeerExits(String peerVip) async =>
       DaemonProtocol.object(
-        await request('peer-exits-discover', {'peer': peerVip}),
+        await request('peer-exits-discover', {
+          'peer': peerVip,
+        }, const Duration(seconds: 10)),
       );
 
   @override
@@ -859,16 +783,12 @@ abstract class _SocketDaemonClient implements DaemonClient {
   }) async {
     try {
       return DaemonProtocol.object(
-        await request(
-          'net-speedtest',
-          {
-            'target': target,
-            'duration_secs': durationSecs,
-            'streams': streams,
-            'mode': mode,
-          },
-          _speedtestTimeout(mode, durationSecs),
-        ),
+        await request('net-speedtest', {
+          'target': target,
+          'duration_secs': durationSecs,
+          'streams': streams,
+          'mode': mode,
+        }, _speedtestTimeout(mode, durationSecs)),
       );
     } on DaemonException catch (err) {
       final lower = err.message.toLowerCase();
@@ -878,6 +798,251 @@ abstract class _SocketDaemonClient implements DaemonClient {
         throw const DaemonException('当前 znetd 版本不支持内置测速，请升级服务');
       }
       rethrow;
+    }
+  }
+}
+
+abstract class _SocketDaemonClient with _Commands implements DaemonClient {
+  _SocketDaemonClient({this.timeout = const Duration(seconds: 5)});
+  final Duration timeout;
+
+  Future<Socket> connectSocket();
+
+  String? get controlToken => null;
+
+  @override
+  Future<Object?> request(
+    String command, [
+    Map<String, Object?> fields = const {},
+    Duration? requestTimeout,
+  ]) async {
+    final Socket socket;
+    try {
+      socket = await connectSocket();
+    } catch (error) {
+      if (command == 'reset-network') {
+        throw DaemonUnavailableException(error.toString());
+      }
+      rethrow;
+    }
+    final lines = StreamIterator(
+      _frames(
+        socket,
+        command == 'remote-control-exchange',
+      ).transform(utf8.decoder).transform(const LineSplitter()),
+    );
+    try {
+      return await (() async {
+        final token = controlToken;
+        String? challenge;
+        Hmac? mac;
+        final request = DaemonProtocol.encode(command, fields);
+        if (token == null) {
+          socket.write(request);
+        } else {
+          final greeting = await lines.moveNext()
+              ? _controlChallenge.firstMatch(lines.current)
+              : null;
+          mac = Hmac(sha256, utf8.encode(token));
+          challenge = greeting?.group(2);
+          if (challenge == null ||
+              !_controlProofMatches(
+                mac,
+                greeting!.group(1)!,
+                'challenge:$challenge\n$challenge',
+              )) {
+            throw const FormatException(
+              'Control challenge authentication failed',
+            );
+          }
+          final proof = mac.convert(
+            utf8.encode('request:$challenge\n${request.trimRight()}'),
+          );
+          socket.write('$proof $request');
+        }
+        await socket.flush();
+        if (!await lines.moveNext()) {
+          throw const FormatException('Daemon closed the control connection');
+        }
+        var response = lines.current;
+        if (mac == null && _controlChallenge.hasMatch(response)) {
+          throw const FormatException(
+            'TCP daemon requires ZNET_CONTROL_TOKEN or access to the Windows service token',
+          );
+        }
+        if (mac != null) {
+          if (response.length < 65 || response[64] != ' ') {
+            throw const FormatException(
+              'Control response authentication failed',
+            );
+          }
+          final proof = response.substring(0, 64);
+          response = response.substring(65);
+          if (!_controlProofMatches(
+            mac,
+            proof,
+            'response:$challenge\n$response',
+          )) {
+            throw const FormatException(
+              'Control response authentication failed',
+            );
+          }
+        }
+        return DaemonProtocol.decode(
+          response,
+          includeFailureData: command == 'reset-network',
+        );
+      })().timeout(requestTimeout ?? timeout);
+    } finally {
+      socket.destroy();
+      await lines.cancel();
+    }
+  }
+
+  @override
+  Future<Object?> remoteControlExchange({
+    required String peer,
+    required int port,
+    required String token,
+    required Map<String, dynamic> request,
+    Duration connectTimeout = const Duration(seconds: 8),
+    Duration requestTimeout = const Duration(seconds: 15),
+  }) => this.request(
+    'remote-control-exchange',
+    {
+      'peer': peer,
+      'port': port,
+      'token': token,
+      'request': request,
+      'connect_timeout_ms': connectTimeout.inMilliseconds,
+      'request_timeout_ms': requestTimeout.inMilliseconds,
+    },
+    connectTimeout + requestTimeout + const Duration(seconds: 5),
+  );
+}
+
+Stream<List<int>> _frames(Socket socket, bool limited) async* {
+  var count = 0;
+  await for (final chunk in socket) {
+    if (limited) {
+      for (final byte in chunk) {
+        if (++count > 8 * 1024 * 1024) {
+          throw const RemoteDeniedException('远程响应超过 8 MiB');
+        }
+        if (byte == 10) count = 0;
+      }
+    }
+    yield chunk;
+  }
+}
+
+class RemoteAuthException extends DaemonException {
+  const RemoteAuthException([super.message = '远程鉴权失败，请重新输入密钥']);
+}
+
+class RemoteDeniedException extends DaemonException {
+  const RemoteDeniedException(super.message);
+}
+
+class RemoteUnreachableException extends DaemonException {
+  const RemoteUnreachableException(super.message);
+}
+
+class RemoteDaemonClient with _Commands implements DaemonClient {
+  RemoteDaemonClient({
+    required this.local,
+    required this.peer,
+    required this.port,
+    required String token,
+    this.onAuthFailure,
+    this.isCurrent,
+  }) : _token = token {
+    if (!validToken(token)) throw const RemoteAuthException('请输入 64 位十六进制密钥');
+  }
+  static bool validToken(String value) =>
+      RegExp(r'^[a-fA-F0-9]{64}$').hasMatch(value);
+  final DaemonClient local;
+  final String peer;
+  final int port;
+  final bool Function()? isCurrent;
+  final void Function()? onAuthFailure;
+  String _token;
+  void disconnect() => _token = '';
+
+  @override
+  Future<Object?> remoteControlExchange({
+    required String peer,
+    required int port,
+    required String token,
+    required Map<String, dynamic> request,
+    Duration connectTimeout = const Duration(seconds: 8),
+    Duration requestTimeout = const Duration(seconds: 15),
+  }) async => throw const RemoteDeniedException('禁止嵌套转发');
+
+  @override
+  Future<Map<String, dynamic>> updateDownload({String? platform}) async =>
+      DaemonProtocol.object(
+        await request('update-download', {'platform': null}),
+      );
+
+  @override
+  Future<Object?> request(
+    String command, [
+    Map<String, Object?> fields = const {},
+    Duration? requestTimeout,
+  ]) async {
+    if (isCurrent?.call() == false) {
+      throw const RemoteUnreachableException("组网会话已变更");
+    }
+    if (_token.isEmpty) throw const RemoteAuthException();
+    final payload = <String, dynamic>{'cmd': command, ...fields};
+    // SHA-256 proof, separator and newline are part of the signed frame.
+    if (utf8.encode(jsonEncode(payload)).length + 66 > 6 * 1024 * 1024) {
+      throw const RemoteDeniedException('远程请求超过 6 MiB');
+    }
+    final seconds = switch (command) {
+      'subscription-refresh' => fields['id'] == null ? 150 : 45,
+      'subscription-import-text' || 'subscription-upsert' => 45,
+      'url-test' => 90,
+      _ => 15,
+    };
+    try {
+      final data = await local.remoteControlExchange(
+        peer: peer,
+        port: port,
+        token: _token,
+        request: payload,
+        connectTimeout: const Duration(seconds: 8),
+        requestTimeout: Duration(seconds: seconds),
+      );
+      if (utf8.encode(jsonEncode(data)).length > 8 * 1024 * 1024) {
+        throw const RemoteDeniedException('远程响应超过 8 MiB');
+      }
+      return data;
+    } on DaemonException catch (e) {
+      if (e is RemoteAuthException || e.message == 'auth_failed') {
+        disconnect();
+        onAuthFailure?.call();
+        throw const RemoteAuthException();
+      }
+      switch (e.message) {
+        case 'remote_denied':
+          throw const RemoteDeniedException('节点拒绝了该操作');
+        case 'frame_too_large':
+          throw const RemoteDeniedException('远程帧过大');
+        case 'peer_offline':
+        case 'timeout':
+        case 'interface_unbound':
+          throw RemoteUnreachableException(e.message);
+        default:
+          rethrow;
+      }
+    } on TimeoutException {
+      throw const RemoteUnreachableException('远程请求超时');
+    } on SocketException {
+      throw const RemoteUnreachableException('连接中断');
+    } on FormatException {
+      throw const RemoteUnreachableException('未收到有效响应');
     }
   }
 }

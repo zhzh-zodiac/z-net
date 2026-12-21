@@ -7,6 +7,58 @@ use serde_json::json;
 use znet_core::{NetError, NetResult};
 use znet_sub::{parse_subscription, SelectMode, SubscriptionCache, SubscriptionConfig};
 
+pub(crate) fn public_destination(ip: std::net::IpAddr, blocked: &[ipnet::IpNet]) -> NetResult<()> {
+    use std::net::IpAddr;
+    let ip = ip.to_canonical();
+    let private = match ip {
+        IpAddr::V4(v) => {
+            let [a, b, ..] = v.octets();
+            v.is_private()
+                || v.is_link_local()
+                || v.is_loopback()
+                || a == 0
+                || a >= 224
+                || (a == 100 && (64..128).contains(&b))
+                || (a == 198 && (18..=19).contains(&b))
+        }
+        IpAddr::V6(v) => {
+            v.segments()[0] & 0xe000 != 0x2000
+                || matches!(v.segments()[0], 0x2002)
+                || v.segments()[..2] == [0x2001, 0]
+        }
+    };
+    if private || blocked.iter().any(|n| n.contains(&ip)) {
+        return Err(NetError::Config(
+            "non-public subscription destination".into(),
+        ));
+    }
+    Ok(())
+}
+pub(crate) fn validate_url(raw: &str, network: &crate::config::NetworkConfig) -> NetResult<()> {
+    if raw.is_empty() {
+        return Ok(());
+    }
+    let bad = || NetError::Config("invalid subscription URL".into());
+    let url = url::Url::parse(raw).map_err(|_| bad())?;
+    if !matches!(url.scheme(), "https" | "http") {
+        return Err(bad());
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(bad)?
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.');
+    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") {
+        return Err(bad());
+    }
+    if let Ok(ip) = host.parse() {
+        let mut blocked = network.subnets.clone();
+        blocked.push(network.virtual_ipv4);
+        public_destination(ip, &blocked)?;
+    }
+    Ok(())
+}
+
 fn missing() -> NetError {
     NetError::Config("subscriptions require a runtime".into())
 }
@@ -30,7 +82,10 @@ pub(crate) fn sync_scene_group(
     cache: Option<&SubscriptionCache>,
 ) -> NetResult<()> {
     use znet_core::{SceneGroup, SceneGroupSource, SceneRuleGroup};
-    let previous_index = config.scene_groups.iter().position(|group| group.subscription_id() == Some(id));
+    let previous_index = config
+        .scene_groups
+        .iter()
+        .position(|group| group.subscription_id() == Some(id));
     let sub = config.subscriptions.iter().find(|sub| sub.id == id);
     let Some(sub) = sub.filter(|sub| sub.enabled && sub.import_rules) else {
         if let Some(index) = previous_index {
@@ -49,8 +104,14 @@ pub(crate) fn sync_scene_group(
         return Ok(());
     }
     let group_id = format!("sub:{id}");
-    if config.scene_groups.iter().any(|group| group.id == group_id && !group.is_subscription()) {
-        return Err(NetError::Config(format!("manual scene group conflicts with {group_id:?}")));
+    if config
+        .scene_groups
+        .iter()
+        .any(|group| group.id == group_id && !group.is_subscription())
+    {
+        return Err(NetError::Config(format!(
+            "manual scene group conflicts with {group_id:?}"
+        )));
     }
     let previous = previous_index.map(|index| &config.scene_groups[index]);
     let scenes = [
@@ -61,7 +122,9 @@ pub(crate) fn sync_scene_group(
     .filter(|(_, _, _, rules)| !rules.is_empty())
     .map(|(id, name, outbound, rules)| {
         let mut scene = SceneRuleGroup::enabled(id, name, outbound).with_rules(rules.clone());
-        if let Some(old) = previous.and_then(|group| group.scenes.iter().find(|scene| scene.id == id)) {
+        if let Some(old) =
+            previous.and_then(|group| group.scenes.iter().find(|scene| scene.id == id))
+        {
             scene.enabled = old.enabled;
             if id == "proxy" && config.all_node_names().contains(&old.outbound) {
                 scene.outbound.clone_from(&old.outbound);
@@ -70,12 +133,18 @@ pub(crate) fn sync_scene_group(
         scene
     })
     .collect();
-    let name = if sub.name.trim().is_empty() { id } else { &sub.name };
+    let name = if sub.name.trim().is_empty() {
+        id
+    } else {
+        &sub.name
+    };
     let group = SceneGroup {
         id: group_id,
         name: format!("{name} 分流规则"),
         enabled: previous.is_some_and(|group| group.enabled),
-        source: SceneGroupSource::Subscription { subscription_id: id.into() },
+        source: SceneGroupSource::Subscription {
+            subscription_id: id.into(),
+        },
         scenes,
         skipped_rule_count: rules.skipped_count + rules.rejected_count,
     };
@@ -91,7 +160,11 @@ pub(crate) fn fallback_removed_nodes(
     config: &mut crate::config::ZnetConfig,
     cache: &SubscriptionCache,
 ) {
-    if !config.subscriptions.iter().any(|sub| sub.id == cache.id && sub.enabled) {
+    if !config
+        .subscriptions
+        .iter()
+        .any(|sub| sub.id == cache.id && sub.enabled)
+    {
         return;
     }
     let group = format!("sub:{}", cache.id);
@@ -102,8 +175,15 @@ pub(crate) fn fallback_removed_nodes(
         .map(|node| node.outbound_name.as_str())
         .collect();
     let targets = config.daemon.default_exit.iter_mut().chain(
-        config.scenes.iter_mut()
-            .chain(config.scene_groups.iter_mut().flat_map(|group| &mut group.scenes))
+        config
+            .scenes
+            .iter_mut()
+            .chain(
+                config
+                    .scene_groups
+                    .iter_mut()
+                    .flat_map(|group| &mut group.scenes),
+            )
             .map(|scene| &mut scene.outbound),
     );
     for target in targets {
@@ -134,7 +214,11 @@ fn fallback_default_exit(config: &mut crate::config::ZnetConfig, id: &str) {
         .or_else(|| config.outbounds.first())
         .map(|o| o.name().to_owned());
 }
-pub fn handle(state: &DaemonState, request: &Request) -> Response {
+pub(crate) fn handle_scoped(
+    state: &DaemonState,
+    request: &Request,
+    scope: crate::api::ControlScope,
+) -> Response {
     match request {
         Request::SubscriptionList => {
             let Some(runtime) = state.runtime() else {
@@ -165,8 +249,10 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
         Request::SubscriptionUpsert {
             subscription,
             refresh: false,
-        } => result(
-            state.update_subscriptions(std::slice::from_ref(&subscription.id), |config| {
+        } => result(state.update_subscriptions_scoped(
+            scope,
+            std::slice::from_ref(&subscription.id),
+            |config| {
                 subscription.validate()?;
                 upsert(config, subscription.clone());
                 // 停用的订阅不再贡献任何节点：若默认出口正指向它，必须回落到
@@ -175,63 +261,66 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
                     fallback_default_exit(config, &subscription.id);
                 }
                 Ok(vec![])
-            }),
-        ),
+            },
+        )),
         Request::SubscriptionDelete { id } => {
-            let outcome = state.update_subscriptions(std::slice::from_ref(id), |config| {
-                if !config.subscriptions.iter().any(|s| s.id == *id) {
-                    return Err(NetError::Config("unknown subscription".into()));
-                }
-                config.scene_groups.retain(|group| group.subscription_id() != Some(id));
-                if let Some(scene) = config
-                    .scenes
-                    .iter()
-                    .chain(config.scene_groups.iter().flat_map(|group| &group.scenes))
-                    .find(|s| subscription_matches(&s.outbound, id))
-                {
-                    return Err(NetError::Config(format!(
-                        "订阅正在被场景「{}」使用，请先修改该场景的出口线路",
-                        scene.name
-                    )));
-                }
-                if let Some(exit) = config
-                    .daemon
-                    .shared_exits
-                    .iter()
-                    .find(|s| subscription_matches(&s.outbound, id))
-                {
-                    return Err(NetError::Config(format!(
-                        "订阅正在被共享出口「{}」使用，请先修改或删除该共享出口",
-                        exit.name
-                    )));
-                }
-                if let Some(line) = config.sharing.lines.iter().find(|s| {
-                    s.upstream_outbound
-                        .as_ref()
-                        .is_some_and(|n| subscription_matches(n, id))
-                }) {
-                    return Err(NetError::Config(format!(
-                        "订阅正在被共享线路「{}」使用，请先修改该共享线路",
-                        line.name
-                    )));
-                }
-                if config
-                    .daemon
-                    .default_exit
-                    .as_ref()
-                    .is_some_and(|s| subscription_matches(s, id))
-                {
-                    let fallback = config
-                        .outbounds
+            let outcome =
+                state.update_subscriptions_scoped(scope, std::slice::from_ref(id), |config| {
+                    if !config.subscriptions.iter().any(|s| s.id == *id) {
+                        return Err(NetError::Config("unknown subscription".into()));
+                    }
+                    config
+                        .scene_groups
+                        .retain(|group| group.subscription_id() != Some(id));
+                    if let Some(scene) = config
+                        .scenes
                         .iter()
-                        .find(|o| matches!(o, crate::config::OutboundConfig::Direct { .. }))
-                        .or_else(|| config.outbounds.first())
-                        .map(|o| o.name().to_owned());
-                    config.daemon.default_exit = fallback;
-                }
-                config.subscriptions.retain(|s| s.id != *id);
-                Ok(vec![])
-            });
+                        .chain(config.scene_groups.iter().flat_map(|group| &group.scenes))
+                        .find(|s| subscription_matches(&s.outbound, id))
+                    {
+                        return Err(NetError::Config(format!(
+                            "订阅正在被场景「{}」使用，请先修改该场景的出口线路",
+                            scene.name
+                        )));
+                    }
+                    if let Some(exit) = config
+                        .daemon
+                        .shared_exits
+                        .iter()
+                        .find(|s| subscription_matches(&s.outbound, id))
+                    {
+                        return Err(NetError::Config(format!(
+                            "订阅正在被共享出口「{}」使用，请先修改或删除该共享出口",
+                            exit.name
+                        )));
+                    }
+                    if let Some(line) = config.sharing.lines.iter().find(|s| {
+                        s.upstream_outbound
+                            .as_ref()
+                            .is_some_and(|n| subscription_matches(n, id))
+                    }) {
+                        return Err(NetError::Config(format!(
+                            "订阅正在被共享线路「{}」使用，请先修改该共享线路",
+                            line.name
+                        )));
+                    }
+                    if config
+                        .daemon
+                        .default_exit
+                        .as_ref()
+                        .is_some_and(|s| subscription_matches(s, id))
+                    {
+                        let fallback = config
+                            .outbounds
+                            .iter()
+                            .find(|o| matches!(o, crate::config::OutboundConfig::Direct { .. }))
+                            .or_else(|| config.outbounds.first())
+                            .map(|o| o.name().to_owned());
+                        config.daemon.default_exit = fallback;
+                    }
+                    config.subscriptions.retain(|s| s.id != *id);
+                    Ok(vec![])
+                });
             result(outcome)
         }
         Request::SubscriptionSelect {
@@ -240,7 +329,7 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
             mode,
             node,
         } => result(
-            state.update_subscriptions(std::slice::from_ref(id), |config| {
+            state.update_subscriptions_scoped(scope, std::slice::from_ref(id), |config| {
                 let sub = config
                     .subscriptions
                     .iter_mut()
@@ -299,15 +388,23 @@ pub fn handle(state: &DaemonState, request: &Request) -> Response {
             }),
         ),
         Request::SubscriptionSetImportRules { id, enabled } => result(
-            state.update_subscriptions(std::slice::from_ref(id), |config| {
-                let sub = config.subscriptions.iter_mut().find(|sub| sub.id == *id)
+            state.update_subscriptions_scoped(scope, std::slice::from_ref(id), |config| {
+                let sub = config
+                    .subscriptions
+                    .iter_mut()
+                    .find(|sub| sub.id == *id)
                     .ok_or_else(|| NetError::Config("unknown subscription".into()))?;
                 sub.import_rules = *enabled;
                 Ok(vec![])
             }),
         ),
-        Request::SubscriptionImportText { id, name, content, import_rules } => result(
-            state.update_subscriptions(std::slice::from_ref(id), |config| {
+        Request::SubscriptionImportText {
+            id,
+            name,
+            content,
+            import_rules,
+        } => result(
+            state.update_subscriptions_scoped(scope, std::slice::from_ref(id), |config| {
                 let mut sub = config
                     .subscriptions
                     .iter()
@@ -339,7 +436,11 @@ fn config_cache_path(state: &DaemonState, id: &str) -> NetResult<std::path::Path
         .subscription_cache_dir()
         .join(format!("{id}.json")))
 }
-pub async fn refresh(state: &DaemonState, request: &Request) -> Response {
+pub(crate) async fn refresh_scoped(
+    state: &DaemonState,
+    request: &Request,
+    scope: crate::api::ControlScope,
+) -> Response {
     let Some(runtime) = state.runtime() else {
         return Response::err(missing().to_string());
     };
@@ -370,12 +471,12 @@ pub async fn refresh(state: &DaemonState, request: &Request) -> Response {
             subscription,
             refresh: true,
         } => (vec![subscription.clone()], Some(subscription.clone())),
-        _ => return handle(state, request),
+        _ => return handle_scoped(state, request, scope),
     };
     let mut caches = Vec::new();
     let mut refreshed = Vec::new();
     let mut failures = Vec::new();
-    let fetcher = runtime.subscription_fetcher();
+    let fetcher = runtime.subscription_fetcher(state.overlay_routes());
     // Leave time for persistence and the reply within the client's batch timeout.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
     for sub in &subs {
@@ -411,7 +512,7 @@ pub async fn refresh(state: &DaemonState, request: &Request) -> Response {
         );
     }
     let ids = refreshed.clone();
-    let outcome = state.update_subscriptions(&ids, |config| {
+    let outcome = state.update_subscriptions_scoped(scope, &ids, |config| {
         // Do not overwrite edits made while an HTTP request was in flight.
         for sub in &subs {
             if !refreshed.contains(&sub.id) {
@@ -512,11 +613,12 @@ pub async fn scheduled_refresh(state: std::sync::Arc<DaemonState>) {
                 continue;
             }
             attempts.insert(sub.id.clone(), Instant::now());
-            let response = refresh(
+            let response = refresh_scoped(
                 &state,
                 &Request::SubscriptionRefresh {
                     id: Some(sub.id.clone()),
                 },
+                crate::api::ControlScope::Local,
             )
             .await;
             if !response.is_ok() {

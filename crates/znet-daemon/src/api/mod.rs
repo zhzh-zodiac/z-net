@@ -15,7 +15,30 @@ mod auth;
 mod dispatch;
 mod handlers;
 mod network;
+mod remote;
 mod routing;
+pub(crate) use dispatch::scoped;
+pub(crate) use remote::authorize;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlScope {
+    Local,
+    Remote,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ExchangeToken(pub String);
+impl std::fmt::Debug for ExchangeToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+impl From<String> for ExchangeToken {
+    fn from(s: String) -> Self {
+        Self(s)
+    }
+}
 
 pub use auth::{
     authenticate_control_request, authenticate_control_response, control_token,
@@ -69,6 +92,30 @@ fn deserialize_speedtest_streams<'de, D: serde::Deserializer<'de>>(
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "kebab-case")]
 pub enum Request {
+    RemoteControlInit {
+        allowed_peers: Vec<ipnet::IpNet>,
+        port: Option<u16>,
+        max_sharing_peers: Option<Vec<ipnet::IpNet>>,
+        #[serde(default)]
+        rotate: bool,
+    },
+    RemoteControlSet {
+        enabled: Option<bool>,
+        port: Option<u16>,
+        allowed_peers: Option<Vec<ipnet::IpNet>>,
+        max_sharing_peers: Option<Vec<ipnet::IpNet>>,
+    },
+    RemoteControlExchange {
+        #[serde(alias = "peer_vip")]
+        peer: IpAddr,
+        port: u16,
+        token: ExchangeToken,
+        #[serde(alias = "request_json")]
+        request: Value,
+        connect_timeout_ms: Option<u64>,
+        request_timeout_ms: Option<u64>,
+    },
+    UpdateApply,
     UpdateCheck,
     UpdateStatus,
     UpdateDownload {

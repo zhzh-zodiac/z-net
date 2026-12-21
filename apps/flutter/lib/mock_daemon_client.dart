@@ -3,6 +3,127 @@ import 'daemon_client.dart';
 
 /// Local demo with the same response shapes as api.rs and state.rs.
 class MockDaemonClient implements DaemonClient {
+  MockDaemonClient({
+    this.remote,
+    this.headless = true,
+    this.remotePort = 10798,
+    this.remoteToken,
+  });
+  final MockDaemonClient? remote;
+  final int? remotePort;
+  final String? remoteToken;
+  final bool headless;
+  String version = '0.1.0';
+  String? downloadedPlatform;
+  @override
+  Future<Map<String, dynamic>> updateApply() async {
+    if (!headless || _updateState != 'ready') {
+      throw const DaemonException('remote_denied');
+    }
+    version = '0.2.0';
+    _updateState = 'idle';
+    return {'applying': true, 'version': version};
+  }
+
+  @override
+  Future<Object?> remoteControlExchange({
+    required String peer,
+    required int port,
+    required String token,
+    required Map<String, dynamic> request,
+    Duration connectTimeout = const Duration(seconds: 8),
+    Duration requestTimeout = const Duration(seconds: 15),
+  }) async {
+    final target = remote;
+    if (target == null || peer != '10.144.0.2' || target.remotePort != port) {
+      throw const DaemonException('peer_offline');
+    }
+    if (!RemoteDaemonClient.validToken(token) || target.remoteToken != token) {
+      throw const DaemonException('auth_failed');
+    }
+    final r = request;
+    final Object? result = await (switch (r['cmd']) {
+      'status' => Future.value({
+        'version': target.version,
+        'headless': target.headless,
+        'platform': target.headless ? 'linux-headless' : 'macos',
+        'can_remote_apply': target.headless,
+      }),
+      'update-apply' => target.updateApply(),
+      'update-check' => target.updateCheck(),
+      'update-status' => target.updateStatus(),
+      'update-download' => target.updateDownload(platform: r['platform']),
+      'update-cancel' => target.updateCancel(),
+      'outbound-list' => target.outboundList(),
+      'shared-exit-upsert' => target.sharedExitUpsert(r['exit']),
+      'shared-exit-delete' => target.sharedExitDelete(r['id']),
+      'sharing-acl-set' when r['acl']['allow_any'] != true =>
+        target.sharingAclSet(
+          r['acl'],
+          keepPassword: r['keep_password'] == true,
+        ),
+      'subscription-list' => target.subscriptionList().then(
+        (s) => {'subscriptions': s},
+      ),
+      'subscription-refresh' => target.subscriptionRefresh(id: r['id']),
+      'subscription-delete' => target.subscriptionDelete(r['id']),
+      'subscription-upsert' when r['subscription']['import_rules'] == false =>
+        target.subscriptionUpsert(r['subscription'], refresh: r['refresh']),
+      'subscription-import-text' when r['import_rules'] != true =>
+        target.subscriptionImportText(
+          id: r['id'],
+          name: r['name'],
+          content: r['content'],
+          importRules: false,
+        ),
+      'subscription-select' => target.subscriptionSelect(
+        id: r['id'],
+        region: r['region'],
+        mode: r['mode'],
+        node: r['node'],
+      ),
+      'url-test' => target.urltest(group: r['group']),
+      'metrics-overview' => target.metricsOverview(
+        seriesSecs: r['series_secs'],
+      ),
+      'metrics-breakdown' => target.metricsBreakdown(
+        dim: r['dim'],
+        range: r['range'],
+        origin: r['origin'],
+        outbound: r['outbound'],
+        limit: r['limit'],
+        sort: r['sort'],
+      ),
+      'metrics-history' => target.metricsHistory(
+        scopeType: r['scope_type'],
+        scopeKey: r['scope_key'],
+        range: r['range'],
+      ),
+      'net-routes' => target.netRoutes(),
+      'conns' => target.conns(),
+      'closed-conns' => target.closedConns(limit: r['limit']),
+      'logs' when r['clear'] != true =>
+        target.logs(limit: r['limit']).then((data) => data..remove('log_path')),
+      'diagnostics' => Future.value({
+        'summary': {
+          'observed_at_millis': 0,
+          'health': 'healthy',
+          'active_count': 0,
+          'top_alerts': [],
+        },
+        'alerts': [],
+        'counters': [],
+        'counter_names': [],
+        'direct_exits': [],
+        'dropped_observations': 0,
+        'takeover_epoch': 0,
+        'network_generation': 0,
+      }),
+      _ => throw const DaemonException('remote_denied'),
+    });
+    return jsonDecode(jsonEncode(result));
+  }
+
   final Map<String, dynamic> _updateConfig = {
     'enabled': true,
     'channel': 'stable',
@@ -17,7 +138,7 @@ class MockDaemonClient implements DaemonClient {
   @override
   Future<Map<String, dynamic>> updateStatus() async => {
     'state': _updateState,
-    'current_version': '0.1.0',
+    'current_version': version,
     'manifest': _updateState == 'idle'
         ? null
         : {
@@ -38,6 +159,7 @@ class MockDaemonClient implements DaemonClient {
 
   @override
   Future<Map<String, dynamic>> updateDownload({String? platform}) async {
+    downloadedPlatform = platform;
     _updateState = 'ready';
     return updateStatus();
   }
@@ -714,6 +836,8 @@ class MockDaemonClient implements DaemonClient {
     final index = _sharedExits.indexWhere((item) => item['id'] == exit['id']);
     if (port is! int ||
         port < 1 ||
+        port == 10798 ||
+        port == remotePort ||
         (port == DaemonProtocol.speedtestPort &&
             (index < 0 || _sharedExits[index]['port'] != port)) ||
         port == 10800 ||
@@ -742,7 +866,18 @@ class MockDaemonClient implements DaemonClient {
   @override
   Future<Map<String, dynamic>> discoverPeerExits(String peerVip) async => {
     'peer': peerVip,
-    'exits': peerVip == '10.144.0.2'
+    if (peerVip == '10.144.0.2' && remote != null)
+      'remote_control_port': ?remote!.remotePort,
+    'exits': remote != null && peerVip == '10.144.0.2'
+        ? [
+            for (final e in remote!._sharedExits)
+              if (e['enabled'] != false)
+                {
+                  for (final k in ['name', 'id', 'port', 'outbound']) k: e[k],
+                  'auth_required': remote!._sharingAclPassword != null,
+                },
+          ]
+        : peerVip == '10.144.0.2'
         ? [
             {
               'id': 'default',
@@ -1654,8 +1789,8 @@ class MockDaemonClient implements DaemonClient {
       throw const DaemonException('未找到在线节点');
     }
     final isRelay = peer['cost'] == 'relay';
-    final baseRtt = (peer['latency_ms'] as num?)?.toDouble() ??
-        (isRelay ? 68.0 : 9.6);
+    final baseRtt =
+        (peer['latency_ms'] as num?)?.toDouble() ?? (isRelay ? 68.0 : 9.6);
     final upMbps = isRelay ? 28.4 : 124.6;
     final downMbps = isRelay ? 34.8 : 142.3;
     final elapsedMs = durationSecs * 1000 + 18;

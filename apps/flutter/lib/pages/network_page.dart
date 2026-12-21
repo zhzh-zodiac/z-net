@@ -385,451 +385,149 @@ extension _NetworkPageExt on _DashboardState {
       _sharingAcl['allow_any'] != true &&
       _stringList(_sharingAcl['peers']).isEmpty;
 
-  String _sharingAclSummary() {
-    final acl = _sharingAcl;
-    final peers = _stringList(acl['peers']);
-    final allowLoopback = acl['allow_loopback'] != false;
-    final policy = acl['allow_any'] == true
-        ? '允许全部组网设备'
-        : peers.isNotEmpty
-        ? '白名单 ${peers.length} 条${allowLoopback ? '，允许本机回环' : ''}'
-        : allowLoopback
-        ? '仅本机回环（远端无法连接）'
-        : '拒绝所有连接';
-    final auth = acl['auth_required'] == true;
-    return '$policy · ${auth ? '要求账密认证' : '无需账密认证'}';
-  }
-
-  Future<void> _openSharingAclDialog() async {
-    final acl = _sharingAcl;
-    var allowAny = acl['allow_any'] == true;
-    var allowLoopback = acl['allow_loopback'] != false;
-    var peers = _stringList(acl['peers']).join('\n');
-    var username = '${acl['username'] ?? ''}';
-    final hadAuth = acl['auth_required'] == true;
-    var password = '';
-    String? error;
-    await showDialog<void>(
-      context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (dialogContext, update) => AlertDialog(
-          key: const Key('sharing-acl-dialog'),
-          title: const Text(
-            '全局访问控制（ACL）',
-            style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
-          ),
-          content: SizedBox(
-            width: 400,
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Row(
-                    children: [
-                      const Expanded(child: Text('允许全部组网设备')),
-                      ZnetSwitch(
-                        key: const Key('sharing-acl-allow-any'),
-                        value: allowAny,
-                        onChanged: (value) => update(() => allowAny = value),
-                      ),
-                    ],
-                  ),
-                  Row(
-                    children: [
-                      const Expanded(child: Text('允许本机回环')),
-                      ZnetSwitch(
-                        key: const Key('sharing-acl-allow-loopback'),
-                        value: allowLoopback,
-                        onChanged: (value) =>
-                            update(() => allowLoopback = value),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
-                  TextFormField(
-                    key: const Key('sharing-acl-peers'),
-                    initialValue: peers,
-                    minLines: 2,
-                    maxLines: 4,
-                    decoration: const InputDecoration(
-                      labelText: '对端 IP/CIDR 白名单',
-                      hintText: '每行一个 IP 或 CIDR',
-                    ),
-                    onChanged: (value) => peers = value,
-                  ),
-                  const SizedBox(height: 12),
-                  TextFormField(
-                    key: const Key('sharing-acl-username'),
-                    initialValue: username,
-                    decoration: const InputDecoration(labelText: '用户名（可选）'),
-                    onChanged: (value) => username = value,
-                  ),
-                  const SizedBox(height: 12),
-                  TextFormField(
-                    key: const Key('sharing-acl-password'),
-                    obscureText: true,
-                    decoration: InputDecoration(
-                      labelText: '密码（可选）',
-                      helperText: hadAuth ? '留空保持当前密码；清空用户名可关闭认证' : null,
-                    ),
-                    onChanged: (value) => password = value,
-                  ),
-                  if (error != null) Text(error!),
-                ],
-              ),
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialogContext),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              key: const Key('save-sharing-acl'),
-              onPressed: () async {
-                final user = username.trim();
-                final keepPassword =
-                    hadAuth && user.isNotEmpty && password.isEmpty;
-                if (!keepPassword && user.isEmpty != password.isEmpty) {
-                  update(() => error = '请同时填写用户名和密码');
-                  return;
-                }
-                Navigator.pop(dialogContext);
-                await _action(
-                  () => _client.sharingAclSet({
-                    'allow_any': allowAny,
-                    'allow_loopback': allowLoopback,
-                    'peers': _splitLines(peers),
-                    if (user.isNotEmpty) 'username': user,
-                    if (password.isNotEmpty) 'password': password,
-                  }, keepPassword: keepPassword),
-                  (_) => '全局共享 ACL 已更新',
-                );
-              },
-              child: const Text('保存并热生效'),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Future<void> _openSharedExitDialog({Map<String, dynamic>? existing}) async {
-    final choices = _lines
-        .where((line) => line['type'] != 'peer-exit')
+  ProbeKey _probeKey(Map<String, dynamic> peer) => (
+    '${_status['network_name'] ?? ''}',
+    '${peer['peer_id'] ?? ''}',
+    '${peer['vip']}',
+    _status['overlay_generation'] ?? _status['virtual_ipv4'] ?? 0,
+  );
+  void _probePeers(Map<String, dynamic> status) {
+    final peers = DaemonProtocol.objects(status['peers'] ?? []);
+    final keys = peers
+        .where(
+          (p) =>
+              InternetAddress.tryParse('${p['vip']}') != null &&
+              p['vip'] != '${status['virtual_ipv4']}'.split('/').first &&
+              p['vip_conflict'] != true,
+        )
+        .map(_probeKey)
         .toList();
-    final originalOutbound = existing?['outbound'] as String?;
-    if (choices.isEmpty && originalOutbound == null) return;
-    final unavailable =
-        originalOutbound != null &&
-        !choices.any((line) => line['name'] == originalOutbound);
-    var outbound = originalOutbound ?? '${choices.first['name']}';
-    var name = '${existing?['name'] ?? outbound}';
-    final used = DaemonProtocol.objects(_status['shared_exits'] ?? []);
-    var nextPort = 10802;
-    while (nextPort == DaemonProtocol.speedtestPort ||
-        used.any((item) => item['port'] == nextPort)) {
-      nextPort++;
+    if (status['overlay_enabled'] == false ||
+        status['overlay_running'] == false ||
+        status['vip_conflict'] == true) {
+      _probes.clear();
+      return;
     }
-    var port = '${existing?['port'] ?? nextPort}';
-    var allowed = _stringList(existing?['allowed_peers']).join(', ');
-    await showDialog<void>(
-      context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (dialogContext, update) => AlertDialog(
-          key: const Key('shared-exit-dialog'),
-          title: Text(
-            existing == null ? '新增共享出口' : '编辑共享出口',
-            style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
-          ),
-          content: SizedBox(
-            width: 400,
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  DropdownButtonFormField<String>(
-                    key: const Key('shared-exit-outbound'),
-                    isExpanded: true,
-                    initialValue: outbound,
-                    decoration: const InputDecoration(labelText: '本机线路'),
-                    items: [
-                      if (unavailable)
-                        DropdownMenuItem(
-                          value: originalOutbound,
-                          child: Text('$originalOutbound（当前不可用）'),
-                        ),
-                      for (final line in choices)
-                        DropdownMenuItem(
-                          value: '${line['name']}',
-                          child: Text('${line['name']}'),
-                        ),
-                    ],
-                    onChanged: (value) => update(() {
-                      if (value != null) {
-                        outbound = value;
-                        if (existing == null) name = value;
-                      }
-                    }),
-                  ),
-                  const SizedBox(height: 12),
-                  TextFormField(
-                    key: ValueKey('shared-exit-name-$outbound'),
-                    initialValue: name,
-                    decoration: const InputDecoration(labelText: '共享名称'),
-                    onChanged: (value) => name = value,
-                  ),
-                  const SizedBox(height: 12),
-                  TextFormField(
-                    key: const Key('shared-exit-port'),
-                    initialValue: port,
-                    keyboardType: TextInputType.number,
-                    decoration: const InputDecoration(labelText: '组网端口'),
-                    onChanged: (value) => port = value,
-                  ),
-                  const SizedBox(height: 12),
-                  TextFormField(
-                    key: const Key('shared-exit-peers'),
-                    initialValue: allowed,
-                    decoration: const InputDecoration(
-                      labelText: '允许访问的对端 VIP（可选）',
-                      hintText: '填写对端 VIP，多个用逗号分隔',
-                      helperText: '留空遵循全局共享 ACL',
-                    ),
-                    onChanged: (value) => allowed = value,
-                  ),
-                ],
-              ),
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialogContext),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              key: const Key('save-shared-exit'),
-              onPressed: () async {
-                final selectedPort = int.tryParse(port.trim());
-                final peers = allowed
-                    .split(RegExp(r'[,\s]+'))
-                    .where((value) => value.isNotEmpty)
-                    .toList();
-                if (name.trim().isEmpty ||
-                    selectedPort == null ||
-                    selectedPort < 1 ||
-                    selectedPort > 65535 ||
-                    (selectedPort == DaemonProtocol.speedtestPort &&
-                        selectedPort != existing?['port']) ||
-                    selectedPort == 10800 ||
-                    selectedPort == 10801 ||
-                    peers.any(
-                      (value) => InternetAddress.tryParse(value) == null,
-                    )) {
-                  _toast('请填写有效的名称、端口和对端 VIP');
-                  return;
-                }
-                final baseId = '$outbound-$selectedPort';
-                var id = '${existing?['id'] ?? baseId}';
-                if (existing == null) {
-                  var suffix = 2;
-                  while (used.any((item) => item['id'] == id)) {
-                    id = '$baseId-${suffix++}';
-                  }
-                }
-                Navigator.pop(dialogContext);
-                await _action(
-                  () => _client.sharedExitUpsert({
-                    'id': id,
-                    'name': name.trim(),
-                    'outbound': outbound,
-                    'port': selectedPort,
-                    'enabled': existing?['enabled'] != false,
-                    'allowed_peers': peers,
-                  }),
-                  (_) => existing == null ? '已新增共享出口' : '共享出口已更新',
-                );
-              },
-              child: const Text('保存并热生效'),
-            ),
-          ],
+    _probes.reconcile(keys);
+    for (final key in keys) {
+      final session = _probes.session(key);
+      if (session == null || !_probes.due(key) || !_probing.add(session)) {
+        continue;
+      }
+      unawaited(
+        _client
+            .discoverPeerExits(key.$3)
+            .then<void>((data) {
+              if (mounted && _probes.put(key, session, data)) {
+                _updateState(() {});
+              }
+            })
+            .catchError((Object _) {
+              if (mounted && _probes.failed(key, session)) _updateState(() {});
+            })
+            .whenComplete(() => _probing.remove(session)),
+      );
+    }
+  }
+
+  Future<void> _manage(Map<String, dynamic> peer) async {
+    final key = _probeKey(peer);
+    var session = _probes.session(key);
+    if (session == null) return;
+    final client = _client;
+    bool current() =>
+        mounted && _client == client && _probes.session(key) == session;
+    final catalog = _probes[key];
+    final previous = DaemonProtocol.objects(catalog?['exits'] ?? []);
+    var changed = false;
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        fullscreenDialog: true,
+        builder: (_) => RemotePeerConsolePage(
+          local: client,
+          peer: peer,
+          network: key.$1,
+          port: catalog?['remote_control_port'],
+          exits: previous,
+          isCurrent: current,
+          // Rebind only after a confirmed restart request, for this exact peer.
+          resumeAfterRestart: () {
+            if (!mounted || _client != client) return false;
+            final active = _probes.session(key);
+            if (active == null) return false;
+            session = active;
+            return true;
+          },
+          onChanged: () => changed = true,
         ),
       ),
     );
-  }
-
-  Widget _sharedExitsSection() {
-    final palette = ZnetColors.of(context);
-    final exits = DaemonProtocol.objects(_status['shared_exits'] ?? []);
-    final statuses = {
-      for (final status in DaemonProtocol.objects(
-        _status['shared_exit_status'] ?? [],
-      ))
-        status['id']: status,
-    };
-    final builtInEnabled = _status['enable_exit_node'] == true;
-    final defaultStatus = builtInEnabled ? statuses['default'] : null;
-    final discoveryError = _status['discovery_error'];
-    final runtimeStyle = TextStyle(fontSize: 11, color: palette.textSecondary);
-
-    String listenerRuntime(
-      Map<String, dynamic>? status, {
-      bool enabled = true,
-    }) {
-      final error = status?['error'];
-      if (error is String && error.isNotEmpty) return '监听异常：$error';
-      if (status?['running'] == true) {
-        return '运行中 ${status?['listen_addr'] ?? ''}'.trimRight();
-      }
-      return enabled ? '未运行' : '已停用';
-    }
-
-    final exitList = exits.isEmpty
-        ? _card(
-            Text(
-              '尚未共享本机线路，点击右上角「新增共享出口」可将本机直连或 atrust 等线路共享给同组网设备。',
-              style: TextStyle(fontSize: 12.5, color: palette.textMuted),
-            ),
-          )
-        : _card(
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                ...exits.map((exit) {
-                  final peers = exit['allowed_peers'] is List
-                      ? exit['allowed_peers'] as List
-                      : const [];
-                  final runtime = listenerRuntime(
-                    statuses[exit['id']],
-                    enabled: exit['enabled'] != false,
-                  );
-                  return Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 4),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                '${exit['name']}',
-                                style: TextStyle(
-                                  color: palette.textPrimary,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                              const SizedBox(height: 2),
-                              Text(
-                                '${exit['outbound']}  ·  :${exit['port']}  ·  ${peers.isEmpty ? '遵循全局 ACL' : '仅 ${peers.length} 台白名单设备'}',
-                                style: TextStyle(
-                                  color: palette.textSecondary,
-                                  fontSize: 11,
-                                ),
-                              ),
-                              Text(
-                                runtime,
-                                style: runtimeStyle,
-                              ),
-                            ],
-                          ),
-                        ),
-                        IconButton(
-                          key: Key('shared-exit-edit-${exit['id']}'),
-                          tooltip: '编辑',
-                          icon: const Icon(Icons.edit_outlined, size: 18),
-                          onPressed: _busy
-                              ? null
-                              : () => _openSharedExitDialog(existing: exit),
-                        ),
-                        ZnetSwitch(
-                          key: Key('shared-exit-toggle-${exit['id']}'),
-                          value: exit['enabled'] != false,
-                          onChanged: (value) => _action(
-                            () => _client.sharedExitUpsert({
-                              ...exit,
-                              'enabled': value,
-                            }),
-                            (_) => '共享出口已更新',
-                          ),
-                        ),
-                        IconButton(
-                          key: Key('shared-exit-delete-${exit['id']}'),
-                          icon: const Icon(Icons.delete_outline, size: 18),
-                          onPressed: () => _action(
-                            () => _client.sharedExitDelete('${exit['id']}'),
-                            (_) => '已删除共享出口',
-                          ),
-                        ),
-                      ],
-                    ),
-                  );
-                }),
-              ],
-            ),
-          );
-    return _section(
-      '本机共享出口',
-      Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          _card(
-            Row(
-              children: [
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Text('全局访问控制（ACL）'),
-                      Text(
-                        _sharingAclSummary(),
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: palette.textSecondary,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                TextButton(
-                  key: const Key('edit-sharing-acl'),
-                  onPressed: _busy ? null : _openSharingAclDialog,
-                  child: const Text('编辑'),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 8),
-          if (builtInEnabled || exits.isNotEmpty) ...[
-            _card(
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    discoveryError is String && discoveryError.isNotEmpty
-                        ? '出口发现异常：$discoveryError'
-                        : '出口发现：${_status['discovery_running'] == true ? '运行中' : '未运行'}',
-                    style: runtimeStyle,
-                  ),
-                  if (defaultStatus != null)
-                    Text(
-                      '默认直连出口 · ${listenerRuntime(defaultStatus)}',
-                      style: runtimeStyle,
-                    ),
-                ],
+    if (!current() || !changed) return;
+    try {
+      final fresh = await client.discoverPeerExits(key.$3);
+      if (!current() || !_probes.put(key, session!, fresh)) return;
+      _updateState(() {});
+      final lines = [...await client.outboundList()];
+      if (!current()) return;
+      for (final exit in DaemonProtocol.objects(fresh['exits'] ?? [])) {
+        if (previous.any(
+              (e) => e['id'] == exit['id'] && e['port'] == exit['port'],
+            ) ||
+            lines.any(
+              (e) => e['peer'] == key.$3 && e['port'] == exit['port'],
+            )) {
+          continue;
+        }
+        final base = '${peer['hostname']} · ${exit['name']}';
+        var name = base;
+        for (var n = 2; lines.any((e) => e['name'] == name); n++) {
+          name = '$base $n';
+        }
+        if (!mounted || !current()) return;
+        final ok = await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('发现新的共享出口'),
+            content: Text('$name · ${key.$3}:${exit['port']}'),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('暂不添加'),
               ),
-            ),
-            const SizedBox(height: 8),
-          ],
-          exitList,
-        ],
-      ),
-      action: TextButton.icon(
-        key: const Key('add-shared-exit'),
-        onPressed: _busy ? null : _openSharedExitDialog,
-        icon: const Icon(Icons.add, size: 16),
-        label: const Text('新增共享出口'),
-      ),
-    );
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('一键添加为本机线路'),
+              ),
+            ],
+          ),
+        );
+        if (!current()) return;
+        if (ok == true) {
+          if (exit['auth_required'] == true) {
+            await _openOutboundDialog(
+              peer: {
+                ...peer,
+                'suggested_port': exit['port'],
+                'suggested_name': name,
+              },
+            );
+            return;
+          }
+          await _action(
+            () => client.upsertOutbound({
+              'type': 'peer-exit',
+              'peer': key.$3,
+              'port': exit['port'],
+              'name': name,
+            }),
+            (_) => '已添加本机线路',
+          );
+          lines.add({'name': name});
+        }
+      }
+    } catch (e) {
+      if (current()) _toast('刷新对端出口失败：$e');
+    }
   }
 
   String _peerSpeedtestKey(Map<String, dynamic> peer) =>
@@ -899,9 +597,7 @@ extension _NetworkPageExt on _DashboardState {
       margin: const EdgeInsets.only(top: 6),
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
       decoration: BoxDecoration(
-        color: isError
-            ? errorColor.withValues(alpha: 0.1)
-            : palette.accentSoft,
+        color: isError ? errorColor.withValues(alpha: 0.1) : palette.accentSoft,
         borderRadius: BorderRadius.circular(6),
         border: Border.all(
           color: isError
@@ -1234,8 +930,8 @@ extension _NetworkPageExt on _DashboardState {
                 ...() {
                   final localVipRaw = '${_status['virtual_ipv4'] ?? ''}'.trim();
                   final localIp = localVipRaw.split('/').first.trim();
-                  final localInstance =
-                      '${_status['instance_name'] ?? ''}'.trim();
+                  final localInstance = '${_status['instance_name'] ?? ''}'
+                      .trim();
                   final otherConflicts = <String>[];
                   var hasSameNameResidual = false;
                   if (localIp.isNotEmpty) {
@@ -1336,7 +1032,13 @@ extension _NetworkPageExt on _DashboardState {
             onSetExit: (peer) => _openOutboundDialog(peer: peer),
           ),
         const SizedBox(height: 16),
-        _sharedExitsSection(),
+        SharedExitsPanel(
+          client: _client,
+          status: _status,
+          lines: _lines,
+          busy: _busy,
+          action: _action,
+        ),
         if (relays.isNotEmpty)
           _section(
             '中继节点',
@@ -1473,15 +1175,17 @@ extension _NetworkPageExt on _DashboardState {
                                         ),
                                       ),
                                     ),
-                                  if (_speedtestResults[
-                                          _peerSpeedtestKey(peer)] !=
+                                  if (_speedtestResults[_peerSpeedtestKey(
+                                        peer,
+                                      )] !=
                                       null)
                                     _peerSpeedtestSummary(
                                       palette,
                                       _peerSpeedtestKey(peer),
                                       '${peer['vip'] ?? ''}'.trim(),
-                                      _speedtestResults[
-                                          _peerSpeedtestKey(peer)]!,
+                                      _speedtestResults[_peerSpeedtestKey(
+                                        peer,
+                                      )]!,
                                     ),
                                 ],
                               ),
@@ -1519,6 +1223,35 @@ extension _NetworkPageExt on _DashboardState {
                                       style: const TextStyle(fontSize: 11.5),
                                     ),
                                   );
+                                },
+                              ),
+                              Builder(
+                                builder: (_) {
+                                  final key = _probeKey(peer);
+                                  final port =
+                                      _probes[key]?['remote_control_port'];
+                                  final enabled =
+                                      overlayRunning &&
+                                      _probes.session(key) != null;
+                                  return port is int
+                                      ? TextButton(
+                                          key: Key('peer-manage-${key.$3}'),
+                                          onPressed: enabled
+                                              ? () => _manage(peer)
+                                              : null,
+                                          child: const Text('管理'),
+                                        )
+                                      : IconButton(
+                                          key: Key('peer-manual-${key.$3}'),
+                                          tooltip: '手动管理（输入端口）',
+                                          onPressed: enabled
+                                              ? () => _manage(peer)
+                                              : null,
+                                          icon: const Icon(
+                                            Icons.settings_remote,
+                                            size: 17,
+                                          ),
+                                        );
                                 },
                               ),
                             ],
@@ -1586,5 +1319,576 @@ extension _NetworkPageExt on _DashboardState {
       ],
     );
   }
+}
 
+typedef PanelAction =
+    Future<void> Function(
+      Future<Map<String, dynamic>> Function(),
+      String Function(Map<String, dynamic>),
+    );
+
+class SharedExitsPanel extends StatefulWidget {
+  const SharedExitsPanel({
+    super.key,
+    required this.client,
+    required this.status,
+    required this.lines,
+    required this.busy,
+    required this.action,
+    this.remoteMode = false,
+    this.remoteControlPort,
+    this.onExit,
+    this.onAcl,
+  });
+  final DaemonClient client;
+  final Map<String, dynamic> status;
+  final List<Map<String, dynamic>> lines;
+  final bool busy, remoteMode;
+  final int? remoteControlPort;
+  final PanelAction action;
+  final void Function(String, Map<String, dynamic>?)? onExit;
+  final ValueChanged<Map<String, dynamic>>? onAcl;
+  @override
+  State<SharedExitsPanel> createState() => _SharedExitsState();
+}
+
+class _SharedExitsState extends State<SharedExitsPanel> with _PanelStyle {
+  Map<String, dynamic> get _status => widget.status;
+  List<Map<String, dynamic>> get _lines => widget.lines;
+  bool get _busy => widget.busy;
+  PanelAction get _action => widget.action;
+  bool _reserved(int port) =>
+      port == 10798 ||
+      port == widget.remoteControlPort ||
+      port == _status['remote_control']?['port'];
+  void _toast(String msg) =>
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+  Future<Map<String, dynamic>> _upsert(Map<String, dynamic> exit) async {
+    final callback = widget.onExit;
+    final result = await widget.client.sharedExitUpsert(exit);
+    callback?.call(exit['id'], exit);
+    return result;
+  }
+
+  Future<Map<String, dynamic>> _delete(String id) async {
+    final callback = widget.onExit;
+    final result = await widget.client.sharedExitDelete(id);
+    callback?.call(id, null);
+    return result;
+  }
+
+  Future<Map<String, dynamic>> _setAcl(
+    Map<String, dynamic> acl, {
+    required bool keepPassword,
+  }) async {
+    final callback = widget.onAcl;
+    final result = await widget.client.sharingAclSet(
+      acl,
+      keepPassword: keepPassword,
+    );
+    callback?.call({
+      for (final item in acl.entries)
+        if (item.key != 'password') item.key: item.value,
+      'auth_required': keepPassword || acl['username'] != null,
+    });
+    return result;
+  }
+
+  @override
+  Widget build(BuildContext context) => _sharedExitsSection();
+  List<String> _stringList(Object? value) => value is List
+      ? value
+            .map((item) => '$item'.trim())
+            .where((item) => item.isNotEmpty)
+            .toList()
+      : const <String>[];
+
+  List<String> _splitLines(String raw) => raw
+      .split('\n')
+      .map((line) => line.trim())
+      .where((line) => line.isNotEmpty)
+      .toList();
+
+  Map<String, dynamic> get _sharingAcl =>
+      DaemonProtocol.object(_status['sharing_acl'] ?? <String, dynamic>{});
+
+  String _sharingAclSummary() {
+    if (widget.remoteMode && !_status.containsKey('sharing_acl')) {
+      return '节点未返回 ACL，编辑将全量替换';
+    }
+    final acl = _sharingAcl;
+    final peers = _stringList(acl['peers']);
+    final allowLoopback = acl['allow_loopback'] != false;
+    final policy = acl['allow_any'] == true
+        ? '允许全部组网设备'
+        : peers.isNotEmpty
+        ? '白名单 ${peers.length} 条${allowLoopback ? '，允许本机回环' : ''}'
+        : allowLoopback
+        ? '仅本机回环（远端无法连接）'
+        : '拒绝所有连接';
+    final auth = acl['auth_required'] == true;
+    return '$policy · ${auth ? '要求账密认证' : '无需账密认证'}';
+  }
+
+  Future<void> _openSharingAclDialog() async {
+    final acl = _sharingAcl;
+    var allowAny = !widget.remoteMode && acl['allow_any'] == true;
+    var allowLoopback = acl['allow_loopback'] != false;
+    var peers = _stringList(acl['peers']).join('\n');
+    var username = '${acl['username'] ?? ''}';
+    final hadAuth = acl['auth_required'] == true;
+    var password = '';
+    String? error;
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, update) => AlertDialog(
+          key: const Key('sharing-acl-dialog'),
+          title: const Text(
+            '全局访问控制（ACL）',
+            style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+          ),
+          content: SizedBox(
+            width: 400,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (widget.remoteMode && !_status.containsKey('sharing_acl'))
+                    const Text('节点未返回原 ACL。保存会替换全部访问规则和认证设置。'),
+                  if (!widget.remoteMode)
+                    Row(
+                      children: [
+                        const Expanded(child: Text('允许全部组网设备')),
+                        ZnetSwitch(
+                          key: const Key('sharing-acl-allow-any'),
+                          value: allowAny,
+                          onChanged: (value) => update(() => allowAny = value),
+                        ),
+                      ],
+                    ),
+                  Row(
+                    children: [
+                      const Expanded(child: Text('允许本机回环')),
+                      ZnetSwitch(
+                        key: const Key('sharing-acl-allow-loopback'),
+                        value: allowLoopback,
+                        onChanged: (value) =>
+                            update(() => allowLoopback = value),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  TextFormField(
+                    key: const Key('sharing-acl-peers'),
+                    initialValue: peers,
+                    minLines: 2,
+                    maxLines: 4,
+                    decoration: const InputDecoration(
+                      labelText: '对端 IP/CIDR 白名单',
+                      hintText: '每行一个 IP 或 CIDR',
+                    ),
+                    onChanged: (value) => peers = value,
+                  ),
+                  const SizedBox(height: 12),
+                  TextFormField(
+                    key: const Key('sharing-acl-username'),
+                    initialValue: username,
+                    decoration: const InputDecoration(labelText: '用户名（可选）'),
+                    onChanged: (value) => username = value,
+                  ),
+                  const SizedBox(height: 12),
+                  TextFormField(
+                    key: const Key('sharing-acl-password'),
+                    obscureText: true,
+                    decoration: InputDecoration(
+                      labelText: '密码（可选）',
+                      helperText: hadAuth ? '留空保持当前密码；清空用户名可关闭认证' : null,
+                    ),
+                    onChanged: (value) => password = value,
+                  ),
+                  if (error != null) Text(error!),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              key: const Key('save-sharing-acl'),
+              onPressed: () async {
+                final user = username.trim();
+                final keepPassword =
+                    hadAuth && user.isNotEmpty && password.isEmpty;
+                if (!keepPassword && user.isEmpty != password.isEmpty) {
+                  update(() => error = '请同时填写用户名和密码');
+                  return;
+                }
+                Navigator.pop(dialogContext);
+                await _action(
+                  () => _setAcl({
+                    'allow_any': allowAny,
+                    'allow_loopback': allowLoopback,
+                    'peers': _splitLines(peers),
+                    if (user.isNotEmpty) 'username': user,
+                    if (password.isNotEmpty) 'password': password,
+                  }, keepPassword: keepPassword),
+                  (_) => '全局共享 ACL 已更新',
+                );
+              },
+              child: const Text('保存并热生效'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openSharedExitDialog({Map<String, dynamic>? existing}) async {
+    final choices = _lines
+        .where((line) => line['type'] != 'peer-exit')
+        .toList();
+    final originalOutbound = existing?['outbound'] as String?;
+    if (choices.isEmpty && originalOutbound == null) return;
+    final unavailable =
+        originalOutbound != null &&
+        !choices.any((line) => line['name'] == originalOutbound);
+    var outbound = originalOutbound ?? '${choices.first['name']}';
+    var name = '${existing?['name'] ?? outbound}';
+    final used = DaemonProtocol.objects(_status['shared_exits'] ?? []);
+    var nextPort = 10802;
+    while (_reserved(nextPort) ||
+        nextPort == DaemonProtocol.speedtestPort ||
+        used.any((item) => item['port'] == nextPort)) {
+      nextPort++;
+    }
+    var port = '${existing?['port'] ?? nextPort}';
+    var allowed = _stringList(existing?['allowed_peers']).join(', ');
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, update) => AlertDialog(
+          key: const Key('shared-exit-dialog'),
+          title: Text(
+            existing == null ? '新增共享出口' : '编辑共享出口',
+            style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+          ),
+          content: SizedBox(
+            width: 400,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  DropdownButtonFormField<String>(
+                    key: const Key('shared-exit-outbound'),
+                    isExpanded: true,
+                    initialValue: outbound,
+                    decoration: const InputDecoration(labelText: '本机线路'),
+                    items: [
+                      if (unavailable)
+                        DropdownMenuItem(
+                          value: originalOutbound,
+                          child: Text('$originalOutbound（当前不可用）'),
+                        ),
+                      for (final line in choices)
+                        DropdownMenuItem(
+                          value: '${line['name']}',
+                          child: Text('${line['name']}'),
+                        ),
+                    ],
+                    onChanged: (value) => update(() {
+                      if (value != null) {
+                        outbound = value;
+                        if (existing == null) name = value;
+                      }
+                    }),
+                  ),
+                  const SizedBox(height: 12),
+                  TextFormField(
+                    key: ValueKey('shared-exit-name-$outbound'),
+                    initialValue: name,
+                    decoration: const InputDecoration(labelText: '共享名称'),
+                    onChanged: (value) => name = value,
+                  ),
+                  const SizedBox(height: 12),
+                  TextFormField(
+                    key: const Key('shared-exit-port'),
+                    initialValue: port,
+                    keyboardType: TextInputType.number,
+                    decoration: const InputDecoration(labelText: '组网端口'),
+                    onChanged: (value) => port = value,
+                  ),
+                  const SizedBox(height: 12),
+                  TextFormField(
+                    key: const Key('shared-exit-peers'),
+                    initialValue: allowed,
+                    decoration: const InputDecoration(
+                      labelText: '允许访问的对端 VIP（可选）',
+                      hintText: '填写对端 VIP，多个用逗号分隔',
+                      helperText: '留空遵循全局共享 ACL',
+                    ),
+                    onChanged: (value) => allowed = value,
+                  ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              key: const Key('save-shared-exit'),
+              onPressed: () async {
+                final selectedPort = int.tryParse(port.trim());
+                final peers = allowed
+                    .split(RegExp(r'[,\s]+'))
+                    .where((value) => value.isNotEmpty)
+                    .toList();
+                if (selectedPort != null &&
+                    _reserved(selectedPort) &&
+                    (selectedPort != existing?['port'] || widget.remoteMode)) {
+                  _toast('端口已为节点远程管理保留，请更换端口');
+                  return;
+                }
+                if (name.trim().isEmpty ||
+                    selectedPort == null ||
+                    selectedPort < 1 ||
+                    selectedPort > 65535 ||
+                    (selectedPort == DaemonProtocol.speedtestPort &&
+                        selectedPort != existing?['port']) ||
+                    selectedPort == 10800 ||
+                    selectedPort == 10801 ||
+                    peers.any(
+                      (value) => InternetAddress.tryParse(value) == null,
+                    )) {
+                  _toast('请填写有效的名称、端口和对端 VIP');
+                  return;
+                }
+                if (widget.remoteMode &&
+                    existing != null &&
+                    !existing.containsKey('allowed_peers') &&
+                    peers.isEmpty) {
+                  _toast('节点未返回原白名单，请明确填写允许的 VIP 后再替换');
+                  return;
+                }
+                final baseId = '$outbound-$selectedPort';
+                var id = '${existing?['id'] ?? baseId}';
+                if (existing == null) {
+                  var suffix = 2;
+                  while (used.any((item) => item['id'] == id)) {
+                    id = '$baseId-${suffix++}';
+                  }
+                }
+                Navigator.pop(dialogContext);
+                await _action(
+                  () => _upsert({
+                    'id': id,
+                    'name': name.trim(),
+                    'outbound': outbound,
+                    'port': selectedPort,
+                    'enabled': existing?['enabled'] != false,
+                    'allowed_peers': peers,
+                  }),
+                  (_) => existing == null ? '已新增共享出口' : '共享出口已更新',
+                );
+              },
+              child: const Text('保存并热生效'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _sharedExitsSection() {
+    final palette = ZnetColors.of(context);
+    final exits = DaemonProtocol.objects(_status['shared_exits'] ?? []);
+    final statuses = {
+      for (final status in DaemonProtocol.objects(
+        _status['shared_exit_status'] ?? [],
+      ))
+        status['id']: status,
+    };
+    final builtInEnabled = _status['enable_exit_node'] == true;
+    final defaultStatus = builtInEnabled ? statuses['default'] : null;
+    final discoveryError = _status['discovery_error'];
+    final runtimeStyle = TextStyle(fontSize: 11, color: palette.textSecondary);
+
+    String listenerRuntime(
+      Map<String, dynamic>? status, {
+      bool enabled = true,
+    }) {
+      final error = status?['error'];
+      if (error is String && error.isNotEmpty) return '监听异常：$error';
+      if (status?['running'] == true) {
+        return '运行中 ${status?['listen_addr'] ?? ''}'.trimRight();
+      }
+      return enabled ? '未运行' : '已停用';
+    }
+
+    final exitList = exits.isEmpty
+        ? _card(
+            Text(
+              widget.remoteMode
+                  ? '暂无可见出口，可新增共享出口。'
+                  : '尚未共享本机线路，点击右上角「新增共享出口」可将本机直连或 atrust 等线路共享给同组网设备。',
+              style: TextStyle(fontSize: 12.5, color: palette.textMuted),
+            ),
+          )
+        : _card(
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                ...exits.map((exit) {
+                  final peers = exit['allowed_peers'] is List
+                      ? exit['allowed_peers'] as List
+                      : const [];
+                  final runtime =
+                      widget.remoteMode && statuses[exit['id']] == null
+                      ? '节点未返回监听状态'
+                      : listenerRuntime(
+                          statuses[exit['id']],
+                          enabled: exit['enabled'] != false,
+                        );
+                  return Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 4),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                '${exit['name']}',
+                                style: TextStyle(
+                                  color: palette.textPrimary,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                '${exit['outbound']}  ·  :${exit['port']}  ·  ${!exit.containsKey('allowed_peers')
+                                    ? '白名单未知'
+                                    : peers.isEmpty
+                                    ? '遵循全局 ACL'
+                                    : '仅 ${peers.length} 台白名单设备'}',
+                                style: TextStyle(
+                                  color: palette.textSecondary,
+                                  fontSize: 11,
+                                ),
+                              ),
+                              Text(runtime, style: runtimeStyle),
+                            ],
+                          ),
+                        ),
+                        IconButton(
+                          key: Key('shared-exit-edit-${exit['id']}'),
+                          tooltip: '编辑',
+                          icon: const Icon(Icons.edit_outlined, size: 18),
+                          onPressed: _busy
+                              ? null
+                              : () => _openSharedExitDialog(existing: exit),
+                        ),
+                        if (!widget.remoteMode ||
+                            exit.containsKey('allowed_peers'))
+                          ZnetSwitch(
+                            key: Key('shared-exit-toggle-${exit['id']}'),
+                            value: exit['enabled'] != false,
+                            onChanged: (value) {
+                              if (value &&
+                                  widget.remoteMode &&
+                                  _reserved(exit['port'])) {
+                                _toast('该端口已为节点远程管理保留');
+                                return;
+                              }
+                              _action(
+                                () => _upsert({...exit, 'enabled': value}),
+                                (_) => '共享出口已更新',
+                              );
+                            },
+                          ),
+                        IconButton(
+                          key: Key('shared-exit-delete-${exit['id']}'),
+                          icon: const Icon(Icons.delete_outline, size: 18),
+                          onPressed: () => _action(
+                            () => _delete('${exit['id']}'),
+                            (_) => '已删除共享出口',
+                          ),
+                        ),
+                      ],
+                    ),
+                  );
+                }),
+              ],
+            ),
+          );
+    return _section(
+      widget.remoteMode ? '节点共享出口' : '本机共享出口',
+      Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _card(
+            Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text('全局访问控制（ACL）'),
+                      Text(
+                        _sharingAclSummary(),
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: palette.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                TextButton(
+                  key: const Key('edit-sharing-acl'),
+                  onPressed: _busy ? null : _openSharingAclDialog,
+                  child: const Text('编辑'),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 8),
+          if (!widget.remoteMode && (builtInEnabled || exits.isNotEmpty)) ...[
+            _card(
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    discoveryError is String && discoveryError.isNotEmpty
+                        ? '出口发现异常：$discoveryError'
+                        : '出口发现：${_status['discovery_running'] == true ? '运行中' : '未运行'}',
+                    style: runtimeStyle,
+                  ),
+                  if (defaultStatus != null)
+                    Text(
+                      '默认直连出口 · ${listenerRuntime(defaultStatus)}',
+                      style: runtimeStyle,
+                    ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 8),
+          ],
+          exitList,
+        ],
+      ),
+      action: TextButton.icon(
+        key: const Key('add-shared-exit'),
+        onPressed: _busy ? null : _openSharedExitDialog,
+        icon: const Icon(Icons.add, size: 16),
+        label: const Text('新增共享出口'),
+      ),
+    );
+  }
 }

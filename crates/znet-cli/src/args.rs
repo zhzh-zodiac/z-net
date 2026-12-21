@@ -24,7 +24,10 @@ use std::fmt;
 use std::net::IpAddr;
 use std::path::PathBuf;
 
-use znet_core::{DEFAULT_EXIT_DISCOVERY_PORT, DEFAULT_PEER_EXIT_PORT, DEFAULT_SPEEDTEST_PORT};
+use znet_core::{
+    DEFAULT_EXIT_DISCOVERY_PORT, DEFAULT_PEER_EXIT_PORT, DEFAULT_REMOTE_CONTROL_PORT,
+    DEFAULT_SPEEDTEST_PORT,
+};
 use znet_daemon::config::{ExitAclConfig, SharedExitConfig};
 use znet_daemon::metrics::{BreakdownSort, MetricDimension, ResetTarget, TimeRange};
 
@@ -72,6 +75,13 @@ pub enum Command {
         mode: znet_daemon::speedtest::SpeedtestMode,
     },
     NetRoutes,
+    RemoteControlStatus,
+    RemoteControlInit {
+        peers: znet_daemon::config::RemoteControlConfig,
+        port: Option<u16>,
+        rotate: bool,
+        config: Option<PathBuf>,
+    },
     ShareList,
     ShareAdd {
         exit: SharedExitConfig,
@@ -272,6 +282,9 @@ znet-cli - z-net 控制与压测工具
   znet-cli conns                        查看活跃连接与命中场景/线路
   znet-cli reset-network [--local]      一键还原系统网络配置（关闭接管/EasyTier 并清理路由与 DNS）
   znet-cli exit set --name <线路名>      设置默认出口
+  znet-cli remote-control init --allow <IP/CIDR>... [--port <端口>]
+            [--max-sharing <IP/CIDR>...] [--rotate] [--config <离线配置路径>]
+  znet-cli remote-control status         查看本机远程管理状态（不显示密钥）
   znet-cli share list                   查看本机共享出口与全局 ACL
   znet-cli share add --id <id> --name <名称> --outbound <线路> --port <端口>
                      [--peer <IP>]... [--disabled]
@@ -465,6 +478,7 @@ fn parse_command(positional: &[String]) -> Result<Command, UsageError> {
                 "unknown log subcommand: {other} (use on|off|tail|clear)"
             ))),
         },
+        "remote-control" => parse_remote_control(&positional[1..]),
         "share" => parse_share(&positional[1..]),
         "metrics" => parse_metrics(&positional[1..]),
         "exit" => parse_exit(&positional[1..]),
@@ -598,6 +612,67 @@ fn parse_net(rest: &[String]) -> Result<Command, UsageError> {
     }
 }
 
+fn parse_remote_control(rest: &[String]) -> Result<Command, UsageError> {
+    match rest.first().map(String::as_str) {
+        Some("status") => {
+            ensure_only(rest, 1, "remote-control status takes no arguments")?;
+            return Ok(Command::RemoteControlStatus);
+        }
+        Some("init") => {}
+        _ => return Err(UsageError::new("remote-control requires init or status")),
+    }
+    let flags = Flags::parse_with_lists(
+        &rest[1..],
+        &["--port", "--config"],
+        &["--rotate"],
+        &["--allow", "--max-sharing"],
+    )?;
+    let mut peers = znet_daemon::config::RemoteControlConfig::default();
+    for (flag, nets) in [
+        ("--allow", &mut peers.allowed_peers),
+        ("--max-sharing", &mut peers.max_sharing_peers),
+    ] {
+        for value in flags.multi(flag) {
+            let net = if let Ok(ip) = value.parse::<IpAddr>() {
+                ip.into()
+            } else {
+                value
+                    .parse()
+                    .map_err(|_| UsageError::new(format!("{flag} requires IP or CIDR")))?
+            };
+            nets.push(net);
+        }
+    }
+    if peers.allowed_peers.is_empty() || peers.allowed_peers.iter().any(|n| n.prefix_len() == 0) {
+        return Err(UsageError::new(
+            "--allow requires explicit peers and forbids /0",
+        ));
+    }
+    let port = flags
+        .single("--port")?
+        .map(|value| {
+            value
+                .parse::<u16>()
+                .ok()
+                .filter(|p| {
+                    !matches!(
+                        *p,
+                        0 | DEFAULT_EXIT_DISCOVERY_PORT
+                            | DEFAULT_PEER_EXIT_PORT
+                            | DEFAULT_SPEEDTEST_PORT
+                    )
+                })
+                .ok_or_else(|| UsageError::new("--port requires a valid, non-reserved port"))
+        })
+        .transpose()?;
+    Ok(Command::RemoteControlInit {
+        peers,
+        port,
+        rotate: flags.single("--rotate")?.is_some(),
+        config: flags.single("--config")?.map(PathBuf::from),
+    })
+}
+
 fn parse_share(rest: &[String]) -> Result<Command, UsageError> {
     match rest.first().map(String::as_str) {
         Some("list") => {
@@ -620,7 +695,8 @@ fn parse_share(rest: &[String]) -> Result<Command, UsageError> {
                 .filter(|port| {
                     !matches!(
                         *port,
-                        0 | DEFAULT_EXIT_DISCOVERY_PORT
+                        0 | DEFAULT_REMOTE_CONTROL_PORT
+                            | DEFAULT_EXIT_DISCOVERY_PORT
                             | DEFAULT_PEER_EXIT_PORT
                             | DEFAULT_SPEEDTEST_PORT
                     )
@@ -1050,6 +1126,15 @@ impl Flags {
         allowed: &[&str],
         switches: &[&str],
     ) -> Result<Self, UsageError> {
+        Self::parse_with_lists(args, allowed, switches, &[])
+    }
+
+    fn parse_with_lists(
+        args: &[String],
+        allowed: &[&str],
+        switches: &[&str],
+        lists: &[&str],
+    ) -> Result<Self, UsageError> {
         let mut values = Vec::new();
         let mut index = 0;
         while index < args.len() {
@@ -1059,7 +1144,7 @@ impl Flags {
                 index += 1;
                 continue;
             }
-            if !allowed.contains(&flag) {
+            if !allowed.contains(&flag) && !lists.contains(&flag) {
                 return Err(UsageError::new(format!(
                     "unknown option {flag:?} (allowed: {allowed:?})"
                 )));
@@ -1072,6 +1157,12 @@ impl Flags {
             }
             values.push((flag.to_owned(), value.clone()));
             index += 2;
+            if lists.contains(&flag) {
+                while let Some(next) = args.get(index).filter(|s| !s.starts_with("--")) {
+                    values.push((flag.to_owned(), next.clone()));
+                    index += 1;
+                }
+            }
         }
         Ok(Self { values })
     }
@@ -1177,7 +1268,69 @@ mod tests {
     }
 
     #[test]
-    fn shared_exit_port_rejects_speedtest_port() {
+    fn remote_control_arguments() {
+        let parsed = parse(&[
+            "remote-control",
+            "init",
+            "--allow",
+            "10.0.0.1",
+            "::1",
+            "--allow",
+            "10.2.0.0/16",
+            "--max-sharing",
+            "192.168.0.0/16",
+            "--port",
+            "10798",
+            "--rotate",
+            "--config",
+            "local.toml",
+        ])
+        .unwrap();
+        let Command::RemoteControlInit {
+            peers,
+            port,
+            rotate,
+            config,
+        } = parsed.command
+        else {
+            panic!()
+        };
+        assert_eq!(port, Some(DEFAULT_REMOTE_CONTROL_PORT));
+        assert!(rotate);
+        assert_eq!(config, Some("local.toml".into()));
+        assert_eq!(
+            peers
+                .allowed_peers
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["10.0.0.1/32", "::1/128", "10.2.0.0/16"]
+        );
+        assert_eq!(peers.max_sharing_peers[0].to_string(), "192.168.0.0/16");
+        assert_eq!(
+            parse(&["remote-control", "status"]).unwrap().command,
+            Command::RemoteControlStatus
+        );
+        for args in [
+            "init",
+            "init --allow bad",
+            "init --allow ::/0",
+            "init --allow 10.0.0.1 --max-sharing bad",
+            "init --allow ::1 --port 10799",
+            "init --allow ::1 --port 0",
+            "init --allow ::1 --rotate --rotate",
+            "status --rotate",
+        ] {
+            assert!(
+                parse_args(std::iter::once("remote-control").chain(args.split_whitespace()))
+                    .is_err(),
+                "{args}"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_exit_port_rejects_reserved_ports() {
         let check = |port: &str| {
             parse(&[
                 "share",
@@ -1192,6 +1345,7 @@ mod tests {
                 port,
             ])
         };
+        assert!(check(&DEFAULT_REMOTE_CONTROL_PORT.to_string()).is_err());
         assert!(check(&DEFAULT_SPEEDTEST_PORT.to_string()).is_err());
         assert!(check("10802").is_ok());
     }

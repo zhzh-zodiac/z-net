@@ -11,7 +11,11 @@ extension _ConnectionsPageExt on _DashboardState {
         _metricsSubTabBar(palette),
         const SizedBox(height: 14),
         switch (_metricsTab) {
-          'overview' => _metricsOverviewView(desktop, palette),
+          'overview' => TrafficPanel(
+            overview: _metricsOverview,
+            connections: _conns,
+            showConnections: false,
+          ),
           'connections' => _connectionsListView(desktop, palette),
           _ => _metricsBreakdownView(desktop, palette),
         },
@@ -90,339 +94,6 @@ extension _ConnectionsPageExt on _DashboardState {
 
   // -------------------------------------------------------------- 实时总览
 
-  Map<String, dynamic> _mapField(Map<String, dynamic>? root, String key) {
-    final value = root?[key];
-    return value is Map ? Map<String, dynamic>.from(value) : const {};
-  }
-
-  Widget _metricsOverviewView(bool desktop, ZnetPalette palette) {
-    final overview = _metricsOverview;
-    if (overview == null) {
-      return _card(
-        Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              '监控数据未就绪',
-              style: TextStyle(
-                fontSize: 13,
-                fontWeight: FontWeight.w600,
-                color: palette.textPrimary,
-              ),
-            ),
-            const SizedBox(height: 4),
-            Text(
-              '当前后台服务未返回流量监控指标，或尚未启用监控采集。',
-              style: TextStyle(fontSize: 11.5, color: palette.textMuted),
-            ),
-          ],
-        ),
-      );
-    }
-
-    final host = _mapField(overview, 'host_physical');
-    final proxy = _mapField(overview, 'proxy_total');
-    final proxyLocal = _mapField(overview, 'proxy_local');
-    final proxyShared = _mapField(overview, 'proxy_shared');
-    final easytier = _mapField(overview, 'easytier');
-    final dns = _mapField(overview, 'dns');
-
-    final proxySeries = overview['series_proxy'] is List
-        ? DaemonProtocol.objects(overview['series_proxy'])
-        : const <Map<String, dynamic>>[];
-    final hostSeries = overview['series_host'] is List
-        ? DaemonProtocol.objects(overview['series_host'])
-        : const <Map<String, dynamic>>[];
-    final chartSeries = proxySeries.isNotEmpty ? proxySeries : hostSeries;
-
-    final activeConns = _connInt(
-      overview['active_connections'] ?? _conns.length,
-    );
-    final closedBuffered = _connInt(overview['closed_connections_buffered']);
-    final dbSize = (overview['db_size_bytes'] as num?) ?? 0;
-    final dbMax = (overview['db_max_bytes'] as num?) ?? 0;
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        LayoutBuilder(
-          builder: (context, size) {
-            final cols = size.maxWidth >= 700 ? 3 : 1;
-            const gap = 10.0;
-            final cardWidth = (size.maxWidth - gap * (cols - 1)) / cols;
-            final cards = [
-              _kpiSpeedCard(
-                key: const Key('kpi-host-physical'),
-                title: '整机物理网速',
-                badge: 'HOST',
-                upBps: host['up_bps'] as num?,
-                downBps: host['down_bps'] as num?,
-                bytesUp: host['bytes_up'] as num?,
-                bytesDown: host['bytes_down'] as num?,
-                footer: '峰值 ↓ ${formatSpeed(host['peak_down_bps'] as num?)}',
-                palette: palette,
-              ),
-              _kpiSpeedCard(
-                key: const Key('kpi-proxy-total'),
-                title: '代理接管网速',
-                badge: 'PROXY',
-                upBps: proxy['up_bps'] as num?,
-                downBps: proxy['down_bps'] as num?,
-                bytesUp: proxy['bytes_up'] as num?,
-                bytesDown: proxy['bytes_down'] as num?,
-                footer:
-                    '本机 ↓ ${formatSpeed(proxyLocal['down_bps'] as num?)} · 共享 ↓ ${formatSpeed(proxyShared['down_bps'] as num?)}',
-                highlight: true,
-                palette: palette,
-              ),
-              _kpiSpeedCard(
-                key: const Key('kpi-easytier'),
-                title: 'EasyTier 组网网速',
-                badge: 'MESH',
-                upBps: easytier['up_bps'] as num?,
-                downBps: easytier['down_bps'] as num?,
-                bytesUp: easytier['bytes_up'] as num?,
-                bytesDown: easytier['bytes_down'] as num?,
-                footer: '活跃连接 $activeConns · 已关闭缓冲 $closedBuffered',
-                palette: palette,
-              ),
-            ];
-            return Wrap(
-              spacing: gap,
-              runSpacing: gap,
-              children: [
-                for (final card in cards) SizedBox(width: cardWidth, child: card),
-              ],
-            );
-          },
-        ),
-        const SizedBox(height: 12),
-        _card(
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      '实时速率曲线（60s）',
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w600,
-                        color: palette.textPrimary,
-                      ),
-                    ),
-                  ),
-                  _legendDot(
-                    '下载 ${formatSpeed(proxy['down_bps'] as num?)}',
-                    palette.accent,
-                    palette,
-                  ),
-                  const SizedBox(width: 12),
-                  _legendDot(
-                    '上传 ${formatSpeed(proxy['up_bps'] as num?)}',
-                    palette.amber,
-                    palette,
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
-              SpeedSparkline(
-                key: const Key('overview-sparkline'),
-                series: chartSeries,
-                height: 120,
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 12),
-        _card(
-          Wrap(
-            spacing: 18,
-            runSpacing: 8,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              _statPair(
-                'DNS 查询',
-                formatCompactCount(dns['queries'] as num?),
-                palette,
-              ),
-              _statPair(
-                'Fake-IP 命中',
-                formatCompactCount(dns['fake_ip_hits'] as num?),
-                palette,
-              ),
-              _statPair(
-                '缓存命中',
-                formatCompactCount(dns['cache_hits'] as num?),
-                palette,
-              ),
-              _statPair(
-                'QPS',
-                '${dns['qps'] ?? 0}/s',
-                palette,
-              ),
-              _statPair(
-                'DNS 延迟',
-                '${dns['avg_latency_ms'] ?? 0} ms',
-                palette,
-              ),
-              _statPair(
-                'DNS 失败',
-                '${dns['failures'] ?? 0}',
-                palette,
-                valueColor: _connInt(dns['failures']) > 0
-                    ? palette.amber
-                    : null,
-              ),
-              _statPair(
-                'traffic.db',
-                dbMax > 0
-                    ? '${formatBytes(dbSize)} / ${formatBytes(dbMax)}'
-                    : formatBytes(dbSize),
-                palette,
-              ),
-            ],
-          ),
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
-          radius: 12,
-        ),
-      ],
-    );
-  }
-
-  Widget _kpiSpeedCard({
-    required Key key,
-    required String title,
-    required String badge,
-    required num? upBps,
-    required num? downBps,
-    required num? bytesUp,
-    required num? bytesDown,
-    required String footer,
-    required ZnetPalette palette,
-    bool highlight = false,
-  }) => Container(
-    key: key,
-    padding: const EdgeInsets.all(14),
-    decoration: BoxDecoration(
-      color: palette.surface,
-      borderRadius: BorderRadius.circular(14),
-      border: Border.all(
-        color: highlight ? palette.accentBorder : palette.border,
-      ),
-    ),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            Expanded(
-              child: Text(
-                title,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w600,
-                  color: palette.textPrimary,
-                ),
-              ),
-            ),
-            _microTag(
-              badge,
-              highlight ? palette.accent : palette.textSecondary,
-              border: highlight ? palette.accentBorder : palette.border,
-              fill: highlight ? palette.accentSoft : palette.surfaceHover,
-            ),
-          ],
-        ),
-        const SizedBox(height: 10),
-        Row(
-          children: [
-            Expanded(
-              child: Text(
-                '↓ ${formatSpeed(downBps)}',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: monoStyle(
-                  fontSize: 15,
-                  fontWeight: FontWeight.w700,
-                  color: palette.accent,
-                ),
-              ),
-            ),
-            const SizedBox(width: 8),
-            Text(
-              '↑ ${formatSpeed(upBps)}',
-              style: monoStyle(
-                fontSize: 11.5,
-                fontWeight: FontWeight.w600,
-                color: palette.amber,
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 6),
-        Text(
-          '累计 ↓ ${formatBytes(bytesDown)} · ↑ ${formatBytes(bytesUp)}',
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: monoStyle(fontSize: 10, color: palette.textSecondary),
-        ),
-        const SizedBox(height: 3),
-        Text(
-          footer,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: monoStyle(fontSize: 9.5, color: palette.textMuted),
-        ),
-      ],
-    ),
-  );
-
-  Widget _legendDot(String text, Color color, ZnetPalette palette) => Row(
-    mainAxisSize: MainAxisSize.min,
-    children: [
-      Container(
-        width: 7,
-        height: 7,
-        decoration: BoxDecoration(color: color, shape: BoxShape.circle),
-      ),
-      const SizedBox(width: 5),
-      Text(
-        text,
-        style: monoStyle(fontSize: 10, color: palette.textSecondary),
-      ),
-    ],
-  );
-
-  Widget _statPair(
-    String label,
-    String value,
-    ZnetPalette palette, {
-    Color? valueColor,
-  }) => Row(
-    mainAxisSize: MainAxisSize.min,
-    children: [
-      Text(
-        label,
-        style: TextStyle(fontSize: 10.5, color: palette.textMuted),
-      ),
-      const SizedBox(width: 6),
-      Text(
-        value,
-        style: monoStyle(
-          fontSize: 11,
-          fontWeight: FontWeight.w600,
-          color: valueColor ?? palette.textPrimary,
-        ),
-      ),
-    ],
-  );
-
-  // -------------------------------------------------------------- 维度排行榜
-
   Future<void> _resetOutboundBilling(String outboundKey) async {
     await _action(
       () => _client.metricsReset(target: 'outbound_counter', key: outboundKey),
@@ -437,20 +108,13 @@ extension _ConnectionsPageExt on _DashboardState {
       ('7d', '7天'),
       ('30d', '30天'),
     ];
-    const origins = [
-      ('all', '全部'),
-      ('local', '本机'),
-      ('shared', '共享'),
-    ];
+    const origins = [('all', '全部'), ('local', '本机'), ('shared', '共享')];
     const domainModes = [
       ('domain', '完整域名'),
       ('root_domain', '根域名'),
       ('ip', 'IP'),
     ];
-    const sceneModes = [
-      ('scene', '按场景'),
-      ('peer', '按对端'),
-    ];
+    const sceneModes = [('scene', '按场景'), ('peer', '按对端')];
 
     final breakdown = _metricsBreakdownFilter == _metricsFilter
         ? _metricsBreakdown
@@ -1715,4 +1379,368 @@ extension _ConnectionsPageExt on _DashboardState {
     }
     return '${two(dt.month)}-${two(dt.day)} $time';
   }
+}
+
+class TrafficPanel extends StatefulWidget {
+  const TrafficPanel({
+    super.key,
+    required this.overview,
+    required this.connections,
+    this.hideReset = false,
+    this.onReset,
+    this.showConnections = true,
+  });
+  final Map<String, dynamic>? overview;
+  final List<Map<String, dynamic>> connections;
+  final bool hideReset, showConnections;
+  final VoidCallback? onReset;
+  @override
+  State<TrafficPanel> createState() => _TrafficState();
+}
+
+class _TrafficState extends State<TrafficPanel> with _PanelStyle {
+  @override
+  Widget build(BuildContext context) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      _metricsOverviewView(ZnetColors.of(context)),
+      if (!widget.hideReset && widget.onReset != null)
+        TextButton(onPressed: widget.onReset, child: const Text('重置统计')),
+      if (widget.showConnections) ...[
+        Text('活动连接 · ${widget.connections.length}'),
+        for (final row in widget.connections)
+          ListTile(
+            title: Text('${row['target'] ?? row['domain'] ?? row['dst_ip']}'),
+            subtitle: Text(
+              "${row['outbound'] ?? ''} · ↑ ${formatBytes(_connInt(row['bytes_up']))} ↓ ${formatBytes(_connInt(row['bytes_down']))}",
+            ),
+          ),
+      ],
+    ],
+  );
+  int _connInt(Object? value) {
+    if (value is int) return value;
+    if (value is num) return value.toInt();
+    return int.tryParse('$value') ?? 0;
+  }
+
+  Map<String, dynamic> _mapField(Map<String, dynamic>? root, String key) {
+    final value = root?[key];
+    return value is Map ? Map<String, dynamic>.from(value) : const {};
+  }
+
+  Widget _metricsOverviewView(ZnetPalette palette) {
+    final overview = widget.overview;
+    if (overview == null) {
+      return _card(
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '监控数据未就绪',
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+                color: palette.textPrimary,
+              ),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              '当前后台服务未返回流量监控指标，或尚未启用监控采集。',
+              style: TextStyle(fontSize: 11.5, color: palette.textMuted),
+            ),
+          ],
+        ),
+      );
+    }
+
+    final host = _mapField(overview, 'host_physical');
+    final proxy = _mapField(overview, 'proxy_total');
+    final proxyLocal = _mapField(overview, 'proxy_local');
+    final proxyShared = _mapField(overview, 'proxy_shared');
+    final easytier = _mapField(overview, 'easytier');
+    final dns = _mapField(overview, 'dns');
+
+    final proxySeries = overview['series_proxy'] is List
+        ? DaemonProtocol.objects(overview['series_proxy'])
+        : const <Map<String, dynamic>>[];
+    final hostSeries = overview['series_host'] is List
+        ? DaemonProtocol.objects(overview['series_host'])
+        : const <Map<String, dynamic>>[];
+    final chartSeries = proxySeries.isNotEmpty ? proxySeries : hostSeries;
+
+    final activeConns = _connInt(
+      overview['active_connections'] ?? widget.connections.length,
+    );
+    final closedBuffered = _connInt(overview['closed_connections_buffered']);
+    final dbSize = (overview['db_size_bytes'] as num?) ?? 0;
+    final dbMax = (overview['db_max_bytes'] as num?) ?? 0;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        LayoutBuilder(
+          builder: (context, size) {
+            final cols = size.maxWidth >= 700 ? 3 : 1;
+            const gap = 10.0;
+            final cardWidth = (size.maxWidth - gap * (cols - 1)) / cols;
+            final cards = [
+              _kpiSpeedCard(
+                key: const Key('kpi-host-physical'),
+                title: '整机物理网速',
+                badge: 'HOST',
+                upBps: host['up_bps'] as num?,
+                downBps: host['down_bps'] as num?,
+                bytesUp: host['bytes_up'] as num?,
+                bytesDown: host['bytes_down'] as num?,
+                footer: '峰值 ↓ ${formatSpeed(host['peak_down_bps'] as num?)}',
+                palette: palette,
+              ),
+              _kpiSpeedCard(
+                key: const Key('kpi-proxy-total'),
+                title: '代理接管网速',
+                badge: 'PROXY',
+                upBps: proxy['up_bps'] as num?,
+                downBps: proxy['down_bps'] as num?,
+                bytesUp: proxy['bytes_up'] as num?,
+                bytesDown: proxy['bytes_down'] as num?,
+                footer:
+                    '本机 ↓ ${formatSpeed(proxyLocal['down_bps'] as num?)} · 共享 ↓ ${formatSpeed(proxyShared['down_bps'] as num?)}',
+                highlight: true,
+                palette: palette,
+              ),
+              _kpiSpeedCard(
+                key: const Key('kpi-easytier'),
+                title: 'EasyTier 组网网速',
+                badge: 'MESH',
+                upBps: easytier['up_bps'] as num?,
+                downBps: easytier['down_bps'] as num?,
+                bytesUp: easytier['bytes_up'] as num?,
+                bytesDown: easytier['bytes_down'] as num?,
+                footer: '活跃连接 $activeConns · 已关闭缓冲 $closedBuffered',
+                palette: palette,
+              ),
+            ];
+            return Wrap(
+              spacing: gap,
+              runSpacing: gap,
+              children: [
+                for (final card in cards)
+                  SizedBox(width: cardWidth, child: card),
+              ],
+            );
+          },
+        ),
+        const SizedBox(height: 12),
+        _card(
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      '实时速率曲线（60s）',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: palette.textPrimary,
+                      ),
+                    ),
+                  ),
+                  _legendDot(
+                    '下载 ${formatSpeed(proxy['down_bps'] as num?)}',
+                    palette.accent,
+                    palette,
+                  ),
+                  const SizedBox(width: 12),
+                  _legendDot(
+                    '上传 ${formatSpeed(proxy['up_bps'] as num?)}',
+                    palette.amber,
+                    palette,
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              SpeedSparkline(
+                key: const Key('overview-sparkline'),
+                series: chartSeries,
+                height: 120,
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        _card(
+          Wrap(
+            spacing: 18,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              _statPair(
+                'DNS 查询',
+                formatCompactCount(dns['queries'] as num?),
+                palette,
+              ),
+              _statPair(
+                'Fake-IP 命中',
+                formatCompactCount(dns['fake_ip_hits'] as num?),
+                palette,
+              ),
+              _statPair(
+                '缓存命中',
+                formatCompactCount(dns['cache_hits'] as num?),
+                palette,
+              ),
+              _statPair('QPS', '${dns['qps'] ?? 0}/s', palette),
+              _statPair('DNS 延迟', '${dns['avg_latency_ms'] ?? 0} ms', palette),
+              _statPair(
+                'DNS 失败',
+                '${dns['failures'] ?? 0}',
+                palette,
+                valueColor: _connInt(dns['failures']) > 0
+                    ? palette.amber
+                    : null,
+              ),
+              _statPair(
+                'traffic.db',
+                dbMax > 0
+                    ? '${formatBytes(dbSize)} / ${formatBytes(dbMax)}'
+                    : formatBytes(dbSize),
+                palette,
+              ),
+            ],
+          ),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+          radius: 12,
+        ),
+      ],
+    );
+  }
+
+  Widget _kpiSpeedCard({
+    required Key key,
+    required String title,
+    required String badge,
+    required num? upBps,
+    required num? downBps,
+    required num? bytesUp,
+    required num? bytesDown,
+    required String footer,
+    required ZnetPalette palette,
+    bool highlight = false,
+  }) => Container(
+    key: key,
+    padding: const EdgeInsets.all(14),
+    decoration: BoxDecoration(
+      color: palette.surface,
+      borderRadius: BorderRadius.circular(14),
+      border: Border.all(
+        color: highlight ? palette.accentBorder : palette.border,
+      ),
+    ),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: palette.textPrimary,
+                ),
+              ),
+            ),
+            _microTag(
+              badge,
+              highlight ? palette.accent : palette.textSecondary,
+              border: highlight ? palette.accentBorder : palette.border,
+              fill: highlight ? palette.accentSoft : palette.surfaceHover,
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                '↓ ${formatSpeed(downBps)}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: monoStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w700,
+                  color: palette.accent,
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Text(
+              '↑ ${formatSpeed(upBps)}',
+              style: monoStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+                color: palette.amber,
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 6),
+        Text(
+          '累计 ↓ ${formatBytes(bytesDown)} · ↑ ${formatBytes(bytesUp)}',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: monoStyle(fontSize: 10, color: palette.textSecondary),
+        ),
+        const SizedBox(height: 3),
+        Text(
+          footer,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: monoStyle(fontSize: 9.5, color: palette.textMuted),
+        ),
+      ],
+    ),
+  );
+
+  Widget _legendDot(String text, Color color, ZnetPalette palette) => Row(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      Container(
+        width: 7,
+        height: 7,
+        decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+      ),
+      const SizedBox(width: 5),
+      Text(text, style: monoStyle(fontSize: 10, color: palette.textSecondary)),
+    ],
+  );
+
+  Widget _statPair(
+    String label,
+    String value,
+    ZnetPalette palette, {
+    Color? valueColor,
+  }) => Row(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      Text(label, style: TextStyle(fontSize: 10.5, color: palette.textMuted)),
+      const SizedBox(width: 6),
+      Text(
+        value,
+        style: monoStyle(
+          fontSize: 11,
+          fontWeight: FontWeight.w600,
+          color: valueColor ?? palette.textPrimary,
+        ),
+      ),
+    ],
+  );
+
+  // -------------------------------------------------------------- 维度排行榜
 }

@@ -43,7 +43,7 @@ fn sharing_acl_set_persists_and_rejects_invalid_updates() {
     let state = configured_state(path.clone());
     let request: Request = serde_json::from_value(json!({
         "cmd": "sharing-acl-set",
-        "acl": { "peers": ["10.144.0.0/24"], "username": "mesh", "password": "secret" }
+        "acl": { "peers": ["10.144.0.0/24"], "username": "mesh", "password": "sharing-test-password" }
     }))
     .unwrap();
     let Request::SharingAclSet {
@@ -68,7 +68,7 @@ fn sharing_acl_set_persists_and_rejects_invalid_updates() {
     assert_eq!(status.sharing_acl.username.as_deref(), Some("mesh"));
     let json = serde_json::to_value(&status).unwrap();
     assert!(json["sharing_acl"].get("password").is_none());
-    assert!(!json.to_string().contains("secret"));
+    assert!(!json.to_string().contains("sharing-test-password"));
 
     let update = serde_json::from_value(json!({
         "cmd": "sharing-acl-set",
@@ -80,7 +80,7 @@ fn sharing_acl_set_persists_and_rejects_invalid_updates() {
     let saved = ZnetConfig::load_validated(&path).unwrap().sharing.acl;
     assert!(saved.allow_any);
     assert_eq!(saved.peers, ["10.145.0.0/24"]);
-    assert_eq!(saved.password.as_deref(), Some("secret"));
+    assert_eq!(saved.password.as_deref(), Some("sharing-test-password"));
 
     let clear = serde_json::from_value(json!({
         "cmd": "sharing-acl-set", "keep_password": true, "acl": {}

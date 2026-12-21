@@ -564,3 +564,4 @@ fn response_encode_decode_roundtrip() {
     assert!(!decoded.ok);
     assert_eq!(decoded.error.as_deref(), Some("boom"));
 }
+mod remote;

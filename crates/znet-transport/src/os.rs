@@ -137,6 +137,7 @@ where
 /// 基于系统 socket 的 [`Transport`](crate::Transport) 实现。
 #[derive(Debug, Default, Clone)]
 pub struct OsTransport {
+    require_interface: bool,
     interface: Arc<RwLock<Option<InterfaceBinding>>>,
 }
 
@@ -146,9 +147,18 @@ impl OsTransport {
         Self::default()
     }
 
+    /// 覆盖网模式下每个 socket 都必须绑定，包括监听与回环地址。
+    pub fn requiring_interface() -> Self {
+        Self {
+            require_interface: true,
+            ..Self::default()
+        }
+    }
+
     /// 绑定到指定接口名（macOS 的 `en0`、`utun3` 等）。
     pub fn with_interface_name(name: impl Into<String>) -> Self {
         Self {
+            require_interface: false,
             interface: Arc::new(RwLock::new(Some(InterfaceBinding::Name(name.into())))),
         }
     }
@@ -156,6 +166,7 @@ impl OsTransport {
     /// 绑定到已解析的接口索引。
     pub fn with_interface_index(index: NonZeroU32) -> Self {
         Self {
+            require_interface: false,
             interface: Arc::new(RwLock::new(Some(InterfaceBinding::Index(index)))),
         }
     }
@@ -171,17 +182,22 @@ impl OsTransport {
 
     /// 当前接口绑定。
     pub fn interface(&self) -> Option<InterfaceBinding> {
-        self.interface.read().expect("interface lock poisoned").clone()
+        self.interface
+            .read()
+            .expect("interface lock poisoned")
+            .clone()
     }
 
-    /// 计算某个目的地应使用的接口索引。
-    ///
-    /// 回环地址直接返回 `None`：回环不进 TUN，绑定物理接口反而会让
-    /// `docker-atrust` 这类本机服务连不上。
+    // 单次读取，解析后的索引直接用于本次 socket，不再查询可变绑定。
     fn index_for(&self, addr: SocketAddr) -> NetResult<Option<NonZeroU32>> {
-        match (self.interface(), addr.ip().is_loopback()) {
-            (_, true) | (None, false) => Ok(None),
-            (Some(binding), false) => binding.resolve().map(Some),
+        match self.interface() {
+            None if self.require_interface => Err(NetError::Unsupported(
+                "overlay interface not ready (anti-loop guard)".into(),
+            )),
+            Some(binding) if self.require_interface || !addr.ip().is_loopback() => {
+                binding.resolve().map(Some)
+            }
+            _ => Ok(None),
         }
     }
 

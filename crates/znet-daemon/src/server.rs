@@ -399,40 +399,249 @@ async fn serve_tcp(
     state: Arc<DaemonState>,
     token: Arc<str>,
 ) -> std::io::Result<()> {
+    serve_tcp_with_options(stream, state, token, ControlScope::Local, None).await
+}
+const MAX_REMOTE_CONNECTIONS: usize = 8;
+pub(crate) const REMOTE_REQUEST: usize = 6 * 1024 * 1024;
+pub(crate) const REMOTE_RESPONSE: usize = 8 * 1024 * 1024;
+static REMOTE_COMMANDS: Semaphore = Semaphore::const_new(2);
+static REMOTE_TCP_BUFFER_BUDGET: Semaphore = Semaphore::const_new(16 * 1024 * 1024 / BUFFER_BLOCK);
+use api::ControlScope;
+use std::{collections::HashMap, net::IpAddr, sync::Mutex, time::Instant};
+
+#[derive(Default)]
+struct Attempts {
+    active: usize,
+    failures: u8,
+    locked: Option<Instant>,
+    recent: std::collections::VecDeque<Instant>,
+}
+type Table = Arc<Mutex<HashMap<IpAddr, Attempts>>>;
+struct Admission {
+    table: Table,
+    ip: IpAddr,
+}
+impl Admission {
+    fn enter(table: &Table, ip: IpAddr, now: Instant) -> Option<Self> {
+        let mut map = table.lock().unwrap();
+        map.retain(|_, a| {
+            a.active > 0
+                || a.recent
+                    .back()
+                    .is_some_and(|t| now.duration_since(*t) < Duration::from_secs(300))
+        });
+        if map.len() >= 1024 && !map.contains_key(&ip) {
+            return None;
+        }
+        let a = map.entry(ip).or_default();
+        if a.active >= 2 || a.locked.is_some_and(|until| now < until) {
+            return None;
+        }
+        if a.locked.take().is_some() {
+            a.failures = 0;
+        }
+        // Keep the last timestamp for idle eviction even after the rate window.
+        a.recent
+            .retain(|t| now.duration_since(*t) < Duration::from_secs(1));
+        if a.recent.len() >= 12 {
+            return None;
+        }
+        a.recent.push_back(now);
+        a.active += 1;
+        Some(Self {
+            table: table.clone(),
+            ip,
+        })
+    }
+    fn record(&self, reason: Option<&str>) {
+        let mut map = self.table.lock().unwrap();
+        let a = map.get_mut(&self.ip).unwrap();
+        if let Some(reason) = reason {
+            a.failures = a.failures.saturating_add(1);
+            if a.failures >= 5 {
+                a.locked = Some(Instant::now() + Duration::from_secs(60));
+            }
+            crate::logging::audit(
+                "remote",
+                format!(
+                    "peer={} failure={reason} locked={}",
+                    self.ip,
+                    a.locked.is_some()
+                ),
+            );
+        } else {
+            a.failures = 0;
+            a.locked = None;
+        }
+    }
+}
+impl Drop for Admission {
+    fn drop(&mut self) {
+        self.table.lock().unwrap().get_mut(&self.ip).unwrap().active -= 1;
+    }
+}
+
+pub async fn serve_remote(
+    listener: TcpListener,
+    state: Arc<DaemonState>,
+    token: Arc<str>,
+    config: crate::config::RemoteControlConfig,
+) -> std::io::Result<()> {
+    let table = Table::default();
+    let mut tasks = JoinSet::new();
+    loop {
+        let (stream, addr) = tokio::select! {
+            _ = tasks.join_next(), if !tasks.is_empty() => continue,
+            incoming = listener.accept() => incoming?,
+        };
+        let ip = addr.ip();
+        if tasks.len() >= MAX_REMOTE_CONNECTIONS
+            || !state.remote_peer_online(ip)
+            || !config.allowed_peers.iter().any(|n| n.contains(&ip))
+            || state
+                .runtime()
+                .is_none_or(|r| r.config().daemon.remote_control != config)
+        {
+            continue;
+        }
+        let Some(admission) = Admission::enter(&table, ip, Instant::now()) else {
+            continue;
+        };
+        tasks.spawn(serve_tcp_with_options(
+            stream,
+            state.clone(),
+            token.clone(),
+            ControlScope::Remote,
+            Some(admission),
+        ));
+    }
+}
+
+async fn serve_tcp_with_options(
+    stream: TcpStream,
+    state: Arc<DaemonState>,
+    token: Arc<str>,
+    scope: ControlScope,
+    admission: Option<Admission>,
+) -> std::io::Result<()> {
+    let remote = scope == ControlScope::Remote;
+    let (read, write, max, budget, commands) = if remote {
+        (
+            READ_TIMEOUT,
+            Duration::from_secs(45),
+            REMOTE_REQUEST,
+            &REMOTE_TCP_BUFFER_BUDGET,
+            &REMOTE_COMMANDS,
+        )
+    } else {
+        (
+            Duration::from_secs(5),
+            WRITE_TIMEOUT,
+            MAX_REQUEST_BYTES,
+            &TCP_BUFFER_BUDGET,
+            &COMMANDS,
+        )
+    };
     let (reader, mut writer) = stream.into_split();
-    let mut nonce = [0u8; 32];
-    getrandom::fill(&mut nonce).map_err(|error| std::io::Error::other(error.to_string()))?;
+    let mut nonce = [0; 32];
+    getrandom::fill(&mut nonce).map_err(|e| std::io::Error::other(e.to_string()))?;
     let challenge = hex::encode(nonce);
-    let challenge_line = api::sign_control_line(&token, "challenge:", &challenge, &challenge);
-    write_line(&mut writer, &challenge_line).await?;
+    let hello = api::sign_control_line(&token, "challenge:", &challenge, &challenge);
+    tokio::time::timeout(write, writer.write_all(hello.as_bytes())).await??;
     let mut reader = BufReader::new(reader);
-    let line = tokio::time::timeout(
-        Duration::from_secs(5),
-        read_request(&mut reader, MAX_REQUEST_BYTES, Some(&TCP_BUFFER_BUDGET)),
-    )
-    .await??;
-    let verified = line.as_deref().and_then(|line| {
+    let line = match tokio::time::timeout(read, read_request(&mut reader, max, Some(budget))).await
+    {
+        Ok(Ok(line)) => line,
+        err => {
+            if let Some(a) = &admission {
+                a.record(Some(if err.is_err() {
+                    "timeout"
+                } else {
+                    "invalid_frame"
+                }))
+            }
+            return err.map_err(std::io::Error::from)?.map(|_| ());
+        }
+    };
+    let verified = line.as_deref().and_then(|s| {
         api::verify_control_line(
             &token,
             "request:",
             &challenge,
-            line.trim_end_matches(['\r', '\n']),
+            s.trim_end_matches(['\r', '\n']),
         )
     });
-    let response = match verified {
-        Some(request) => {
-            let Some(response) = dispatch(&state, request, &mut reader, &COMMANDS).await else {
-                return Ok(());
-            };
-            response
+    if let Some(a) = &admission {
+        a.record(if verified.is_some() {
+            None
+        } else if line.is_none() {
+            Some("challenge_disconnect")
+        } else {
+            Some("hmac")
+        });
+        if !state.remote_peer_online(a.ip) || !state.remote_control_running() {
+            return Ok(());
         }
-        None => Response::err("control authentication failed"),
-    };
-    let mut encoded = api::encode_response(&response).map_err(std::io::Error::other)?;
-    if verified.is_some() {
-        encoded = api::sign_control_line(&token, "response:", &challenge, &encoded);
     }
-    write_line(&mut writer, &encoded).await
+    let response = if let Some(request) = verified {
+        let Some(response) = dispatch(&state, request, &mut reader, commands, scope).await else {
+            return Ok(());
+        };
+        response
+    } else {
+        Response::err("control authentication failed")
+    };
+    let mut encoded = if remote {
+        encode_remote(&response)?
+    } else {
+        api::encode_response(&response).map_err(std::io::Error::other)?
+    };
+    if verified.is_some() {
+        encoded = api::sign_control_line(&token, "response:", &challenge, &encoded)
+    }
+    tokio::time::timeout(write, writer.write_all(encoded.as_bytes())).await?
+}
+fn encode_remote(response: &Response) -> std::io::Result<String> {
+    // Reserve 64 hex digits, one space and the line terminator.
+    struct Limited(Vec<u8>);
+    impl std::io::Write for Limited {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() > REMOTE_RESPONSE - 66 - self.0.len() {
+                return Err(std::io::Error::other("response too large"));
+            }
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut out = Limited(Vec::new());
+    if serde_json::to_writer(&mut out, response).is_err() {
+        return api::encode_response(&Response::err("response too large"))
+            .map_err(std::io::Error::other);
+    }
+    out.0.push(b'\n');
+    String::from_utf8(out.0).map_err(std::io::Error::other)
+}
+fn decode_scoped(scope: ControlScope, line: &str) -> znet_core::NetResult<api::Request> {
+    let mut request = match api::decode_request(line) {
+        Ok(request) => request,
+        Err(err) => return Err(err),
+    };
+    // The local subscription model defaults to importing rules. Only omission
+    // defaults to false on the wire for remote callers. Explicit true is denied.
+    if scope == ControlScope::Remote {
+        if let api::Request::SubscriptionUpsert { subscription, .. } = &mut request {
+            if subscription.import_rules
+                && serde_json::from_str::<serde_json::Value>(line)
+                    .is_ok_and(|v| v["subscription"].get("import_rules").is_none())
+            {
+                subscription.import_rules = false;
+            }
+        }
+    }
+    Ok(request)
 }
 
 async fn dispatch(
@@ -440,11 +649,25 @@ async fn dispatch(
     line: &str,
     reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
     commands: &Semaphore,
+    scope: ControlScope,
 ) -> Option<Response> {
-    let request = match api::decode_request(line) {
+    let request = match decode_scoped(scope, line) {
         Ok(request) => request,
         Err(err) => return Some(Response::err(err.to_string())),
     };
+    if !api::authorize(scope, &request, state) {
+        crate::logging::audit(
+            "remote",
+            format!("denied {:?}", std::mem::discriminant(&request)),
+        );
+        return Some(Response::err(
+            if matches!(request, api::Request::UpdateApply) {
+                "update apply requires Linux"
+            } else {
+                "remote_denied"
+            },
+        ));
+    }
     if matches!(request, api::Request::NetSpeedtest { .. }) {
         let speedtest = api::dispatch_speedtest(Arc::clone(state), request);
         tokio::pin!(speedtest);
@@ -462,7 +685,7 @@ async fn dispatch(
         .acquire()
         .await
         .expect("command semaphore stays open");
-    Some(api::handle_async_shared(Arc::clone(state), request).await)
+    Some(api::scoped(Arc::clone(state), request, scope).await)
 }
 
 /// Serve JSON Lines on a peer-authenticated Unix connection.
@@ -481,7 +704,9 @@ where
         if line.trim().is_empty() {
             continue;
         }
-        let Some(response) = dispatch(&state, &line, &mut reader, &COMMANDS).await else {
+        let Some(response) =
+            dispatch(&state, &line, &mut reader, &COMMANDS, ControlScope::Local).await
+        else {
             break;
         };
         let encoded = api::encode_response(&response).map_err(std::io::Error::other)?;
@@ -547,7 +772,16 @@ mod tests {
         let running = tokio::spawn({
             let state = Arc::clone(&state);
             let commands = Arc::clone(&commands);
-            async move { dispatch(&state, SPEEDTEST, &mut BufReader::new(stream), &commands).await }
+            async move {
+                dispatch(
+                    &state,
+                    SPEEDTEST,
+                    &mut BufReader::new(stream),
+                    &commands,
+                    ControlScope::Local,
+                )
+                .await
+            }
         });
         let (mut peer, _) = tokio::time::timeout(Duration::from_secs(1), listener.accept())
             .await
@@ -559,7 +793,13 @@ mod tests {
         let mut other_reader = BufReader::new(other_stream);
         let response = tokio::time::timeout(
             Duration::from_secs(1),
-            dispatch(&state, SPEEDTEST, &mut other_reader, &commands),
+            dispatch(
+                &state,
+                SPEEDTEST,
+                &mut other_reader,
+                &commands,
+                ControlScope::Local,
+            ),
         )
         .await
         .unwrap()
@@ -1105,5 +1345,127 @@ mod request_limit_tests {
             read_request(&mut reader, 4, None).await.unwrap().as_deref(),
             Some("4\n")
         );
+    }
+}
+
+#[cfg(test)]
+mod remote_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn denied_before_speedtest_or_semaphore() {
+        let state = Arc::new(DaemonState::new());
+        let mut reader = BufReader::new(tokio::io::empty());
+        for request in [
+            r#"{"cmd":"net-speedtest","target":"remote"}"#,
+            r#"{"cmd":"shutdown","scope":"local"}"#,
+            r#"{"cmd":"logs","clear":true}"#,
+        ] {
+            let result = tokio::time::timeout(
+                Duration::from_millis(200),
+                dispatch(
+                    &state,
+                    request,
+                    &mut reader,
+                    &Semaphore::new(0),
+                    ControlScope::Remote,
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(result.error.as_deref(), Some("remote_denied"))
+        }
+    }
+
+    #[tokio::test]
+    async fn challenge_disconnects_and_invalid_hmac_share_lockout() {
+        let table = Table::default();
+        let ip = IpAddr::from([127, 0, 0, 1]);
+        let state = Arc::new(DaemonState::new());
+        state.update_overlay(
+            vec![znet_overlay::PeerInfo::new(2, "peer").with_vip(ip)],
+            None,
+        );
+        state.set_overlay_status(true, None);
+        state.set_remote_control_status(true, None);
+        let token = "ab".repeat(32);
+        let listener = TcpListener::bind((ip, 0)).await.unwrap();
+        for i in 0..8 {
+            let stream = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (socket, _) = listener.accept().await.unwrap();
+            let admission = Admission::enter(&table, ip, Instant::now()).unwrap();
+            let task = tokio::spawn(serve_tcp_with_options(
+                socket,
+                state.clone(),
+                token.clone().into(),
+                ControlScope::Remote,
+                Some(admission),
+            ));
+            let mut reader = BufReader::new(stream);
+            let hello = read_request(&mut reader, 256, None).await.unwrap().unwrap();
+            let nonce = api::decode_control_challenge(&token, &hello).unwrap();
+            if i == 2 {
+                let request = api::authenticate_control_request(&token, nonce, r#"{"cmd":"ping"}"#);
+                reader
+                    .get_mut()
+                    .write_all(request.as_bytes())
+                    .await
+                    .unwrap();
+                let response = read_request(&mut reader, 1024, None)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let data = api::authenticate_control_response(&token, nonce, &response).unwrap();
+                assert!(api::decode_response(data).unwrap().ok);
+            } else if i % 2 == 1 {
+                reader
+                    .get_mut()
+                    .write_all(b"invalid proof\n")
+                    .await
+                    .unwrap();
+                let _ = read_request(&mut reader, 1024, None).await.unwrap();
+            }
+            drop(reader);
+            task.await.unwrap().unwrap();
+        }
+        let now = Instant::now();
+        assert!(Admission::enter(&table, ip, now + Duration::from_secs(59)).is_none());
+        let other = IpAddr::from([127, 0, 0, 2]);
+        assert!(Admission::enter(&table, other, now).is_some());
+        let later = now + Duration::from_secs(61);
+        let _first = Admission::enter(&table, ip, later).unwrap();
+        let _second = Admission::enter(&table, ip, later).unwrap();
+        assert!(Admission::enter(&table, ip, later).is_none());
+        assert!(Admission::enter(&Table::default(), ip, now).is_some());
+    }
+
+    #[tokio::test]
+    async fn frame_limit_counts_newline_and_releases_budget() {
+        let response = Response::ok(serde_json::Value::String("x".repeat(REMOTE_RESPONSE)));
+        assert_eq!(
+            api::decode_response(&encode_remote(&response).unwrap())
+                .unwrap()
+                .error
+                .as_deref(),
+            Some("response too large")
+        );
+        let budget = Semaphore::new(REMOTE_REQUEST / BUFFER_BLOCK);
+        let mut bytes = vec![b'x'; REMOTE_REQUEST];
+        bytes.push(b'\n');
+        assert!(
+            read_request(&mut bytes.as_slice(), REMOTE_REQUEST, Some(&budget))
+                .await
+                .is_err()
+        );
+        let line = read_request(&mut &bytes[1..], REMOTE_REQUEST, Some(&budget))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(budget.available_permits(), 0);
+        drop(line);
+        assert_eq!(budget.available_permits(), REMOTE_REQUEST / BUFFER_BLOCK);
     }
 }

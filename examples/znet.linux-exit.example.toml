@@ -53,6 +53,19 @@ socket = "/var/run/znetd.sock"
 # port = 10802
 # enabled = true
 
+# 可选：仅在 EasyTier 虚拟 IP 上开放远程管理，默认关闭。
+# znet-cli remote-control init --allow 10.144.0.2 --port 10798 --max-sharing 10.144.0.0/24 --config /etc/znet/znet.toml
+# 优先由运行中的 daemon 保存并应用。仅在连接被拒绝或 socket 不存在时改写已有配置，
+# Linux 下省略 --config 时使用已有的 /etc/znet/znet.toml。离线初始化后需启动 daemon。
+# 首次初始化或追加 --rotate 时会打印新密钥，请妥善保存，勿写入日志。
+# znet-cli remote-control status 仅显示脱敏状态。
+# [daemon.remote_control]
+# enabled = true
+# port = 10798
+# secret = "env:ZNET_REMOTE_CONTROL_TOKEN"  # 环境变量值为 32 字节随机密钥的 64 位十六进制文本
+# allowed_peers = ["10.144.0.2/32"]         # 必填，禁止 /0
+# max_sharing_peers = ["10.144.0.0/24"]    # 可选，留空时仅允许收紧已有共享 ACL
+
 [sharing.acl]
 # 仅允许组网内 10.144.0.0/24 网段使用本机出口，拒绝公网访问。
 allow_any = false

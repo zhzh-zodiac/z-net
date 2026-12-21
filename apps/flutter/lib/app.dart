@@ -6,6 +6,7 @@ import 'dart:ui' show AppExitResponse;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'remote_credentials.dart';
 import 'auto_start.dart';
 import 'browser_tabs.dart';
 import 'daemon_client.dart';
@@ -32,6 +33,7 @@ import 'widgets/znet_logo_mark.dart';
 
 part 'pages/capture_sheet.dart';
 part 'pages/console_page.dart';
+part 'pages/remote_peer_console_page.dart';
 part 'pages/network_page.dart';
 part 'pages/connections_page.dart';
 part 'pages/settings_page.dart';
@@ -158,7 +160,9 @@ class Dashboard extends StatefulWidget {
   State<Dashboard> createState() => _DashboardState();
 }
 
-class _DashboardState extends State<Dashboard> {
+class _DashboardState extends State<Dashboard> with _PanelStyle {
+  final _probes = RemoteProbeCache();
+  final _probing = <Object>{};
   final _scaffold = GlobalKey<ScaffoldState>();
   late DaemonClient _client = widget.client;
   bool _demo = false;
@@ -409,6 +413,7 @@ class _DashboardState extends State<Dashboard> {
     _speedtestRunningKey = null;
     _speedtestResults.clear();
     _status = {};
+    _probes.clear();
     _resetDiagnostics();
     unawaited(_refresh());
   }
@@ -545,6 +550,7 @@ class _DashboardState extends State<Dashboard> {
         _status = status;
         notice = _updateDiagnostics(diagnostics);
       });
+      _probePeers(status);
       statusReceived = true;
       if (notice != null) _toast(notice!);
       final result = await Future.wait([
@@ -911,6 +917,7 @@ class _DashboardState extends State<Dashboard> {
       _speedtestResults.clear();
       _resetDiagnostics();
       _status = {};
+      _probes.clear();
       _snapshot = null;
       _groups = [];
       _resetMetricsClient();
@@ -1144,6 +1151,7 @@ class _DashboardState extends State<Dashboard> {
         ++_version;
         setState(() {
           _status = {};
+          _probes.clear();
           _loading = false;
           _takeoverPendingTarget = null;
           _helperOutdated = false;
@@ -1696,6 +1704,67 @@ class _DashboardState extends State<Dashboard> {
 
   // ---------------------------------------------------------------- 通用件
 
+  Widget _offline() {
+    final palette = ZnetColors.of(context);
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 48,
+              height: 48,
+              decoration: BoxDecoration(
+                color: palette.surfaceHover,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: palette.border),
+              ),
+              child: Icon(
+                Icons.wifi_off_rounded,
+                size: 22,
+                color: palette.textSecondary,
+              ),
+            ),
+            const SizedBox(height: 14),
+            Text(
+              '无法连接本机服务',
+              style: TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.w600,
+                color: palette.textPrimary,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              _loadError ?? '',
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 11.5, color: palette.textMuted),
+            ),
+            const SizedBox(height: 16),
+            Wrap(
+              spacing: 8,
+              children: [
+                OutlinedButton(onPressed: _refresh, child: const Text('重试')),
+                if (widget.demoClient != null)
+                  FilledButton(
+                    onPressed: _busy || _installingUpdate
+                        ? null
+                        : () => _switchDemo(true),
+                    child: const Text('体验演示'),
+                  ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _updateState(VoidCallback fn) => setState(fn);
+}
+
+mixin _PanelStyle<T extends StatefulWidget> on State<T> {
   Widget _card(
     Widget child, {
     EdgeInsets padding = const EdgeInsets.all(16),
@@ -1765,63 +1834,4 @@ class _DashboardState extends State<Dashboard> {
 
   Widget _microTag(String text, Color color, {Color? border, Color? fill}) =>
       microTag(ZnetColors.of(context), text, color, border: border, fill: fill);
-
-  Widget _offline() {
-    final palette = ZnetColors.of(context);
-    return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(24),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Container(
-              width: 48,
-              height: 48,
-              decoration: BoxDecoration(
-                color: palette.surfaceHover,
-                borderRadius: BorderRadius.circular(14),
-                border: Border.all(color: palette.border),
-              ),
-              child: Icon(
-                Icons.wifi_off_rounded,
-                size: 22,
-                color: palette.textSecondary,
-              ),
-            ),
-            const SizedBox(height: 14),
-            Text(
-              '无法连接本机服务',
-              style: TextStyle(
-                fontSize: 15,
-                fontWeight: FontWeight.w600,
-                color: palette.textPrimary,
-              ),
-            ),
-            const SizedBox(height: 6),
-            Text(
-              _loadError ?? '',
-              textAlign: TextAlign.center,
-              style: TextStyle(fontSize: 11.5, color: palette.textMuted),
-            ),
-            const SizedBox(height: 16),
-            Wrap(
-              spacing: 8,
-              children: [
-                OutlinedButton(onPressed: _refresh, child: const Text('重试')),
-                if (widget.demoClient != null)
-                  FilledButton(
-                    onPressed: _busy || _installingUpdate
-                        ? null
-                        : () => _switchDemo(true),
-                    child: const Text('体验演示'),
-                  ),
-              ],
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  void _updateState(VoidCallback fn) => setState(fn);
 }

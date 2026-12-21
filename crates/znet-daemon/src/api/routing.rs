@@ -167,6 +167,7 @@ pub(super) fn set_sharing_acl(
     state: &DaemonState,
     acl: &ExitAclConfig,
     keep_password: bool,
+    scope: super::ControlScope,
 ) -> Response {
     mutation_response(state.update_config(None, |config| {
         let mut next = acl.clone();
@@ -174,18 +175,98 @@ pub(super) fn set_sharing_acl(
             next.password = config.sharing.acl.password.clone();
         }
         next.validate()?;
+        if scope == super::ControlScope::Remote {
+            let old = &config.sharing.acl;
+            if next.allow_any
+                || (old.password.is_some() && next.password.is_none())
+                || (next.allow_loopback && !old.allow_loopback)
+            {
+                return Err(NetError::Config("remote ACL expansion forbidden".into()));
+            }
+            check_peers(
+                &peer_nets(&next.peers)?,
+                &config.daemon.remote_control.max_sharing_peers,
+                &peer_nets(&old.peers)?,
+                old.allow_any,
+            )?;
+        }
         config.sharing.acl = next;
         Ok(())
     }))
 }
 
-pub(super) fn upsert_shared_exit(state: &DaemonState, exit: &SharedExitConfig) -> Response {
+fn peer_nets(peers: &[String]) -> Result<Vec<ipnet::IpNet>, NetError> {
+    peers
+        .iter()
+        .map(|s| {
+            s.trim()
+                .parse()
+                .or_else(|_| s.trim().parse::<std::net::IpAddr>().map(Into::into))
+                .map_err(|_| NetError::Config("invalid sharing peer".into()))
+        })
+        .collect()
+}
+fn check_peers(
+    next: &[ipnet::IpNet],
+    max: &[ipnet::IpNet],
+    old: &[ipnet::IpNet],
+    any: bool,
+) -> Result<(), NetError> {
+    if max.is_empty() && any {
+        return Ok(());
+    }
+    let ceiling = if max.is_empty() { old } else { max };
+    if next.iter().all(|n| ceiling.iter().any(|c| c.contains(n))) {
+        Ok(())
+    } else {
+        Err(NetError::Config("sharing peers exceed local limit".into()))
+    }
+}
+pub(super) fn upsert_shared_exit(
+    state: &DaemonState,
+    exit: &SharedExitConfig,
+    scope: super::ControlScope,
+) -> Response {
     mutation_response(state.update_config(None, |config| {
         let existing = config
             .daemon
             .shared_exits
             .iter_mut()
             .find(|item| item.id == exit.id);
+        if scope == super::ControlScope::Remote {
+            let remote = &config.daemon.remote_control;
+            if exit.enabled
+                && [znet_core::DEFAULT_REMOTE_CONTROL_PORT, remote.port].contains(&exit.port)
+                && existing
+                    .as_ref()
+                    .is_none_or(|e| !e.enabled || e.port != exit.port)
+            {
+                return Err(NetError::Config("remote control port conflict".into()));
+            }
+            let global = &config.sharing.acl;
+            let effective = |ips: &[std::net::IpAddr]| {
+                if ips.is_empty() {
+                    peer_nets(&global.peers)
+                } else {
+                    Ok(ips.iter().copied().map(Into::into).collect())
+                }
+            };
+            let previous = existing
+                .as_ref()
+                .map_or(&[][..], |e| e.allowed_peers.as_slice());
+            if exit.allowed_peers.is_empty()
+                && global.allow_any
+                && (!remote.max_sharing_peers.is_empty() || !previous.is_empty())
+            {
+                return Err(NetError::Config("unrestricted inherited ACL".into()));
+            }
+            check_peers(
+                &effective(&exit.allowed_peers)?,
+                &remote.max_sharing_peers,
+                &effective(previous)?,
+                previous.is_empty() && global.allow_any,
+            )?;
+        }
         if exit.port == DEFAULT_SPEEDTEST_PORT
             && existing.as_ref().is_none_or(|item| item.port != exit.port)
         {

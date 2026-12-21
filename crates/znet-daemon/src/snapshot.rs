@@ -355,6 +355,24 @@ cidrs = ["192.168.9.0/24"]
     }
 
     #[test]
+    fn remote_control_is_host_only() {
+        let mut source = config("source");
+        source.daemon.remote_control.secret = "ab".repeat(32);
+        source.daemon.remote_control.allowed_peers = vec!["10.1.1.7/32".parse().unwrap()];
+        let snapshot = ConfigSnapshot::export(&source);
+        let json = serde_json::to_string(&snapshot).unwrap();
+        assert!(!json.contains("remote_control"));
+        assert!(!json.contains(&source.daemon.remote_control.secret));
+        assert!(!json.contains("10.1.1.7"));
+        let mut local = config("local");
+        local.daemon.remote_control.secret = "env:LOCAL".into();
+        for mode in [ImportMode::Merge, ImportMode::Replace] {
+            let result = snapshot.apply(&local, mode).unwrap();
+            assert_eq!(result.daemon.remote_control, local.daemon.remote_control);
+        }
+    }
+
+    #[test]
     fn export_strips_credentials_paths_and_local_line() {
         let snap = ConfigSnapshot::export(&config("old"));
         let json = serde_json::to_string(&snap).unwrap();

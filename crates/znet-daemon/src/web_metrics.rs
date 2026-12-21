@@ -285,7 +285,12 @@ pub(crate) fn dispatch_http_request(request_line: &str, state: &DaemonState) -> 
 }
 
 fn json_api(state: &DaemonState, req: &Request) -> HttpResponse {
-    let resp = api::handle(state, req);
+    let mut resp = api::handle(state, req);
+    if matches!(req, Request::Status) {
+        if let Some(serde_json::Value::Object(data)) = &mut resp.data {
+            data.remove("remote_control");
+        }
+    }
     match serde_json::to_string(&resp) {
         Ok(json) => HttpResponse::ok_json(json),
         Err(err) => HttpResponse::error(500, "Internal Server Error", &err.to_string()),
@@ -668,6 +673,9 @@ mod tests {
         assert_eq!(status.status, 200);
         let parsed: serde_json::Value = serde_json::from_slice(&status.body).unwrap();
         assert_eq!(parsed["ok"], true);
+
+        assert!(parsed["data"].get("remote_control").is_none());
+        assert!(parsed["data"].get("platform").is_some());
 
         let ov = dispatch_http_request("GET /api/metrics/overview?series_secs=30 HTTP/1.1", &state);
         assert_eq!(ov.status, 200);

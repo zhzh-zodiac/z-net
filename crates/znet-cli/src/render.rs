@@ -14,7 +14,26 @@ use crate::client::BenchReport;
 
 /// 渲染一条响应。
 pub fn render(command: &Command, response: &Response) -> String {
-    if !response.is_ok() {
+    if matches!(command, Command::Json(inner) if matches!(inner.as_ref(), Command::RemoteControlStatus))
+    {
+        let filtered = if response.is_ok() {
+            let data = response.data.as_ref().unwrap_or(&Value::Null);
+            if data["remote_control"].is_object() {
+                Response::ok(serde_json::json!({"remote_control":remote_summary(data)}))
+            } else {
+                Response::err("missing remote_control status")
+            }
+        } else {
+            Response::err(
+                response
+                    .error
+                    .as_deref()
+                    .unwrap_or("daemon reported failure"),
+            )
+        };
+        return serde_json::to_string_pretty(&filtered).unwrap_or_default();
+    }
+    if !response.is_ok() && !matches!(command, Command::Json(_)) {
         return format!(
             "error: {}",
             response
@@ -29,6 +48,9 @@ pub fn render(command: &Command, response: &Response) -> String {
         Command::Json(_) => serde_json::to_string_pretty(response).unwrap_or_default(),
         Command::Update { .. } => crate::update::render(&data),
         Command::Status => render_status(&data),
+        Command::RemoteControlInit { .. } | Command::RemoteControlStatus => {
+            render_remote_control(&data, matches!(command, Command::RemoteControlInit { .. }))
+        }
         Command::Diagnostics { .. } => render_diagnostics(&data),
         Command::ShareList => render_shared_exits(&data),
         Command::ShareDiscover { .. } => render_discovered_exits(&data),
@@ -303,11 +325,58 @@ fn render_shared_exits(data: &Value) -> String {
     out
 }
 
+fn remote_summary(data: &Value) -> Value {
+    let mut summary = serde_json::json!({});
+    for key in [
+        "enabled",
+        "running",
+        "port",
+        "allowed_peers",
+        "max_sharing_peers",
+        "has_secret",
+        "error",
+    ] {
+        if let Some(value) = data["remote_control"].get(key) {
+            summary[key] = value.clone();
+        }
+    }
+    summary
+}
+
+fn render_remote_control(data: &Value, init: bool) -> String {
+    if !data["remote_control"].is_object() {
+        return "error: missing remote_control status".into();
+    }
+    let mut lines = Vec::new();
+    if init {
+        lines.push(format!(
+            "saved={} offline={}",
+            data["saved"],
+            data["offline"].as_bool().unwrap_or(false)
+        ));
+    }
+    let summary = remote_summary(data);
+    for (key, value) in summary.as_object().unwrap() {
+        if !value.is_null() {
+            lines.push(format!("{key}={value}"));
+        }
+    }
+    if init {
+        if let Some(secret) = data["secret"].as_str() {
+            lines.push(format!("secret={secret}"));
+        }
+    }
+    lines.join("\n")
+}
+
 fn render_discovered_exits(data: &Value) -> String {
     let mut out = format!(
         "shared exits from {}:",
         data["peer"].as_str().unwrap_or("-")
     );
+    if let Some(port) = data["remote_control_port"].as_u64() {
+        let _ = write!(out, " remote_control_port={port}");
+    }
     let Some(exits) = data["exits"].as_array() else {
         return format!("{out} missing exits");
     };
@@ -437,7 +506,9 @@ pub fn render_status(data: &serde_json::Value) -> String {
     let phase = text(data, "phase");
     let mut out = String::new();
     out.push_str(&format!("phase        {phase}\n"));
-    if let Some(version)=data.get("version").and_then(Value::as_str) {out.push_str(&format!("version      {version}\n"));}
+    if let Some(version) = data.get("version").and_then(Value::as_str) {
+        out.push_str(&format!("version      {version}\n"));
+    }
 
     if let Some(tun) = data.get("tun").and_then(|v| v.as_str()) {
         out.push_str(&format!("tun          {tun}\n"));
@@ -855,10 +926,34 @@ mod tests {
     }
 
     #[test]
+    fn remote_status_only_renders_public_fields() {
+        let response = ok(
+            json!({"secret":"hidden","network":"private","remote_control":{
+            "enabled":true,"running":false,"port":10798,"has_secret":true,"secret":"hidden",
+            "allowed_peers":["10.0.0.1/32"],"error":"waiting"}}),
+        );
+        for command in [
+            Command::RemoteControlStatus,
+            Command::Json(Box::new(Command::RemoteControlStatus)),
+        ] {
+            let text = render(&command, &response);
+            assert!(
+                text.contains("10798") && text.contains("waiting") && text.contains("has_secret")
+            );
+            assert!(!text.contains("hidden") && !text.contains("private"));
+        }
+    }
+
+    #[test]
     fn discovered_exits_render_capabilities() {
         let command = Command::ShareDiscover {
             peer: "10.144.0.2".parse().unwrap(),
         };
+        assert!(render(
+            &command,
+            &ok(json!({"peer":"10.144.0.2","exits":[],"remote_control_port":12345}))
+        )
+        .contains("remote_control_port=12345"));
         let text = render(
             &command,
             &ok(json!({

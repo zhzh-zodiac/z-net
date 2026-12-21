@@ -140,11 +140,62 @@ pub fn read_config_text(path: impl AsRef<Path>) -> NetResult<(String, bool)> {
     }
 }
 
-/// 原子写入配置文本（通过同目录临时文件 + sync + rename，并保留原文件权限）。
+/// 锁文件独立于被原子替换的配置文件。离线调用方在读取前加锁，使用同一 guard 保存。
+pub struct ConfigFileLock {
+    path: PathBuf,
+    #[cfg(unix)]
+    _lock: nix::fcntl::Flock<std::fs::File>,
+    #[cfg(not(unix))]
+    _lock: std::fs::File,
+}
+
+impl ConfigFileLock {
+    pub fn acquire(path: &Path) -> NetResult<Self> {
+        let mut lock_path = path.as_os_str().to_owned();
+        lock_path.push(".lock");
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
+        #[cfg(not(any(unix, windows)))]
+        options.create_new(true);
+        let file = options.open(lock_path)?;
+        #[cfg(unix)]
+        let file = nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock)
+            .map_err(|(_, err)| NetError::Config(format!("cannot lock config: {err}")))?;
+        Ok(Self {
+            path: path.to_owned(),
+            _lock: file,
+        })
+    }
+
+    pub fn save_atomic(&self, config: &ZnetConfig) -> NetResult<()> {
+        let text = toml::to_string_pretty(config)
+            .map_err(|err| NetError::Config(format!("cannot serialize config: {err}")))?;
+        write_text_atomic_mode(
+            &self.path,
+            &text,
+            !config.daemon.remote_control.is_default(),
+        )
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+impl Drop for ConfigFileLock {
+    fn drop(&mut self) {
+        let mut path = self.path.as_os_str().to_owned();
+        path.push(".lock");
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// 原子写入配置文本（通过同目录临时文件 + sync + rename，敏感配置强制私有权限）。
 ///
 /// Windows 上自动添加 UTF-8 BOM，避免 PowerShell 5.1 或旧版记事本将无 BOM UTF-8
 /// 误判为系统默认 GBK（CP936）导致再次保存时中文乱码。
-fn write_text_atomic(path: &Path, text: &str) -> NetResult<()> {
+fn write_text_atomic_mode(path: &Path, text: &str, force_private_mode: bool) -> NetResult<()> {
     use std::io::Write;
     let directory = path
         .parent()
@@ -161,10 +212,15 @@ fn write_text_atomic(path: &Path, text: &str) -> NetResult<()> {
             std::process::id(),
             nonce
         ));
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary);
+        let mut options = std::fs::OpenOptions::new();
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        #[cfg(windows)]
+        if force_private_mode {
+            // Block other handles until the private ACL is in place.
+            std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
+        }
+        let file = options.write(true).create_new(true).open(&temporary);
         let mut file = match file {
             Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -176,6 +232,7 @@ fn write_text_atomic(path: &Path, text: &str) -> NetResult<()> {
         };
         let permissions = std::fs::metadata(path)
             .ok()
+            .filter(|_| !force_private_mode)
             .map(|metadata| metadata.permissions());
         #[cfg(unix)]
         let permissions = permissions.or_else(|| {
@@ -191,6 +248,25 @@ fn write_text_atomic(path: &Path, text: &str) -> NetResult<()> {
             }
         }
         let result = (|| -> std::io::Result<()> {
+            #[cfg(windows)]
+            if force_private_mode {
+                // Remove inherited access before writing any configuration bytes.
+                let status = std::process::Command::new("powershell.exe")
+                    .args(["-NoProfile", "-NonInteractive", "-Command",
+                        r#"$ErrorActionPreference='Stop'
+                        $acl = New-Object System.Security.AccessControl.FileSecurity
+                        $acl.SetAccessRuleProtection($true,$false)
+                        $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+                        $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','Allow'))
+                        [System.IO.File]::SetAccessControl($env:ZNET_TEMP_CONFIG,$acl)"#])
+                    .env_clear()
+                    .env("SystemRoot", std::env::var_os("SystemRoot").unwrap_or_default())
+                    .env("ZNET_TEMP_CONFIG", temporary.canonicalize()?)
+                    .status()?;
+                if !status.success() {
+                    return Err(std::io::Error::other("cannot restrict config ACL"));
+                }
+            }
             #[cfg(windows)]
             file.write_all(b"\xEF\xBB\xBF")?;
             file.write_all(body.as_bytes())?;
@@ -219,9 +295,7 @@ fn write_text_atomic(path: &Path, text: &str) -> NetResult<()> {
 impl ZnetConfig {
     /// Write a complete configuration through a temporary file in the same directory.
     pub fn save_atomic(&self, path: impl AsRef<Path>) -> NetResult<()> {
-        let text = toml::to_string_pretty(self)
-            .map_err(|err| NetError::Config(format!("cannot serialize config: {err}")))?;
-        write_text_atomic(path.as_ref(), &text)
+        ConfigFileLock::acquire(path.as_ref())?.save_atomic(self)
     }
 
     /// 从文件读取并解析（不做校验；自动兼容 UTF-8 BOM 与 GBK/GB18030）。
@@ -260,7 +334,13 @@ impl ZnetConfig {
         config.source_path = Some(path.to_path_buf());
         config.validate()?;
         if converted_from_gbk {
-            if let Err(err) = write_text_atomic(path, &text) {
+            let rewrite = ConfigFileLock::acquire(path).and_then(|_lock| {
+                if read_config_text(path)? != (text.clone(), true) {
+                    return Err(NetError::Config("config changed during conversion".into()));
+                }
+                write_text_atomic_mode(path, &text, !config.daemon.remote_control.is_default())
+            });
+            if let Err(err) = rewrite {
                 eprintln!(
                     "warn: config {} was decoded from GBK/GB18030 but could not be rewritten as UTF-8: {err}",
                     path.display()
@@ -1759,10 +1839,116 @@ pub struct SharedExitConfig {
     pub allowed_peers: Vec<IpAddr>,
 }
 
+pub struct SecretToken(String);
+
+impl std::fmt::Debug for SecretToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl SecretToken {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RemoteControlConfig {
+    pub enabled: bool,
+    pub port: u16,
+    pub secret: String,
+    pub allowed_peers: Vec<IpNet>,
+    pub max_sharing_peers: Vec<IpNet>,
+}
+
+impl std::fmt::Debug for RemoteControlConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteControlConfig")
+            .field("enabled", &self.enabled)
+            .field("port", &self.port)
+            .field("secret", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for RemoteControlConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: znet_core::DEFAULT_REMOTE_CONTROL_PORT,
+            secret: String::new(),
+            allowed_peers: Vec::new(),
+            max_sharing_peers: Vec::new(),
+        }
+    }
+}
+
+impl RemoteControlConfig {
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
+    pub fn env_var_name(&self) -> Option<&str> {
+        self.secret
+            .strip_prefix("env:")
+            .filter(|name| !name.is_empty() && !name.contains(['=', '\0']))
+    }
+
+    pub fn resolve_secret(&self) -> NetResult<SecretToken> {
+        let value = match self.env_var_name() {
+            Some(name) => std::env::var(name).map_err(|_| {
+                NetError::Config(
+                    "daemon.remote_control.secret environment variable unavailable".into(),
+                )
+            })?,
+            None => self.secret.clone(),
+        };
+        if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(NetError::Config(
+                "daemon.remote_control.secret requires 64 hex digits".into(),
+            ));
+        }
+        Ok(SecretToken(value))
+    }
+
+    fn validate(&self) -> NetResult<()> {
+        use znet_core::{
+            DEFAULT_EXIT_DISCOVERY_PORT, DEFAULT_PEER_EXIT_PORT, DEFAULT_SPEEDTEST_PORT,
+        };
+        if self.port == 0
+            || (self.enabled
+                && matches!(
+                    self.port,
+                    DEFAULT_SPEEDTEST_PORT | DEFAULT_EXIT_DISCOVERY_PORT | DEFAULT_PEER_EXIT_PORT
+                ))
+        {
+            return Err(NetError::Config(
+                "invalid or reserved daemon.remote_control.port".into(),
+            ));
+        }
+        if self.enabled {
+            self.resolve_secret()?;
+            if self.allowed_peers.is_empty()
+                || self.allowed_peers.iter().any(|net| net.prefix_len() == 0)
+            {
+                return Err(NetError::Config(
+                    "daemon.remote_control.allowed_peers requires explicit peers and forbids /0"
+                        .into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// 运行时参数。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DaemonConfig {
+    #[serde(default, skip_serializing_if = "RemoteControlConfig::is_default")]
+    pub remote_control: RemoteControlConfig,
     /// EasyTier core executable; defaults to `easytier-core` on PATH.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub easytier_bin: Option<PathBuf>,
@@ -1803,6 +1989,7 @@ pub struct DaemonConfig {
 impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
+            remote_control: RemoteControlConfig::default(),
             easytier_bin: None,
             easytier_socks5_port: None,
             socket: None,
@@ -1831,6 +2018,7 @@ impl DaemonConfig {
         subscription_names: &[String],
         urltest: &[UrlTestGroupConfig],
     ) -> NetResult<()> {
+        self.remote_control.validate()?;
         if self
             .easytier_bin
             .as_ref()
@@ -2321,6 +2509,132 @@ instance_name = "node"
 network_name = "net"
 virtual_ipv4 = "10.144.0.3/24"
 "#;
+
+    fn remote_test_config() -> ZnetConfig {
+        ZnetConfig::parse(&format!(
+            "{MINIMAL}\n[[outbounds]]\nname = 'direct'\ntype = 'direct'\n"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn remote_control_defaults_and_validation() {
+        let mut config = remote_test_config();
+        assert_eq!(config.daemon.remote_control.port, 10798);
+        assert!(!toml::to_string(&config).unwrap().contains("remote_control"));
+        config.daemon.remote_control.port = 0;
+        assert!(config.validate().is_err());
+
+        let mut remote = RemoteControlConfig {
+            secret: "aB".repeat(32),
+            allowed_peers: vec!["10.0.0.1/32".parse().unwrap()],
+            max_sharing_peers: vec!["10.1.0.0/16".parse().unwrap()],
+            ..Default::default()
+        };
+        config.daemon.remote_control = remote.clone();
+        let encoded = toml::to_string(&config).unwrap();
+        assert_eq!(
+            ZnetConfig::parse(&encoded).unwrap().daemon.remote_control,
+            remote
+        );
+        assert!(!format!("{config:?}").contains(&remote.secret));
+        remote.enabled = true;
+        let mut check = |candidate| {
+            config.daemon.remote_control = candidate;
+            config.validate()
+        };
+        check(remote.clone()).unwrap();
+        for port in [0, 10799, 10800, 10801] {
+            assert!(check(RemoteControlConfig {
+                port,
+                ..remote.clone()
+            })
+            .is_err());
+        }
+        for secret in [
+            "0".repeat(63),
+            "0".repeat(65),
+            "g".repeat(64),
+            "env:".into(),
+            "env:ZNET_MISSING_RC_TEST_TOKEN".into(),
+        ] {
+            assert!(check(RemoteControlConfig {
+                secret,
+                ..remote.clone()
+            })
+            .is_err());
+        }
+        for allowed_peers in [
+            vec![],
+            vec!["0.0.0.0/0".parse().unwrap()],
+            vec![remote.allowed_peers[0], "::/0".parse().unwrap()],
+        ] {
+            assert!(check(RemoteControlConfig {
+                allowed_peers,
+                ..remote.clone()
+            })
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn remote_control_env_roundtrip() {
+        const NAME: &str = "ZNET_TEST_PRIVATE_REMOTE_TOKEN";
+        let value = "af".repeat(32);
+        // Run in a child to avoid modifying the concurrent test process environment.
+        if std::env::var_os(NAME).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "config::tests::remote_control_env_roundtrip"])
+                .env(NAME, value)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            return;
+        }
+        let mut config = remote_test_config();
+        let remote = &mut config.daemon.remote_control;
+        remote.secret = format!("env:{NAME}");
+        remote.enabled = true;
+        remote.allowed_peers = vec!["fd00::1/128".parse().unwrap()];
+        assert_eq!(remote.env_var_name(), Some(NAME));
+        let token = remote.resolve_secret().unwrap();
+        assert_eq!(token.as_str(), value);
+        assert_eq!(format!("{token:?}"), "[REDACTED]");
+        config.validate().unwrap();
+        let text = toml::to_string(&config).unwrap();
+        assert!(text.contains(&format!("env:{NAME}")));
+        assert!(!text.contains(&value));
+    }
+
+    #[test]
+    fn remote_control_save_locks_across_rename_and_restricts_permissions() {
+        let dir = std::env::temp_dir().join(format!("znet-rc-lock-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("znet.toml");
+        std::fs::write(&path, MINIMAL).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let guard = ConfigFileLock::acquire(&path).unwrap();
+        let mut config = ZnetConfig::load(&path).unwrap();
+        config.daemon.remote_control.secret = "env:MY_PRIVATE_TOKEN".into();
+        guard.save_atomic(&config).unwrap();
+        assert!(config.save_atomic(&path).is_err());
+        drop(guard);
+        config.save_atomic(&path).unwrap();
+        assert_eq!(
+            ZnetConfig::load(&path).unwrap().daemon.remote_control,
+            config.daemon.remote_control
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn network_enabled_defaults_true_and_round_trips_false() {

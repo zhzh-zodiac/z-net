@@ -12,7 +12,6 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use znet_core::{Endpoint, NetError, NetResult};
@@ -109,37 +108,24 @@ impl Transport for OverlayTransport {
 ///   彻底杜绝 `capture_internet = true` 时的断线环路风暴。
 pub struct OverlayOsTransport {
     inner: OsTransport,
-    bound: AtomicBool,
 }
 
 impl OverlayOsTransport {
     /// 构造一个初始未绑定（安全拦截）的传输实例。
     pub fn new() -> Self {
         Self {
-            inner: OsTransport::new(),
-            bound: AtomicBool::new(false),
+            inner: OsTransport::requiring_interface(),
         }
     }
 
     /// 更新 EasyTier 原生 TUN 接口绑定；传入 `None` 立即开启防环路拦截。
     pub fn update_interface(&self, binding: Option<InterfaceBinding>) {
-        let is_bound = binding.is_some();
         self.inner.update_interface(binding);
-        self.bound.store(is_bound, Ordering::Release);
     }
 
     /// 当前是否已绑定到有效的 EasyTier 网卡接口。
     pub fn is_bound(&self) -> bool {
-        self.bound.load(Ordering::Acquire)
-    }
-
-    fn require_bound(&self, role: &str) -> NetResult<()> {
-        if !self.is_bound() {
-            return Err(NetError::Unsupported(format!(
-                "overlay interface not ready for {role} (anti-loop guard)"
-            )));
-        }
-        Ok(())
+        self.inner.interface().is_some()
     }
 }
 
@@ -155,9 +141,7 @@ impl Transport for OverlayOsTransport {
     }
 
     fn dial(&self, dst: Endpoint) -> BoxFuture<'_, NetResult<BoxStreamConn>> {
-        let result = self
-            .require_bound("dial")
-            .and_then(|()| OverlayTransport::overlay_addr(dst, "dial"));
+        let result = OverlayTransport::overlay_addr(dst, "dial");
         Box::pin(async move {
             let addr = result?;
             self.inner.dial(Endpoint::direct(addr)).await
@@ -173,9 +157,7 @@ impl Transport for OverlayOsTransport {
     }
 
     fn bind_udp(&self, local: Endpoint) -> BoxFuture<'_, NetResult<BoxDatagram>> {
-        let result = self
-            .require_bound("bind_udp")
-            .and_then(|()| OverlayTransport::overlay_addr(local, "bind_udp"));
+        let result = OverlayTransport::overlay_addr(local, "bind_udp");
         Box::pin(async move {
             let addr = result?;
             let bind_addr = if addr.is_ipv4() {
@@ -360,6 +342,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(v6.port(), 1);
+    }
+
+    #[tokio::test]
+    async fn overlay_never_falls_back_after_unbind() {
+        let t = OverlayOsTransport::new();
+        let local = Endpoint::overlay(ip("127.0.0.1"), 10798);
+        t.update_interface(Some(InterfaceBinding::Name("missing-znet0".into())));
+        assert!(t.listen(local.clone()).await.is_err());
+        let udp = t.bind_udp(local.clone());
+        let listen = t.listen(local);
+        t.update_interface(None);
+        assert!(matches!(udp.await, Err(NetError::Unsupported(_))));
+        assert!(matches!(listen.await, Err(NetError::Unsupported(_))));
     }
 
     #[tokio::test]

@@ -19,19 +19,23 @@ Future<void> showOutboundDialog(
   final palette = ZnetColors.of(context);
   var type = peer == null ? 'socks5' : 'peer-exit';
   final nameController = TextEditingController(
-    text: peer == null ? '' : '${peer['hostname'] ?? ''}'.toLowerCase(),
+    text:
+        peer?['suggested_name'] ??
+        (peer == null ? '' : '${peer['hostname'] ?? ''}'.toLowerCase()),
   );
   final hostController = TextEditingController(
     text: peer == null ? '' : '${peer['vip'] ?? peer['virtualIp'] ?? ''}',
   );
   String? autoFilledName;
   var host = hostController.text;
-  final portController = TextEditingController();
+  final portController = TextEditingController(
+    text: peer?['suggested_port']?.toString(),
+  );
   var username = '';
   var password = '';
   var sni = '';
   var skipVerify = false;
-  var peerExitAdvanced = false;
+  var peerExitAdvanced = peer?['suggested_port'] != null;
   var discoveryLoading = false;
   var discoveredExits = <Map<String, dynamic>>[];
   var selectedPeerName = '';

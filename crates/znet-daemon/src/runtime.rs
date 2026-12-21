@@ -448,15 +448,22 @@ impl Runtime {
         );
         Ok(out)
     }
-    pub fn subscription_fetcher(&self) -> znet_sub::SubscriptionFetcher {
-        znet_sub::SubscriptionFetcher::new(
-            Arc::clone(&self.transport),
-            self.split_proxy_resolver.clone(),
-        )
-        .with_proxy(
-            Arc::new(RouterDialer(Arc::clone(&self.router))),
-            self.config.default_exit(),
-        )
+    pub fn subscription_fetcher(
+        &self,
+        routes: znet_overlay::OverlayRoutes,
+    ) -> znet_sub::SubscriptionFetcher {
+        let mut blocked = routes.home_subnets();
+        blocked.extend(routes.virtual_ipv4());
+        blocked.extend(&self.config.network.subnets);
+        blocked.push(self.config.network.virtual_ipv4);
+        let guard = Arc::new(FetchGuard {
+            transport: self.transport.clone(),
+            router: self.router.clone(),
+            resolver: self.split_proxy_resolver.clone(),
+            blocked,
+        });
+        znet_sub::SubscriptionFetcher::new(guard.clone(), self.split_proxy_resolver.clone())
+            .with_proxy(guard, self.config.default_exit())
     }
     /// Resolve the concrete non-direct proxy node name for updater fallback dialing.
     /// Returns `None` if no line is registered, a group has no registered node, or
@@ -645,14 +652,51 @@ impl Runtime {
     }
 }
 
-struct RouterDialer(Arc<LineRouter>);
-impl znet_sub::ProxyDialer for RouterDialer {
+// Enforce the destination policy at the final IP dial, including every redirect.
+// Proxy requests use the checked literal IP so the proxy cannot resolve it again.
+struct FetchGuard {
+    transport: Arc<dyn Transport>,
+    router: Arc<LineRouter>,
+    resolver: Arc<dyn HostResolver>,
+    blocked: Vec<ipnet::IpNet>,
+}
+impl Transport for FetchGuard {
+    fn name(&self) -> &str {
+        "subscription"
+    }
+    fn dial(&self, dst: Endpoint) -> BoxFuture<'_, NetResult<BoxStreamConn>> {
+        Box::pin(async move {
+            crate::subscriptions::public_destination(dst.ip(), &self.blocked)?;
+            self.transport.dial(dst).await
+        })
+    }
+    fn listen(&self, _: Endpoint) -> BoxFuture<'_, NetResult<BoxStreamAcceptor>> {
+        Box::pin(async { Err(NetError::Unsupported("subscription listen".into())) })
+    }
+    fn bind_udp(&self, _: Endpoint) -> BoxFuture<'_, NetResult<BoxDatagram>> {
+        Box::pin(async { Err(NetError::Unsupported("subscription UDP".into())) })
+    }
+}
+impl znet_sub::ProxyDialer for FetchGuard {
     fn dial<'a>(
         &'a self,
         name: &'a str,
         target: &'a znet_core::Target,
     ) -> BoxFuture<'a, NetResult<BoxStreamConn>> {
-        Box::pin(async move { self.0.dial(Some(name), target).await.map(|(_, conn)| conn) })
+        Box::pin(async move {
+            let ip = match target.as_socket_addr() {
+                Some(a) => a.ip(),
+                None => self.resolver.resolve(&target.host()).await?,
+            };
+            crate::subscriptions::public_destination(ip, &self.blocked)?;
+            self.router
+                .dial(
+                    Some(name),
+                    &znet_core::Target::Ip((ip, target.port()).into()),
+                )
+                .await
+                .map(|(_, c)| c)
+        })
     }
 }
 
@@ -1306,5 +1350,55 @@ nodes = ["proxy"]
             ),
             "the reloaded filter must take effect on the reused pool"
         );
+    }
+}
+
+#[cfg(test)]
+mod fetch_guard_tests {
+    use super::*;
+    #[tokio::test]
+    async fn redirects_and_proxy_dns_cannot_reach_private_or_overlay_ips() {
+        let mesh = znet_transport::MockTransport::new();
+        let resolver = Arc::new(znet_transport::StaticHostResolver::new([(
+            "hidden.example".into(),
+            "192.168.1.2".parse().unwrap(),
+        )]));
+        let guard = Arc::new(FetchGuard {
+            transport: Arc::new(mesh.clone()),
+            router: Arc::new(LineRouter::new()),
+            resolver: resolver.clone(),
+            blocked: vec!["203.0.113.0/24".parse().unwrap()],
+        });
+        let target = znet_core::Target::domain("hidden.example", 80).unwrap();
+        assert!(matches!(
+            znet_sub::ProxyDialer::dial(&*guard, "proxy", &target).await,
+            Err(NetError::Config(_))
+        ));
+        let mut listener = mesh
+            .listen_addr("192.0.2.1:80".parse().unwrap())
+            .await
+            .unwrap();
+        let fetcher = znet_sub::SubscriptionFetcher::new(guard, resolver);
+        let sub = znet_sub::SubscriptionConfig {
+            id: "test".into(),
+            name: "test".into(),
+            url: "http://192.0.2.1/feed".into(),
+            fetch_policy: znet_sub::FetchPolicy::Direct,
+            ..Default::default()
+        };
+        for host in ["hidden.example", "203.0.113.1"] {
+            let redirect = async {
+                let (mut conn, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 2048];
+                conn.read(&mut buf).await.unwrap();
+                conn.write_all(format!("HTTP/1.1 302 Found\r\nLocation: http://{host}/feed\r\nContent-Length: 0\r\n\r\n").as_bytes()).await.unwrap();
+            };
+            let (_, result) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(redirect, fetcher.fetch(&sub))
+            })
+            .await
+            .unwrap();
+            assert!(result.unwrap_err().to_string().contains("non-public"));
+        }
     }
 }

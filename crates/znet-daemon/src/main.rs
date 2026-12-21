@@ -43,8 +43,8 @@ use znet_daemon::server::BoundControlServer;
 use znet_daemon::state::{normalize_virtual_cidr, SharedExitRuntimeStatus};
 use znet_daemon::{ControlServer, DaemonState, Phase};
 use znet_overlay::{
-    EasyTierConfig, EasyTierProvider, OverlayOsTransport, OverlayTransport, PeerInfo,
-    SubprocessEasyTierProvider, SubnetRoute,
+    EasyTierConfig, EasyTierProvider, OverlayOsTransport, OverlayTransport, PeerInfo, SubnetRoute,
+    SubprocessEasyTierProvider,
 };
 use znet_platform::{DnsPlan, RoutePlan, TakeoverPlan};
 use znet_transport::{BoxStreamAcceptor, OsTransport, Transport};
@@ -114,7 +114,12 @@ impl ExecutionMode {
 
 fn main() {
     if std::env::args().any(|a| a == "--version" || a == "-V") {
-        println!("znetd {} ({}, {})", znet_updater::VERSION, znet_updater::GIT_SHA, znet_updater::BUILD_TARGET);
+        println!(
+            "znetd {} ({}, {})",
+            znet_updater::VERSION,
+            znet_updater::GIT_SHA,
+            znet_updater::BUILD_TARGET
+        );
         return;
     }
     #[cfg(target_os = "macos")]
@@ -198,9 +203,9 @@ where
                 index += 2;
             }
             "--web-listen" => {
-                let value = args
-                    .get(index + 1)
-                    .ok_or_else(|| "--web-listen requires an address like 127.0.0.1:17780".to_owned())?;
+                let value = args.get(index + 1).ok_or_else(|| {
+                    "--web-listen requires an address like 127.0.0.1:17780".to_owned()
+                })?;
                 web_listen = Some(value.clone());
                 index += 2;
             }
@@ -420,12 +425,15 @@ async fn run(args: Args) -> Result<(), String> {
     let provider: Option<Arc<dyn EasyTierProvider>> = if mode == ExecutionMode::DryRun {
         None
     } else {
+        let token_env = config.daemon.remote_control.env_var_name();
         let cli = znet_overlay::ProcessEasyTierCli::beside_core(&easytier_bin)
+            .without_token_env(token_env)
             .with_cancellation(supervisor_stop.clone());
-        let mut subprocess = SubprocessEasyTierProvider::new(easytier_bin).with_cli(Arc::new(cli));
+        let mut subprocess = SubprocessEasyTierProvider::new(easytier_bin)
+            .without_token_env(token_env)
+            .with_cli(Arc::new(cli));
         if let Some(port) = config.daemon.easytier_socks5_port {
-            subprocess =
-                subprocess.with_socks5(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+            subprocess = subprocess.with_socks5(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
         }
         Some(Arc::new(subprocess))
     };
@@ -453,6 +461,7 @@ async fn run(args: Args) -> Result<(), String> {
         .outbounds()
         .map_err(|err| format!("outbounds: {err}"))?;
     let state = DaemonState::new()
+        .with_control_socket(socket.clone())
         .with_overlay_slot(overlay_slot)
         .with_config_path(args.config.clone())
         .with_runtime(Arc::clone(&runtime))
@@ -749,14 +758,17 @@ async fn supervise_overlay(
     overlay_reprobe_notify: Arc<Notify>,
     stop: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(), String> {
-    let should_stop = || {
-        stop.load(std::sync::atomic::Ordering::Acquire) || state.phase() == Phase::Stopping
-    };
+    let should_stop =
+        || stop.load(std::sync::atomic::Ordering::Acquire) || state.phase() == Phase::Stopping;
     let overlay_os = Arc::new(OverlayOsTransport::new());
+    let mut remote = RemoteControlManager::default();
+    let remote_notify = state.remote_control_notify();
+    let mut remote_vip = None;
     let mut phase = OverlayPhase::Idle;
     let mut live_vip = None;
     let mut exit_servers = ExitServerManager::default();
     let mut speedtest = SpeedtestServerManager::default();
+    exit_servers.remote = remote.discovery.clone();
     let mut speedtest_vip = None;
     let mut last_poll = std::time::Instant::now();
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
@@ -771,6 +783,7 @@ async fn supervise_overlay(
         let mut force_reprobe = tokio::select! {
             _ = ticker.tick() => false,
             _ = retry => false,
+            _ = remote_notify.notified()=>false,
             _ = state.overlay_changed() => false,
             _ = overlay_reprobe_notify.notified() => true,
         };
@@ -806,6 +819,8 @@ async fn supervise_overlay(
             }
         };
         if reconcile {
+            remote.stop(&state, None).await;
+            remote_vip = None;
             let target = (generation, network.clone());
             speedtest.stop(&state).await;
             exit_servers.stop(&state).await;
@@ -858,6 +873,7 @@ async fn supervise_overlay(
             last_poll = std::time::Instant::now();
             match refresh_overlay_snapshot(&provider).await {
                 Ok((peers, routes, node_vip)) => {
+                    remote_vip = node_vip.as_ref().ok().copied().flatten();
                     match node_vip {
                         Ok(vip) => {
                             speedtest_vip =
@@ -885,6 +901,9 @@ async fn supervise_overlay(
         if should_stop() {
             break;
         }
+        remote
+            .reconcile(&state, remote_vip, provider.data_plane().is_none())
+            .await;
         reconcile_speedtest_and_exits(
             &state,
             &mut speedtest,
@@ -896,6 +915,7 @@ async fn supervise_overlay(
         .await;
     }
 
+    remote.stop(&state, None).await;
     speedtest.stop(&state).await;
     exit_servers.stop(&state).await;
     overlay_os.update_interface(None);
@@ -946,6 +966,159 @@ fn audit_overlay(
     );
 }
 
+// A VIP alone can also match a physical address on an overlapping LAN.
+fn active_tun_index(ip: std::net::Ipv4Addr) -> Option<std::num::NonZeroU32> {
+    let index = znet_platform::find_interface_index_by_ipv4(ip)?;
+    #[cfg(target_os = "linux")]
+    {
+        let iface = std::fs::read_dir("/sys/class/net")
+            .ok()?
+            .flatten()
+            .find(|entry| {
+                std::fs::read_to_string(entry.path().join("ifindex"))
+                    .is_ok_and(|s| s.trim() == index.to_string())
+            })?
+            .path();
+        let flags = std::fs::read_to_string(iface.join("flags")).ok()?;
+        if !iface.join("tun_flags").exists()
+            || u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16).ok()? & 1 == 0
+        {
+            return None;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("/sbin/ifconfig")
+            .arg("-u")
+            .arg("-a")
+            .output()
+            .ok()?;
+        let mut tun = false;
+        let found = String::from_utf8_lossy(&out.stdout).lines().any(|line| {
+            if !line.starts_with(char::is_whitespace) {
+                tun = line.starts_with("utun") || line.starts_with("tun");
+            }
+            let mut words = line.split_whitespace();
+            tun && words.next() == Some("inet")
+                && words.next().and_then(|s| s.parse().ok()) == Some(ip)
+        });
+        if !found {
+            return None;
+        }
+    }
+    Some(index)
+}
+
+type DiscoveryState = Arc<RwLock<Option<znet_daemon::exit_server::RemoteControlDiscoveryInfo>>>;
+#[derive(Default)]
+struct RemoteControlManager {
+    active: Option<(
+        SocketAddr,
+        std::num::NonZeroU32,
+        znet_daemon::config::RemoteControlConfig,
+        tokio::task::JoinHandle<std::io::Result<()>>,
+    )>,
+    discovery: DiscoveryState,
+}
+impl Drop for RemoteControlManager {
+    fn drop(&mut self) {
+        if let Some((_, _, _, task)) = &self.active {
+            task.abort()
+        }
+    }
+}
+impl RemoteControlManager {
+    async fn stop(&mut self, state: &DaemonState, error: Option<String>) {
+        *self.discovery.write().unwrap() = None;
+        state.set_remote_control_status(false, error);
+        if let Some((_, _, _, task)) = self.active.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+    async fn reconcile(
+        &mut self,
+        state: &Arc<DaemonState>,
+        vip: Option<ipnet::IpNet>,
+        native: bool,
+    ) {
+        let Some(runtime) = state.runtime() else {
+            return self.stop(state, None).await;
+        };
+        let daemon = &runtime.config().daemon;
+        let config = &daemon.remote_control;
+        if !config.enabled {
+            return self.stop(state, None).await;
+        }
+        let binding = vip.filter(|_| native).and_then(|n| match n.addr() {
+            IpAddr::V4(v) => {
+                active_tun_index(v).map(|i| (SocketAddr::new(v.into(), config.port), i))
+            }
+            _ => None,
+        });
+        self.apply(state, daemon, binding).await
+    }
+
+    async fn apply(
+        &mut self,
+        state: &Arc<DaemonState>,
+        daemon: &znet_daemon::config::DaemonConfig,
+        binding: Option<(SocketAddr, std::num::NonZeroU32)>,
+    ) {
+        let config = &daemon.remote_control;
+        let Some((addr, index)) = binding.filter(|_| state.remote_snapshot_valid()) else {
+            return self
+                .stop(
+                    state,
+                    Some("waiting for live overlay interface and peers".into()),
+                )
+                .await;
+        };
+        if daemon
+            .shared_exits
+            .iter()
+            .any(|e| e.enabled && e.port == config.port)
+        {
+            return self
+                .stop(state, Some("shared exit port conflict".into()))
+                .await;
+        }
+        let Ok(token) = config.resolve_secret() else {
+            return self
+                .stop(state, Some("remote secret unavailable".into()))
+                .await;
+        };
+        if self.active.as_ref().is_some_and(|(a, i, c, t)| {
+            *a == addr && *i == index && c == config && !t.is_finished()
+        }) {
+            state.set_remote_control_status(true, None);
+            return;
+        }
+        self.stop(state, None).await;
+        match tokio::net::TcpListener::bind(addr).await {
+            Ok(listener) => {
+                let task = tokio::spawn(znet_daemon::server::serve_remote(
+                    listener,
+                    state.clone(),
+                    Arc::from(token.as_str()),
+                    config.clone(),
+                ));
+                self.active = Some((addr, index, config.clone(), task));
+                *self.discovery.write().unwrap() =
+                    Some(znet_daemon::exit_server::RemoteControlDiscoveryInfo {
+                        port: config.port,
+                        allowed_peers: config.allowed_peers.clone(),
+                    });
+                state.set_remote_control_status(true, None);
+            }
+            Err(e) => state.set_remote_control_status(
+                false,
+                Some(format!("remote listener unavailable: {e}")),
+            ),
+        }
+    }
+}
+
 fn refresh_overlay_transport(
     state: &DaemonState,
     provider: &Arc<dyn EasyTierProvider>,
@@ -976,6 +1149,7 @@ enum ExitListener {
         advertised: AdvertisedExit,
     },
     Discovery {
+        remote: DiscoveryState,
         vip: IpAddr,
         hostname: String,
         /// 配置意图（出口集合 + ACL），仅用于判断 Discovery 是否需要重启。
@@ -1045,9 +1219,13 @@ impl ExitListener {
                 .await
             }
             Self::Discovery {
-                hostname, active, ..
+                hostname,
+                active,
+                remote,
+                ..
             } => {
                 znet_daemon::exit_server::serve_discovery(
+                    remote.clone(),
                     listener,
                     hostname.clone(),
                     active.clone(),
@@ -1153,7 +1331,9 @@ impl SpeedtestServerManager {
         let predecessor_released = std::mem::take(&mut self.predecessor_released);
         let port_occupied = speedtest_port_contended(state, port);
         if port_occupied && !self.port_occupied {
-            eprintln!("znetd: warning: speedtest port {port} is reserved by an enabled shared exit");
+            eprintln!(
+                "znetd: warning: speedtest port {port} is reserved by an enabled shared exit"
+            );
         }
         self.port_occupied = port_occupied;
         let vip = live_vip
@@ -1224,6 +1404,7 @@ impl SpeedtestServerManager {
 
 #[derive(Default)]
 struct ExitServerManager {
+    remote: DiscoveryState,
     runtime: Option<Arc<Runtime>>,
     router: SharedRouter,
     direct_name: Option<String>,
@@ -1335,6 +1516,7 @@ impl ExitServerManager {
             vip,
             self.direct_name.as_deref(),
             Arc::clone(&self.active),
+            self.remote.clone(),
         );
         let (listener_transport, overlay): (Arc<dyn Transport>, _) = match provider.data_plane() {
             Some(plane) => (Arc::new(OverlayTransport::new(plane)), true),
@@ -1425,7 +1607,7 @@ impl ExitServerManager {
         *self.active.write().unwrap() = active;
 
         // 活跃列表为空时 Discovery 不占端口；配置意图（集合/ACL）变化则重启以生效。
-        let wanted = discovery.filter(|_| advertise_any);
+        let wanted = discovery.filter(|_| advertise_any || state.remote_control_running());
         let running_key = self
             .tasks
             .get(&DEFAULT_EXIT_DISCOVERY_PORT)
@@ -1523,6 +1705,7 @@ fn exit_listeners(
     vip: IpAddr,
     direct_name: Option<&str>,
     active: Arc<RwLock<Vec<AdvertisedExit>>>,
+    remote: DiscoveryState,
 ) -> HashMap<u16, Arc<ExitListener>> {
     let global_acl = match runtime.config().sharing.acl.to_exit_acl() {
         Ok(acl) => Some(acl),
@@ -1582,11 +1765,12 @@ fn exit_listeners(
             Arc::new(ExitListener::Routed { vip, advertised }),
         );
     }
-    if !exits.is_empty() {
+    if !exits.is_empty() || remote.read().unwrap().is_some() {
         exits.sort_by_key(|entry| entry.exit.port);
         listeners.insert(
             DEFAULT_EXIT_DISCOVERY_PORT,
             Arc::new(ExitListener::Discovery {
+                remote,
                 vip,
                 hostname: runtime.config().network.instance_name.clone(),
                 configured: exits,
@@ -2083,7 +2267,11 @@ type = "direct"
             .unwrap();
         let mut status = [0u8; 2];
         resumed.read_exact(&mut status).await.unwrap();
-        assert_eq!(status, [0, 0], "phase=handoff_speedtest_handshake addr={addr}");
+        assert_eq!(
+            status,
+            [0, 0],
+            "phase=handoff_speedtest_handshake addr={addr}"
+        );
         let _ = resumed.shutdown().await;
 
         manager.stop(&state).await;
@@ -2273,6 +2461,7 @@ type = "direct"
             vip,
             Some("direct"),
             Arc::new(RwLock::new(Vec::new())),
+            Default::default(),
         );
         let ExitListener::Discovery { configured, .. } =
             listeners[&DEFAULT_EXIT_DISCOVERY_PORT].as_ref()
@@ -2314,9 +2503,9 @@ type = "direct"
             vip,
             Some("__builtin-direct"),
             Arc::new(RwLock::new(Vec::new())),
+            Default::default(),
         );
-        let ExitListener::Routed { advertised, .. } =
-            listeners[&DEFAULT_PEER_EXIT_PORT].as_ref()
+        let ExitListener::Routed { advertised, .. } = listeners[&DEFAULT_PEER_EXIT_PORT].as_ref()
         else {
             panic!("expected a routed listener");
         };
@@ -2471,11 +2660,7 @@ type = "direct"
 
         config.daemon.shared_exits.remove(0);
         manager
-            .reconcile(
-                &state_for(&config),
-                &provider,
-                None,
-            )
+            .reconcile(&state_for(&config), &provider, None)
             .await;
         assert!(!manager.tasks.contains_key(&first));
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -2484,11 +2669,7 @@ type = "direct"
             }
             while !manager.tasks.contains_key(&DEFAULT_EXIT_DISCOVERY_PORT) {
                 manager
-                    .reconcile(
-                        &state_for(&config),
-                        &provider,
-                        None,
-                    )
+                    .reconcile(&state_for(&config), &provider, None)
                     .await;
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -2695,6 +2876,105 @@ type = "direct"
             .unwrap();
     }
 
+    #[tokio::test]
+    async fn discovery_can_run_without_shared_exits() {
+        let state = overlay_test_state();
+        let mut manager = ExitServerManager::default();
+        let vip = IpAddr::from([127, 0, 0, 1]);
+        let runtime = state.runtime().unwrap();
+        let transport = Arc::new(znet_transport::MockTransport::new());
+        let desired = || {
+            exit_listeners(
+                &runtime,
+                vip,
+                None,
+                manager.active.clone(),
+                manager.remote.clone(),
+            )
+        };
+        assert!(desired().is_empty());
+        state.set_remote_control_status(true, None);
+        *manager.remote.write().unwrap() =
+            Some(znet_daemon::exit_server::RemoteControlDiscoveryInfo {
+                port: 10798,
+                allowed_peers: vec![vip.into()],
+            });
+        let listeners = desired();
+        assert_eq!(listeners.len(), 1);
+        manager
+            .apply(&state, listeners.clone(), transport.clone(), false)
+            .await;
+        assert!(manager.tasks.contains_key(&DEFAULT_EXIT_DISCOVERY_PORT));
+        state.set_remote_control_status(false, None);
+        manager.apply(&state, listeners, transport, false).await;
+        assert!(manager.tasks.is_empty());
+    }
+    #[tokio::test]
+    async fn remote_manager_rebinds_on_interface_key_and_acl_changes() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let state = overlay_test_state();
+        let ip = IpAddr::from([127, 0, 0, 1]);
+        let addr = tokio::net::TcpListener::bind((ip, 0))
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let binding = |n| Some((addr, std::num::NonZeroU32::new(n).unwrap()));
+        let mut manager = RemoteControlManager::default();
+        let configure = |key: &str, peer: IpAddr| {
+            state
+                .update_config(None, |c| {
+                    let remote = &mut c.daemon.remote_control;
+                    remote.enabled = true;
+                    remote.port = addr.port();
+                    remote.allowed_peers = vec![peer.into()];
+                    remote.secret = key.repeat(32);
+                    Ok(())
+                })
+                .unwrap();
+            state.runtime().unwrap().config().daemon.clone()
+        };
+        let hello = || async {
+            let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let mut line = String::new();
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                BufReader::new(stream).read_line(&mut line),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            line
+        };
+        let daemon = configure("ab", ip);
+        manager.apply(&state, &daemon, binding(1)).await;
+        assert!(!state.remote_control_running());
+        state.set_overlay_status(true, None);
+        state.update_overlay_snapshot(
+            vec![znet_overlay::PeerInfo::new(2, "peer").with_vip(ip)],
+            vec![],
+        );
+        manager.apply(&state, &daemon, binding(1)).await;
+        assert!(state.remote_control_running());
+        let id = manager.active.as_ref().unwrap().3.id();
+        assert!(
+            znet_daemon::api::decode_control_challenge(&"ab".repeat(32), &hello().await).is_ok()
+        );
+        manager.apply(&state, &daemon, binding(2)).await;
+        assert_ne!(id, manager.active.as_ref().unwrap().3.id());
+        let daemon = configure("cd", ip);
+        manager.apply(&state, &daemon, binding(2)).await;
+        let challenge = hello().await;
+        assert!(znet_daemon::api::decode_control_challenge(&"ab".repeat(32), &challenge).is_err());
+        assert!(znet_daemon::api::decode_control_challenge(&"cd".repeat(32), &challenge).is_ok());
+        let daemon = configure("cd", IpAddr::from([10, 0, 0, 3]));
+        manager.apply(&state, &daemon, binding(2)).await;
+        assert!(hello().await.is_empty());
+        manager.apply(&state, &daemon, None).await;
+        assert!(!state.remote_control_running());
+        assert!(manager.discovery.read().unwrap().is_none());
+        assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+    }
     fn overlay_test_state() -> Arc<DaemonState> {
         let config = ZnetConfig::parse(
             r#"

@@ -116,36 +116,55 @@ impl Client {
         request_line: &str,
         response_timeout: Option<Duration>,
     ) -> NetResult<String> {
-        let endpoint = znet_daemon::server::tcp_endpoint(&self.path).map_err(NetError::Io)?;
-        let stream: Box<dyn ControlStream> = if let Some(addr) = endpoint {
-            Box::new(
-                std::net::TcpStream::connect_timeout(&addr, self.timeout).map_err(|err| {
-                    NetError::Other(format!(
-                        "cannot reach z-net daemon at {}: {err} (is `znet-daemon` running?)",
-                        self.path.display()
-                    ))
-                })?,
-            )
-        } else {
-            #[cfg(unix)]
-            {
-                Box::new(
-                    std::os::unix::net::UnixStream::connect(&self.path).map_err(|err| {
-                        NetError::Other(format!(
-                            "cannot reach z-net daemon at {}: {err} (is `znet-daemon` running?)",
-                            self.path.display()
-                        ))
-                    })?,
-                )
-            }
-            #[cfg(not(unix))]
-            {
-                return Err(NetError::Other(
-                    "use tcp://127.0.0.1:port for the control address".into(),
-                ));
-            }
-        };
+        let stream = self.connect().map_err(|err| {
+            NetError::Other(format!(
+                "cannot reach z-net daemon at {}: {err} (is `znet-daemon` running?)",
+                self.path.display()
+            ))
+        })?;
+        self.exchange_connected(stream, request_line, response_timeout)
+    }
 
+    fn connect(&self) -> std::io::Result<Box<dyn ControlStream>> {
+        if let Some(addr) = znet_daemon::server::tcp_endpoint(&self.path)? {
+            return Ok(Box::new(std::net::TcpStream::connect_timeout(
+                &addr,
+                self.timeout,
+            )?));
+        }
+        #[cfg(unix)]
+        return Ok(Box::new(std::os::unix::net::UnixStream::connect(
+            &self.path,
+        )?));
+        #[cfg(not(unix))]
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "use tcp://127.0.0.1:port for the control address",
+        ))
+    }
+
+    /// None 仅代表 connect 明确失败。连接后的任何错误都不能触发离线写盘。
+    pub(crate) fn call_if_running(&self, request: &Request) -> NetResult<Option<Response>> {
+        use std::io::ErrorKind;
+        let line = api::encode_request(request)?;
+        let stream = match self.connect() {
+            Ok(stream) => stream,
+            Err(e) if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) => {
+                return Ok(None)
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let reply = self.exchange_connected(stream, &line, None)?;
+        api::decode_response(&reply).map(Some)
+    }
+
+    fn exchange_connected(
+        &self,
+        stream: Box<dyn ControlStream>,
+        request_line: &str,
+        response_timeout: Option<Duration>,
+    ) -> NetResult<String> {
+        let endpoint = znet_daemon::server::tcp_endpoint(&self.path)?;
         stream.set_read_timeout(Some(self.timeout))?;
         stream.set_write_timeout(Some(self.timeout))?;
 

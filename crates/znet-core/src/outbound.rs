@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Endpoint, ServerAddr};
 
-/// Built-in SOCKS5 listener on a peer's encrypted overlay address.
+/// Remote management listener on the overlay address.
+pub const DEFAULT_REMOTE_CONTROL_PORT: u16 = 10798;
 pub const DEFAULT_SPEEDTEST_PORT: u16 = 10799;
 pub const DEFAULT_EXIT_DISCOVERY_PORT: u16 = 10800;
 pub const DEFAULT_PEER_EXIT_PORT: u16 = 10801;

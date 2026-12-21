@@ -48,7 +48,8 @@ Future<void> showDiagnosticsDialog(
   required ValueNotifier<int> sessionChanges,
   required bool Function() isCurrentSession,
   required Future<DiagnosticsDetail> Function() fetch,
-  required Future<void> Function(String) addFakeIpFilter,
+  bool readOnly = false,
+  Future<void> Function(String)? addFakeIpFilter,
 }) async {
   var future = fetch();
   final applied = <String>{};
@@ -68,7 +69,7 @@ Future<void> showDiagnosticsDialog(
       feedback = null;
     });
     try {
-      await addFakeIpFilter(pattern);
+      await addFakeIpFilter!(pattern);
       if (!context.mounted || !dialogContext.mounted || !isCurrentSession()) {
         return;
       }
@@ -148,24 +149,26 @@ Future<void> showDiagnosticsDialog(
                               context,
                               alert,
                               alertsById,
-                              action: (pattern) => OutlinedButton(
-                                onPressed:
-                                    applying != null ||
-                                        applied.contains(pattern)
-                                    ? null
-                                    : () => applyFilter(
-                                        pattern,
-                                        dialogContext,
-                                        update,
+                              action: readOnly || addFakeIpFilter == null
+                                  ? null
+                                  : (pattern) => OutlinedButton(
+                                      onPressed:
+                                          applying != null ||
+                                              applied.contains(pattern)
+                                          ? null
+                                          : () => applyFilter(
+                                              pattern,
+                                              dialogContext,
+                                              update,
+                                            ),
+                                      child: Text(
+                                        applying == pattern
+                                            ? '正在加入过滤…'
+                                            : applied.contains(pattern)
+                                            ? '已加入过滤'
+                                            : '一键加入过滤',
                                       ),
-                                child: Text(
-                                  applying == pattern
-                                      ? '正在加入过滤…'
-                                      : applied.contains(pattern)
-                                      ? '已加入过滤'
-                                      : '一键加入过滤',
-                                ),
-                              ),
+                                    ),
                             ),
                           const SizedBox(height: 12),
                           Text(

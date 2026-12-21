@@ -27,6 +27,7 @@ use crate::conns::{ConnectionRecord, ConnectionRegistry, ConnectionSnapshot, Dns
 /// 宿主机设置只能从 daemon 启动配置继承，不能由控制面 Reload 重新指定。
 #[derive(Debug, PartialEq, Eq)]
 struct HostSettings {
+    remote_control: crate::config::RemoteControlConfig,
     easytier_bin: Option<PathBuf>,
     socket: Option<PathBuf>,
     easytier_socks5_port: Option<u16>,
@@ -38,6 +39,7 @@ struct HostSettings {
 impl HostSettings {
     fn from_config(config: &crate::config::ZnetConfig) -> Self {
         Self {
+            remote_control: config.daemon.remote_control.clone(),
             easytier_bin: config.daemon.easytier_bin.clone(),
             socket: config.daemon.socket.clone(),
             easytier_socks5_port: config.daemon.easytier_socks5_port,
@@ -48,6 +50,7 @@ impl HostSettings {
     }
 
     fn apply(self, config: &mut crate::config::ZnetConfig) {
+        config.daemon.remote_control = self.remote_control;
         config.daemon.easytier_bin = self.easytier_bin;
         config.daemon.socket = self.socket;
         config.daemon.easytier_socks5_port = self.easytier_socks5_port;
@@ -160,9 +163,22 @@ impl From<&crate::config::ExitAclConfig> for SharingAclStatus {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteControlStatus {
+    pub enabled: bool,
+    pub running: bool,
+    pub port: u16,
+    pub allowed_peers: Vec<IpNet>,
+    pub max_sharing_peers: Vec<IpNet>,
+    pub has_secret: bool,
+    pub error: Option<String>,
+}
+
 /// `status` 报告。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatusReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_control: Option<RemoteControlStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostics: Option<crate::diagnostics::DiagnosticsSummary>,
     pub phase: Phase,
@@ -301,6 +317,9 @@ struct Inner {
     peers_config: Vec<String>,
     subnets_config: Vec<String>,
     /// EasyTier 子进程状态（由后台 supervisor 维护）。
+    remote_control_running: bool,
+    remote_control_error: Option<String>,
+    peers_at: Option<std::time::Instant>,
     overlay_running: bool,
     overlay_error: Option<String>,
     shared_exit_status: Vec<SharedExitRuntimeStatus>,
@@ -388,19 +407,12 @@ impl znet_updater::http::Dialer for UpdaterProxyDialer {
         host: &'a str,
         port: u16,
     ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = znet_updater::http::DialOutcome> + Send + 'a,
-        >,
+        Box<dyn std::future::Future<Output = znet_updater::http::DialOutcome> + Send + 'a>,
     > {
         use znet_updater::http::DialOutcome;
         Box::pin(async move {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let Some(runtime) = self
-                .0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-            else {
+            let Some(runtime) = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
                 return DialOutcome::Unavailable;
             };
             if !runtime.has_proxy_exit() {
@@ -411,9 +423,7 @@ impl znet_updater::http::Dialer for UpdaterProxyDialer {
                 Err(err) => return DialOutcome::Failed(err.to_string()),
             };
             let Some((mut read, mut write)) = conn.split_conn() else {
-                return DialOutcome::Failed(
-                    "proxy stream does not support split_conn".to_owned(),
-                );
+                return DialOutcome::Failed("proxy stream does not support split_conn".to_owned());
             };
             let (inner, bridge) = tokio::io::duplex(64 * 1024);
             let (mut rx, mut tx) = tokio::io::split(bridge);
@@ -467,8 +477,10 @@ pub struct DaemonState {
     /// 运行期装配（规则引擎 / 线路 / URLTest / 共享）；`--dry-run` 也会挂一个。
     runtime: Arc<Mutex<Option<Arc<crate::runtime::Runtime>>>>,
     overlay_transport: crate::runtime::OverlaySlot,
+    remote_control_notify: Arc<tokio::sync::Notify>,
     overlay_changed: tokio::sync::Notify,
     speedtest_lock: Arc<tokio::sync::Semaphore>,
+    pub(crate) control_socket: PathBuf,
     config_path: Option<PathBuf>,
     mutation: Mutex<()>,
     network_reset_hook: Mutex<Option<NetworkResetHook>>,
@@ -501,8 +513,8 @@ impl DaemonState {
         let updater = znet_updater::Manager::new(znet_updater::manager::default_staging())
             .with_client(updater_client);
         Self {
-            diagnostics: Arc::new(
-                crate::diagnostics::DiagnosticsAggregator::with_audit_sink(Arc::new(|line| {
+            diagnostics: Arc::new(crate::diagnostics::DiagnosticsAggregator::with_audit_sink(
+                Arc::new(|line| {
                     crate::logging::audit("diag", line);
                 }),
             )),
@@ -525,6 +537,9 @@ impl DaemonState {
                 network_name: None,
                 peers_config: Vec::new(),
                 subnets_config: Vec::new(),
+                remote_control_running: false,
+                remote_control_error: None,
+                peers_at: None,
                 overlay_running: false,
                 overlay_error: None,
                 shared_exit_status: Vec::new(),
@@ -540,9 +555,11 @@ impl DaemonState {
             metrics: Mutex::new(metrics),
             runtime,
             overlay_transport: Default::default(),
+            remote_control_notify: Default::default(),
             overlay_changed: Default::default(),
             speedtest_lock: Arc::new(tokio::sync::Semaphore::new(1)),
             updater,
+            control_socket: crate::default_socket_path(),
             config_path: None,
             mutation: Mutex::new(()),
             network_reset_hook: Mutex::new(None),
@@ -608,6 +625,10 @@ impl DaemonState {
         Some(hook())
     }
 
+    pub fn with_control_socket(mut self, path: PathBuf) -> Self {
+        self.control_socket = path;
+        self
+    }
     pub fn with_config_path(mut self, path: PathBuf) -> Self {
         self.config_path = Some(path);
         self
@@ -925,17 +946,25 @@ impl DaemonState {
     }
 
     fn persist(&self, config: &crate::config::ZnetConfig) -> NetResult<()> {
-        if let Some(path) = &self.config_path {
-            let override_value = { self.inner.lock().unwrap().auto_takeover_override };
-            if let Some(auto_takeover) = override_value {
-                let mut to_save = config.clone();
-                to_save.daemon.auto_takeover = auto_takeover;
-                to_save.save_atomic(path)?;
-            } else {
-                config.save_atomic(path)?;
-            }
+        if self.config_path.is_none() {
+            return Ok(());
         }
-        Ok(())
+        self.persist_required(config)
+    }
+
+    pub fn persist_required(&self, config: &crate::config::ZnetConfig) -> NetResult<()> {
+        let path = self
+            .config_path
+            .as_ref()
+            .ok_or_else(|| NetError::Config("persistence requires config_path".into()))?;
+        let override_value = { self.inner.lock().unwrap().auto_takeover_override };
+        if let Some(auto_takeover) = override_value {
+            let mut to_save = config.clone();
+            to_save.daemon.auto_takeover = auto_takeover;
+            to_save.save_atomic(path)
+        } else {
+            config.save_atomic(path)
+        }
     }
 
     /// 轻量持久化 `daemon.auto_takeover` 开关，不重建 `Runtime` 也不重编译规则表。
@@ -960,6 +989,28 @@ impl DaemonState {
         Ok(inner.phase)
     }
 
+    pub(crate) fn update_remote_config(
+        &self,
+        edit: impl FnOnce(&mut crate::config::ZnetConfig) -> NetResult<()>,
+    ) -> NetResult<()> {
+        let _guard = self.mutation.lock().unwrap();
+        if self.config_path.is_none() {
+            return Err(NetError::Config("persistence requires config_path".into()));
+        }
+        let runtime = self
+            .runtime()
+            .ok_or_else(|| NetError::Config("runtime required".into()))?;
+        let mut config = runtime.config().clone();
+        edit(&mut config)?;
+        let changed = config.daemon.remote_control != runtime.config().daemon.remote_control;
+        // apply_config validates and rebuilds before persist_required, then publishes.
+        self.apply_config(config, true, None)?;
+        if changed {
+            self.set_remote_control_status(false, None);
+        }
+        self.notify_remote_control_changed();
+        Ok(())
+    }
     pub fn update_config<F>(&self, scene: Option<&str>, edit: F) -> NetResult<ReloadOutcome>
     where
         F: FnOnce(&mut crate::config::ZnetConfig) -> NetResult<()>,
@@ -971,6 +1022,22 @@ impl DaemonState {
         let mut config = runtime.config().clone();
         let prev_auto_takeover = config.daemon.auto_takeover;
         edit(&mut config)?;
+        for exit in &config.daemon.shared_exits {
+            if [
+                znet_core::DEFAULT_REMOTE_CONTROL_PORT,
+                config.daemon.remote_control.port,
+            ]
+            .contains(&exit.port)
+                && !runtime
+                    .config()
+                    .daemon
+                    .shared_exits
+                    .iter()
+                    .any(|old| old.id == exit.id && old.port == exit.port)
+            {
+                return Err(NetError::Config("reserved remote control port".into()));
+            }
+        }
         if config.daemon.auto_takeover != prev_auto_takeover {
             self.inner.lock().unwrap().auto_takeover_override = None;
         }
@@ -1036,6 +1103,17 @@ impl DaemonState {
     where
         F: FnOnce(&mut crate::config::ZnetConfig) -> NetResult<Vec<znet_sub::SubscriptionCache>>,
     {
+        self.update_subscriptions_scoped(crate::api::ControlScope::Local, ids, edit)
+    }
+    pub(crate) fn update_subscriptions_scoped<F>(
+        &self,
+        scope: crate::api::ControlScope,
+        ids: &[String],
+        edit: F,
+    ) -> NetResult<ReloadOutcome>
+    where
+        F: FnOnce(&mut crate::config::ZnetConfig) -> NetResult<Vec<znet_sub::SubscriptionCache>>,
+    {
         let _guard = self.mutation.lock().unwrap();
         let runtime = self
             .runtime()
@@ -1044,7 +1122,34 @@ impl DaemonState {
         if let Some(path) = &self.config_path {
             config.source_path = Some(path.clone());
         }
+        if scope == crate::api::ControlScope::Remote {
+            let protected = |name: &str| ids.iter().any(|id| subscription_matches(name, id));
+            if (self.inner.lock().unwrap().takeover_active
+                && config.default_exit().as_deref().is_some_and(protected))
+                || config
+                    .scenes
+                    .iter()
+                    .chain(config.scene_groups.iter().flat_map(|g| &g.scenes))
+                    .any(|s| protected(&s.outbound))
+                || config
+                    .subscriptions
+                    .iter()
+                    .any(|s| ids.contains(&s.id) && s.import_rules)
+            {
+                return Err(NetError::Config(
+                    "subscription protected by local routing policy".into(),
+                ));
+            }
+        }
         let caches = edit(&mut config)?;
+        if scope == crate::api::ControlScope::Remote {
+            for sub in config.subscriptions.iter().filter(|s| ids.contains(&s.id)) {
+                if sub.import_rules {
+                    return Err(NetError::Config("remote rule import forbidden".into()));
+                }
+                crate::subscriptions::validate_url(&sub.url, &config.network)?;
+            }
+        }
         let dir = config.subscription_cache_dir();
         let mut backups = Vec::new();
         let removed: Vec<_> = ids
@@ -1304,6 +1409,7 @@ impl DaemonState {
         let mut inner = self.inner.lock().unwrap();
         let table = OverlayRoutes::from_peers(&peers, virtual_ipv4);
         inner.routes = table.sorted();
+        inner.peers_at = Some(std::time::Instant::now());
         inner.peers = peers;
         inner.virtual_ipv4 = virtual_ipv4;
     }
@@ -1386,6 +1492,9 @@ impl DaemonState {
     /// 记录 EasyTier 子进程状态（后台 supervisor 维护）。
     pub fn set_overlay_status(&self, running: bool, error: Option<String>) {
         let mut inner = self.inner.lock().unwrap();
+        if !running {
+            inner.peers_at = None;
+        }
         inner.overlay_running = running;
         inner.overlay_error = error;
     }
@@ -1401,6 +1510,7 @@ impl DaemonState {
             table.insert(route);
         }
         inner.routes = table.sorted();
+        inner.peers_at = Some(std::time::Instant::now());
         inner.peers = peers;
     }
 
@@ -1673,28 +1783,125 @@ impl DaemonState {
         inner.speedtest_listen_error = error;
     }
 
-    /// 生成 `status` 报告。
+    pub fn remote_snapshot_valid(&self) -> bool {
+        Self::fresh_snapshot(&self.inner.lock().unwrap())
+    }
+    fn fresh_snapshot(inner: &Inner) -> bool {
+        inner.overlay_running
+            && inner
+                .peers_at
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(10))
+    }
+    pub fn remote_peer_online(&self, ip: std::net::IpAddr) -> bool {
+        let inner = self.inner.lock().unwrap();
+        Self::fresh_snapshot(&inner)
+            && inner.virtual_ipv4.is_none_or(|local| local.addr() != ip)
+            && inner.peers.iter().any(|p| p.vip == Some(ip))
+    }
+    pub fn remote_control_running(&self) -> bool {
+        self.inner.lock().unwrap().remote_control_running
+    }
+
+    pub fn remote_control_error(&self) -> Option<String> {
+        self.inner.lock().unwrap().remote_control_error.clone()
+    }
+
+    pub fn set_remote_control_status(&self, running: bool, error: Option<String>) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.remote_control_running = running;
+        // 外部错误可能带有连接参数，避免将密钥带入本地状态。
+        inner.remote_control_error = error.map(|message| {
+            if message
+                .as_bytes()
+                .split(|b| !b.is_ascii_hexdigit())
+                .any(|part| part.len() >= 64)
+            {
+                "[REDACTED]".to_owned()
+            } else {
+                message
+            }
+        });
+    }
+
+    pub fn remote_control_notify(&self) -> Arc<tokio::sync::Notify> {
+        self.remote_control_notify.clone()
+    }
+
+    pub fn notify_remote_control_changed(&self) {
+        self.remote_control_notify.notify_one();
+    }
+
+    fn platform() -> &'static str {
+        if cfg!(windows) {
+            "windows-wintun"
+        } else if cfg!(target_os = "macos") {
+            "macos-utun"
+        } else if cfg!(target_os = "linux") {
+            "linux-headless"
+        } else {
+            "generic"
+        }
+    }
+
+    /// 远程视图选取能力、版本及脱敏后的共享出口/ACL 运维字段（绝不含 remote_control 或明文凭据）。
+    pub fn remote_status(&self) -> serde_json::Value {
+        let local = self.status();
+        serde_json::json!({
+            "headless": cfg!(target_os = "linux"),
+            "platform": Self::platform(),
+            "can_remote_apply": cfg!(target_os = "linux"),
+            "version": znet_updater::VERSION,
+            "phase": local.phase,
+            "network_name": local.network_name,
+            "virtual_ipv4": local.virtual_ipv4,
+            "overlay_running": local.overlay_running,
+            "shared_exits": local.shared_exits,
+            "shared_exit_status": local.shared_exit_status,
+            "sharing_acl": local.sharing_acl,
+            "discovery_running": local.discovery_running,
+            "discovery_error": local.discovery_error,
+        })
+    }
+
+    pub fn remote_update_status(&self) -> serde_json::Value {
+        let update = self.updater.snapshot();
+        serde_json::json!({
+            "state": update.state,
+            "current_version": update.current_version,
+            "downloaded": update.downloaded,
+            "total": update.total,
+            "platform": update.platform,
+            "signature_verified": update.signature_verified,
+            "signature_present": update.signature_present,
+            "last_check": update.last_check,
+        })
+    }
+
+    /// 生成本地 `status` 报告。
     pub fn status(&self) -> StatusReport {
         let connections = self.registry.len();
         let runtime = self.runtime();
         let scene_groups = self.scene_groups(false, false);
         let inner = self.inner.lock().unwrap();
+        let remote = runtime.as_ref().map(|r| &r.config().daemon.remote_control);
         let mut report = StatusReport {
+            remote_control: Some(RemoteControlStatus {
+                enabled: remote.is_some_and(|c| c.enabled),
+                running: inner.remote_control_running,
+                port: remote.map_or(znet_core::DEFAULT_REMOTE_CONTROL_PORT, |c| c.port),
+                allowed_peers: remote.map(|c| c.allowed_peers.clone()).unwrap_or_default(),
+                max_sharing_peers: remote
+                    .map(|c| c.max_sharing_peers.clone())
+                    .unwrap_or_default(),
+                has_secret: remote.is_some_and(|c| !c.secret.is_empty()),
+                error: inner.remote_control_error.clone(),
+            }),
             diagnostics: None,
             phase: inner.phase,
             tun: inner.tun.clone(),
             virtual_ipv4: inner.virtual_ipv4.map(|net| net.to_string()),
             overlay_wired: crate::OVERLAY_NATIVE_WIRED,
-            platform: if cfg!(windows) {
-                "windows-wintun"
-            } else if cfg!(target_os = "macos") {
-                "macos-utun"
-            } else if cfg!(target_os = "linux") {
-                "linux-headless"
-            } else {
-                "generic"
-            }
-            .to_owned(),
+            platform: Self::platform().to_owned(),
             tun_available: inner.tun_available,
             exit: inner.exit.clone(),
             peers: inner.peers.clone(),
@@ -2052,11 +2259,69 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn remote_control_notification_is_independent() {
+        let state = DaemonState::new();
+        let notify = state.remote_control_notify();
+        state.notify_remote_control_changed();
+        tokio::time::timeout(std::time::Duration::from_secs(1), notify.notified())
+            .await
+            .unwrap();
+        state.set_remote_control_status(true, None);
+        assert!(state.remote_control_running());
+        assert!(state.status().remote_control.unwrap().running);
+    }
+
+    #[test]
+    fn remote_control_status_views_and_required_persistence() {
+        let mut config =
+            crate::config::ZnetConfig::parse(include_str!("../../../examples/znet.example.toml"))
+                .unwrap();
+        config.daemon.remote_control.secret = "ab".repeat(32);
+        config.daemon.remote_control.allowed_peers = vec![net("10.0.0.7/32")];
+        let runtime = crate::runtime::Runtime::build(
+            config.clone(),
+            Arc::new(znet_transport::MockTransport::new()),
+        )
+        .unwrap();
+        let state = DaemonState::new().with_runtime(Arc::new(runtime));
+        state.set_remote_control_status(false, Some(config.daemon.remote_control.secret.clone()));
+        assert_eq!(state.remote_control_error().as_deref(), Some("[REDACTED]"));
+        assert!(state.persist_required(&config).is_err());
+        state.set_remote_control_status(false, Some("waiting".into()));
+        assert_eq!(state.remote_control_error().as_deref(), Some("waiting"));
+        let local = serde_json::to_value(state.status()).unwrap();
+        assert!(!local
+            .to_string()
+            .contains(&config.daemon.remote_control.secret));
+        assert_eq!(local["remote_control"]["has_secret"], true);
+        assert_eq!(local["remote_control"]["allowed_peers"][0], "10.0.0.7/32");
+        assert_eq!(local["remote_control"]["error"], "waiting");
+        let remote = state.remote_status();
+        assert_eq!(remote["can_remote_apply"], cfg!(target_os = "linux"));
+        assert_eq!(remote["platform"], local["platform"]);
+        assert!(remote["headless"].is_boolean());
+        assert!(remote.get("shared_exits").is_some());
+        assert!(remote.get("sharing_acl").is_some());
+        for view in [remote, state.remote_update_status()] {
+            for key in [
+                "remote_control",
+                "secret",
+                "path",
+                "10.0.0.7",
+            ] {
+                assert!(!view.to_string().contains(key));
+            }
+        }
+    }
+
     #[test]
     fn reload_preserves_all_host_settings_before_validation() {
         let mut config =
             crate::config::ZnetConfig::parse(include_str!("../../../examples/znet.example.toml"))
                 .unwrap();
+        config.daemon.remote_control.secret = "ab".repeat(32);
+        config.daemon.remote_control.allowed_peers = vec![net("10.0.0.7/32")];
         config.daemon.easytier_bin = Some("trusted/core".into());
         config.daemon.socket = Some("trusted/control".into());
         config.daemon.easytier_socks5_port = Some(17782);
@@ -2070,6 +2335,7 @@ mod tests {
         )
         .unwrap();
         let state = DaemonState::new().with_runtime(Arc::new(runtime));
+        config.daemon.remote_control = Default::default();
         config.daemon.easytier_bin = Some("other/core".into());
         config.daemon.socket = None;
         config.daemon.easytier_socks5_port = Some(0);

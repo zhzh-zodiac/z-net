@@ -23,8 +23,8 @@ pub mod client;
 pub mod render;
 pub mod update;
 
-use znet_core::NetResult;
-use znet_daemon::api::Request;
+use znet_core::{NetError, NetResult};
+use znet_daemon::api::{Request, Response};
 
 pub use args::{parse_args, parse_env, Command, Parsed, UsageError, USAGE};
 pub use client::{BenchReport, Client};
@@ -80,6 +80,7 @@ fn timeout_for(command: &Command) -> Option<std::time::Duration> {
         // `--json <cmd>` 只是换输出格式，超时策略必须跟着内层命令走。
         Command::Json(inner) => timeout_for(inner),
         Command::Sub { .. } | Command::SubImportFile { .. } => Some(SUBSCRIPTION_TIMEOUT),
+        Command::ShareDiscover { .. } => Some(std::time::Duration::from_secs(10)),
         Command::UrlTest { .. } => Some(URLTEST_TIMEOUT),
         Command::ResetNetwork { .. } => Some(std::time::Duration::from_secs(15)),
         _ => None,
@@ -93,7 +94,21 @@ pub fn request_for(command: &Command) -> Option<Request> {
         Command::Sub { request } => serde_json::from_str(request).ok(),
         Command::SubImportFile { .. } => None,
         Command::Json(command) => request_for(command),
-        Command::Status | Command::ShareList => Some(Request::Status),
+        Command::RemoteControlInit {
+            peers,
+            port,
+            rotate,
+            ..
+        } => Some(Request::RemoteControlInit {
+            allowed_peers: peers.allowed_peers.clone(),
+            max_sharing_peers: (!peers.max_sharing_peers.is_empty())
+                .then(|| peers.max_sharing_peers.clone()),
+            port: *port,
+            rotate: *rotate,
+        }),
+        Command::Status | Command::RemoteControlStatus | Command::ShareList => {
+            Some(Request::Status)
+        }
         Command::Diagnostics { limit, alert_id } => Some(Request::Diagnostics {
             limit: *limit,
             alert_id: alert_id.clone(),
@@ -215,11 +230,120 @@ pub fn request_for(command: &Command) -> Option<Request> {
     }
 }
 
+fn generate_remote_secret() -> NetResult<String> {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        let mut bytes = [0u8; 32];
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    }
+    #[cfg(windows)]
+    {
+        let output = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command",
+                "$ErrorActionPreference = 'Stop'; $b = New-Object byte[] 32; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); [BitConverter]::ToString($b).Replace('-', '').ToLowerInvariant()"])
+            .output()?;
+        let key = String::from_utf8_lossy(&output.stdout);
+        let key = key.trim();
+        if output.status.success() && key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Ok(key.to_owned());
+        }
+        Err(NetError::Config("key generation failed".into()))
+    }
+    #[cfg(not(any(unix, windows)))]
+    Err(NetError::Config("no secure random source".into()))
+}
+
+fn init_offline(path: Option<&std::path::Path>, request: Request) -> NetResult<Response> {
+    use znet_daemon::config::{ConfigFileLock, ZnetConfig};
+    let Request::RemoteControlInit {
+        allowed_peers,
+        port,
+        max_sharing_peers,
+        rotate,
+    } = request
+    else {
+        return Err(NetError::Config(
+            "offline mode requires remote-control init".into(),
+        ));
+    };
+    let path = path
+        .or_else(|| {
+            let default = std::path::Path::new("/etc/znet/znet.toml");
+            (cfg!(target_os = "linux") && default.is_file()).then_some(default)
+        })
+        .ok_or_else(|| {
+            NetError::Config("daemon unavailable; offline init requires --config <path>".into())
+        })?;
+    let lock = ConfigFileLock::acquire(path)?;
+    let mut config = ZnetConfig::load(path)?;
+    let r = &mut config.daemon.remote_control;
+    r.enabled = true;
+    r.allowed_peers = allowed_peers;
+    if let Some(port) = port {
+        r.port = port;
+    }
+    if let Some(max) = max_sharing_peers {
+        r.max_sharing_peers = max;
+    }
+    if config
+        .daemon
+        .shared_exits
+        .iter()
+        .any(|exit| exit.enabled && exit.port == r.port)
+    {
+        return Err(NetError::Config("occupied remote control port".into()));
+    }
+    let mut data = serde_json::json!({"saved":true,"offline":true,"remote_control":{
+        "port":r.port,"enabled":true,"running":false,"has_secret":true,
+        "allowed_peers":r.allowed_peers,"max_sharing_peers":r.max_sharing_peers
+    }});
+    if rotate || r.secret.is_empty() {
+        r.secret = generate_remote_secret()?;
+        data["secret"] = serde_json::json!(r.secret);
+    }
+    config.validate()?;
+    lock.save_atomic(&config)?;
+    Ok(Response::ok(data))
+}
+
 /// 执行一条已解析的命令。
 ///
 /// 连接 / 协议失败返回 `Err`（进程退出码 1）；daemon 语义失败（`ok=false`）
 /// 返回 `Ok(Outcome { success: false })`，文本里带 daemon 的原始错误。
 pub fn run(parsed: &Parsed) -> NetResult<Outcome> {
+    let command = match &parsed.command {
+        Command::Json(inner) => inner.as_ref(),
+        other => other,
+    };
+    if matches!(
+        command,
+        Command::RemoteControlInit { .. } | Command::RemoteControlStatus
+    ) {
+        let client = Client::new(resolve_socket_path(parsed.socket.as_ref()));
+        let response = match command {
+            Command::RemoteControlInit { config, .. } => {
+                let request = request_for(command).expect("remote-control init RPC");
+                match client.call_if_running(&request)? {
+                    Some(response) => response,
+                    None => init_offline(config.as_deref(), request)?,
+                }
+            }
+            _ => client.call(&Request::Status)?,
+        };
+        let success = response.is_ok()
+            && (!matches!(command, Command::RemoteControlStatus)
+                || response
+                    .data
+                    .as_ref()
+                    .is_some_and(|d| d["remote_control"].is_object()));
+        return Ok(Outcome {
+            text: render(&parsed.command, &response),
+            success,
+        });
+    }
     if let Command::Update {
         action,
         yes,
@@ -560,6 +684,178 @@ mod tests {
                 }
             }
         })
+    }
+
+    #[test]
+    fn discovery_timeout_includes_json() {
+        let command = Command::ShareDiscover {
+            peer: "::1".parse().unwrap(),
+        };
+        let budget = Some(std::time::Duration::from_secs(10));
+        assert_eq!(timeout_for(&command), budget);
+        assert_eq!(timeout_for(&Command::Json(Box::new(command))), budget);
+    }
+
+    const EXAMPLE: &str = include_str!("../../../examples/znet.linux-exit.example.toml");
+
+    fn remote_init(socket: &Path, config: &Path, extra: &[&str]) -> Parsed {
+        parse_args(
+            [
+                "--socket",
+                socket.to_str().unwrap(),
+                "remote-control",
+                "init",
+                "--allow",
+                "10.144.0.2",
+                "--config",
+                config.to_str().unwrap(),
+            ]
+            .into_iter()
+            .chain(extra.iter().copied()),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn offline_init_locks_preserves_and_rotates() {
+        use std::os::unix::fs::PermissionsExt;
+        use znet_daemon::config::{ConfigFileLock, ZnetConfig};
+        let socket = socket_path("off");
+        let path = socket.with_extension("toml");
+        std::fs::write(&path, EXAMPLE).unwrap();
+        let init = remote_init(
+            &socket,
+            &path,
+            &["--port", "12345", "--max-sharing", "10.144.0.0/24"],
+        );
+        let lock = ConfigFileLock::acquire(&path).unwrap();
+        assert!(run(&init).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), EXAMPLE);
+        drop(lock);
+        let first = run(&init).unwrap();
+        let read = || {
+            ZnetConfig::load_validated(&path)
+                .unwrap()
+                .daemon
+                .remote_control
+        };
+        let r = read();
+        assert!(
+            r.enabled && r.secret.len() == 64 && r.secret.bytes().all(|b| b.is_ascii_hexdigit())
+        );
+        assert!(first.text.contains(&r.secret) && first.text.contains("offline=true"));
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        drop(bind_daemon(&socket)); // 残留 socket 返回 ConnectionRefused。
+        let second = run(&remote_init(&socket, &path, &["--json"])).unwrap();
+        assert!(!second.text.contains(&r.secret));
+        assert_eq!(read(), r);
+        let rotated = run(&remote_init(&socket, &path, &["--rotate"])).unwrap();
+        assert_ne!(read().secret, r.secret);
+        assert!(rotated.text.contains(&read().secret));
+        for file in [socket, path.with_extension("toml.lock"), path] {
+            std::fs::remove_file(file).unwrap();
+        }
+    }
+
+    #[test]
+    fn online_init_never_overwrites_local_file() {
+        let socket = socket_path("rpc");
+        let path = socket.with_extension("toml");
+        std::fs::write(&path, EXAMPLE).unwrap();
+        let init = remote_init(&socket, &path, &["--json"]);
+        let listener = bind_daemon(&socket);
+        let task = std::thread::spawn(move || {
+            for response in [
+                Response::ok(
+                    serde_json::json!({"saved":true,"remote_control":{"running":false},"secret":"fresh"}),
+                ),
+                Response::err("authentication failed"),
+                Response::err("unknown variant remote-control-init"),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                assert!(matches!(
+                    api::decode_request(&line).unwrap(),
+                    Request::RemoteControlInit {
+                        port: None,
+                        max_sharing_peers: None,
+                        rotate: false,
+                        ..
+                    }
+                ));
+                stream
+                    .write_all(api::encode_response(&response).unwrap().as_bytes())
+                    .unwrap();
+            }
+        });
+        let result = run(&init).unwrap();
+        assert!(result.success && result.text.contains("fresh"));
+        for _ in 0..2 {
+            assert!(!run(&init).unwrap().success);
+        }
+        task.join().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), EXAMPLE);
+        assert!(!path.with_extension("toml.lock").exists());
+        for file in [socket, path] {
+            std::fs::remove_file(file).unwrap();
+        }
+    }
+
+    #[test]
+    fn remote_status_uses_local_status_and_rejects_missing_summary() {
+        let socket = socket_path("rc");
+        let listener = bind_daemon(&socket);
+        let task = std::thread::spawn(move || {
+            for data in [
+                serde_json::json!({"remote_control":{"port":10798,"secret":"hidden"}}),
+                serde_json::json!({}),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                assert!(matches!(
+                    api::decode_request(&line).unwrap(),
+                    Request::Status
+                ));
+                stream
+                    .write_all(
+                        api::encode_response(&Response::ok(data))
+                            .unwrap()
+                            .as_bytes(),
+                    )
+                    .unwrap();
+            }
+        });
+        let cmd = parse_args([
+            "--socket",
+            socket.to_str().unwrap(),
+            "--json",
+            "remote-control",
+            "status",
+        ])
+        .unwrap();
+        let result = run(&cmd).unwrap();
+        assert!(result.success && result.text.contains("10798") && !result.text.contains("hidden"));
+        assert!(!run(&cmd).unwrap().success);
+        task.join().unwrap();
+        std::fs::remove_file(socket).unwrap();
+    }
+
+    #[test]
+    fn connected_timeout_is_not_offline() {
+        let socket = socket_path("slow");
+        let _listener = bind_daemon(&socket);
+        let client = Client::new(&socket).with_timeout(std::time::Duration::from_millis(40));
+        let request = request_for(&remote_init(&socket, Path::new("unused"), &[]).command).unwrap();
+        assert!(matches!(
+            client.call_if_running(&request),
+            Err(NetError::Timeout(_))
+        ));
+        std::fs::remove_file(socket).unwrap();
     }
 
     #[test]

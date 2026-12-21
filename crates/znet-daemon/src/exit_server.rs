@@ -683,9 +683,15 @@ pub struct AdvertisedExit {
 }
 
 #[derive(Serialize, Deserialize)]
-struct ExitCatalog {
-    hostname: String,
-    exits: Vec<DiscoveredPeerExit>,
+pub struct ExitCatalog {
+    pub hostname: String,
+    pub exits: Vec<DiscoveredPeerExit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_control_port: Option<u16>,
+}
+pub struct RemoteControlDiscoveryInfo {
+    pub port: u16,
+    pub allowed_peers: Vec<ipnet::IpNet>,
 }
 
 /// 对外广告发现目录。
@@ -694,6 +700,7 @@ struct ExitCatalog {
 /// 每个请求都基于当前两者重新过滤 ACL、重算 UDP 能力，因此失败的端口不会出现，
 /// 订阅组切换节点后 `udp` 标记也会立刻跟上。
 pub async fn serve_discovery(
+    remote: Arc<RwLock<Option<RemoteControlDiscoveryInfo>>>,
     mut listener: BoxStreamAcceptor,
     hostname: String,
     exits: Arc<RwLock<Vec<AdvertisedExit>>>,
@@ -723,6 +730,7 @@ pub async fn serve_discovery(
                 })
                 .collect();
             ExitCatalog {
+ remote_control_port:remote.read().unwrap().as_ref().filter(|info|matches!(&peer_addr,Target::Ip(a) if info.allowed_peers.iter().any(|n|n.contains(&a.ip())))).map(|info|info.port),
                 hostname: hostname.clone(),
                 exits,
             }
@@ -744,7 +752,7 @@ pub async fn discover_peer_exits(
     transport: &dyn Transport,
     peer_vip: IpAddr,
     timeout: Duration,
-) -> io::Result<Vec<DiscoveredPeerExit>> {
+) -> io::Result<ExitCatalog> {
     tokio::time::timeout(timeout, async {
         let mut conn = transport
             .dial(Endpoint::overlay(peer_vip, DEFAULT_EXIT_DISCOVERY_PORT))
@@ -763,7 +771,7 @@ pub async fn discover_peer_exits(
             bytes.push(byte[0]);
         }
         let catalog: ExitCatalog = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-        Ok(catalog.exits)
+        Ok(catalog)
     })
     .await
     .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
@@ -1661,6 +1669,7 @@ mod tests {
             )
             .await;
             let task = tokio::spawn(serve_discovery(
+                Default::default(),
                 listener,
                 "node".into(),
                 active.clone(),
@@ -1669,7 +1678,8 @@ mod tests {
             assert_eq!(
                 discover_peer_exits(&mesh, vip, Duration::from_secs(2))
                     .await
-                    .unwrap(),
+                    .unwrap()
+                    .exits,
                 expected,
             );
             task.abort();
@@ -1686,8 +1696,7 @@ mod tests {
         let router = test_router(direct);
         let mut http = LineRouter::new();
         http.insert("direct", Line::http(transport, Endpoint::loopback(8080)));
-        let http_router: Arc<ExitRouter> =
-            Arc::new(ExitRouter::new(Arc::new(http), vec![], &[]));
+        let http_router: Arc<ExitRouter> = Arc::new(ExitRouter::new(Arc::new(http), vec![], &[]));
         let exit = |id: &str, port: u16| AdvertisedExit {
             exit: DiscoveredPeerExit {
                 id: id.into(),
@@ -1710,26 +1719,55 @@ mod tests {
             peer,
         )
         .await;
+        let remote = Arc::new(RwLock::new(Some(RemoteControlDiscoveryInfo {
+            port: 10798,
+            allowed_peers: vec![peer.into()],
+        })));
         let task = tokio::spawn(serve_discovery(
+            remote.clone(),
             listener,
             "node".into(),
             active.clone(),
             router.clone(),
         ));
+        let catalog = discover_peer_exits(&mesh, vip, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(catalog.remote_control_port, Some(10798));
+        remote
+            .write()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .allowed_peers
+            .clear();
+        let denied = discover_peer_exits(&mesh, vip, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(serde_json::to_value(&denied)
+            .unwrap()
+            .get("remote_control_port")
+            .is_none());
+        *remote.write().unwrap() = None;
+        let legacy: ExitCatalog =
+            serde_json::from_slice(br#"{"hostname":"node","exits":[]}"#).unwrap();
+        assert_eq!(legacy.remote_control_port, None);
 
         // 活跃列表新增出口后无需重启任务即可在下一个请求里出现；udp 按最新路由重算。
         let expected_second = with_udp(&second, true);
         assert_eq!(
             discover_peer_exits(&mesh, vip, Duration::from_secs(2))
                 .await
-                .unwrap(),
+                .unwrap()
+                .exits,
             vec![with_udp(&first, true)]
         );
         active.write().unwrap().push(second.clone());
         assert_eq!(
             discover_peer_exits(&mesh, vip, Duration::from_secs(2))
                 .await
-                .unwrap(),
+                .unwrap()
+                .exits,
             vec![with_udp(&first, true), expected_second]
         );
 
@@ -1738,7 +1776,8 @@ mod tests {
         assert_eq!(
             discover_peer_exits(&mesh, vip, Duration::from_secs(2))
                 .await
-                .unwrap(),
+                .unwrap()
+                .exits,
             vec![with_udp(&first, false), with_udp(&second, false)]
         );
         task.abort();
@@ -1813,6 +1852,7 @@ mod tests {
                 acl: shared_exit_acl(Some(&global_acl), &exit.allowed_peers),
             };
             let discovery = tokio::spawn(serve_discovery(
+                Default::default(),
                 MeshPeerAcceptor::listen(
                     &mesh,
                     SocketAddr::new(vip, DEFAULT_EXIT_DISCOVERY_PORT),
@@ -1832,7 +1872,7 @@ mod tests {
             let catalog = discover_peer_exits(mesh.as_ref(), vip, Duration::from_secs(1))
                 .await
                 .unwrap();
-            assert!(catalog.is_empty());
+            assert!(catalog.exits.is_empty());
             let proxy_addr = SocketAddr::new(vip, exit.port);
             let mut client = mesh.0.dial_addr(proxy_addr).await.unwrap();
             // The ACL closes the TCP stream before SOCKS5 negotiation.
