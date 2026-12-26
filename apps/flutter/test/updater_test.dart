@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -14,6 +15,7 @@ class _InstalledService extends MockDaemonClient {
   bool upgraded = false;
   int checks = 0;
   int downloads = 0;
+  Completer<void>? nextStatus;
 
   @override
   Future<Map<String, dynamic>> updateDownload({String? platform}) {
@@ -31,6 +33,8 @@ class _InstalledService extends MockDaemonClient {
       result['state'] = 'available';
       result['manifest'] = {'channel': 'beta', 'version': '99.0.0-beta.1'};
     }
+    nextStatus?.complete();
+    nextStatus = null;
     return result;
   }
 
@@ -103,11 +107,23 @@ void main() {
       expect(find.textContaining('请先升级后台服务'), findsNothing);
       final download = find.byKey(const Key('update-download'));
       expect(download, findsOneWidget);
+
+      Future<void> tapDownload() async {
+        await t.ensureVisible(download);
+        // Windows checks for unins000.exe before requesting the service status.
+        // Wait for that request since pumpAndSettle cannot drive real file I/O.
+        await t.runAsync(() async {
+          final status = Completer<void>();
+          client.nextStatus = status;
+          await t.tap(download);
+          await status.future.timeout(const Duration(seconds: 5));
+        });
+        await t.pumpAndSettle();
+      }
+
       // Swap the service after the stable offer but before the next poll.
       client.upgraded = false;
-      await t.ensureVisible(download);
-      await t.tap(download);
-      await t.pumpAndSettle();
+      await tapDownload();
       expect(client.downloads, 0);
       expect(find.text('需升级后台'), findsOneWidget);
       expect(download, findsNothing);
@@ -115,9 +131,7 @@ void main() {
       await t.ensureVisible(check);
       await t.tap(check);
       await t.pumpAndSettle();
-      await t.ensureVisible(download);
-      await t.tap(download);
-      await t.pumpAndSettle();
+      await tapDownload();
       expect(client.downloads, 1);
       expect(find.byKey(const Key('update-install')), findsOneWidget);
     },
