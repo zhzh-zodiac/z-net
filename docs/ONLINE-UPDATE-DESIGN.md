@@ -7,7 +7,7 @@
 
 ## 1. 已确认的产品与工程决策
 
-1. **发布源**：默认使用公开仓库 `Alioth-AI/z-net` 的 GitHub Releases（`https://github.com/Alioth-AI/z-net/releases/latest/download/latest.json`），并在 `[update]` 配置中预留 `feed_url` 与 `fallback_urls` 镜像扩展口。
+1. **发布源**使用 `zhzh-zodiac/z-net` 的 GitHub Releases。客户端仅检查稳定版 [latest.json](https://github.com/zhzh-zodiac/z-net/releases/latest/download/latest.json)。命令行显式指定 Beta 时读取 [beta.json](https://github.com/zhzh-zodiac/z-net/releases/download/beta/beta.json)。旧配置中的官方地址在加载时自动迁移。
 2. **桌面端触发策略**：默认「**自动静默检查 + 横幅/弹窗提示，用户点击后再下载并安装**」；不自动静默重启或打断当前网络会话。
 3. **Linux 节点更新模式**：以手动执行 `znet-cli update check` / `znet-cli update apply` 为主，内置备份、原子替换、重启健康检查与失败自动回滚。
 4. **macOS 签名现状**：短期内维持 ad-hoc 签名（`codesign --force --deep --sign -`），采用轻量自研 `.tar.gz` 原子替换 `z-net.app` 方案（清理 `com.apple.quarantine` 后重启，再复用现有 `isMacosHelperOutdated` 引导升级 root helper）。
@@ -50,9 +50,9 @@ crates/znet-updater/
     - **Windows 便携版**：detached 拉起 PowerShell 辅助脚本，等待当前 `z-net.exe` PID 退出 → 解压覆盖安装目录 → 重新启动 `z-net.exe`。
     - **macOS**：校验下载的 `.tar.gz` 含 `z-net.app/Contents/MacOS/znetd`，解压到暂存目录并清除 `com.apple.quarantine`，detached 拉起 shell 辅助脚本（不可写时经 `osascript ... with administrator privileges` 提权）：等待当前 PID 退出 → 备份旧 `.app` 为 `.bak` → 原子 `mv` 新 `.app` → `open -n` 重启新 App → 清理 `.bak`（失败自动回滚 `.bak`）。
   - `app.dart` + `pages/settings_page.dart`：
-    - 启动 5 秒后若 `auto_check == true` 且超过冷却周期则静默调用 `update-check`。
+    - 启动 5 秒后读取后台更新状态。自动和手动检查都先确认后台使用源仓库的稳定版，旧服务不满足条件时提示升级后台。开启自动检查且超过冷却周期后静默调用 `update-check`。
     - 发现新版本且未被忽略时，在主界面顶部展示非侵入式「新版本可用」横幅，并提供「查看详情 / 立即更新」「忽略此版本」。
-    - 设置页新增「软件更新」卡片：展示当前版本（App + Daemon）、检查更新按钮、通道切换（`stable` / `beta`）、自定义镜像源 `feed_url`、自动检查开关、下载进度条与「重启并安装」按钮。
+    - 设置页的「软件更新」卡片展示当前版本、检查更新按钮、自动检查开关、下载进度条与「重启并安装」按钮。暂时隐藏更新通道选择。
     - 新版启动后，复用现有 `DaemonLauncher.isServiceOutdated()` 检测后台特权服务是否需要一键同步升级。
 
 ---
@@ -78,22 +78,22 @@ crates/znet-updater/
   "notes": "Release notes markdown...",
   "platforms": {
     "macos-arm64": {
-      "url": "https://github.com/Alioth-AI/z-net/releases/download/v0.0.15/z-net-v0.0.15-macos-arm64.tar.gz",
+      "url": "https://github.com/zhzh-zodiac/z-net/releases/download/v0.0.15/z-net-v0.0.15-macos-arm64.tar.gz",
       "sha256": "<64-char lowercase hex>",
       "size": 12345678
     },
     "windows-x64-installer": {
-      "url": "https://github.com/Alioth-AI/z-net/releases/download/v0.0.15/z-net-v0.0.15-windows-x64-setup.exe",
+      "url": "https://github.com/zhzh-zodiac/z-net/releases/download/v0.0.15/z-net-v0.0.15-windows-x64-setup.exe",
       "sha256": "<64-char lowercase hex>",
       "size": 12345678
     },
     "windows-x64-portable": {
-      "url": "https://github.com/Alioth-AI/z-net/releases/download/v0.0.15/z-net-v0.0.15-windows-x64.zip",
+      "url": "https://github.com/zhzh-zodiac/z-net/releases/download/v0.0.15/z-net-v0.0.15-windows-x64.zip",
       "sha256": "<64-char lowercase hex>",
       "size": 12345678
     },
     "linux-x86_64": {
-      "url": "https://github.com/Alioth-AI/z-net/releases/download/v0.0.15/z-net-v0.0.15-linux-x86_64.tar.gz",
+      "url": "https://github.com/zhzh-zodiac/z-net/releases/download/v0.0.15/z-net-v0.0.15-linux-x86_64.tar.gz",
       "sha256": "<64-char lowercase hex>",
       "size": 12345678
     }
@@ -102,13 +102,10 @@ crates/znet-updater/
 ```
 
 ### 3.3 安全校验策略
-1. **Ed25519 签名校验**：
-   - 若编译期注入了 `ZNET_UPDATER_PUBLIC_KEY`（32 字节 hex 或 base64），**强制 fail-closed**：必须成功拉取 `latest.json.sig`（64 字节 raw signature 的 base64/hex）并通过 `ring::signature::ED25519` 验签，否则直接拒绝更新。
-   - 若编译期未配置 `ZNET_UPDATER_PUBLIC_KEY`（例如尚未在 GitHub Secrets 配置私钥的首发过渡期），仍允许拉取 `latest.json`（若存在 `.sig` 则提示状态），并**严格校验**：
-     - 仅允许 `https://`；
-     - 默认源下载资产 URL 必须落在允许域名（`github.com` / `objects.githubusercontent.com` / `release-assets.githubusercontent.com`）或与用户显式配置的 `feed_url` 同源；
-     - 下载文件字节大小与 SHA-256 必须与 `latest.json` 声明完全一致；
-     - 严格防降级（`remote > current`）。
+1. **清单验签与下载校验**
+   - 检查更新时读取内置地址的清单和对应的 `.sig` 文件。缺少内置公钥、签名缺失或 Ed25519 验签失败时拒绝更新。
+   - 安装包地址及跳转地址必须使用 HTTPS，并限定在 GitHub 发布资产的允许域名内。
+   - 下载后核对文件大小和 SHA-256，仅允许安装高于当前版本的更新。
 2. **路径穿越防护**：
    - 下载文件名与解压 tar 条目禁止包含 `..`、绝对路径或恶意符号链接。
    - 暂存文件先写 `.part`，校验 SHA-256 通过后再原子 `rename` 为最终文件。
@@ -124,13 +121,13 @@ crates/znet-updater/
    - 支持读取 `ZNET_VERSION` 传给 `flutter build macos --release --dart-define=ZNET_VERSION=...`。
 3. **`scripts/package-windows.ps1`**：
    - 支持读取 `ZNET_VERSION` 传给 `flutter build windows --release --dart-define=ZNET_VERSION=...`。
-4. **`scripts/generate-update-manifest.py`**（新增，仅用 Python 标准库 + 可选 `cryptography` / `openssl` 签名）：
+4. **`scripts/generate-update-manifest.py`** 使用 Python 标准库生成清单，并通过 OpenSSL 签名。
    - 在 CI `release` job 中根据 `release-assets/` 下的产物和 `SHA256SUMS.txt` 生成 `latest.json`（正式版）或 `beta.json`（预发布版）。
-   - 若环境中存在 `ZNET_UPDATER_PRIVATE_KEY`（PEM / hex），自动生成 `latest.json.sig`。
+   - 生成的安装包 URL 指向 `zhzh-zodiac/z-net` 的对应版本标签，发布时使用 `ZNET_UPDATER_PRIVATE_KEY` 生成同名 `.sig` 文件。
 5. **`.github/workflows/release.yml`**：
    - 三端构建均注入 `ZNET_VERSION=${{ steps.meta.outputs.version }}` 与 `ZNET_UPDATER_PUBLIC_KEY=${{ vars.ZNET_UPDATER_PUBLIC_KEY }}`。
    - `build-macos` 除 `.dmg` 外额外产出并上传 `z-net-${ver}-macos-arm64.tar.gz`。
-   - `release` job 调用 `scripts/generate-update-manifest.py`，并将 `latest.json`（及可选 `latest.json.sig`）一并上传到私有仓库与 `Alioth-AI/z-net` 公开仓库。
+   - 发布清单、签名和安装包到源仓库，并为 Beta 通道维护固定的 `beta` 标签。配置 `PUBLIC_RELEASE_PAT` 时还会同步到旧仓库，兼容尚未升级的客户端。
 
 ---
 
@@ -146,7 +143,7 @@ crates/znet-updater/
    - `znet-cli` 参数解析与渲染测试（`update check/status/download/apply`）。
 2. **Flutter 静态检查与测试**（`flutter analyze --no-fatal-infos && flutter test` 全绿）：
    - `UpdateBanner` 显示、点击忽略、下载进度与「重启并安装」交互。
-   - 设置页「软件更新」卡片交互（检查更新、通道切换、镜像源配置）。
+   - 设置页「软件更新」卡片交互（手动与自动检查稳定版、自动检查开关、兼容旧版 Beta 配置）。
    - `updater_applier.dart` 平台脚本生成与路径校验单测。
 3. **脚本与 CI 校验**：
    - 本地运行 `python3 scripts/generate-update-manifest.py` 验证生成的 `latest.json` 格式正确。

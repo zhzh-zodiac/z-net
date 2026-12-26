@@ -262,13 +262,29 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
     return version.isNotEmpty ? version : '${_status['version'] ?? '未知'}';
   }
 
-  Future<void> _pollUpdate({bool startup = false}) async {
+  // The installed service can change while a banner or install dialog is open.
+  bool _acceptUpdateStatus(DaemonClient client, Map<String, dynamic> data) {
+    if (!mounted || client != _client) return false;
+    final supported = usesStableUpdateFeed(data);
+    setState(() {
+      _update = supported
+          ? data
+          : {
+              'config': data['config'],
+              'state': 'service-required',
+              'error': '请先升级后台服务，再检查稳定版更新',
+            };
+    });
+    return supported;
+  }
+
+  Future<void> _pollUpdate({bool startup = false, bool manual = false}) async {
     if (_updatePolling) return;
     _updatePolling = true;
+    final client = _client;
     try {
-      final data = await _client.updateStatus();
-      if (!mounted) return;
-      setState(() => _update = data);
+      final data = await client.updateStatus();
+      if (!_acceptUpdateStatus(client, data)) return;
       final config = data['config'] as Map? ?? {};
       final last = (data['last_check'] as num?)?.toInt() ?? 0;
       final hours = (config['check_interval_hours'] as num?)?.toInt() ?? 24;
@@ -278,16 +294,17 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
       final due = nowSec - last >= hours * 3600;
       final attemptCooldownOk =
           startup || nowSec - _lastAutoCheckAttemptSec >= 3600;
-      if (!busy &&
+      final auto =
           config['enabled'] == true &&
           config['auto_check'] == true &&
           due &&
-          attemptCooldownOk) {
+          attemptCooldownOk;
+      if (!busy && (manual || auto)) {
         _lastAutoCheckAttemptSec = nowSec;
-        await _client.updateCheck();
+        _acceptUpdateStatus(client, await client.updateCheck());
       }
-    } catch (_) {
-      // Older daemons do not expose update commands.
+    } catch (e) {
+      if (manual && mounted && client == _client) _toast('检查更新失败：$e');
     } finally {
       _updatePolling = false;
     }
@@ -303,6 +320,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
   }
 
   Future<void> _downloadUpdate() async {
+    final client = _client;
     String? platform;
     if (Platform.isWindows) {
       platform =
@@ -312,11 +330,18 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
           ? 'windows-x64-installer'
           : 'windows-x64-portable';
     }
-    await _updateAction(() => _client.updateDownload(platform: platform));
+    await _updateAction(() async {
+      final latest = await client.updateStatus();
+      if (_acceptUpdateStatus(client, latest) &&
+          latest['state'] == 'available') {
+        await client.updateDownload(platform: platform);
+      }
+    });
   }
 
   Future<void> _installUpdate() async {
     if (_busy || _installingUpdate) return;
+    final client = _client;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (c) => AlertDialog(
@@ -338,7 +363,8 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
     setState(() => _installingUpdate = true);
     try {
       await _updateAction(() async {
-        final latest = await _client.updateStatus();
+        final latest = await client.updateStatus();
+        if (!_acceptUpdateStatus(client, latest)) return;
         if (latest['state'] != 'ready' || latest['path'] is! String) {
           throw StateError('更新包尚未就绪');
         }
@@ -381,7 +407,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
     appVersion: _appVersion,
     daemonVersion: '${_status['version'] ?? '未知'}',
     status: _update,
-    onCheck: () => _updateAction(() => _client.updateCheck()),
+    onCheck: () => _pollUpdate(manual: true),
     onConfig: (config) => _updateAction(() => _client.updateConfigSet(config)),
     onDownload: _downloadUpdate,
     onInstall: _installUpdate,
@@ -450,6 +476,8 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
     ++_speedtestSeq;
     _demo = useDemo;
     _client = client;
+    _update = {};
+    _lastAutoCheckAttemptSec = 0;
     _resetLatency();
     _resetMetricsClient();
     _speedtestRunningKey = null;
@@ -998,6 +1026,8 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
       _controller?.detach();
       _demo = value;
       _client = value ? widget.demoClient! : widget.client;
+      _update = {};
+      _lastAutoCheckAttemptSec = 0;
       _speedtestRunningKey = null;
       _speedtestResults.clear();
       _resetDiagnostics();

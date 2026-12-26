@@ -16,6 +16,8 @@ import subprocess
 import tempfile
 import urllib.parse
 
+DEFAULT_REPOSITORY = 'zhzh-zodiac/z-net'
+
 SEMVER = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$")
 SUFFIXES = {
     'macos-arm64': '-macos-arm64.tar.gz',
@@ -69,7 +71,7 @@ def sign(data, key):
         return base64.b64encode(result.stdout) + b'\n' 
 
 
-def generate(assets, version, channel=None, repository='Alioth-AI/z-net', notes='', key=''):
+def generate(assets, version, channel=None, repository=DEFAULT_REPOSITORY, notes='', key=''):
     normalized = normalize(version)
     channel = channel or ('beta' if '-' in normalized.split('+')[0] else 'stable')
     if channel not in ('stable', 'beta') or (channel == 'stable' and '-' in normalized.split('+')[0]):
@@ -129,6 +131,10 @@ def self_test():
             target = generate(root, version)
             value = json.loads(target.read_bytes())
             assert len(value['platforms']) == 4 and value['version'] == version[1:]
+            assert target.name == ('beta.json' if '-beta' in version else 'latest.json')
+            for platform, suffix in SUFFIXES.items():
+                expected = f'https://github.com/zhzh-zodiac/z-net/releases/download/{version}/z-net-{version}{suffix}'
+                assert value['platforms'][platform]['url'] == expected
             (root / f'z-net-{version}-macos-arm64.tar.gz').write_bytes(b'tampered')
             try:
                 generate(root, version)
@@ -152,7 +158,7 @@ def main():
     parser.add_argument('--assets', default='release-assets')
     parser.add_argument('--version')
     parser.add_argument('--channel', choices=['stable', 'beta'])
-    parser.add_argument('--repository', default='Alioth-AI/z-net')
+    parser.add_argument('--repository', default=DEFAULT_REPOSITORY)
     parser.add_argument('--notes-file', type=Path)
     args = parser.parse_args()
     if args.self_test or args.version is None:

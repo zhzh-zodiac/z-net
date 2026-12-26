@@ -1,11 +1,128 @@
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:znet_flutter/app.dart';
+import 'package:znet_flutter/daemon_client.dart';
 import 'package:znet_flutter/updater_applier.dart';
 import 'package:znet_flutter/update_widgets.dart';
 import 'package:znet_flutter/mock_daemon_client.dart';
 
+const betaFeed =
+    'https://github.com/zhzh-zodiac/z-net/releases/download/beta/beta.json';
+
+class _InstalledService extends MockDaemonClient {
+  bool upgraded = false;
+  int checks = 0;
+  int downloads = 0;
+
+  @override
+  Future<Map<String, dynamic>> updateDownload({String? platform}) {
+    downloads++;
+    return super.updateDownload(platform: platform);
+  }
+
+  @override
+  Future<Map<String, dynamic>> updateStatus() async {
+    final result = await super.updateStatus();
+    if (!upgraded) {
+      result['config']['channel'] = 'beta';
+      result['config']['feed_url'] =
+          'https://github.com/Alioth-AI/z-net/releases/latest/download/latest.json';
+      result['state'] = 'available';
+      result['manifest'] = {'channel': 'beta', 'version': '99.0.0-beta.1'};
+    }
+    return result;
+  }
+
+  @override
+  Future<Map<String, dynamic>> updateCheck() {
+    checks++;
+    return super.updateCheck();
+  }
+}
+
 void main() {
+  test('both primary and fallback update feeds must be stable', () async {
+    final data = await MockDaemonClient().updateStatus();
+    expect(usesStableUpdateFeed(data), isTrue);
+    for (final change in [
+      {'channel': 'beta'},
+      {'feed_url': betaFeed},
+      {
+        'feed_url':
+            'https://github.com/Alioth-AI/z-net/releases/latest/download/latest.json',
+      },
+      {
+        'fallback_urls': [betaFeed],
+      },
+    ]) {
+      expect(
+        usesStableUpdateFeed({
+          'config': {...data['config'] as Map, ...change},
+        }),
+        isFalse,
+      );
+    }
+    expect(
+      usesStableUpdateFeed({
+        ...data,
+        'manifest': {'channel': 'beta'},
+      }),
+      isFalse,
+    );
+  });
+
+  testWidgets(
+    'an old service cannot check or offer Beta and upgrading restores checks',
+    (t) async {
+      t.view.physicalSize = const Size(1080, 880);
+      t.view.devicePixelRatio = 1;
+      addTearDown(t.view.resetPhysicalSize);
+      addTearDown(t.view.resetDevicePixelRatio);
+      final client = _InstalledService();
+      await t.pumpWidget(ZnetApp(client: client));
+      await t.pump(const Duration(seconds: 5));
+      await t.pumpAndSettle();
+      expect(client.checks, 0);
+      expect(find.byKey(const Key('update-banner')), findsNothing);
+      await t.tap(find.text('同步与设置').first);
+      await t.pumpAndSettle();
+      final check = find.byKey(const Key('update-check'));
+      await t.ensureVisible(check);
+      await t.tap(check);
+      await t.pumpAndSettle();
+      expect(client.checks, 0);
+      expect(find.textContaining('请先升级后台服务'), findsOneWidget);
+      expect(find.text('需升级后台'), findsOneWidget);
+      expect(find.text('检查失败'), findsNothing);
+      expect(find.byKey(const Key('update-download')), findsNothing);
+      client.upgraded = true;
+      await t.tap(check);
+      await t.pumpAndSettle();
+      expect(client.checks, 1);
+      expect(find.textContaining('请先升级后台服务'), findsNothing);
+      final download = find.byKey(const Key('update-download'));
+      expect(download, findsOneWidget);
+      // Swap the service after the stable offer but before the next poll.
+      client.upgraded = false;
+      await t.ensureVisible(download);
+      await t.tap(download);
+      await t.pumpAndSettle();
+      expect(client.downloads, 0);
+      expect(find.text('需升级后台'), findsOneWidget);
+      expect(download, findsNothing);
+      client.upgraded = true;
+      await t.ensureVisible(check);
+      await t.tap(check);
+      await t.pumpAndSettle();
+      await t.ensureVisible(download);
+      await t.tap(download);
+      await t.pumpAndSettle();
+      expect(client.downloads, 1);
+      expect(find.byKey(const Key('update-install')), findsOneWidget);
+    },
+  );
+
   test('beforeExit failure prevents starting the updater', () async {
     final calls = <String>[];
     await expectLater(
@@ -216,9 +333,12 @@ void main() {
     var checked = 0, downloaded = 0, installed = 0, cancelled = 0;
     Map<String, dynamic> saved = {};
     final config = {
-      'channel': 'stable',
+      'channel': 'beta',
       'auto_check': true,
-      'feed_url': 'https://mirror.test/latest.json',
+      'feed_url': betaFeed,
+      'fallback_urls': [betaFeed],
+      'check_interval_hours': 48,
+      'ignored_version': '1.2.0',
     };
     Widget card(String state) => MaterialApp(
       home: Scaffold(
@@ -243,7 +363,7 @@ void main() {
       ),
     );
 
-    // 默认空闲态只展示版本与「检查更新」主按钮，不把通道/URL 输入框堆在主卡片上。
+    // 默认空闲态只展示版本与「检查更新」主按钮。
     await tester.pumpWidget(card('idle'));
     expect(find.text('App 1.0.0 · Daemon 1.0.1'), findsOneWidget);
     expect(find.byKey(const Key('update-channel')), findsNothing);
@@ -261,21 +381,27 @@ void main() {
     // 高级设置收敛在弹窗中。
     await tester.tap(find.byKey(const Key('update-settings')));
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('update-channel')));
+    expect(find.byKey(const Key('update-channel')), findsNothing);
+    expect(find.text('更新通道'), findsNothing);
+    expect(find.text('beta'), findsNothing);
+    expect(find.textContaining('仅检查稳定版'), findsOneWidget);
+    await tester.tap(find.text('取消'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('beta').last);
+    expect(saved, isEmpty);
+    await tester.tap(find.byKey(const Key('update-settings')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('update-auto-check')));
     await tester.pumpAndSettle();
-    await tester.enterText(
-      find.byKey(const Key('update-feed-input')),
-      'https://new.test/feed.json',
-    );
+    expect(find.byType(TextField), findsNothing);
     await tester.tap(find.byKey(const Key('update-settings-save')));
     await tester.pumpAndSettle();
-    expect(saved['channel'], 'beta');
+    expect(saved['channel'], 'stable');
+    expect(saved.containsKey('fallback_urls'), isFalse);
+    expect(config['channel'], 'beta');
     expect(saved['auto_check'], false);
-    expect(saved['feed_url'], 'https://new.test/feed.json');
+    expect(saved.containsKey('feed_url'), isFalse);
+    expect(saved['check_interval_hours'], 48);
+    expect(saved['ignored_version'], '1.2.0');
 
     // 下载中展示进度条与取消按钮。
     await tester.pumpWidget(card('downloading'));
@@ -298,9 +424,40 @@ void main() {
     expect((await client.updateDownload())['state'], 'ready');
     await client.updateIgnore('0.2.0');
     expect((await client.updateStatus())['config']['ignored_version'], '0.2.0');
-    await client.updateConfigSet({'channel': 'beta'});
-    expect((await client.updateStatus())['config']['channel'], 'beta');
   });
+
+  for (final auto in [true, false]) {
+    testWidgets(
+      '${auto ? 'startup' : 'manual'} check uses the source repository stable feed',
+      (tester) async {
+        tester.view.physicalSize = const Size(1080, 880);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        final client = MockDaemonClient();
+        await client.updateConfigSet({'auto_check': auto});
+        await tester.pumpWidget(ZnetApp(client: client));
+        await tester.pump(const Duration(seconds: 5));
+        await tester.pumpAndSettle();
+        if (!auto) {
+          expect((await client.updateStatus())['state'], 'idle');
+          await tester.tap(find.text('同步与设置').first);
+          await tester.pumpAndSettle();
+          final check = find.byKey(const Key('update-check'));
+          await tester.ensureVisible(check);
+          await tester.tap(check);
+          await tester.pumpAndSettle();
+        }
+        final status = await client.updateStatus();
+        expect(status['state'], 'available');
+        expect(status['config']['auto_check'], auto);
+        expect(status['config']['channel'], 'stable');
+        expect(status['config']['feed_url'], stableUpdateFeed);
+        expect(status['config']['fallback_urls'], isEmpty);
+        expect(status['manifest']['channel'], 'stable');
+      },
+    );
+  }
 
   testWidgets(
     'SoftwareUpdateCard treats stale daemon ready/available as up-to-date when app is already on latest',

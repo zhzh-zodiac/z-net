@@ -6,6 +6,19 @@ import 'package:crypto/crypto.dart';
 
 import 'services/remote_control_transport.dart';
 
+const stableUpdateFeed =
+    'https://github.com/zhzh-zodiac/z-net/releases/latest/download/latest.json';
+
+// A desktop app can be upgraded independently of the installed system service.
+bool usesStableUpdateFeed(Map<String, dynamic> status) {
+  final config = status['config'];
+  return config is Map &&
+      config['channel'] == 'stable' &&
+      config['feed_url'] == stableUpdateFeed &&
+      (config['fallback_urls'] as List? ?? const []).isEmpty &&
+      (status['manifest']?['channel'] ?? 'stable') == 'stable';
+}
+
 String? windowsServiceDirectory() {
   if (!Platform.isWindows) return null;
   final programFiles =

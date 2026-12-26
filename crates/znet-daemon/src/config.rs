@@ -75,7 +75,10 @@ pub const DEFAULT_NETWORK_PORT: u16 = 11010;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ZnetConfig {
-    #[serde(default)]
+    #[serde(
+        default,
+        serialize_with = "znet_updater::UpdateConfig::serialize_saved"
+    )]
     pub update: znet_updater::UpdateConfig,
     /// EasyTier 组网配置（必填）。
     pub network: NetworkConfig,

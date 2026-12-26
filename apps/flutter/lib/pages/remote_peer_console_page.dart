@@ -522,29 +522,32 @@ class _RemoteConsoleState extends State<RemotePeerConsolePage> {
             "${formatBytes(update['downloaded'] ?? 0)} / ${formatBytes(update['total'] ?? 0)}",
           ),
         if (upgrade != null) Text(upgrade!),
-        Wrap(
-          children: [
-            TextButton(
-              onPressed: () => _run((c) async {
-                update = await c.updateCheck();
-              }),
-              child: const Text('检查更新'),
-            ),
-            if (update['state'] == 'available')
+        if (update.isNotEmpty && update['channel'] != 'stable')
+          const Text('请先在远端升级后台服务，再检查稳定版更新')
+        else if (update['channel'] == 'stable')
+          Wrap(
+            children: [
               TextButton(
                 onPressed: () => _run((c) async {
-                  update = await c.updateDownload();
+                  update = await c.updateCheck();
                 }),
-                child: const Text('下载更新'),
+                child: const Text('检查更新'),
               ),
-            if (status['can_remote_apply'] == true &&
-                update['state'] == 'ready')
-              FilledButton(
-                onPressed: () => _run(_apply),
-                child: const Text('安装并重启节点'),
-              ),
-          ],
-        ),
+              if (update['state'] == 'available')
+                TextButton(
+                  onPressed: () => _run((c) async {
+                    update = await c.updateDownload();
+                  }),
+                  child: const Text('下载更新'),
+                ),
+              if (status['can_remote_apply'] == true &&
+                  update['state'] == 'ready')
+                FilledButton(
+                  onPressed: () => _run(_apply),
+                  child: const Text('安装并重启节点'),
+                ),
+            ],
+          ),
         if (diagnostics != null)
           DiagnosticsCard(
             diagnostics: diagnostics!.summary,

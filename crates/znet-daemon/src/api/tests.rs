@@ -166,6 +166,84 @@ async fn speedtest_validates_parameters_and_overlay() {
 }
 
 #[test]
+fn saved_update_source_migrates_before_daemon_validation() {
+    let path = std::env::temp_dir().join(format!("znet-old-feed-{}.toml", std::process::id()));
+    let old = r#"
+[network]
+instance_name = "test"
+network_name = "net"
+virtual_ipv4 = "10.144.0.3/24"
+[[outbounds]]
+name = "direct"
+type = "direct"
+[update]
+channel = "beta"
+auto_check = false
+check_interval_hours = 48
+ignored_version = "2.0.0"
+feed_url = "https://github.com/Alioth-AI/z-net/releases/download/beta/beta.json"
+fallback_urls = ["https://github.com/Alioth-AI/z-net/releases/latest/download/latest.json"]
+"#;
+    std::fs::write(&path, old).unwrap();
+    let config = ZnetConfig::load_validated(&path).unwrap();
+    assert_eq!(config.update.feed(), znet_updater::BETA_FEED);
+    assert_eq!(config.update.fallback_urls, [znet_updater::DEFAULT_FEED]);
+    assert!(!config.update.auto_check);
+    assert_eq!(config.update.check_interval_hours, 48);
+    assert_eq!(config.update.ignored_version.as_deref(), Some("2.0.0"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
+    config.save_atomic(&path).unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(!saved.contains("zhzh-zodiac"));
+    assert_eq!(
+        ZnetConfig::load_validated(&path).unwrap().update,
+        config.update
+    );
+    assert!(!json!(config.update).to_string().contains("Alioth-AI"));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn client_update_checks_use_only_stable_even_with_saved_beta_settings() {
+    let path = std::env::temp_dir().join(format!("znet-stable-{}.toml", std::process::id()));
+    let state = configured_state(path.clone());
+    let mut saved = znet_updater::UpdateConfig {
+        channel: "beta".into(),
+        auto_check: false,
+        check_interval_hours: 48,
+        ignored_version: Some("1.2.3".into()),
+        fallback_urls: vec![znet_updater::BETA_FEED.into()],
+        ..Default::default()
+    };
+    for (channel, feed, enabled) in [
+        ("beta", znet_updater::DEFAULT_FEED, true),
+        ("beta", znet_updater::BETA_FEED, true),
+        ("stable", znet_updater::BETA_FEED, true),
+        ("stable", znet_updater::DEFAULT_FEED, false),
+    ] {
+        saved.channel = channel.into();
+        saved.feed_url = feed.into();
+        saved.enabled = enabled;
+        let request = Request::UpdateConfigSet {
+            config: saved.clone(),
+        };
+        assert!(handle(&state, &request).ok);
+        let effective = handlers::update_config(&state);
+        assert_eq!(effective.channel, "stable");
+        assert_eq!(effective.feed(), znet_updater::DEFAULT_FEED);
+        assert!(effective.fallback_urls.is_empty());
+        assert_eq!(effective.enabled, saved.enabled);
+        assert!(!effective.auto_check);
+        assert_eq!(effective.check_interval_hours, 48);
+        assert_eq!(effective.ignored_version, saved.ignored_version);
+        let response = handle(&state, &Request::UpdateStatus).data.unwrap();
+        assert_eq!(response["config"], json!(effective));
+        assert_eq!(ZnetConfig::load_validated(&path).unwrap().update, saved);
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn update_controls_persist_and_old_config_defaults() {
     let path = std::env::temp_dir().join(format!("znet-update-api-{}.toml", std::process::id()));
     let state = configured_state(path.clone());
@@ -173,6 +251,16 @@ fn update_controls_persist_and_old_config_defaults() {
         state.runtime().unwrap().config().update,
         znet_updater::UpdateConfig::default()
     );
+    let current = state.runtime().unwrap();
+    current.config().save_atomic(&path).unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(!saved.contains("feed_url"));
+    assert_eq!(
+        ZnetConfig::load_validated(&path).unwrap().update,
+        current.config().update
+    );
+    let status = handle(&state, &Request::UpdateStatus).data.unwrap();
+    assert_eq!(status["config"]["feed_url"], znet_updater::DEFAULT_FEED);
     let mut config = znet_updater::UpdateConfig {
         channel: "beta".into(),
         auto_check: false,

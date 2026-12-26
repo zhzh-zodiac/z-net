@@ -3,7 +3,7 @@ use crate::{
     manifest::{platform, Manifest},
     verify, Result, BETA_FEED, DEFAULT_FEED, PUBLIC_KEY, VERSION,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -20,10 +20,38 @@ pub struct UpdateConfig {
     pub channel: String,
     pub auto_check: bool,
     pub check_interval_hours: u64,
+    #[serde(deserialize_with = "deserialize_feed")]
     pub feed_url: String,
+    #[serde(deserialize_with = "deserialize_fallbacks")]
     pub fallback_urls: Vec<String>,
     pub ignored_version: Option<String>,
 }
+
+const OLD_STABLE: &str = "https://github.com/Alioth-AI/z-net/releases/latest/download/latest.json";
+const OLD_BETA: &str = "https://github.com/Alioth-AI/z-net/releases/download/beta/beta.json";
+
+// Only the exact previous built-ins are aliases. Never rewrite arbitrary URLs.
+fn migrate_feed(raw: String) -> String {
+    match raw.as_str() {
+        OLD_STABLE => DEFAULT_FEED.into(),
+        OLD_BETA => BETA_FEED.into(),
+        _ => raw,
+    }
+}
+
+fn deserialize_feed<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    String::deserialize(d).map(migrate_feed)
+}
+
+fn deserialize_fallbacks<'de, D: Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Vec<String>, D::Error> {
+    Ok(Vec::<String>::deserialize(d)?
+        .into_iter()
+        .map(migrate_feed)
+        .collect())
+}
+
 impl Default for UpdateConfig {
     fn default() -> Self {
         Self {
@@ -38,6 +66,38 @@ impl Default for UpdateConfig {
     }
 }
 impl UpdateConfig {
+    /// Only for znet.toml. A rolled-back daemon rejects new URLs at startup.
+    /// Omit the default and preserve explicit legacy choices using its aliases.
+    pub fn serialize_saved<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        fn alias(url: &str) -> &str {
+            match url {
+                DEFAULT_FEED => OLD_STABLE,
+                BETA_FEED => OLD_BETA,
+                _ => url,
+            }
+        }
+        let mut fields = serializer.serialize_map(None)?;
+        fields.serialize_entry("enabled", &self.enabled)?;
+        fields.serialize_entry("channel", &self.channel)?;
+        fields.serialize_entry("auto_check", &self.auto_check)?;
+        fields.serialize_entry("check_interval_hours", &self.check_interval_hours)?;
+        if let Some(version) = &self.ignored_version {
+            fields.serialize_entry("ignored_version", version)?;
+        }
+        if self.feed_url != DEFAULT_FEED {
+            fields.serialize_entry("feed_url", alias(&self.feed_url))?;
+        }
+        if !self.fallback_urls.is_empty() {
+            let urls: Vec<_> = self.fallback_urls.iter().map(|url| alias(url)).collect();
+            fields.serialize_entry("fallback_urls", &urls)?;
+        }
+        fields.end()
+    }
+
     pub fn validate(&self) -> Result<()> {
         if !["stable", "beta"].contains(&self.channel.as_str())
             || self.check_interval_hours == 0
@@ -676,13 +736,52 @@ mod feed_tests {
     use super::*;
     use crate::http::tests::{response, server};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn built_in_feeds_use_the_source_repository() {
+        let mut config: UpdateConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            config.feed(),
+            "https://github.com/zhzh-zodiac/z-net/releases/latest/download/latest.json"
+        );
+        config.channel = "beta".into();
+        assert_eq!(
+            config.feed(),
+            "https://github.com/zhzh-zodiac/z-net/releases/download/beta/beta.json"
+        );
+        for channel in ["stable", "beta"] {
+            let config: UpdateConfig = serde_json::from_value(serde_json::json!({
+                "channel": channel,
+                "feed_url": "https://github.com/Alioth-AI/z-net/releases/latest/download/latest.json",
+                "fallback_urls": ["https://github.com/Alioth-AI/z-net/releases/download/beta/beta.json"],
+            })).unwrap();
+            config.validate().unwrap();
+            assert_eq!(
+                config.feed(),
+                if channel == "beta" {
+                    BETA_FEED
+                } else {
+                    DEFAULT_FEED
+                }
+            );
+            assert_eq!(config.fallback_urls, [BETA_FEED]);
+            assert!(!serde_json::to_string(&config)
+                .unwrap()
+                .contains("Alioth-AI"));
+        }
+        let unexpected: UpdateConfig = serde_json::from_value(serde_json::json!({
+            "feed_url": "https://github.com/Alioth-AI/z-net/releases/latest/download/latest.json?other"
+        })).unwrap();
+        assert!(unexpected.validate().is_err());
+    }
+
     #[tokio::test]
     async fn manifest_check_and_missing_signature_policy() {
         let bytes = serde_json::to_vec(&serde_json::json!({
             "schema_version": 1, "version": "999999.0.0", "tag": "v999999.0.0",
             "channel": "stable", "pub_date": "2026-12-14T00:00:00Z", "notes": "notes",
             "platforms": {"linux-x86_64": {
-                "url": "https://github.com/Alioth-AI/z-net/asset",
+                "url": "https://github.com/zhzh-zodiac/z-net/asset",
                 "size": 1,
                 "sha256": "a".repeat(64)
             }}

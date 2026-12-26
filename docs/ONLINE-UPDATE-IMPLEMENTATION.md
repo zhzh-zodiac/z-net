@@ -13,12 +13,21 @@ enabled = true
 channel = "stable"
 auto_check = true
 check_interval_hours = 24
-feed_url = "https://github.com/Alioth-AI/z-net/releases/latest/download/latest.json"
-fallback_urls = []
 ```
 
-切换 beta 且仍使用默认 feed 时，实际查询固定 beta 发布中的 `beta.json`。
-自定义 feed 和 fallback 必须为 HTTPS；每次重定向也校验来源。
+桌面端暂时只提供稳定版更新，设置中保留自动检查开关。手动和自动检查都读取稳定版清单和对应的 `.sig` 文件。
+即使旧配置选过 Beta 或设置了 Beta 备用地址，后台也只检查稳定版。读取状态不会改写配置文件。
+在桌面端保存设置后，通道恢复为稳定版，检查间隔和已忽略版本保持不变。
+桌面应用与后台服务可以分别升级。旧服务仍使用旧仓库或 Beta 时，客户端会暂停检查并提示先升级后台服务。远端只报告有效通道，无法确认稳定版时也会提示升级远端服务。
+
+| 通道 | 内置检查地址 |
+| --- | --- |
+| stable | `https://github.com/zhzh-zodiac/z-net/releases/latest/download/latest.json` |
+| beta（仅限命令行显式指定） | `https://github.com/zhzh-zodiac/z-net/releases/download/beta/beta.json` |
+
+加载旧配置时，`feed_url` 和 `fallback_urls` 中的原官方地址会自动映射到源仓库的对应地址。
+保存 `znet.toml` 时省略默认地址。历史配置显式指定的 Beta 和备用地址按旧版可识别的形式写回，便于回退后台版本。当前实际使用的地址以本机 `update-status` 返回值为准。
+后台只接受官方清单地址，下载和重定向仍会检查 HTTPS 来源。
 忽略版本持久化为 `ignored_version`。配置保存成功会清空旧的更新结果。
 
 控制请求使用既有 JSON Lines 协议：
@@ -40,7 +49,6 @@ znet-cli update check
 znet-cli update status
 znet-cli update download
 sudo znet-cli update apply --yes
-sudo znet-cli update apply --yes --force --channel beta --feed-url https://mirror.example/beta.json
 ```
 
 CLI 无 daemon 时直接检查与下载；Linux apply 会重新检查 Manifest，复用内容相同的
@@ -58,16 +66,16 @@ Linux 只从 ustar/gzip 中读取四个固定二进制，拒绝链接、特殊�
 
 仓库变量 `ZNET_UPDATER_PUBLIC_KEY`：32 字节 Ed25519 公钥，hex 或 base64。
 Secret `ZNET_UPDATER_PRIVATE_KEY`：PKCS#8 PEM，或 32 字节种子的 hex。
-配置公钥后必须同时提供匹配私钥，生成脚本会校验密钥匹配；客户端缺签名或验签失败即拒绝。
-不配置公钥时使用 HTTPS 来源限制、完整大小和 SHA-256 校验，状态明确标记未验签。
+发布流程要求公私钥匹配。客户端缺少内置公钥、清单缺签名或验签失败时均拒绝更新。
 
 ```sh
 python3 scripts/generate-update-manifest.py
 python3 scripts/generate-update-manifest.py --assets release-assets --version v1.2.3
 ```
 
-生成脚本要求四端资产均存在且与 SHA256SUMS.txt 一致。stable 发布 `latest.json`，
-beta 发布 `beta.json`；CI 同步到版本 Release，并为 beta 维护固定 feed Release。
+生成脚本要求四端资产均存在且与 SHA256SUMS.txt 一致。安装包链接默认指向 `zhzh-zodiac/z-net` 的版本标签。
+stable 发布 `latest.json`，beta 发布 `beta.json`。CI 为 beta 维护固定的 `beta` 标签。
+配置 `PUBLIC_RELEASE_PAT` 后，CI 还会同步发布到旧仓库，供尚未升级的客户端检查更新。
 macOS 更新归档仅包含 `z-net.app`，Windows zip 保持现有便携目录结构。
 
 ## 验收边界

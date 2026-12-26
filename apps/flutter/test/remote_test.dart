@@ -16,6 +16,7 @@ class RecordingClient extends MockDaemonClient {
   final calls = <(String, int)>[];
   Completer<void>? pending;
   bool interrupted = false;
+  bool legacyUpdater = false;
   @override
   Future<Object?> remoteControlExchange({
     required String peer,
@@ -33,12 +34,16 @@ class RecordingClient extends MockDaemonClient {
       throw const DaemonException('peer_offline');
     }
     if (request['cmd'] == 'update-apply') interrupted = true;
-    return super.remoteControlExchange(
+    final result = await super.remoteControlExchange(
       peer: peer,
       port: port,
       token: token,
       request: request,
     );
+    if (legacyUpdater && request['cmd'] == 'update-status') {
+      (result as Map).remove('channel');
+    }
+    return result;
   }
 }
 
@@ -237,6 +242,18 @@ void main() {
     await t.pump(const Duration(seconds: 20));
     expect(local.calls.length, 1);
   });
+  testWidgets('remote checks wait for a service that confirms stable updates', (
+    t,
+  ) async {
+    final local = RecordingClient(MockDaemonClient(remoteToken: token))
+      ..legacyUpdater = true;
+    await open(t, local);
+    await tap(t, find.text('诊断与更新'));
+    expect(find.textContaining('请先在远端升级后台服务'), findsOneWidget);
+    expect(find.text('检查更新'), findsNothing);
+    expect(local.calls.any((c) => c.$1 == 'update-check'), isFalse);
+  });
+
   testWidgets('headless upgrade reconnects after temporary outage', (t) async {
     final target = MockDaemonClient(remoteToken: token);
     final local = RecordingClient(target);

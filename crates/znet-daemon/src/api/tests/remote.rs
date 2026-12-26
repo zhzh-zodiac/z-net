@@ -129,7 +129,11 @@ async fn config_is_private_idempotent_and_notifies_without_network_restart() {
     let no_path = DaemonState::new().with_runtime(s.runtime().unwrap());
     assert!(!handle(&no_path, &init(true)).ok);
     for request in [Request::Status, Request::UpdateStatus] {
+        let update = matches!(request, Request::UpdateStatus);
         let data = scoped(s.clone(), request, Remote).await.data.unwrap();
+        if update {
+            assert_eq!(data["channel"], "stable");
+        }
         for field in ["remote_control", "path", "config", "allowed_peers"] {
             assert!(data.get(field).is_none())
         }

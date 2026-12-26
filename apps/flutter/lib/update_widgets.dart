@@ -176,10 +176,7 @@ class SoftwareUpdateCard extends StatelessWidget {
                     const SizedBox(height: 4),
                     Text(
                       'App $appVersion · Daemon $daemonVersion',
-                      style: monoStyle(
-                        fontSize: 11,
-                        color: palette.textMuted,
-                      ),
+                      style: monoStyle(fontSize: 11, color: palette.textMuted),
                     ),
                   ],
                 ),
@@ -385,6 +382,7 @@ class SoftwareUpdateCard extends StatelessWidget {
     required bool hasError,
     required ZnetPalette palette,
   }) {
+    if (state == 'service-required') return ('需升级后台', palette.amber);
     if (hasError) return ('检查失败', palette.amber);
     return switch (state) {
       'checking' => ('检查中', palette.accent),
@@ -441,25 +439,7 @@ class _UpdateSettingsDialog extends StatefulWidget {
 }
 
 class _UpdateSettingsDialogState extends State<_UpdateSettingsDialog> {
-  late String _channel;
-  late bool _autoCheck;
-  late final TextEditingController _feedController;
-
-  @override
-  void initState() {
-    super.initState();
-    _channel = widget.initialConfig['channel'] as String? ?? 'stable';
-    _autoCheck = widget.initialConfig['auto_check'] == true;
-    _feedController = TextEditingController(
-      text: widget.initialConfig['feed_url'] as String? ?? '',
-    );
-  }
-
-  @override
-  void dispose() {
-    _feedController.dispose();
-    super.dispose();
-  }
+  late bool _autoCheck = widget.initialConfig['auto_check'] == true;
 
   @override
   Widget build(BuildContext context) {
@@ -471,87 +451,34 @@ class _UpdateSettingsDialogState extends State<_UpdateSettingsDialog> {
       ),
       content: SizedBox(
         width: 420,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
+        child: Row(
           children: [
-            Row(
-              children: [
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        '启动时自动检查更新',
-                        style: TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w600,
-                          color: palette.textPrimary,
-                        ),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        '后台静默检测新版本，不会自动强制重启',
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: palette.textMuted,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(width: 12),
-                ZnetSwitch(
-                  key: const Key('update-auto-check'),
-                  value: _autoCheck,
-                  onChanged: (v) => setState(() => _autoCheck = v),
-                ),
-              ],
-            ),
-            const SizedBox(height: 16),
-            Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    '更新通道',
+            Expanded(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '自动检查更新',
                     style: TextStyle(
                       fontSize: 13,
                       fontWeight: FontWeight.w600,
                       color: palette.textPrimary,
                     ),
                   ),
-                ),
-                DropdownButton<String>(
-                  key: const Key('update-channel'),
-                  value: _channel,
-                  underline: const SizedBox.shrink(),
-                  items: const [
-                    DropdownMenuItem(value: 'stable', child: Text('stable')),
-                    DropdownMenuItem(value: 'beta', child: Text('beta')),
-                  ],
-                  onChanged: (v) {
-                    if (v != null) setState(() => _channel = v);
-                  },
-                ),
-              ],
-            ),
-            const SizedBox(height: 14),
-            Text(
-              '自定义更新源（HTTPS）',
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-                color: palette.textSecondary,
+                  const SizedBox(height: 2),
+                  Text(
+                    '仅检查稳定版，下载和安装需手动确认',
+                    style: TextStyle(fontSize: 11, color: palette.textMuted),
+                  ),
+                ],
               ),
             ),
-            const SizedBox(height: 6),
-            TextField(
-              key: const Key('update-feed-input'),
-              controller: _feedController,
-              style: monoStyle(fontSize: 11.5),
-              decoration: const InputDecoration(
-                hintText: 'https://.../latest.json',
-              ),
+            const SizedBox(width: 12),
+            ZnetSwitch(
+              key: const Key('update-auto-check'),
+              value: _autoCheck,
+              onChanged: (v) => setState(() => _autoCheck = v),
             ),
           ],
         ),
@@ -563,12 +490,14 @@ class _UpdateSettingsDialogState extends State<_UpdateSettingsDialog> {
         ),
         FilledButton(
           key: const Key('update-settings-save'),
-          onPressed: () => Navigator.pop(context, {
-            ...widget.initialConfig,
-            'channel': _channel,
-            'auto_check': _autoCheck,
-            'feed_url': _feedController.text.trim(),
-          }),
+          onPressed: () {
+            final config = Map.of(widget.initialConfig)
+              ..remove('feed_url')
+              ..remove('fallback_urls')
+              ..['channel'] = 'stable'
+              ..['auto_check'] = _autoCheck;
+            Navigator.pop(context, config);
+          },
           child: const Text('保存'),
         ),
       ],

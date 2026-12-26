@@ -158,10 +158,19 @@ pub(super) async fn handle_speedtest(state: &DaemonState, request: &Request) -> 
 }
 
 pub(super) fn update_config(state: &DaemonState) -> znet_updater::UpdateConfig {
-    state
-        .runtime()
-        .map(|r| r.config().update.clone())
-        .unwrap_or_default()
+    // Both update-status and update-check use the stable feed while the
+    // client channel picker is hidden. Do not rewrite the user's config on read.
+    let Some(runtime) = state.runtime() else {
+        return Default::default();
+    };
+    let saved = &runtime.config().update;
+    znet_updater::UpdateConfig {
+        enabled: saved.enabled,
+        auto_check: saved.auto_check,
+        check_interval_hours: saved.check_interval_hours,
+        ignored_version: saved.ignored_version.clone(),
+        ..Default::default()
+    }
 }
 
 pub(super) fn update_response(state: &DaemonState) -> Response {

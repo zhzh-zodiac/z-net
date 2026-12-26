@@ -124,6 +124,14 @@ class MockDaemonClient implements DaemonClient {
       }),
       _ => throw const DaemonException('remote_denied'),
     });
+    if (result is Map &&
+        result.containsKey('config') &&
+        (r['cmd'] as String).startsWith('update-')) {
+      return Map<String, dynamic>.from(result)
+        ..['channel'] = result['config']['channel']
+        ..remove('config')
+        ..remove('manifest');
+    }
     return jsonDecode(jsonEncode(result));
   }
 
@@ -132,8 +140,7 @@ class MockDaemonClient implements DaemonClient {
     'channel': 'stable',
     'auto_check': true,
     'check_interval_hours': 24,
-    'feed_url':
-        'https://github.com/Alioth-AI/z-net/releases/latest/download/latest.json',
+    'feed_url': stableUpdateFeed,
     'fallback_urls': <String>[],
     'ignored_version': null,
   };
@@ -183,7 +190,13 @@ class MockDaemonClient implements DaemonClient {
   Future<Map<String, dynamic>> updateConfigSet(
     Map<String, dynamic> config,
   ) async {
-    _updateConfig.addAll(config);
+    // Mirror the daemon's effective settings while only stable updates are offered.
+    _updateConfig.addAll(
+      Map.of(config)
+        ..remove('channel')
+        ..remove('feed_url')
+        ..remove('fallback_urls'),
+    );
     return updateStatus();
   }
 

@@ -1863,6 +1863,8 @@ impl DaemonState {
         let update = self.updater.snapshot();
         serde_json::json!({
             "state": update.state,
+            // 远端只需确认实际通道，无需读取本机的更新配置或地址。
+            "channel": znet_updater::UpdateConfig::default().channel,
             "current_version": update.current_version,
             "downloaded": update.downloaded,
             "total": update.total,
