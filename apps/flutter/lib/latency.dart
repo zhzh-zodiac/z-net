@@ -31,6 +31,9 @@ class LatencyController extends ChangeNotifier {
   final _samples = <String, LatencySample>{};
   final _members = <String, List<String>>{};
   final _pending = <String>{};
+  final _errors = <String, String>{};
+  // Open dialogs share the latest list without rebuilding it on every probe.
+  final subscriptions = ValueNotifier<List<Map<String, dynamic>>>(const []);
   Map<String, Object?> _versions = {};
   bool _all = false;
   bool _closed = false;
@@ -41,6 +44,7 @@ class LatencyController extends ChangeNotifier {
   /// SubscriptionList can arrive while url-test is clearing or repopulating
   /// the daemon cache. Never replace a newer result with an older poll.
   void syncSubscriptions(List<Map<String, dynamic>> subscriptions) {
+    if (_closed) return;
     final versions = <String, Object?>{};
     var changed = false;
     for (final sub in subscriptions) {
@@ -62,6 +66,7 @@ class LatencyController extends ChangeNotifier {
         if (previous != null && (at == null || at <= (previous.at ?? 0))) {
           continue;
         }
+        _errors.remove(name);
         _samples[name] = (
           ms: node['available'] == false ? null : ms,
           at: at,
@@ -84,6 +89,7 @@ class LatencyController extends ChangeNotifier {
       changed = true;
     }
     _versions = versions;
+    this.subscriptions.value = subscriptions;
     if (changed) notifyListeners();
   }
 
@@ -94,6 +100,7 @@ class LatencyController extends ChangeNotifier {
         name.startsWith('$group/');
     _samples.removeWhere((name, _) => belongs(name));
     _members.removeWhere((name, _) => belongs(name));
+    _errors.removeWhere((name, _) => belongs(name));
   }
 
   List<String> _nodes(LatencyTarget target) =>
@@ -113,42 +120,84 @@ class LatencyController extends ChangeNotifier {
     return !_nodes(target).any(_pending.contains);
   }
 
+  String? errorFor(LatencyTarget target) {
+    final names = target.nodes;
+    if (target.group != null) return _errors[target.group];
+    if (names == null || names.isEmpty || !names.every(_errors.containsKey)) {
+      return null;
+    }
+    return _errors[names.first];
+  }
+
   Future<void> measure(LatencyTarget target) async {
     if (!canTest(target)) return;
     final keys = {..._nodes(target), ?target.group};
     final versions = _versions;
+    bool isCurrent(String key) {
+      if (!key.startsWith('sub:')) return true;
+      final id = key.split('/').first.split(':')[1];
+      final sub = 'sub:$id';
+      return _versions.containsKey(sub) && versions[sub] == _versions[sub];
+    }
+
     _all = target.all;
     _pending.addAll(keys);
     notifyListeners();
     try {
       final data = await _test(group: target.group, nodes: target.nodes);
       if (_closed) return;
-      for (final group in DaemonProtocol.objects(data['groups'])) {
+      if (data['triggered'] == false) throw const DaemonException('服务未执行测速');
+      final groups = DaemonProtocol.objects(data['groups']);
+      if (groups.isEmpty && !target.all) throw const DaemonException('未返回测速结果');
+      for (final group in groups) {
         final name = group['name'] as String;
         final at =
             (group['tested_at_millis'] as num?)?.toInt() ??
             DateTime.now().millisecondsSinceEpoch;
         final members = <String>[];
+        final fastest = group['fastest'] as String?;
+        num? winnerMs;
         for (final node in DaemonProtocol.objects(group['nodes'])) {
           final key = node['name'] as String;
-          if (key.startsWith('sub:')) {
-            final sub = key.split('/').first;
-            if (!_versions.containsKey(sub) ||
-                versions[sub] != _versions[sub]) {
-              continue;
-            }
-          }
+          if (!isCurrent(key)) continue;
           members.add(key);
-          _samples[key] = (
-            ms: node['available'] == false ? null : node['latency_ms'] as num?,
-            at: at,
-            fastest: null,
-          );
+          final ms = node['available'] == false
+              ? null
+              : node['latency_ms'] as num?;
+          if (key == fastest) winnerMs = ms;
+          // A group can finish now using an older cached node measurement.
+          final previous = _samples[key];
+          final nodeTime = (node['tested_at_millis'] as num?)?.toInt();
+          // Old daemons only send the group timestamp. Only explicit retests
+          // bypass their cache, so an all-lines check cannot date a node.
+          final measuredAt =
+              nodeTime ??
+              (target.all ? (previous?.ms == ms ? previous?.at : null) : at);
+          if ((nodeTime ?? at) < (previous?.at ?? 0)) continue;
+          _errors.remove(key);
+          _samples[key] = (ms: ms, at: measuredAt, fastest: null);
         }
-        if (name == 'outbounds' || members.isEmpty) continue;
+        if (target.nodes != null ||
+            name == 'outbounds' ||
+            members.isEmpty ||
+            !isCurrent(name) ||
+            at < (_samples[name]?.at ?? 0)) {
+          continue;
+        }
+        _errors.remove(name);
         _members[name] = members;
-        final fastest = group['fastest'] as String?;
-        _samples[name] = (ms: _samples[fastest]?.ms, at: at, fastest: fastest);
+        _samples[name] = (
+          ms: winnerMs,
+          at: at,
+          fastest: winnerMs == null ? null : fastest,
+        );
+      }
+    } catch (error) {
+      if (_closed) return;
+      if (target.all) rethrow;
+      // Transport errors apply to the request, not group members' availability.
+      for (final key in target.nodes ?? [target.group!]) {
+        if (isCurrent(key)) _errors[key] = '$error';
       }
     } finally {
       _pending.removeAll(keys);
@@ -160,11 +209,12 @@ class LatencyController extends ChangeNotifier {
   @override
   void dispose() {
     _closed = true;
+    subscriptions.dispose();
     super.dispose();
   }
 }
 
-class LatencyButton extends StatefulWidget {
+class LatencyButton extends StatelessWidget {
   const LatencyButton({
     super.key,
     required this.controller,
@@ -181,41 +231,23 @@ class LatencyButton extends StatefulWidget {
   final bool iconOnly;
 
   @override
-  State<LatencyButton> createState() => _LatencyButtonState();
-}
-
-class _LatencyButtonState extends State<LatencyButton> {
-  String? error;
-
-  Future<void> _test() async {
-    setState(() => error = null);
-    try {
-      await widget.controller.measure(widget.target);
-    } catch (e) {
-      if (mounted) setState(() => error = '$e');
-    }
-  }
-
-  @override
   Widget build(BuildContext context) => ListenableBuilder(
-    listenable: widget.controller,
+    listenable: controller,
     builder: (context, _) {
       final palette = ZnetColors.of(context);
-      final controller = widget.controller;
-      final target = widget.target;
+      final error = controller.errorFor(target);
       final name = target.name;
       final sample = name == null ? null : controller[name];
       final pending = controller.running(target);
-      final enabled = widget.enabled && controller.canTest(target);
+      final active = enabled && controller.canTest(target);
       final ms = sample?.ms;
       final failed =
-          error != null ||
-          (widget.label == null && sample != null && ms == null);
-      final label = pending
+          error != null || (label == null && sample != null && ms == null);
+      final text = pending
           ? '测速中'
           : failed
           ? '失败 · 重试'
-          : widget.label ??
+          : label ??
                 (ms != null
                     ? '$ms ms'
                     : target.group != null
@@ -229,13 +261,14 @@ class _LatencyButtonState extends State<LatencyButton> {
       final at = sample?.at;
       final hint = [
         if (error != null) '测速失败 · $error',
-        if (widget.label != null)
-          widget.label!
+        if (label != null)
+          label!
         else if (target.group != null)
           '测试本组延迟'
         else
           '测试节点延迟',
         if (sample?.fastest case final String fastest) '上次组测最快 · $fastest',
+        if (iconOnly && sample != null) ms == null ? '测量失败' : '$ms ms',
         if (at != null)
           '上次测试 · ${DateTime.fromMillisecondsSinceEpoch(at).toLocal().toString().split('.').first}',
       ].join('\n');
@@ -244,10 +277,10 @@ class _LatencyButtonState extends State<LatencyButton> {
         message: hint,
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onTap: enabled ? null : () {},
+          onTap: active ? null : () {},
           excludeFromSemantics: true,
           child: TextButton(
-            onPressed: enabled ? _test : null,
+            onPressed: active ? () => controller.measure(target) : null,
             style: TextButton.styleFrom(
               foregroundColor: color,
               minimumSize: const Size(28, 30),
@@ -267,10 +300,10 @@ class _LatencyButtonState extends State<LatencyButton> {
                     failed ? Icons.refresh_rounded : Icons.bolt_rounded,
                     size: 15,
                   ),
-                if (!widget.iconOnly)
+                if (!iconOnly)
                   Flexible(
                     child: Text(
-                      label,
+                      text,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(fontSize: 12),

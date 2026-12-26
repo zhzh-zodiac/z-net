@@ -459,11 +459,16 @@ class _RemoteConsoleState extends State<RemotePeerConsolePage> {
               }),
               child: const Text('刷新全部订阅'),
             ),
-            TextButton(
-              onPressed: () => _run((c) async {
-                await latency!.measure(const LatencyTarget.all());
-              }),
-              child: const Text('测试延迟（最长 90 秒）'),
+            ListenableBuilder(
+              listenable: latency!,
+              builder: (context, _) => TextButton(
+                onPressed: latency!.canTest(const LatencyTarget.all())
+                    ? () => _run(
+                        (_) => latency!.measure(const LatencyTarget.all()),
+                      )
+                    : null,
+                child: const Text('测试延迟（最长 90 秒）'),
+              ),
             ),
           ],
         ),

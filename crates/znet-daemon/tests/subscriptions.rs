@@ -103,6 +103,49 @@ fn offline_import_registers_nodes_groups_dns_and_survives_restart() {
     assert!(s.get("url").is_none());
 }
 #[test]
+fn replacing_a_subscription_isolates_late_probes_only_for_its_nodes() {
+    let f = Fixture::new();
+    f.import("demo");
+    f.import("other");
+    let old = f.state.runtime().unwrap();
+    let sample = |ms| NodeLatency {
+        latency_ms: Some(ms),
+        available: true,
+        tested_at_millis: 123,
+    };
+    let replaced = "sub:demo/SG";
+    let unchanged = "sub:other/HK";
+    old.latency_cache().insert(replaced, sample(12));
+    old.latency_cache().insert(unchanged, sample(24));
+    let result = handle(
+        &f.state,
+        &Request::SubscriptionImportText {
+            id: "demo".into(),
+            name: None,
+            content: "socks5://192.0.2.99:1080#SG".into(),
+            import_rules: None,
+        },
+    );
+    assert!(result.ok, "{result:?}");
+    let new = f.state.runtime().unwrap();
+    assert!(new.router().contains(replaced));
+    assert!(
+        new.subscriptions()["demo"].fetched_at_millis
+            > old.subscriptions()["demo"].fetched_at_millis
+    );
+    assert_eq!(new.latency_cache().get(replaced), None);
+    assert_eq!(new.latency_cache().get(unchanged), Some(sample(24)));
+    // Complete probes still owned by the previous runtime after the new one is published.
+    old.latency_cache().insert(replaced, sample(7));
+    old.latency_cache().insert(unchanged, sample(32));
+    assert_eq!(new.latency_cache().get(replaced), None);
+    assert_eq!(new.latency_cache().get(unchanged), Some(sample(32)));
+    new.latency_cache().insert(replaced, sample(100));
+    old.latency_cache().remove(replaced);
+    assert_eq!(new.latency_cache().get(replaced), Some(sample(100)));
+}
+
+#[test]
 fn selection_and_import_cancel_only_affected_subscription_connections() {
     let f = Fixture::new();
     f.import("demo");

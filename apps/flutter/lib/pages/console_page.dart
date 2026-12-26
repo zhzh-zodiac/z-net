@@ -523,7 +523,6 @@ extension _ConsolePageExt on _DashboardState {
         latency: _latency,
         currentTarget: current,
         lines: _targetLines,
-        subscriptions: _subscriptions,
         initialSubscriptionId: subscriptionId,
       );
 
@@ -635,7 +634,10 @@ extension _ConsolePageExt on _DashboardState {
           currentExitLabel: _targetLabel(currentExit).title,
         );
         if (mounted && picked != null) {
-          await _selectSubscriptionNode(sub, picked);
+          final current = _subscriptions
+              .where((s) => s['id'] == sub['id'] && s['enabled'] == true)
+              .firstOrNull;
+          if (current != null) await _selectSubscriptionNode(current, picked);
         }
       },
       onManage: (sub, currentExit) => showSubscriptionDetail(

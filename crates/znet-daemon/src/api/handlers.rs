@@ -33,6 +33,7 @@ pub(super) fn urltest_json(view: &crate::runtime::UrlTestView) -> Value {
         "tested_at_millis": view.tested_at_millis,
         "nodes": view.nodes.iter().map(|node| json!({
             "name": node.name,
+            "tested_at_millis": node.tested_at_millis,
             "latency_ms": node.latency_ms,
             "available": node.available,
         })).collect::<Vec<_>>(),

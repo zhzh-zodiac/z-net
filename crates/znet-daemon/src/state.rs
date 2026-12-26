@@ -1144,7 +1144,7 @@ impl DaemonState {
                 ));
             }
         }
-        let caches = edit(&mut config)?;
+        let mut caches = edit(&mut config)?;
         if scope == crate::api::ControlScope::Remote {
             for sub in config.subscriptions.iter().filter(|s| ids.contains(&s.id)) {
                 if sub.import_rules {
@@ -1163,11 +1163,17 @@ impl DaemonState {
             })
             .cloned()
             .collect();
-        for cache in &caches {
+        for cache in &mut caches {
             if !ids.contains(&cache.id) {
                 return Err(NetError::Config(
                     "cache outside subscription mutation scope".into(),
                 ));
+            }
+            // 客户端以此区分订阅版本，连续导入可能发生在同一毫秒。
+            if let Some(old) = runtime.subscriptions().get(&cache.id) {
+                cache.fetched_at_millis = cache
+                    .fetched_at_millis
+                    .max(old.fetched_at_millis.saturating_add(1));
             }
         }
         let changed: std::collections::HashSet<_> = caches
@@ -1213,19 +1219,6 @@ impl DaemonState {
                 (!scene_groups_changed).then_some(scope.as_str()),
             )
         })();
-        if result.is_ok() {
-            for id in ids {
-                if caches.iter().any(|c| c.id == *id)
-                    || !config.subscriptions.iter().any(|s| s.id == *id)
-                {
-                    if let Some(cache) = runtime.subscriptions().get(id) {
-                        for node in &cache.nodes {
-                            runtime.latency_cache().remove(&node.outbound_name);
-                        }
-                    }
-                }
-            }
-        }
         if result.is_err() {
             for (path, bytes) in backups {
                 if let Some(bytes) = bytes {

@@ -551,32 +551,36 @@ Future<void> showSubscriptionDetail(
 }) async {
   await showDialog<void>(
     context: context,
-    builder: (dialogContext) {
-      final c = ZnetColors.of(dialogContext);
-      final screen = MediaQuery.sizeOf(dialogContext);
-      return Dialog(
-        backgroundColor: c.surface,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(16),
-          side: BorderSide(color: c.border),
-        ),
-        insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
-        child: ConstrainedBox(
-          constraints: BoxConstraints(
-            maxWidth: 680,
-            maxHeight: (screen.height * 0.84).clamp(420.0, 780.0),
-          ),
-          child: SubscriptionDetail(
-            latency: latency,
-            client: client,
-            initial: initial,
-            changed: changed,
-            remoteMode: remoteMode,
-            currentExit: currentExit,
-          ),
-        ),
-      );
-    },
+    builder: (dialogContext) =>
+        liveSubscriptionDialog(latency, initial['id'] as String, (sub) {
+          final c = ZnetColors.of(dialogContext);
+          final screen = MediaQuery.sizeOf(dialogContext);
+          return Dialog(
+            backgroundColor: c.surface,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(16),
+              side: BorderSide(color: c.border),
+            ),
+            insetPadding: const EdgeInsets.symmetric(
+              horizontal: 24,
+              vertical: 24,
+            ),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                maxWidth: 680,
+                maxHeight: (screen.height * 0.84).clamp(420.0, 780.0),
+              ),
+              child: SubscriptionDetail(
+                latency: latency,
+                client: client,
+                subscription: sub,
+                changed: changed,
+                remoteMode: remoteMode,
+                currentExit: currentExit,
+              ),
+            ),
+          );
+        }),
   );
 }
 
@@ -585,7 +589,7 @@ class SubscriptionDetail extends StatefulWidget {
     required this.latency,
     super.key,
     required this.client,
-    required this.initial,
+    required this.subscription,
     required this.changed,
     this.remoteMode = false,
     this.currentExit,
@@ -593,7 +597,7 @@ class SubscriptionDetail extends StatefulWidget {
   final bool remoteMode;
   final DaemonClient client;
   final LatencyController latency;
-  final Map<String, dynamic> initial;
+  final Map<String, dynamic> subscription;
   final VoidCallback changed;
   final String? currentExit;
   @override
@@ -602,7 +606,7 @@ class SubscriptionDetail extends StatefulWidget {
 
 class _SubscriptionDetailState extends State<SubscriptionDetail> {
   final ScrollController _scrollController = ScrollController();
-  late Map<String, dynamic> sub = widget.initial;
+  Map<String, dynamic> get sub => widget.subscription;
   late String? region = targetSubscriptionId(currentExit ?? '') == sub['id']
       ? targetRegion(currentExit!)
       : null;
@@ -611,6 +615,15 @@ class _SubscriptionDetailState extends State<SubscriptionDetail> {
   String query = '';
   String? error;
   bool busy = false;
+
+  @override
+  void didUpdateWidget(SubscriptionDetail oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (region != null &&
+        !subscriptionRegions(sub).any((r) => r['code'] == region)) {
+      region = null;
+    }
+  }
 
   @override
   void dispose() {
@@ -649,17 +662,7 @@ class _SubscriptionDetailState extends State<SubscriptionDetail> {
       widget.changed();
       if (mounted) {
         widget.latency.syncSubscriptions(subs);
-        final next = subs.firstWhere((s) => s['id'] == sub['id']);
-        final validRegions = DaemonProtocol.objects(
-          next['regions'] ?? [],
-        ).map((r) => r['code']).toSet();
-        setState(() {
-          sub = next;
-          feedback = message;
-          if (region != null && !validRegions.contains(region)) {
-            region = null;
-          }
-        });
+        setState(() => feedback = message);
       }
     } catch (e) {
       if (mounted) setState(() => error = '$e');
@@ -689,19 +692,10 @@ class _SubscriptionDetailState extends State<SubscriptionDetail> {
     final scopeNodes = allNodes.where(
       (n) => region == null || n['region_code'] == region,
     );
-    final nodes = scopeNodes.where((node) {
-      final searchable = [
-        node['raw_name'],
-        node['outbound_name'],
-        node['region_label'],
-        node['protocol'],
-      ].join(' ').toLowerCase();
-      return query
-          .trim()
-          .toLowerCase()
-          .split(RegExp(r'\s+'))
-          .every(searchable.contains);
-    }).toList();
+    final matches = targetMatcher(query);
+    final nodes = scopeNodes
+        .where((n) => matches(nodeSearchFields(n)))
+        .toList();
     final locked = selected;
     final effectiveNode = manual
         ? scopeNodes
@@ -717,235 +711,244 @@ class _SubscriptionDetailState extends State<SubscriptionDetail> {
       if (ms != null) '$ms ms',
     ].join(' · ');
     final scope = subscriptionRegionLabel(sub, region);
+    final summary =
+        subscriptionGroupSummary(widget.latency[group], scopeNodes) ??
+        (value.isEmpty ? '暂无测速结果' : '已测最低 · $value');
     final defaultTarget = locked ?? group;
     final isDefault = currentExit == defaultTarget || currentExit == group;
-    final header = Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Row(
-          children: [
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    '${sub['name']}',
-                    style: TextStyle(
-                      fontSize: 16,
-                      fontWeight: FontWeight.w600,
-                      color: palette.textPrimary,
-                    ),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    '${sub['url_masked']}',
-                    style: monoStyle(fontSize: 11, color: palette.textMuted),
-                  ),
-                ],
-              ),
-            ),
-            IconButton(
-              tooltip: '关闭详情',
-              visualDensity: VisualDensity.compact,
-              onPressed: () => Navigator.pop(context),
-              icon: Icon(Icons.close, size: 18, color: palette.textMuted),
-            ),
-          ],
-        ),
-        const SizedBox(height: 10),
-        if (total != null && total > 0) ...[
-          LinearProgressIndicator(
-            value: (used / total).clamp(0, 1),
-            minHeight: 3,
-          ),
-          const SizedBox(height: 6),
-        ],
-        Text(
-          '${(used / 1073741824).toStringAsFixed(1)} / ${total == null ? '—' : (total / 1073741824).toStringAsFixed(1)} GiB · 到期 ${date(info['expire'] is num ? (info['expire'] as num) * 1000 : null)}',
-          style: monoStyle(fontSize: 11),
-        ),
-        Text(
-          '更新 ${date(sub['fetched_at_millis'])}',
-          style: monoStyle(fontSize: 11, color: palette.textMuted),
-        ),
-        if (!widget.remoteMode)
-          SwitchListTile(
-            key: const Key('subscription-edit-import-rules'),
-            contentPadding: EdgeInsets.zero,
-            title: const Text('导入订阅分流规则'),
-            value: sub['import_rules'] != false,
-            onChanged: busy
-                ? null
-                : (enabled) => act(() async {
-                    await widget.client.subscriptionSetImportRules(
-                      '${sub['id']}',
-                      enabled,
-                    );
-                  }),
-          ),
-        const SizedBox(height: 6),
-        Wrap(
-          spacing: 8,
-          children: [
-            TextButton.icon(
-              onPressed: busy
-                  ? null
-                  : () => act(() async {
-                      final result = await widget.client.subscriptionRefresh(
-                        id: '${sub['id']}',
-                      );
-                      if (mounted) {
-                        setState(
-                          () => error = subscriptionRefreshWarning(result),
-                        );
-                      }
-                    }),
-              icon: const Icon(Icons.refresh, size: 16),
-              label: const Text('刷新订阅'),
-            ),
-            if (!widget.remoteMode)
-              TextButton(
-                onPressed: busy || isDefault
-                    ? null
-                    : () => act(() async {
-                        await widget.client.exitSet(defaultTarget);
-                        if (mounted) {
-                          setState(() => currentExit = defaultTarget);
-                        }
-                      }, message: '已设为默认出口'),
-                child: Text(isDefault ? '✓ 当前默认出口' : '设为默认出口'),
-              ),
-            TextButton(
-              style: TextButton.styleFrom(
-                foregroundColor: Theme.of(context).colorScheme.error,
-              ),
-              onPressed: busy
-                  ? null
-                  : () async {
-                      setState(() {
-                        busy = true;
-                        error = null;
-                      });
-                      try {
-                        await widget.client.subscriptionDelete('${sub['id']}');
-                        widget.changed();
-                        if (context.mounted) Navigator.pop(context);
-                      } catch (e) {
-                        if (mounted) {
-                          setState(() {
-                            error = '$e';
-                            busy = false;
-                          });
-                        }
-                      }
-                    },
-              child: const Text('删除订阅'),
-            ),
-          ],
-        ),
-        const SizedBox(height: 4),
-        Container(
-          key: const Key('subscription-effective-status'),
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-          decoration: BoxDecoration(
-            color: palette.accentSoft,
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: palette.accentBorder),
-          ),
-          child: Row(
+    final header = SliverToBoxAdapter(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
             children: [
               Expanded(
-                child: Text(
-                  manual
-                      ? '$scope · 📌 已锁定节点：${value.isEmpty ? '未知节点' : value}'
-                      : '$scope · ⚡ 自动选优（${value.isEmpty ? '暂无测速结果' : '当前最快：$value'}）',
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '${sub['name']}',
+                      style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600,
+                        color: palette.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '${sub['url_masked']}',
+                      style: monoStyle(fontSize: 11, color: palette.textMuted),
+                    ),
+                  ],
                 ),
               ),
-              if (manual)
-                TextButton(
-                  onPressed: busy ? null : () => selectNode(),
-                  child: const Text('恢复自动'),
-                ),
+              IconButton(
+                tooltip: '关闭详情',
+                visualDensity: VisualDensity.compact,
+                onPressed: () => Navigator.pop(context),
+                icon: Icon(Icons.close, size: 18, color: palette.textMuted),
+              ),
             ],
           ),
-        ),
-        if (feedback != null)
-          Semantics(
-            liveRegion: true,
-            child: Padding(
-              padding: const EdgeInsets.only(top: 4),
-              child: Text(feedback!, style: TextStyle(color: palette.accent)),
+          const SizedBox(height: 10),
+          if (total != null && total > 0) ...[
+            LinearProgressIndicator(
+              value: (used / total).clamp(0, 1),
+              minHeight: 3,
             ),
+            const SizedBox(height: 6),
+          ],
+          Text(
+            '${(used / 1073741824).toStringAsFixed(1)} / ${total == null ? '—' : (total / 1073741824).toStringAsFixed(1)} GiB · 到期 ${date(info['expire'] is num ? (info['expire'] as num) * 1000 : null)}',
+            style: monoStyle(fontSize: 11),
           ),
-        Wrap(
-          spacing: 6,
-          runSpacing: 4,
-          children: [
-            for (final r in [
-              {'code': null, 'label': '全部'},
-              if (sub['region_groups'] == true)
-                ...DaemonProtocol.objects(sub['regions'] ?? []),
-            ])
+          Text(
+            '更新 ${date(sub['fetched_at_millis'])}',
+            style: monoStyle(fontSize: 11, color: palette.textMuted),
+          ),
+          if (!widget.remoteMode)
+            SwitchListTile(
+              key: const Key('subscription-edit-import-rules'),
+              contentPadding: EdgeInsets.zero,
+              title: const Text('导入订阅分流规则'),
+              value: sub['import_rules'] != false,
+              onChanged: busy
+                  ? null
+                  : (enabled) => act(() async {
+                      await widget.client.subscriptionSetImportRules(
+                        '${sub['id']}',
+                        enabled,
+                      );
+                    }),
+            ),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 8,
+            children: [
+              TextButton.icon(
+                onPressed: busy
+                    ? null
+                    : () => act(() async {
+                        final result = await widget.client.subscriptionRefresh(
+                          id: '${sub['id']}',
+                        );
+                        if (mounted) {
+                          setState(
+                            () => error = subscriptionRefreshWarning(result),
+                          );
+                        }
+                      }),
+                icon: const Icon(Icons.refresh, size: 16),
+                label: const Text('刷新订阅'),
+              ),
+              if (!widget.remoteMode)
+                TextButton(
+                  onPressed: busy || isDefault
+                      ? null
+                      : () => act(() async {
+                          await widget.client.exitSet(defaultTarget);
+                          if (mounted) {
+                            setState(() => currentExit = defaultTarget);
+                          }
+                        }, message: '已设为默认出口'),
+                  child: Text(isDefault ? '✓ 当前默认出口' : '设为默认出口'),
+                ),
               TextButton(
-                key: Key('subscription-region-${r['code'] ?? 'all'}'),
                 style: TextButton.styleFrom(
-                  visualDensity: VisualDensity.compact,
-                  backgroundColor: region == r['code']
-                      ? palette.accentSoft
-                      : null,
-                  foregroundColor: region == r['code']
-                      ? palette.accent
-                      : palette.textSecondary,
+                  foregroundColor: Theme.of(context).colorScheme.error,
                 ),
                 onPressed: busy
                     ? null
-                    : () => setState(() => region = r['code'] as String?),
-                child: Text('${r['label']}'),
+                    : () async {
+                        setState(() {
+                          busy = true;
+                          error = null;
+                        });
+                        try {
+                          await widget.client.subscriptionDelete(
+                            '${sub['id']}',
+                          );
+                          widget.changed();
+                          if (context.mounted) Navigator.pop(context);
+                        } catch (e) {
+                          if (mounted) {
+                            setState(() {
+                              error = '$e';
+                              busy = false;
+                            });
+                          }
+                        }
+                      },
+                child: const Text('删除订阅'),
               ),
-          ],
-        ),
-        const SizedBox(height: 8),
-        TextField(
-          key: const Key('subscription-search'),
-          decoration: InputDecoration(
-            hintText: '搜索节点',
-            isDense: true,
-            filled: true,
-            fillColor: palette.bg.withValues(alpha: 0.65),
-            prefixIcon: const Icon(Icons.search, size: 16),
-            contentPadding: const EdgeInsets.symmetric(
-              horizontal: 12,
-              vertical: 10,
-            ),
-            enabledBorder: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(8),
-              borderSide: BorderSide(color: palette.border),
-            ),
-            focusedBorder: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(8),
-              borderSide: BorderSide(color: palette.accent, width: 1.2),
-            ),
+            ],
           ),
-          onChanged: (v) => setState(() => query = v),
-        ),
-        const SizedBox(height: 6),
-        if (error != null) ...[
-          const SizedBox(height: 6),
+          const SizedBox(height: 4),
           Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            key: const Key('subscription-effective-status'),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
             decoration: BoxDecoration(
-              color: palette.amber.withValues(alpha: 0.12),
+              color: palette.accentSoft,
               borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: palette.amber.withValues(alpha: 0.35)),
+              border: Border.all(color: palette.accentBorder),
             ),
-            child: SelectableText(
-              error!,
-              style: monoStyle(fontSize: 11.5, color: palette.amber),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    manual
+                        ? '$scope · 📌 已锁定节点：${value.isEmpty ? '未知节点' : value}'
+                        : '$scope · ⚡ 自动选优（$summary）',
+                  ),
+                ),
+                if (manual)
+                  TextButton(
+                    onPressed: busy ? null : () => selectNode(),
+                    child: const Text('恢复自动'),
+                  ),
+              ],
             ),
           ),
+          if (feedback != null)
+            Semantics(
+              liveRegion: true,
+              child: Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text(feedback!, style: TextStyle(color: palette.accent)),
+              ),
+            ),
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            children: [
+              for (final r in [
+                {'code': null, 'label': '全部'},
+                if (sub['region_groups'] == true)
+                  ...DaemonProtocol.objects(sub['regions'] ?? []),
+              ])
+                TextButton(
+                  key: Key('subscription-region-${r['code'] ?? 'all'}'),
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    backgroundColor: region == r['code']
+                        ? palette.accentSoft
+                        : null,
+                    foregroundColor: region == r['code']
+                        ? palette.accent
+                        : palette.textSecondary,
+                  ),
+                  onPressed: busy
+                      ? null
+                      : () => setState(() => region = r['code'] as String?),
+                  child: Text('${r['label']}'),
+                ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          TextField(
+            key: const Key('subscription-search'),
+            decoration: InputDecoration(
+              hintText: '搜索节点',
+              isDense: true,
+              filled: true,
+              fillColor: palette.bg.withValues(alpha: 0.65),
+              prefixIcon: const Icon(Icons.search, size: 16),
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: 12,
+                vertical: 10,
+              ),
+              enabledBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(8),
+                borderSide: BorderSide(color: palette.border),
+              ),
+              focusedBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(8),
+                borderSide: BorderSide(color: palette.accent, width: 1.2),
+              ),
+            ),
+            onChanged: (v) => setState(() => query = v),
+          ),
+          const SizedBox(height: 6),
+          if (error != null) ...[
+            const SizedBox(height: 6),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              decoration: BoxDecoration(
+                color: palette.amber.withValues(alpha: 0.12),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(
+                  color: palette.amber.withValues(alpha: 0.35),
+                ),
+              ),
+              child: SelectableText(
+                error!,
+                style: monoStyle(fontSize: 11.5, color: palette.amber),
+              ),
+            ),
+          ],
+          const SizedBox(height: 8),
         ],
-        const SizedBox(height: 8),
-      ],
+      ),
     );
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 16, 16, 10),
@@ -959,7 +962,7 @@ class _SubscriptionDetailState extends State<SubscriptionDetail> {
               child: CustomScrollView(
                 controller: _scrollController,
                 slivers: [
-                  SliverToBoxAdapter(child: header),
+                  header,
                   DecoratedSliver(
                     decoration: BoxDecoration(
                       color: palette.bg.withValues(alpha: 0.6),

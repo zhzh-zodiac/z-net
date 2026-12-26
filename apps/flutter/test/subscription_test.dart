@@ -326,7 +326,7 @@ void main() {
     await tap(tester, find.byKey(const Key('more-sub:demo')));
     await tap(tester, find.byKey(const Key('manage-subscription-demo')));
     expect(find.text('✓ 当前默认出口'), findsOneWidget);
-    expect(find.text('新加坡 · ⚡ 自动选优（当前最快：新加坡 01 · 46 ms）'), findsOneWidget);
+    expect(find.text('新加坡 · ⚡ 自动选优（已测最低 · 新加坡 01 · 46 ms）'), findsOneWidget);
     await tap(tester, find.byTooltip('关闭详情'));
     await tap(tester, menu);
     await tap(tester, find.text('全部地区'));
@@ -357,7 +357,7 @@ void main() {
     expect(check(node), findsOneWidget);
     expect(check(auto), findsNothing);
     await tap(tester, auto);
-    expect(find.text('全部 · ⚡ 自动选优（当前最快：香港 01 · 32 ms）'), findsOneWidget);
+    expect(find.text('全部 · ⚡ 自动选优（已测最低 · 香港 01 · 32 ms）'), findsOneWidget);
     expect(find.text('已切回自动选优'), findsOneWidget);
     expect(check(auto), findsOneWidget);
     expect(check(node), findsNothing);

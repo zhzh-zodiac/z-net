@@ -252,6 +252,33 @@ void main() {
     expect(local.version, '0.1.0');
     expect(target.version, '0.2.0');
   });
+  testWidgets('remote node probes share the remote session only', (t) async {
+    final target = MockDaemonClient(remoteToken: token);
+    final local = RecordingClient(target);
+    await open(t, local);
+    await tap(t, find.text('订阅与线路'));
+    await tap(t, find.text('AnyTLS 订阅'));
+    final probe = find.byKey(const Key('probe-node-sub:demo/hk-01'));
+    await tap(t, probe);
+    expect(local.calls, contains(('url-test', 90)));
+    expect(local.testRuns, 0);
+    expect(target.testRuns, 1);
+    await tap(t, find.byTooltip('关闭详情'));
+    await tap(t, find.text('AnyTLS 订阅'));
+    expect(
+      find.descendant(of: probe, matching: find.text('24 ms')),
+      findsOneWidget,
+    );
+    await tap(t, find.byTooltip('关闭详情'));
+    await tap(t, find.text('断开并返回本机'));
+    await tap(t, find.text('主控台').first);
+    await tap(t, find.byKey(const Key('pick-subscription-demo')));
+    expect(
+      find.descendant(of: probe, matching: find.text('32 ms')),
+      findsOneWidget,
+    );
+  });
+
   testWidgets('remote controls are scoped and desktop cannot install', (
     t,
   ) async {

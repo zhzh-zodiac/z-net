@@ -71,6 +71,8 @@ impl Default for UrlTestConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeState {
     pub name: String,
+    /// 节点实际探测时间。复用缓存时保留原时间。
+    pub tested_at_millis: Option<i64>,
     /// 最近一次成功探测的延迟；失败时为 `None`。
     pub latency: Option<Duration>,
     /// 连续失败次数。
@@ -85,6 +87,7 @@ impl NodeState {
     fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
+            tested_at_millis: None,
             latency: None,
             failures: 0,
             available: false,
@@ -128,10 +131,15 @@ pub struct NodeLatency {
 }
 
 #[derive(Default)]
-pub struct NodeLatencyCache {
-    entries: RwLock<HashMap<String, NodeLatency>>,
+struct NodeProbe {
+    latest: RwLock<Option<NodeLatency>>,
     /// 同一节点的并发探测串行仲裁；等待者复用刚完成的结果。
-    probes: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    lock: tokio::sync::Mutex<()>,
+}
+
+#[derive(Default)]
+pub struct NodeLatencyCache {
+    probes: RwLock<HashMap<String, Arc<NodeProbe>>>,
 }
 
 impl NodeLatencyCache {
@@ -139,26 +147,46 @@ impl NodeLatencyCache {
         Self::default()
     }
 
+    /// 刷新订阅时隔离旧节点的在途探测，其他节点继续共享结果和探测锁。
+    pub fn without_nodes(self: &Arc<Self>, removed: &std::collections::HashSet<&str>) -> Arc<Self> {
+        if removed.is_empty() {
+            return Arc::clone(self);
+        }
+        let mut probes = self.probes.read().unwrap().clone();
+        probes.retain(|name, _| !removed.contains(name.as_str()));
+        Arc::new(Self {
+            probes: RwLock::new(probes),
+        })
+    }
+
+    fn slot(&self, name: String) -> Arc<NodeProbe> {
+        self.probes
+            .write()
+            .unwrap()
+            .entry(name)
+            .or_default()
+            .clone()
+    }
+
     pub fn get(&self, node: &str) -> Option<NodeLatency> {
-        self.entries
+        self.probes
             .read()
-            .expect("latency cache lock poisoned")
-            .get(node)
-            .cloned()
+            .unwrap()
+            .get(node)?
+            .latest
+            .read()
+            .unwrap()
+            .clone()
     }
 
     pub fn remove(&self, node: &str) {
-        self.entries
-            .write()
-            .expect("latency cache lock poisoned")
-            .remove(node);
+        if let Some(probe) = self.probes.read().unwrap().get(node) {
+            *probe.latest.write().unwrap() = None;
+        }
     }
 
     pub fn insert(&self, node: impl Into<String>, entry: NodeLatency) {
-        self.entries
-            .write()
-            .expect("latency cache lock poisoned")
-            .insert(node.into(), entry);
+        *self.slot(node.into()).latest.write().unwrap() = Some(entry);
     }
 
     async fn probe(
@@ -166,37 +194,30 @@ impl NodeLatencyCache {
         name: &str,
         prober: &dyn Prober,
         config: &UrlTestConfig,
-    ) -> NetResult<Duration> {
-        let lock = self
-            .probes
-            .lock()
-            .expect("probe lock poisoned")
-            .entry(name.to_owned())
-            .or_default()
-            .clone();
-        let _guard = lock.lock().await;
-        if let Some(entry) = self.get(name) {
+    ) -> (NetResult<Duration>, i64) {
+        let probe = self.slot(name.to_owned());
+        let _guard = probe.lock.lock().await;
+        if let Some(entry) = probe.latest.read().unwrap().as_ref() {
             let age = now_millis().saturating_sub(entry.tested_at_millis);
             if age >= 0 && (age as u128) < config.interval.as_millis() {
-                return match (entry.available, entry.latency_ms) {
+                let result = match (entry.available, entry.latency_ms) {
                     (true, Some(ms)) => Ok(Duration::from_millis(ms)),
                     _ => Err(NetError::Other(format!("cached probe failure for {name}"))),
                 };
+                return (result, entry.tested_at_millis);
             }
         }
         let result = timed_probe(prober, name, config.timeout).await;
-        self.insert(
-            name,
-            NodeLatency {
-                latency_ms: result
-                    .as_ref()
-                    .ok()
-                    .map(|latency| latency.as_millis() as u64),
-                available: result.is_ok(),
-                tested_at_millis: now_millis(),
-            },
-        );
-        result
+        let tested_at_millis = now_millis();
+        *probe.latest.write().unwrap() = Some(NodeLatency {
+            latency_ms: result
+                .as_ref()
+                .ok()
+                .map(|latency| latency.as_millis() as u64),
+            available: result.is_ok(),
+            tested_at_millis,
+        });
+        (result, tested_at_millis)
     }
 }
 
@@ -277,11 +298,11 @@ impl UrlTest {
                     return (name, outcome);
                 }
                 let outcome = timed_probe(prober.as_ref(), &name, timeout).await;
-                (name, outcome)
+                (name, (outcome, now_millis()))
             });
         }
 
-        let mut results: HashMap<String, NetResult<Duration>> = HashMap::new();
+        let mut results = HashMap::new();
         while let Some(joined) = set.join_next().await {
             match joined {
                 Ok((name, outcome)) => {
@@ -293,7 +314,10 @@ impl UrlTest {
                         if !results.contains_key(node) {
                             results.insert(
                                 node.clone(),
-                                Err(NetError::Other(format!("urltest task failed: {err}"))),
+                                (
+                                    Err(NetError::Other(format!("urltest task failed: {err}"))),
+                                    now_millis(),
+                                ),
                             );
                             break;
                         }
@@ -310,21 +334,23 @@ impl UrlTest {
             let Some(state) = guard.nodes.iter_mut().find(|node| &node.name == name) else {
                 continue;
             };
-            match results.remove(name) {
-                Some(Ok(latency)) => {
+            let (result, at) = results.remove(name).unwrap_or_else(|| {
+                (
+                    Err(NetError::Other("probe produced no result".into())),
+                    now_millis(),
+                )
+            });
+            state.tested_at_millis = Some(at);
+            match result {
+                Ok(latency) => {
                     state.latency = Some(latency);
                     state.failures = 0;
                     state.last_error = None;
                 }
-                Some(Err(err)) => {
+                Err(err) => {
                     state.latency = None;
                     state.failures = state.failures.saturating_add(1);
                     state.last_error = Some(err.to_string());
-                }
-                None => {
-                    state.latency = None;
-                    state.failures = state.failures.saturating_add(1);
-                    state.last_error = Some("probe produced no result".into());
                 }
             }
             state.available = state.latency.is_some() && state.failures < self.config.max_failures;
@@ -369,6 +395,7 @@ impl UrlTest {
             };
             state.failures = 0;
             state.latency = Some(latency);
+            state.tested_at_millis = Some(now_millis());
             state.available = true;
             state.last_error = None;
         }
@@ -461,6 +488,38 @@ impl Prober for TransportProber {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cache_hits_keep_each_nodes_actual_probe_time_including_failures() {
+        let prober = FakeProber::new(&[("ok", Some(1)), ("down", Some(20))]);
+        let cache = Arc::new(NodeLatencyCache::new());
+        let at = now_millis() - 10_000;
+        for (name, ms, time) in [("ok", Some(42), at), ("down", None, at + 1)] {
+            cache.insert(
+                name,
+                NodeLatency {
+                    latency_ms: ms,
+                    available: ms.is_some(),
+                    tested_at_millis: time,
+                },
+            );
+        }
+        let group = UrlTest::new(
+            nodes(&["ok", "down"]),
+            prober.clone(),
+            UrlTestConfig::default(),
+        )
+        .with_latency_cache(cache);
+        let snapshot = group.run_once().await;
+        assert!(prober.calls().is_empty());
+        assert_eq!(snapshot.node("ok").unwrap().tested_at_millis, Some(at));
+        assert_eq!(
+            snapshot.node("down").unwrap().tested_at_millis,
+            Some(at + 1)
+        );
+        assert!(!snapshot.node("down").unwrap().available);
+        assert!(snapshot.tested_at_millis.unwrap() > at + 1);
+    }
 
     #[tokio::test]
     async fn overlapping_groups_share_probes_and_refresh_stale_measurements() {

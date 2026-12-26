@@ -44,6 +44,7 @@ pub struct UrlTestView {
 #[derive(Debug, Clone, PartialEq)]
 pub struct UrlTestNodeView {
     pub name: String,
+    pub tested_at_millis: Option<i64>,
     pub latency_ms: Option<u64>,
     pub available: bool,
 }
@@ -125,7 +126,6 @@ impl Runtime {
             config,
             transport,
             Arc::new(RwLock::new(physical_dns)),
-            Arc::new(NodeLatencyCache::new()),
             Arc::new(tokio::sync::Semaphore::new(DEFAULT_PROBE_CONCURRENCY)),
             None,
         )?;
@@ -133,16 +133,15 @@ impl Runtime {
         Ok(runtime)
     }
 
-    /// `reuse_dns` 为 `Some` 时复用同一个 [`SharedDns`]（`reload` 路径），
+    /// `previous` 为 `Some` 时复用同一个 [`SharedDns`]（`reload` 路径），
     /// 只更新白名单，不再新建 `FakeIpPool`——否则存量
     /// 「假 IP -> 域名」映射会整体丢失，已建立的连接反查不到域名。
     fn build_inner(
         config: ZnetConfig,
         transport: Arc<dyn Transport>,
         physical_dns: Arc<RwLock<Vec<SocketAddr>>>,
-        latency_cache: Arc<NodeLatencyCache>,
         probe_limit: Arc<tokio::sync::Semaphore>,
-        reuse_dns: Option<Arc<SharedDns>>,
+        previous: Option<&Self>,
     ) -> NetResult<Self> {
         config.validate()?;
         let mut outbounds = config.outbounds()?;
@@ -173,6 +172,19 @@ impl Runtime {
                 subscriptions.insert(sub.id.clone(), cache);
             }
         }
+        let latency_cache = match previous {
+            None => Arc::new(NodeLatencyCache::new()),
+            Some(old) => {
+                // 旧运行时仍可能在测速，发布新运行时前就要隔离被替换的节点。
+                let removed = old
+                    .subscriptions
+                    .iter()
+                    .filter(|(id, before)| subscriptions.get(*id) != Some(*before))
+                    .flat_map(|(_, cache)| cache.nodes.iter().map(|n| n.outbound_name.as_str()))
+                    .collect();
+                old.latency_cache.without_nodes(&removed)
+            }
+        };
         let configured_dns = config.dns.upstream_addrs().unwrap_or_default();
         let timeout = match config.dns.upstream_timeout_millis {
             0 => DEFAULT_TIMEOUT,
@@ -361,7 +373,9 @@ impl Runtime {
             &scenes,
             default_exit.clone(),
         )?));
-        let dns = reuse_dns.unwrap_or_else(|| Arc::new(SharedDns::from_config(&config.dns)));
+        let dns = previous
+            .map(|old| Arc::clone(&old.dns))
+            .unwrap_or_else(|| Arc::new(SharedDns::from_config(&config.dns)));
         dns_filter_patterns.extend(rules.snapshot().active_fake_ip_filter());
         dns_filter_patterns.extend(
             outbounds
@@ -424,9 +438,8 @@ impl Runtime {
             config,
             Arc::clone(&self.transport),
             Arc::clone(&self.physical_dns),
-            Arc::clone(&self.latency_cache),
             Arc::clone(&self.probe_limit),
-            Some(Arc::clone(&self.dns)),
+            Some(self),
         )
     }
 
@@ -865,6 +878,7 @@ fn view_of(name: &str, test: &UrlTest) -> UrlTestView {
             .iter()
             .map(|node| UrlTestNodeView {
                 name: node.name.clone(),
+                tested_at_millis: node.tested_at_millis,
                 latency_ms: node.latency.map(|latency| latency.as_millis() as u64),
                 available: node.available,
             })

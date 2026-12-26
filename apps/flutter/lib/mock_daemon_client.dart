@@ -1063,6 +1063,24 @@ class MockDaemonClient implements DaemonClient {
       throw DaemonException('unknown urltest group: $group');
     }
     testRuns++;
+    Map<String, dynamic> subscriptionResult(
+      Map<String, dynamic> sub,
+      Map<String, dynamic> g,
+    ) {
+      final members = [
+        for (final n in DaemonProtocol.objects(sub['nodes']))
+          if (g['region'] == null || n['region_code'] == g['region'])
+            {...n, 'name': n['outbound_name']},
+      ];
+      final available = members.where((n) => n['available'] == true).toList()
+        ..sort((a, b) => (a['latency_ms'] as num).compareTo(b['latency_ms']));
+      return {
+        'name': g['name'],
+        'fastest': available.firstOrNull?['name'],
+        'nodes': members,
+      };
+    }
+
     return {
       'triggered': true,
       'groups': [
@@ -1072,16 +1090,7 @@ class MockDaemonClient implements DaemonClient {
                 g['subscription_id'] == sub['id'] &&
                 (group == null || g['name'] == group),
           ))
-            {
-              'name': g['name'],
-              'fastest': sub['selected_node'] ?? 'sub:${sub['id']}/hk-01',
-              'nodes': [
-                for (final n in DaemonProtocol.objects(sub['nodes']).where(
-                  (n) => g['region'] == null || n['region_code'] == g['region'],
-                ))
-                  {...n, 'name': n['outbound_name']},
-              ],
-            },
+            subscriptionResult(sub, g),
         if (group == null || group == 'AnyTLS-URLTest')
           {
             'name': 'AnyTLS-URLTest',

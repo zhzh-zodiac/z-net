@@ -30,15 +30,59 @@ String subscriptionRegionLabel(Map<String, dynamic> sub, String? region) =>
     ? '全部'
     : '${subscriptionRegions(sub).where((r) => r['code'] == region).firstOrNull?['label'] ?? region}';
 
-String? subscriptionLockedNode(Map<String, dynamic> sub, String? region) =>
-    region == null
-    ? sub['select_mode'] == 'manual-select'
-          ? sub['selected_node'] as String?
-          : null
-    : (sub['region_selections'] as Map?)?[region] as String?;
+String? subscriptionLockedNode(Map<String, dynamic> sub, String? region) {
+  final selected = region == null
+      ? sub['selected_node']
+      : (sub['region_selections'] as Map?)?[region];
+  if (region == null
+      ? sub['select_mode'] != 'manual-select'
+      : selected == null) {
+    return null;
+  }
+  // Like the daemon's manual selector, fall back within this group only.
+  String? first;
+  for (final node in subscriptionNodes(sub)) {
+    if (region != null && node['region_code'] != region) continue;
+    final name = node['outbound_name'] as String;
+    first ??= name;
+    if (name == selected) return name;
+  }
+  return first;
+}
 
 String subscriptionNodeName(String target, Map<String, dynamic>? node) =>
     '${node?['raw_name'] ?? target.substring(target.indexOf('/') + 1)}';
+
+/// Only group probes produce a group decision. A lower individual result
+/// should still be visible without changing the last group result.
+String? subscriptionGroupSummary(
+  LatencySample? result,
+  Iterable<Map<String, dynamic>> nodes,
+) {
+  if (result == null) return null;
+  final winner = result.fastest;
+  if (winner == null) return '上次组测无可用节点';
+  final node = nodes.where((n) => n['outbound_name'] == winner).firstOrNull;
+  if (node == null) return null;
+  return '上次组测最快 · ${subscriptionNodeName(winner, node)} · ${result.ms} ms';
+}
+
+bool Function(Iterable<Object?>) targetMatcher(String query) {
+  final terms = query.trim().toLowerCase().split(RegExp(r'\s+'));
+  return (fields) {
+    if (terms.first.isEmpty) return true;
+    final text = fields.whereType<Object>().join(' ').toLowerCase();
+    return terms.every(text.contains);
+  };
+}
+
+Iterable<Object?> nodeSearchFields(Map<String, dynamic> node) => [
+  node['raw_name'],
+  node['outbound_name'],
+  node['region_label'],
+  node['region_code'],
+  node['protocol'],
+];
 
 Map<String, dynamic>? fastestSubscriptionNode(
   Iterable<Map<String, dynamic>> nodes,
@@ -69,6 +113,10 @@ LatencyTarget? subscriptionLatencyTarget(
 ) {
   if (sub['enabled'] != true) return null;
   final region = targetRegion(target);
+  if (region != null &&
+      !subscriptionRegions(sub).any((r) => r['code'] == region)) {
+    return null;
+  }
   final fixed = target.startsWith('sub:${sub['id']}/');
   final locked = fixed ? target : subscriptionLockedNode(sub, region);
   final nodes = subscriptionNodes(
@@ -208,7 +256,14 @@ class TargetChoice extends StatelessWidget {
         ),
         subtitle: subtitle == null || subtitle!.isEmpty
             ? null
-            : Text(subtitle!),
+            : Tooltip(
+                message: subtitle!,
+                child: Text(
+                  subtitle!,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
         trailing: trailing == null
             ? null
             : SizedBox(width: 88, child: trailing),
@@ -220,6 +275,30 @@ class TargetChoice extends StatelessWidget {
 
 typedef SubscriptionNodeSelection = ({String? region, String? node});
 
+Widget liveSubscriptionDialog(
+  LatencyController latency,
+  String id,
+  Widget Function(Map<String, dynamic>) builder, {
+  bool requireEnabled = false,
+}) => ValueListenableBuilder(
+  valueListenable: latency.subscriptions,
+  builder: (context, subscriptions, _) {
+    final sub = subscriptions.where((s) => s['id'] == id).firstOrNull;
+    if (sub != null && (!requireEnabled || sub['enabled'] == true)) {
+      return builder(sub);
+    }
+    return AlertDialog(
+      content: Text(sub == null ? '订阅已移除' : '订阅已停用'),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('关闭'),
+        ),
+      ],
+    );
+  },
+);
+
 Future<SubscriptionNodeSelection?> showSubscriptionNodePicker(
   BuildContext context, {
   required LatencyController latency,
@@ -228,11 +307,16 @@ Future<SubscriptionNodeSelection?> showSubscriptionNodePicker(
   required String currentExitLabel,
 }) => showDialog<SubscriptionNodeSelection>(
   context: context,
-  builder: (context) => _SubscriptionNodePicker(
-    latency: latency,
-    subscription: subscription,
-    currentExit: currentExit,
-    currentExitLabel: currentExitLabel,
+  builder: (context) => liveSubscriptionDialog(
+    latency,
+    subscription['id'] as String,
+    (sub) => _SubscriptionNodePicker(
+      latency: latency,
+      subscription: sub,
+      currentExit: currentExit,
+      currentExitLabel: currentExitLabel,
+    ),
+    requireEnabled: true,
   ),
 );
 
@@ -259,14 +343,9 @@ class _SubscriptionNodePickerState extends State<_SubscriptionNodePicker> {
   String? selectedRegion;
   bool regionTouched = false;
 
-  bool matches(Iterable<Object?> fields) {
-    if (query.isEmpty) return true;
-    final haystack = fields.whereType<Object>().join(' ').toLowerCase();
-    return query.split(RegExp(r'\s+')).every(haystack.contains);
-  }
-
   @override
   Widget build(BuildContext context) {
+    final matches = targetMatcher(query);
     final palette = ZnetColors.of(context);
     final sub = widget.subscription;
     final id = '${sub['id']}';
@@ -277,27 +356,19 @@ class _SubscriptionNodePickerState extends State<_SubscriptionNodePicker> {
     final current = widget.currentExit;
     final currentIsThisSub = targetSubscriptionId(current) == id;
     final initialRegion = currentIsThisSub ? targetRegion(current) : null;
-    final region = regionTouched
-        ? selectedRegion
-        : (scopes.any((r) => r['code'] == initialRegion)
-              ? initialRegion
-              : null);
+    final requested = regionTouched ? selectedRegion : initialRegion;
+    final region = scopes.any((r) => r['code'] == requested) ? requested : null;
     final target = region == null ? group : '$group:$region';
     final scope = subscriptionRegionLabel(sub, region);
-    final locked = current.startsWith('$group/') && region == null
+    final locked =
+        current.startsWith('$group/') &&
+            region == null &&
+            nodes.any((n) => n['outbound_name'] == current)
         ? current
         : subscriptionLockedNode(sub, region);
     final visibleNodes = nodes
         .where((n) => region == null || n['region_code'] == region)
-        .where(
-          (n) => matches([
-            n['raw_name'],
-            n['outbound_name'],
-            n['region_label'],
-            n['region_code'],
-            n['protocol'],
-          ]),
-        )
+        .where((n) => matches(nodeSearchFields(n)))
         .toList();
     final autoMatches = matches([target, scope, '自动选优', 'auto']);
 
@@ -394,16 +465,23 @@ class _SubscriptionNodePickerState extends State<_SubscriptionNodePicker> {
                     ),
                   if (autoMatches)
                     SliverToBoxAdapter(
-                      child: TargetChoice(
-                        key: ValueKey('target-option-$target'),
-                        title: '⚡ 自动选优（$scope）',
-                        subtitle: locked == null
-                            ? '按测速自动选择最快节点'
-                            : '点击取消锁定，恢复按测速自动选优',
-                        selected: locked == null,
-                        onTap: () => Navigator.pop<SubscriptionNodeSelection>(
-                          context,
-                          (region: region, node: null),
+                      child: ListenableBuilder(
+                        listenable: widget.latency,
+                        builder: (context, _) => TargetChoice(
+                          key: ValueKey('target-option-$target'),
+                          title: '⚡ 自动选优（$scope）',
+                          subtitle: locked == null
+                              ? subscriptionGroupSummary(
+                                      widget.latency[target],
+                                      nodes,
+                                    ) ??
+                                    '按测速自动选择最快节点'
+                              : '点击取消锁定，恢复按测速自动选优',
+                          selected: locked == null,
+                          onTap: () => Navigator.pop<SubscriptionNodeSelection>(
+                            context,
+                            (region: region, node: null),
+                          ),
                         ),
                       ),
                     ),
@@ -458,16 +536,18 @@ Future<String?> showTargetPicker(
   required LatencyController latency,
   required String currentTarget,
   required List<Map<String, dynamic>> lines,
-  required List<Map<String, dynamic>> subscriptions,
   String? initialSubscriptionId,
 }) => showDialog<String>(
   context: context,
-  builder: (context) => _TargetPicker(
-    latency: latency,
-    currentTarget: currentTarget,
-    lines: lines,
-    subscriptions: subscriptions.where((s) => s['enabled'] == true).toList(),
-    initialSubscriptionId: initialSubscriptionId,
+  builder: (context) => ValueListenableBuilder(
+    valueListenable: latency.subscriptions,
+    builder: (_, subscriptions, _) => _TargetPicker(
+      latency: latency,
+      currentTarget: currentTarget,
+      lines: lines,
+      subscriptions: subscriptions.where((s) => s['enabled'] == true).toList(),
+      initialSubscriptionId: initialSubscriptionId,
+    ),
   ),
 );
 
@@ -495,14 +575,9 @@ class _TargetPickerState extends State<_TargetPicker> {
   String? sourceFilter;
   final Map<String, String?> regions = {};
 
-  bool matches(Iterable<Object?> fields) {
-    if (query.isEmpty) return true;
-    final haystack = fields.whereType<Object>().join(' ').toLowerCase();
-    return query.split(RegExp(r'\s+')).every(haystack.contains);
-  }
-
   @override
   Widget build(BuildContext context) {
+    final matches = targetMatcher(query);
     final focused = widget.initialSubscriptionId;
     final current = widget.currentTarget;
     final currentId = targetSubscriptionId(current);
@@ -518,7 +593,7 @@ class _TargetPickerState extends State<_TargetPicker> {
             targetSubscriptionId(line['name']) == null)
           line['name'] as String: line,
     };
-    final effectiveSource = query.isNotEmpty
+    final requestedSource = query.isNotEmpty
         ? 'all'
         : sourceFilter ??
               (focused != null
@@ -526,6 +601,11 @@ class _TargetPickerState extends State<_TargetPicker> {
                   : subscriptions.length >= 2
                   ? (currentId != null ? 'sub:$currentId' : 'base')
                   : 'all');
+    final effectiveSource =
+        requestedSource.startsWith('sub:') &&
+            !subscriptions.any((s) => 'sub:${s['id']}' == requestedSource)
+        ? 'all'
+        : requestedSource;
     final showBase = effectiveSource == 'all' || effectiveSource == 'base';
     final visibleSubscriptions = effectiveSource == 'all'
         ? subscriptions
@@ -594,25 +674,16 @@ class _TargetPickerState extends State<_TargetPicker> {
                     )
                     .firstOrNull?['code']
                 as String?;
-      final region = regions.containsKey(id)
+      final requestedRegion = regions.containsKey(id)
           ? regions[id]
-          : searchedRegion ??
-                (query.isEmpty && scopes.any((r) => r['code'] == initialRegion)
-                    ? initialRegion
-                    : null);
+          : searchedRegion ?? (query.isEmpty ? initialRegion : null);
+      final region = scopes.any((r) => r['code'] == requestedRegion)
+          ? requestedRegion
+          : null;
       final target = region == null ? group : '$group:$region';
       final scope = subscriptionRegionLabel(sub, region);
       final matchesInSubscription = nodes
-          .where(
-            (n) => matches([
-              sub['name'],
-              n['raw_name'],
-              n['outbound_name'],
-              n['region_label'],
-              n['region_code'],
-              n['protocol'],
-            ]),
-          )
+          .where((n) => matches([sub['name'], ...nodeSearchFields(n)]))
           .toList();
       final visibleNodes = matchesInSubscription
           .where((n) => region == null || n['region_code'] == region)
@@ -667,12 +738,19 @@ class _TargetPickerState extends State<_TargetPicker> {
                     ],
                   ),
                 ),
-              choice(
-                target,
-                locked == null ? '⚡ 自动选优（$scope）' : '📌 跟随订阅锁定（$scope）',
-                locked == null
-                    ? '按测速自动选择最快节点'
-                    : '当前锁定 · ${subscriptionNodeName(locked, lockedNode)}',
+              ListenableBuilder(
+                listenable: widget.latency,
+                builder: (context, _) => choice(
+                  target,
+                  locked == null ? '⚡ 自动选优（$scope）' : '📌 跟随订阅锁定（$scope）',
+                  locked == null
+                      ? subscriptionGroupSummary(
+                              widget.latency[target],
+                              nodes,
+                            ) ??
+                            '按测速自动选择最快节点'
+                      : '当前锁定 · ${subscriptionNodeName(locked, lockedNode)}',
+                ),
               ),
             ],
           ),

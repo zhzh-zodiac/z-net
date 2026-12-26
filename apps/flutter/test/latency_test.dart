@@ -49,6 +49,81 @@ void main() {
   });
 
   test(
+    'removed manual selections fall back within the selected group only',
+    () {
+      sub['select_mode'] = 'manual-select';
+      sub['selected_node'] = 'sub:demo/removed';
+      sub['region_selections']['sg'] = 'sub:demo/removed';
+      expect(subscriptionLockedNode(sub, null), hk);
+      expect(subscriptionLockedNode(sub, 'sg'), sg);
+      expect(subscriptionLatencyTarget(sub, 'sub:demo')?.nodes, [hk]);
+      expect(subscriptionLatencyTarget(sub, 'sub:demo:sg')?.nodes, [sg]);
+      expect(subscriptionLatencyTarget(sub, 'sub:demo/removed'), isNull);
+      expect(
+        formatTarget('sub:demo:sg', subscriptions: subs).subtitle,
+        '新加坡 01',
+      );
+      sub['region_groups'] = false;
+      expect(subscriptionLatencyTarget(sub, 'sub:demo:sg'), isNull);
+    },
+  );
+
+  test(
+    'cached node timestamps stay separate from the group decision',
+    () async {
+      final controller = LatencyController(
+        ({group, nodes}) async => {
+          'groups': [
+            {
+              'name': 'sub:demo',
+              'tested_at_millis': 500,
+              'fastest': hk,
+              'nodes': [
+                {'name': hk, 'tested_at_millis': 100, 'latency_ms': 18},
+                {'name': sg, 'tested_at_millis': 103, 'available': false},
+              ],
+            },
+          ],
+        },
+      )..syncSubscriptions(subs);
+      addTearDown(controller.dispose);
+      await controller.measure(const LatencyTarget.all());
+      expect(controller[hk]?.at, 100);
+      expect(controller[sg]?.at, 103);
+      expect(controller['sub:demo']?.at, 500);
+      subscriptionNodes(sub).first
+        ..['tested_at_millis'] = 120
+        ..['latency_ms'] = 49;
+      controller.syncSubscriptions(subs);
+      await controller.measure(const LatencyTarget.all());
+      expect(controller[hk], (ms: 49, at: 120, fastest: null));
+    },
+  );
+
+  test(
+    'old services do not advance the last test time on a global check',
+    () async {
+      final controller = LatencyController(
+        ({group, nodes}) async => {
+          'groups': [
+            {
+              'name': 'outbounds',
+              'tested_at_millis': nodes == null ? 500 : 100,
+              'nodes': [
+                {'name': hk, 'latency_ms': 21},
+              ],
+            },
+          ],
+        },
+      )..syncSubscriptions(subs);
+      addTearDown(controller.dispose);
+      await controller.measure(LatencyTarget.node(hk));
+      await controller.measure(const LatencyTarget.all());
+      expect(controller[hk]?.at, 100);
+    },
+  );
+
+  test(
     'overlapping batches share busy state without blocking unrelated nodes',
     () async {
       const whole = LatencyTarget.group('sub:demo');
@@ -119,6 +194,61 @@ void main() {
     await pending;
     expect(latency[hk]?.ms, 101);
     expect(latency.canTest(LatencyTarget.node(hk)), isTrue);
+  });
+
+  test(
+    'a newer poll updates a node without rewriting the group snapshot',
+    () async {
+      const group = LatencyTarget.group('sub:demo');
+      final controller = LatencyController(({group, nodes}) async {
+        await gate.future;
+        return {
+          'groups': [
+            {
+              'name': group,
+              'tested_at_millis': 100,
+              'fastest': hk,
+              'nodes': [
+                {'name': hk, 'latency_ms': 17, 'available': true},
+                {'name': sg, 'latency_ms': 33, 'available': true},
+              ],
+            },
+          ],
+        };
+      })..syncSubscriptions(subs);
+      addTearDown(controller.dispose);
+      final pending = controller.measure(group);
+      subscriptionNodes(sub).first
+        ..['tested_at_millis'] = 101
+        ..['latency_ms'] = 48;
+      controller.syncSubscriptions(subs);
+      gate.complete();
+      await pending;
+      expect(controller[hk]?.ms, 48);
+      expect(controller[group.name!], (ms: 17, at: 100, fastest: hk));
+    },
+  );
+
+  test('empty and untriggered replies clear pending and allow retry', () async {
+    final target = LatencyTarget.node(hk);
+    final responses = [
+      {'triggered': false},
+      {'groups': []},
+      await client.urltest(nodes: [hk]),
+    ];
+    final controller = LatencyController(
+      ({group, nodes}) async => responses.removeAt(0),
+    )..syncSubscriptions(subs);
+    addTearDown(controller.dispose);
+    for (var i = 0; i < 2; i++) {
+      await controller.measure(target);
+      expect(controller.errorFor(target), isNotNull);
+      expect(controller.canTest(target), isTrue);
+      expect(controller[hk]?.ms, 32);
+    }
+    await controller.measure(target);
+    expect(controller[hk]?.ms, 24);
+    expect(controller.errorFor(target), isNull);
   });
 
   test('unavailable and untested nodes are distinct, including zero ms', () {
