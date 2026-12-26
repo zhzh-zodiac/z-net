@@ -16,14 +16,14 @@ z-net 将 **虚拟组网（EasyTier）** 与 **多线路分流代理（全 Rust 
 | **macOS (arm64)** | Flutter App + `znetd` + `znet-cli`（`.dmg` / `.tar.gz`） | `utun` + 特权 helper + `libproc` 进程分流 |
 | **Windows (x64)** | Flutter App + `znetd` + `znet-cli`（Inno Setup 安装器 / 便携 `.zip`） | Wintun + SCM SYSTEM 服务 + NRPT DNS |
 | **Linux (x86_64)** | Headless 出口节点（`znetd` + `znet-cli` + 只读 Web 面板） | 不接管宿主机路由，专注组网与共享出口 |
-| **iOS** | 规划中 | 因 50 MB 内存限制与子进程约束，另行设计轻量方案 |
+| **iOS / iPadOS 17+ (arm64)** | Flutter App + PacketTunnel 扩展（开发中） | [手动构建无签名 IPA](#ios-与-ipados-无签名打包) |
 
 ## 快速开始（开发与验证）
 
 ### 环境要求
 
 - Rust `1.85+`（Edition 2021）
-- Flutter `3.44+`（仅桌面端 UI 开发需要）
+- Flutter `3.44+`（桌面端和移动端 UI 开发需要）
 
 ### 常用命令
 
@@ -42,6 +42,12 @@ cd apps/flutter && flutter analyze --no-fatal-infos && flutter test
 ```
 
 各平台打包与服务安装脚本位于 [`scripts/`](./scripts/)，配置示例见 [`examples/znet.example.toml`](./examples/znet.example.toml) 与 [`examples/znet.linux-exit.example.toml`](./examples/znet.linux-exit.example.toml)。
+
+### iOS 与 iPadOS 无签名打包
+
+在 GitHub 的 **Actions → iOS Unsigned Build → Run workflow** 中选择分支并运行。完成后，从该次运行的 **Artifacts** 下载 `z-net-ios-arm64-unsigned`，解压得到 iPhone 和 iPad 共用的 Release 版 `.ipa`。
+
+[工作流](.github/workflows/ios-build.yml) 仅手动触发，不发布到 GitHub Release。构建无需 Apple 签名凭据。真机安装前需为主应用和 PacketTunnel 扩展配置匹配的签名与描述文件，包含 Network Extension、App Groups 和共享钥匙串权限。
 
 ## 文档索引
 

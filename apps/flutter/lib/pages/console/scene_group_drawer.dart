@@ -17,6 +17,7 @@ class SceneGroupDrawer extends StatelessWidget {
     required this.ruleInput,
     required this.targetField,
     required this.targetTitle,
+    required this.targetLatency,
     required this.update,
     required this.onClose,
     required this.onBack,
@@ -33,6 +34,7 @@ class SceneGroupDrawer extends StatelessWidget {
   final TextEditingController ruleInput;
   final TargetFieldBuilder targetField;
   final String Function(String) targetTitle;
+  final Widget? Function(String) targetLatency;
   final StateSetter update;
   final VoidCallback onClose;
   final VoidCallback onBack;
@@ -120,6 +122,7 @@ class SceneGroupDrawer extends StatelessWidget {
                           ),
                         ),
                       ),
+                      ?targetLatency(scene.outbound),
                       TextButton(
                         key: Key(
                           'scene-group-sub-edit-${group.id}-${scene.id}',

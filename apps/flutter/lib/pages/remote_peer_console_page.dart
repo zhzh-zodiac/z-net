@@ -26,7 +26,13 @@ class RemotePeerConsolePage extends StatefulWidget {
 }
 
 class _RemoteConsoleState extends State<RemotePeerConsolePage> {
-  late final credentials = widget.credentials ?? RemoteCredentials();
+  late final credentials =
+      widget.credentials ??
+      (widget.local is MobileDaemonAdapter
+          ? (widget.local as MobileDaemonAdapter).credentials
+          : Platform.isIOS || Platform.isAndroid
+          ? MobileCredentialStore()
+          : RemoteCredentials());
   late final vip = '${widget.peer['vip']}';
   late final identity = jsonEncode([
     widget.network,
@@ -35,17 +41,17 @@ class _RemoteConsoleState extends State<RemotePeerConsolePage> {
   ]);
   final diagnosticSession = ValueNotifier(0);
   RemoteDaemonClient? client;
+  LatencyController? latency;
   Timer? timer;
+  AppLifecycleListener? lifecycle;
+  bool foreground = true;
   int tab = 0;
   bool busy = false, authenticated = false;
   String? error, upgrade;
   Map<String, dynamic> status = {}, update = {};
   Map<String, dynamic>? overview, acl;
   DiagnosticsDetail? diagnostics;
-  List<Map<String, dynamic>> lines = [],
-      subscriptions = [],
-      connections = [],
-      groups = [];
+  List<Map<String, dynamic>> lines = [], subscriptions = [], connections = [];
   List<dynamic> logs = [];
   late final exits = {
     for (final e in widget.exits)
@@ -55,6 +61,22 @@ class _RemoteConsoleState extends State<RemotePeerConsolePage> {
   @override
   void initState() {
     super.initState();
+    if (widget.local is MobileDaemonAdapter ||
+        credentials is MobileCredentialStore) {
+      lifecycle = AppLifecycleListener(
+        onStateChange: (state) {
+          if (state == AppLifecycleState.hidden ||
+              state == AppLifecycleState.paused) {
+            foreground = false;
+            timer?.cancel();
+          }
+          if (state == AppLifecycleState.resumed) {
+            foreground = true;
+            if (authenticated) unawaited(_run());
+          }
+        },
+      );
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _login();
     });
@@ -62,8 +84,10 @@ class _RemoteConsoleState extends State<RemotePeerConsolePage> {
 
   @override
   void dispose() {
+    lifecycle?.dispose();
     timer?.cancel();
     client?.disconnect();
+    latency?.dispose();
     credentials.close();
     diagnosticSession.dispose();
     super.dispose();
@@ -195,12 +219,17 @@ class _RemoteConsoleState extends State<RemotePeerConsolePage> {
     client?.disconnect();
     client = RemoteDaemonClient(
       local: widget.local,
+      transport: widget.local is MobileDaemonAdapter
+          ? (widget.local as MobileDaemonAdapter).transport
+          : null,
       peer: vip,
       port: port,
       token: token,
       onAuthFailure: _expired,
       isCurrent: () => current,
     );
+    latency?.dispose();
+    latency = LatencyController(client!.urltest);
     await _run((c) async {
       _applyStatus(await c.status());
       if (!current) return;
@@ -209,7 +238,9 @@ class _RemoteConsoleState extends State<RemotePeerConsolePage> {
         if (!remember && saved != null) await credentials.clear(identity);
         await credentials.save(identity, token, remember: remember);
       } catch (_) {
-        error = '密钥存储失败，请检查文件权限';
+        error = credentials is MobileCredentialStore
+            ? '无法保存到系统安全存储'
+            : '密钥存储失败，请检查文件权限';
       }
     });
   }
@@ -219,7 +250,7 @@ class _RemoteConsoleState extends State<RemotePeerConsolePage> {
   Future<void> _run([
     Future<void> Function(RemoteDaemonClient)? operation,
   ]) async {
-    if (busy || client == null || !mounted) return;
+    if (!foreground || busy || client == null || !mounted) return;
     if (operation == null && ModalRoute.isCurrentOf(context) == false) {
       timer = Timer(const Duration(seconds: 8), () => _run());
       return;
@@ -251,6 +282,7 @@ class _RemoteConsoleState extends State<RemotePeerConsolePage> {
           final rows = await c.outboundList();
           if (valid()) {
             subscriptions = subs;
+            latency!.syncSubscriptions(subs);
             lines = rows;
           }
         case 2:
@@ -283,7 +315,7 @@ class _RemoteConsoleState extends State<RemotePeerConsolePage> {
           error = '组网会话已变更，请返回本机';
         }
         setState(() => busy = false);
-        if (authenticated) {
+        if (foreground && authenticated) {
           timer = Timer(
             selected == tab ? const Duration(seconds: 8) : Duration.zero,
             () => _run(),
@@ -429,9 +461,7 @@ class _RemoteConsoleState extends State<RemotePeerConsolePage> {
             ),
             TextButton(
               onPressed: () => _run((c) async {
-                groups = DaemonProtocol.objects(
-                  (await c.urltest())['groups'] ?? [],
-                );
+                await latency!.measure(const LatencyTarget.all());
               }),
               child: const Text('测试延迟（最长 90 秒）'),
             ),
@@ -447,6 +477,7 @@ class _RemoteConsoleState extends State<RemotePeerConsolePage> {
                 c,
                 sub,
                 () {},
+                latency: latency!,
                 remoteMode: true,
               ),
             ),
@@ -455,7 +486,7 @@ class _RemoteConsoleState extends State<RemotePeerConsolePage> {
           readOnly: true,
           currentExit: null,
           rows: lines,
-          groups: groups,
+          latency: latency!,
           subscriptions: subscriptions,
           scenes: const [],
           outboundMetrics: const {},

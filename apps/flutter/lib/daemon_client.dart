@@ -4,6 +4,8 @@ import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 
+import 'services/remote_control_transport.dart';
+
 String? windowsServiceDirectory() {
   if (!Platform.isWindows) return null;
   final programFiles =
@@ -340,9 +342,9 @@ abstract class DaemonClient {
   });
 }
 
-final _controlChallenge = RegExp(r'^([a-fA-F0-9]{64}) ([a-fA-F0-9]{64})$');
+final controlChallenge = RegExp(r'^([a-fA-F0-9]{64}) ([a-fA-F0-9]{64})$');
 
-bool _controlProofMatches(Hmac mac, String proof, String message) {
+bool controlProofMatches(Hmac mac, String proof, String message) {
   final expected = mac.convert(utf8.encode(message)).toString();
   var difference = 0;
   for (var i = 0; i < expected.length; i++) {
@@ -352,7 +354,7 @@ bool _controlProofMatches(Hmac mac, String proof, String message) {
 }
 
 /// Base JSON-Lines socket client shared by UDS (macOS/Linux) and loopback TCP (Windows).
-mixin _Commands implements DaemonClient {
+mixin DaemonCommands implements DaemonClient {
   Future<Object?> request(
     String command, [
     Map<String, Object?> fields = const {},
@@ -806,7 +808,7 @@ mixin _Commands implements DaemonClient {
   }
 }
 
-abstract class _SocketDaemonClient with _Commands implements DaemonClient {
+abstract class _SocketDaemonClient with DaemonCommands implements DaemonClient {
   _SocketDaemonClient({this.timeout = const Duration(seconds: 5)});
   final Duration timeout;
 
@@ -845,12 +847,12 @@ abstract class _SocketDaemonClient with _Commands implements DaemonClient {
           socket.write(request);
         } else {
           final greeting = await lines.moveNext()
-              ? _controlChallenge.firstMatch(lines.current)
+              ? controlChallenge.firstMatch(lines.current)
               : null;
           mac = Hmac(sha256, utf8.encode(token));
           challenge = greeting?.group(2);
           if (challenge == null ||
-              !_controlProofMatches(
+              !controlProofMatches(
                 mac,
                 greeting!.group(1)!,
                 'challenge:$challenge\n$challenge',
@@ -869,7 +871,7 @@ abstract class _SocketDaemonClient with _Commands implements DaemonClient {
           throw const FormatException('Daemon closed the control connection');
         }
         var response = lines.current;
-        if (mac == null && _controlChallenge.hasMatch(response)) {
+        if (mac == null && controlChallenge.hasMatch(response)) {
           throw const FormatException(
             'TCP daemon requires ZNET_CONTROL_TOKEN or access to the Windows service token',
           );
@@ -882,7 +884,7 @@ abstract class _SocketDaemonClient with _Commands implements DaemonClient {
           }
           final proof = response.substring(0, 64);
           response = response.substring(65);
-          if (!_controlProofMatches(
+          if (!controlProofMatches(
             mac,
             proof,
             'response:$challenge\n$response',
@@ -952,20 +954,23 @@ class RemoteUnreachableException extends DaemonException {
   const RemoteUnreachableException(super.message);
 }
 
-class RemoteDaemonClient with _Commands implements DaemonClient {
+class RemoteDaemonClient with DaemonCommands implements DaemonClient {
   RemoteDaemonClient({
     required this.local,
+    RemoteControlTransport? transport,
     required this.peer,
     required this.port,
     required String token,
     this.onAuthFailure,
     this.isCurrent,
-  }) : _token = token {
+  }) : transport = transport ?? DesktopRelayTransport(local),
+       _token = token {
     if (!validToken(token)) throw const RemoteAuthException('请输入 64 位十六进制密钥');
   }
   static bool validToken(String value) =>
       RegExp(r'^[a-fA-F0-9]{64}$').hasMatch(value);
   final DaemonClient local;
+  final RemoteControlTransport transport;
   final String peer;
   final int port;
   final bool Function()? isCurrent;
@@ -1011,7 +1016,7 @@ class RemoteDaemonClient with _Commands implements DaemonClient {
       _ => 15,
     };
     try {
-      final data = await local.remoteControlExchange(
+      final data = await transport.exchange(
         peer: peer,
         port: port,
         token: _token,
@@ -1019,6 +1024,9 @@ class RemoteDaemonClient with _Commands implements DaemonClient {
         connectTimeout: const Duration(seconds: 8),
         requestTimeout: Duration(seconds: seconds),
       );
+      if (isCurrent?.call() == false || _token.isEmpty) {
+        throw const RemoteUnreachableException("组网会话已变更");
+      }
       if (utf8.encode(jsonEncode(data)).length > 8 * 1024 * 1024) {
         throw const RemoteDeniedException('远程响应超过 8 MiB');
       }

@@ -16,8 +16,10 @@ class ConsoleHeroCard extends StatelessWidget {
     required this.showTakeoverSwitch,
     required this.onToggle,
     required this.metricsOverview,
+    this.modeSelector,
   });
 
+  final Widget? modeSelector;
   final Map<String, dynamic> status;
   final int connectionCount;
   final String Function(String) targetTitle;
@@ -187,11 +189,16 @@ class ConsoleHeroCard extends StatelessWidget {
                         ],
                       );
                 final overview = metricsOverview;
-                if (overview == null) return top;
+                if (overview == null) {
+                  return modeSelector == null
+                      ? top
+                      : Column(children: [top, modeSelector!]);
+                }
                 return Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     top,
+                    ?modeSelector,
                     const SizedBox(height: 12),
                     Container(height: 1, color: palette.border),
                     const SizedBox(height: 10),

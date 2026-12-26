@@ -86,8 +86,11 @@ impl ConfigSnapshot {
             .collect();
         let groups: Vec<_> = urltest.iter().map(|g| g.name.as_str()).collect();
         let portable_scenes = |scenes: &[SceneRuleGroup]| {
-            scenes.iter()
-                .filter(|s| names.contains(&s.outbound.as_str()) || groups.contains(&s.outbound.as_str()))
+            scenes
+                .iter()
+                .filter(|s| {
+                    names.contains(&s.outbound.as_str()) || groups.contains(&s.outbound.as_str())
+                })
                 .map(|s| {
                     let mut scene = s.clone();
                     scene.rules.retain(|rule| !local_process_rule(rule));
@@ -97,10 +100,16 @@ impl ConfigSnapshot {
                 .collect::<Vec<_>>()
         };
         let scenes = portable_scenes(&config.scenes);
-        let scene_groups = config.scene_groups.iter().filter(|group| !group.is_subscription())
+        let scene_groups = config
+            .scene_groups
+            .iter()
+            .filter(|group| !group.is_subscription())
             .filter_map(|group| {
                 let scenes = portable_scenes(&group.scenes);
-                (!scenes.is_empty()).then(|| SceneGroup { scenes, ..group.clone() })
+                (!scenes.is_empty()).then(|| SceneGroup {
+                    scenes,
+                    ..group.clone()
+                })
             })
             .collect();
         Self {
@@ -135,15 +144,22 @@ impl ConfigSnapshot {
             ));
         }
         if self.scene_groups.iter().any(|group| {
-            group.is_subscription() || local.scene_groups.iter().any(|existing| existing.is_subscription() && existing.id == group.id)
+            group.is_subscription()
+                || local
+                    .scene_groups
+                    .iter()
+                    .any(|existing| existing.is_subscription() && existing.id == group.id)
         }) {
-            return Err(NetError::Config("snapshot conflicts with subscription-managed scene groups".into()));
+            return Err(NetError::Config(
+                "snapshot conflicts with subscription-managed scene groups".into(),
+            ));
         }
-        if self.scenes.iter().chain(self.scene_groups.iter().flat_map(|group| &group.scenes)).any(|s| {
-            s.rules
-                .iter()
-                .any(|r| local_process_rule(r))
-        }) {
+        if self
+            .scenes
+            .iter()
+            .chain(self.scene_groups.iter().flat_map(|group| &group.scenes))
+            .any(|s| s.rules.iter().any(|r| local_process_rule(r)))
+        {
             return Err(NetError::Config(
                 "snapshot contains a local process path".into(),
             ));
@@ -357,10 +373,13 @@ cidrs = ["192.168.9.0/24"]
     #[test]
     fn remote_control_is_host_only() {
         let mut source = config("source");
+        source.daemon.mobile_gateway.secret = "cd".repeat(32);
         source.daemon.remote_control.secret = "ab".repeat(32);
         source.daemon.remote_control.allowed_peers = vec!["10.1.1.7/32".parse().unwrap()];
         let snapshot = ConfigSnapshot::export(&source);
         let json = serde_json::to_string(&snapshot).unwrap();
+        assert!(!json.contains("mobile_gateway"));
+        assert!(!json.contains(&source.daemon.mobile_gateway.secret));
         assert!(!json.contains("remote_control"));
         assert!(!json.contains(&source.daemon.remote_control.secret));
         assert!(!json.contains("10.1.1.7"));
@@ -413,9 +432,7 @@ cidrs = ["192.168.9.0/24"]
         let mut json = serde_json::to_value(ConfigSnapshot::export(&source)).unwrap();
         let snapshot: ConfigSnapshot = serde_json::from_value(json.clone()).unwrap();
 
-        let imported = snapshot
-            .apply(&config("new"), ImportMode::Replace)
-            .unwrap();
+        let imported = snapshot.apply(&config("new"), ImportMode::Replace).unwrap();
         assert_eq!(
             imported.dns.effective_fake_ip_filter(),
             ["login.example.com"]

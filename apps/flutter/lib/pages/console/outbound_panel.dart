@@ -2,7 +2,7 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:flutter/material.dart';
 
-import '../../daemon_client.dart';
+import '../../latency.dart';
 import '../../metrics_widgets.dart';
 import '../../target_picker.dart';
 import '../../theme.dart';
@@ -12,12 +12,11 @@ class OutboundPanel extends StatefulWidget {
   const OutboundPanel({
     super.key,
     this.paused = false,
-    this.onProbe,
     this.peerNames = const {},
     this.readOnly = false,
     required this.currentExit,
     required this.rows,
-    required this.groups,
+    required this.latency,
     required this.subscriptions,
     required this.scenes,
     required this.outboundMetrics,
@@ -34,7 +33,7 @@ class OutboundPanel extends StatefulWidget {
   final bool readOnly;
   final String? currentExit;
   final List<Map<String, dynamic>> rows;
-  final List<Map<String, dynamic>> groups;
+  final LatencyController latency;
   final List<Map<String, dynamic>> subscriptions;
   final List<Map<String, dynamic>> scenes;
   final Map<String, Map<String, dynamic>> outboundMetrics;
@@ -49,52 +48,11 @@ class OutboundPanel extends StatefulWidget {
 
   final bool paused;
   final Map<String, String> peerNames;
-  final void Function({String? group, List<String>? nodes})? onProbe;
   @override
   State<OutboundPanel> createState() => _OutboundPanelState();
 }
 
 typedef _Data = Map<String, dynamic>;
-
-/// A node can occur in multiple groups. Update every copy without changing
-/// policy membership, order or the daemon's choice of fastest node.
-List<Map<String, dynamic>> mergeProbeResults(
-  List<Map<String, dynamic>> previous,
-  List<Map<String, dynamic>> fresh,
-) {
-  final updates = {
-    for (final g in fresh)
-      for (final n in DaemonProtocol.objects(g['nodes'] ?? [])) n['name']: n,
-  };
-  final groups = {for (final g in previous) g['name']: g};
-  for (final g in fresh) {
-    if (g['name'] == 'outbounds') {
-      final nodes = {
-        for (final n in DaemonProtocol.objects(
-          groups['outbounds']?['nodes'] ?? [],
-        ))
-          n['name']: n,
-        for (final n in DaemonProtocol.objects(g['nodes'])) n['name']: n,
-      };
-      groups['outbounds'] = {
-        'name': 'outbounds',
-        'nodes': nodes.values.toList(),
-      };
-    } else {
-      groups[g['name']] = g;
-    }
-  }
-  return [
-    for (final g in groups.values)
-      {
-        ...g,
-        'nodes': [
-          for (final n in DaemonProtocol.objects(g['nodes'] ?? []))
-            updates[n['name']] ?? n,
-        ],
-      },
-  ];
-}
 
 class _Route {
   _Route(this.data, {this.sub, this.scope, this.subtitle, this.node});
@@ -141,20 +99,7 @@ class _OutboundPanelState extends State<OutboundPanel> {
   bool selected(_Route r) => r.sub == null
       ? current == r.name
       : targetSubscriptionId(current) == r.sub!['id'];
-  _Data? group(String name) =>
-      widget.groups.where((g) => g['name'] == name).firstOrNull;
-  Map<String, num?> _latencies = {};
-  num? latency(_Route r) {
-    String? key = r.name;
-    if (r.sub != null) {
-      key = r.node?['outbound_name'];
-    } else if (r.type == 'urltest') {
-      key = group(r.name)?['fastest'];
-    }
-    return _latencies.containsKey(key)
-        ? _latencies[key]
-        : r.node?['latency_ms'] as num?;
-  }
+  num? latency(_Route r) => widget.latency[r.name]?.ms;
 
   _Route subscription(_Data sub) {
     final name = 'sub:${sub['id']}';
@@ -168,20 +113,20 @@ class _OutboundPanelState extends State<OutboundPanel> {
     final nodes = subscriptionNodes(
       sub,
     ).where((n) => region == null || n['region_code'] == region);
-    final active = locked ?? group(scope)?['fastest'];
-    final node =
-        nodes.where((n) => n['outbound_name'] == active).firstOrNull ??
-        (locked != null
-            ? null
-            : fastestSubscriptionNode(nodes, (n) => n['latency_ms'] as num?) ??
-                  nodes.firstOrNull);
+    final only = nodes.length == 1 ? nodes.first : null;
+    final active =
+        locked ?? only?['outbound_name'] ?? widget.latency[scope]?.fastest;
+    final node = nodes.where((n) => n['outbound_name'] == active).firstOrNull;
     final subtitle = [
       if (region != null) subscriptionRegionLabel(sub, region),
       if (locked != null)
         '已锁定 · ${subscriptionNodeName(locked, node)}'
       else ...[
         '自动选优',
-        if (node != null) '当前 ${node['raw_name']}',
+        if (only != null)
+          '当前 ${only['raw_name']}'
+        else if (node != null)
+          '上次组测最快 ${node['raw_name']}',
       ],
     ].join(' · ');
     return _Route(
@@ -291,17 +236,6 @@ class _OutboundPanelState extends State<OutboundPanel> {
         .every(text.contains);
   }
 
-  void probe(_Route r, {bool dock = false}) {
-    if (disabled) return;
-    if (dock && current.startsWith('${r.name}/')) {
-      widget.onProbe?.call(nodes: [current]);
-    } else if (r.sub != null || r.type == 'urltest') {
-      widget.onProbe?.call(group: r.scope ?? r.name);
-    } else {
-      widget.onProbe?.call(nodes: [r.name]);
-    }
-  }
-
   Widget label(
     String text, {
     Color? color,
@@ -338,16 +272,6 @@ class _OutboundPanelState extends State<OutboundPanel> {
       ),
     ),
   );
-  Widget bolt(String key, VoidCallback tap) => action(
-    key,
-    '单独测速',
-    Icon(
-      Icons.bolt_rounded,
-      size: 16,
-      color: widget.busy ? p.textMuted : p.textSecondary,
-    ),
-    disabled ? null : tap,
-  );
   Widget rate(_Route r, {bool dock = false}) {
     final m = metric(r);
     final bps = speed(m);
@@ -371,29 +295,36 @@ class _OutboundPanelState extends State<OutboundPanel> {
     );
   }
 
-  Widget delay(_Route r, {bool dock = false}) {
-    final ms = latency(r);
-    final failed =
-        ms == null &&
-        (_latencies.containsKey(r.name) ||
-            _latencies.containsKey(r.node?['outbound_name']) ||
-            r.node?['available'] == false);
-    final value = label(
-      ms != null
-          ? '$ms ms'
-          : failed
-          ? '不可用'
-          : '—',
-      mono: true,
-      color: failed ? p.amber : latencyColor(context, ms),
-    );
+  Widget delay(_Route r, double width, {bool dock = false}) {
+    if (widget.readOnly) {
+      final ms = latency(r);
+      return label(
+        ms != null
+            ? '$ms ms'
+            : widget.latency[r.name] == null
+            ? '—'
+            : '不可用',
+        mono: true,
+        color: latencyColor(context, ms),
+      );
+    }
+    final target = r.sub != null
+        ? subscriptionLatencyTarget(
+            r.sub!,
+            current.startsWith('${r.name}/') ? current : r.scope!,
+          )
+        : r.type == 'urltest'
+        ? LatencyTarget.group(r.name)
+        : LatencyTarget.node(r.name);
+    if (target == null) return const SizedBox.shrink();
     return SizedBox(
-      width: 62,
-      height: 28,
-      child: InkWell(
-        key: Key('${dock ? 'dock-' : ''}latency-${r.name}'),
-        onTap: disabled ? null : () => probe(r, dock: dock),
-        child: Align(alignment: Alignment.centerRight, child: value),
+      key: Key('${dock ? 'dock-' : ''}latency-${r.name}'),
+      child: LatencyButton(
+        key: Key(dock ? 'probe-current' : 'probe-${r.name}'),
+        controller: widget.latency,
+        target: target,
+        enabled: !disabled,
+        iconOnly: width < (r.sub != null && !dock ? 265 : 220),
       ),
     );
   }
@@ -424,16 +355,8 @@ class _OutboundPanelState extends State<OutboundPanel> {
               label(w >= 520 ? '系统接管已暂停（直连）' : '已暂停', color: p.amber),
           ] else ...[
             if (w >= 445) rate(r, dock: true),
-            if (w >= 315) delay(r, dock: true),
           ],
-          if (w >= 170)
-            action(
-              'probe-current',
-              '测速当前默认出口',
-              label(w >= 360 ? '⚡ 测速' : '⚡'),
-              disabled ? null : () => probe(r, dock: true),
-              width: w >= 360 ? 64 : 28,
-            ),
+          if (w >= 170) delay(r, w, dock: true),
           action(
             'locate-current',
             '定位当前默认出口',
@@ -603,7 +526,7 @@ class _OutboundPanelState extends State<OutboundPanel> {
     final sub = r.sub;
     final chosen = selected(r);
     final name = r.name;
-    final fastest = group(name)?['fastest'];
+    final fastest = widget.latency[name]?.fastest;
     final endpoint = r.type == 'urltest'
         ? '自动选择 · ${fastest ?? '尚未测速'}'
         : r.endpoint;
@@ -666,10 +589,8 @@ class _OutboundPanelState extends State<OutboundPanel> {
                     if (sub == null && w >= 565)
                       Expanded(child: label(endpoint, mono: true)),
                     if (w >= (sub == null ? 455 : 525)) rate(r),
-                    if (w >= (sub == null ? 270 : 360) || widget.readOnly)
-                      delay(r),
+                    if (w >= 170 || widget.readOnly) delay(r, w),
                     if (!widget.readOnly) ...[
-                      if (w >= 170) bolt('probe-$name', () => probe(r)),
                       if (sub != null)
                         action(
                           "pick-subscription-${sub['id']}",
@@ -714,7 +635,7 @@ class _OutboundPanelState extends State<OutboundPanel> {
   }
 
   String policySummary(_Route r) {
-    final fastest = group(r.name)?['fastest'];
+    final fastest = widget.latency[r.name]?.fastest;
     final ms = latency(r);
     return [
       if (selected(r)) '●',
@@ -790,7 +711,7 @@ class _OutboundPanelState extends State<OutboundPanel> {
       final chosen = all.where(selected).firstOrNull;
       final live = all.where(active).length;
       final ok = all.where((r) => latency(r) != null).length;
-      final unknown = all.where((r) => !_latencies.containsKey(r.name)).length;
+      final unknown = all.where((r) => widget.latency[r.name] == null).length;
       final dev = device(all.first).trim();
       final summary = [
         if (dev.isNotEmpty) '$dev · $ip' else ip,
@@ -805,11 +726,13 @@ class _OutboundPanelState extends State<OutboundPanel> {
           fold: ip,
           trailing: widget.readOnly
               ? null
-              : bolt(
-                  'probe-peer-$ip',
-                  () => widget.onProbe?.call(
-                    nodes: [for (final r in all) r.name],
-                  ),
+              : LatencyButton(
+                  key: Key('probe-peer-$ip'),
+                  controller: widget.latency,
+                  target: LatencyTarget.nodes([for (final r in all) r.name]),
+                  iconOnly: true,
+                  label: '测试该设备的全部线路',
+                  enabled: !disabled,
                 ),
         ),
       );
@@ -821,8 +744,12 @@ class _OutboundPanelState extends State<OutboundPanel> {
   }
 
   @override
-  Widget build(BuildContext context) {
-    _latencies = _nodeLatency;
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: widget.latency,
+    builder: (context, _) => _panel(context),
+  );
+
+  Widget _panel(BuildContext context) {
     final all = routes;
     final target = all.where(selected).firstOrNull;
     final visible = all.where(matches).toList();
@@ -913,18 +840,4 @@ class _OutboundPanelState extends State<OutboundPanel> {
           )
         : null,
   );
-
-  /// URLTest 结果按节点名索引：有数值表示测得的延迟，`null` 表示已探测但
-  /// 不可用（失败 / 超时），键不存在表示尚未测速。
-  Map<String, num?> get _nodeLatency {
-    final map = <String, num?>{};
-    for (final group in widget.groups) {
-      for (final node in DaemonProtocol.objects(group['nodes'] ?? [])) {
-        final name = '${node['name']}';
-        final ms = node['latency_ms'];
-        map[name] = node['available'] != false && ms is num ? ms : null;
-      }
-    }
-    return map;
-  }
 }

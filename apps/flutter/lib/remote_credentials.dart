@@ -1,6 +1,10 @@
 import 'dart:convert';
 import 'dart:io';
+
 import 'daemon_client.dart';
+import 'services/credential_store.dart';
+
+export 'services/credential_store.dart';
 
 typedef ProbeKey = (String network, String id, String vip, Object generation);
 
@@ -46,18 +50,16 @@ class RemoteProbeCache {
   }
 }
 
-abstract interface class RemoteTokenStore {
-  Future<String?> read(String id);
-  Future<void> save(String id, String token, {bool remember = false});
-  Future<void> clear(String id);
-  void close();
-}
+typedef RemoteTokenStore = RemoteCredentialStore;
 
 class RemoteCredentials implements RemoteTokenStore {
   RemoteCredentials({this.directory});
   final Directory? directory;
   final _memory = <String, String>{};
   File get _file {
+    if (Platform.isIOS || Platform.isAndroid) {
+      throw UnsupportedError("Desktop credentials only");
+    }
     final env = Platform.environment;
     final home = env[Platform.isWindows ? 'APPDATA' : 'HOME'];
     if (directory == null && (home == null || home.isEmpty)) {

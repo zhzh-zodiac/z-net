@@ -428,9 +428,11 @@ async fn run(args: Args) -> Result<(), String> {
         let token_env = config.daemon.remote_control.env_var_name();
         let cli = znet_overlay::ProcessEasyTierCli::beside_core(&easytier_bin)
             .without_token_env(token_env)
+            .without_token_env(config.daemon.mobile_gateway.env_var_name())
             .with_cancellation(supervisor_stop.clone());
         let mut subprocess = SubprocessEasyTierProvider::new(easytier_bin)
             .without_token_env(token_env)
+            .without_token_env(config.daemon.mobile_gateway.env_var_name())
             .with_cli(Arc::new(cli));
         if let Some(port) = config.daemon.easytier_socks5_port {
             subprocess = subprocess.with_socks5(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
@@ -761,6 +763,8 @@ async fn supervise_overlay(
     let should_stop =
         || stop.load(std::sync::atomic::Ordering::Acquire) || state.phase() == Phase::Stopping;
     let overlay_os = Arc::new(OverlayOsTransport::new());
+    #[cfg(target_os = "linux")]
+    let mut mobile = znet_daemon::mobile_gateway::GatewayTasks::default();
     let mut remote = RemoteControlManager::default();
     let remote_notify = state.remote_control_notify();
     let mut remote_vip = None;
@@ -795,6 +799,10 @@ async fn supervise_overlay(
         let Some(runtime) = state.runtime() else {
             continue;
         };
+        #[cfg(target_os = "linux")]
+        mobile
+            .reconcile(&state, &runtime.config().daemon.mobile_gateway)
+            .await;
         let network = &runtime.config().network;
         let matches_target = |(g, n): &OverlayTarget| *g == generation && n == network;
         let (reconcile, needs_stop, attempts) = match &phase {

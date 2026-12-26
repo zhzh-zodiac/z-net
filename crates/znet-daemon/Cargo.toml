@@ -12,6 +12,8 @@ name = "znetd"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "0.22"
+socket2 = { version = "0.6", features = ["all"] }
 znet-updater.workspace = true
 znet-sub.workspace = true
 url = "2"
@@ -20,7 +22,7 @@ znet-transport.workspace = true
 znet-overlay.workspace = true
 znet-platform.workspace = true
 znet-stack.workspace = true
-znet-proxy.workspace = true
+znet-proxy = { workspace = true, default-features = true }
 znet-metrics.workspace = true
 znet-diagnostics.workspace = true
 ipnet = "2"

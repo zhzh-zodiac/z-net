@@ -1,0 +1,4 @@
+module ZNetHostFFI {
+    header "znet_host.h"
+    export *
+}

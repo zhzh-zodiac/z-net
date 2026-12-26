@@ -89,6 +89,10 @@ impl FakeIpDns {
         Self::with_filter(FakeIpFilter::defaults(), DEFAULT_MAX_ENTRIES)
     }
 
+    pub fn with_limits(limits: crate::StackLimits) -> Self {
+        Self::with_filter(FakeIpFilter::defaults(), limits.dns_max_entries)
+    }
+
     /// 指定白名单与 LRU 上限。
     pub fn with_filter(filter: FakeIpFilter, capacity: usize) -> Self {
         let mut pool = FakeIpPool::with_capacity(capacity);

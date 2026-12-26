@@ -1,0 +1,27 @@
+[package]
+name = "znet-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+ipnet = { version = "2", features = ["serde"] }
+znet-rules.workspace = true
+znet-stack.workspace = true
+znet-transport.workspace = true
+znet-telemetry.workspace = true
+boringtun = { version = "0.6", default-features = false, optional = true }
+znet-proxy = { workspace = true, default-features = false, optional = true }
+
+[features]
+default = []
+gateway = ["dep:boringtun"]
+proxy-lite = ["dep:znet-proxy"]
+mesh-native = []
+hysteria2 = ["proxy-lite", "znet-proxy/hysteria2"]

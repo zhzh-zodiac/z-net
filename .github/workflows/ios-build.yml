@@ -1,0 +1,63 @@
+name: iOS Unsigned Build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-ios:
+    name: Package iPhone and iPad (unsigned, arm64)
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          # Both slices are required by build-ios-xcframework.sh.
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.44.8'
+          channel: stable
+          cache: true
+
+      - name: Build Rust XCFrameworks
+        run: bash scripts/build-ios-xcframework.sh --profile mobile-release
+
+      - name: Build unsigned device app
+        working-directory: apps/flutter
+        run: |
+          flutter pub get
+          flutter build ios --release --no-codesign --no-pub
+
+      - name: Verify Runner and PacketTunnel, then package IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          app=apps/flutter/build/ios/iphoneos/Runner.app
+          plutil -lint "$app/Info.plist" "$app/PlugIns/PacketTunnel.appex/Info.plist"
+          test -s "$app/Frameworks/App.framework/App"
+          test -s "$app/Frameworks/Flutter.framework/Flutter"
+          bash scripts/check-ios-products.sh "$app"
+          payload="$(mktemp -d "$RUNNER_TEMP/znet-ios.XXXXXX")/Payload"
+          mkdir "$payload"
+          ditto "$app" "$payload/Runner.app"
+          ipa="dist/z-net-ios-arm64-unsigned-${GITHUB_SHA::7}.ipa"
+          ditto -c -k --norsrc --keepParent "$payload" "$ipa"
+          unzip -tq "$ipa"
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: z-net-ios-arm64-unsigned
+          path: dist/z-net-ios-arm64-unsigned-*.ipa
+          compression-level: 0
+          if-no-files-found: error

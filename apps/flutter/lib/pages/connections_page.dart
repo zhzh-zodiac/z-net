@@ -1002,14 +1002,15 @@ extension _ConnectionsPageExt on _DashboardState {
                   palette: palette,
                   onTap: () => showClosed(false),
                 ),
-                _metricsSegmentPill(
-                  key: const Key('conns-mode-closed'),
-                  label: '已关闭记录 (${_closedConns.length})',
-                  selected: _showClosedConns,
-                  compact: true,
-                  palette: palette,
-                  onTap: () => showClosed(true),
-                ),
+                if (!_mobile)
+                  _metricsSegmentPill(
+                    key: const Key('conns-mode-closed'),
+                    label: '已关闭记录 (${_closedConns.length})',
+                    selected: _showClosedConns,
+                    compact: true,
+                    palette: palette,
+                    onTap: () => showClosed(true),
+                  ),
               ],
             ),
             Wrap(

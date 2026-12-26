@@ -38,6 +38,10 @@ pub enum RuleKind {
 }
 
 impl RuleKind {
+    fn requires_process(self) -> bool {
+        matches!(self, Self::ProcessName | Self::ProcessPathRegex)
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             RuleKind::Domain => "DOMAIN",
@@ -400,13 +404,25 @@ impl RuleTable {
             });
         }
         Ok(Self {
-            active_process_rules: compiled.iter().any(|g| g.enabled && g.rules.iter().any(|r| matches!(r.kind, RuleKind::ProcessName | RuleKind::ProcessPathRegex))),
+            active_process_rules: compiled
+                .iter()
+                .any(|g| g.enabled && g.rules.iter().any(|r| r.kind.requires_process())),
             groups: compiled,
             default_outbound,
         })
     }
 
-    pub fn has_active_process_rules(&self) -> bool { self.active_process_rules }
+    /// 移动端编译时也检查未启用的场景，以便在用户切换场景前告警。
+    pub fn has_process_rules(&self) -> bool {
+        self.groups
+            .iter()
+            .flat_map(|g| &g.rules)
+            .any(|rule| rule.kind.requires_process())
+    }
+
+    pub fn has_active_process_rules(&self) -> bool {
+        self.active_process_rules
+    }
 
     pub fn groups(&self) -> &[CompiledGroup] {
         &self.groups
@@ -439,9 +455,7 @@ impl RuleTable {
                 continue;
             }
             for rule in &group.rules {
-                if stop_at_process
-                    && matches!(rule.kind, RuleKind::ProcessName | RuleKind::ProcessPathRegex)
-                {
+                if stop_at_process && rule.kind.requires_process() {
                     return FastEval::NeedsProcess;
                 }
                 if rule.matches(ctx) {
@@ -453,11 +467,15 @@ impl RuleTable {
                 }
             }
         }
-        FastEval::Resolved(self.default_outbound.as_ref().map(|outbound| RouteDecision {
-            outbound: outbound.clone(),
-            group_id: None,
-            rule: None,
-        }))
+        FastEval::Resolved(
+            self.default_outbound
+                .as_ref()
+                .map(|outbound| RouteDecision {
+                    outbound: outbound.clone(),
+                    group_id: None,
+                    rule: None,
+                }),
+        )
     }
 
     /// 当前生效组（`enabled == true`）的 `fake-ip-filter` 附加白名单并集。
@@ -492,7 +510,9 @@ impl RuleEngine {
         }
     }
 
-    pub fn has_active_process_rules(&self) -> bool { self.snapshot().has_active_process_rules() }
+    pub fn has_active_process_rules(&self) -> bool {
+        self.snapshot().has_active_process_rules()
+    }
 
     /// 空表。
     pub fn empty() -> Self {
@@ -551,6 +571,20 @@ mod tests {
     }
 
     #[test]
+    fn mobile_checks_include_disabled_process_rules() {
+        assert!(
+            !table(&[group("web", true, "direct", &["DOMAIN,example.org"])]).has_process_rules()
+        );
+        for rule in ["PROCESS-NAME,Browser", "PROCESS-PATH-REGEX,browser"] {
+            for enabled in [false, true] {
+                let rules = table(&[group("app", enabled, "proxy", &[rule])]);
+                assert!(rules.has_process_rules());
+                assert_eq!(rules.has_active_process_rules(), enabled);
+            }
+        }
+    }
+
+    #[test]
     fn fast_evaluation_respects_group_and_rule_order() {
         let disabled = SceneRuleGroup::new("disabled", "Disabled", "ignored")
             .with_rules(["PROCESS-PATH-REGEX,browser"]);
@@ -574,7 +608,10 @@ mod tests {
         }
         let late = MatchContext::domain("late.test");
         assert!(table.evaluate(&late).is_some());
-        assert_eq!(table.evaluate_without_process(&late), FastEval::NeedsProcess);
+        assert_eq!(
+            table.evaluate_without_process(&late),
+            FastEval::NeedsProcess
+        );
 
         let table = RuleTable::compile(&[disabled, bypass], Some("default".into())).unwrap();
         let fallback = table.evaluate(&late).unwrap();

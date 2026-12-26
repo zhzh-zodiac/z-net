@@ -417,7 +417,10 @@ struct Attempts {
     recent: std::collections::VecDeque<Instant>,
 }
 type Table = Arc<Mutex<HashMap<IpAddr, Attempts>>>;
+#[path = "mobile_gateway.rs"]
+pub mod mobile_gateway;
 struct Admission {
+    mobile: Option<Arc<crate::config::MobileGatewayConfig>>,
     table: Table,
     ip: IpAddr,
 }
@@ -449,6 +452,7 @@ impl Admission {
         a.recent.push_back(now);
         a.active += 1;
         Some(Self {
+            mobile: None,
             table: table.clone(),
             ip,
         })
@@ -579,7 +583,24 @@ async fn serve_tcp_with_options(
         } else {
             Some("hmac")
         });
-        if !state.remote_peer_online(a.ip) || !state.remote_control_running() {
+        if let Some(config) = &a.mobile {
+            if !mobile_gateway::current(&state, config)
+                || !mobile_gateway::MobileGatewayAuth(config).management(a.ip)
+            {
+                return Ok(());
+            }
+            if let Some(target) = verified.and_then(mobile_gateway::forward_target) {
+                return mobile_gateway::relay(
+                    config,
+                    a.ip,
+                    target,
+                    &state,
+                    &mut reader,
+                    &mut writer,
+                )
+                .await;
+            }
+        } else if !state.remote_peer_online(a.ip) || !state.remote_control_running() {
             return Ok(());
         }
     }

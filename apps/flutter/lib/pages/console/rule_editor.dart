@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../services/platform_capabilities.dart';
 import '../../theme.dart';
 
 typedef TargetFieldBuilder =
@@ -24,6 +25,12 @@ Widget ruleRow(ZnetPalette palette, String rule, VoidCallback? onDelete) =>
               style: monoStyle(fontSize: 11, color: palette.textPrimary),
             ),
           ),
+          if (hasProcessRule(rule))
+            Builder(
+              builder: (context) => PlatformScope.mobile(context)
+                  ? const Chip(label: Text('移动端不兼容'))
+                  : const SizedBox.shrink(),
+            ),
           IconButton(
             tooltip: '删除规则',
             padding: EdgeInsets.zero,
@@ -75,14 +82,15 @@ class RuleEntry extends StatelessWidget {
                 'PROCESS-NAME',
                 'GEOIP',
               ])
-                DropdownMenuItem(
-                  value: option,
-                  child: Text(
-                    option,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 11),
+                if (!PlatformScope.mobile(context) || !hasProcessRule(option))
+                  DropdownMenuItem(
+                    value: option,
+                    child: Text(
+                      option,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 11),
+                    ),
                   ),
-                ),
             ],
             onChanged: onAdd == null
                 ? null

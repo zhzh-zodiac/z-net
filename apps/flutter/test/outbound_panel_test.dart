@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:znet_flutter/latency.dart';
 import 'package:znet_flutter/pages/console/outbound_panel.dart';
 
 void main() {
@@ -20,6 +21,7 @@ void main() {
   Finder key(String k) => find.byKey(Key(k));
   List<String>? tested;
   String? switched, testedGroup;
+  late LatencyController latency;
   Widget panel({
     double width = 760,
     bool readOnly = false,
@@ -37,7 +39,7 @@ void main() {
             paused: paused,
             currentExit: 'peer-1',
             rows: rows.take(count).toList(),
-            groups: const [],
+            latency: latency,
             subscriptions: [
               if (subscription)
                 {
@@ -45,6 +47,10 @@ void main() {
                   'id': 'demo',
                   'name': 'Example',
                   'node_count': 3,
+                  'nodes': [
+                    for (var i = 0; i < 3; i++)
+                      {'outbound_name': 'sub:demo/$i'},
+                  ],
                 },
             ],
             scenes: const [],
@@ -55,10 +61,6 @@ void main() {
             busy: false,
             targetTitle: (n) => n,
             onSetDefault: (n) => switched = n,
-            onProbe: ({nodes, group}) {
-              tested = nodes;
-              testedGroup = group;
-            },
             onDelete: (_) {},
             onImport: () {},
             onRefresh: (_) {},
@@ -73,6 +75,12 @@ void main() {
     tested = null;
     switched = null;
     testedGroup = null;
+    latency = LatencyController(({group, nodes}) async {
+      tested = nodes;
+      testedGroup = group;
+      return {'groups': []};
+    });
+    addTearDown(latency.dispose);
   });
   testWidgets('source filter and subscription test do not change default', (
     t,
@@ -157,24 +165,30 @@ void main() {
     expect(key('more-proxy'), findsNothing);
     expect(key('import-subscription'), findsNothing);
   });
-  test('partial results preserve other lines and policy membership', () {
-    final before = [
-      {
-        'name': 'auto',
-        'nodes': [
-          {'name': 'a', 'latency_ms': 3},
-          {'name': 'b', 'latency_ms': 4},
-        ],
-      },
-    ];
-    final after = mergeProbeResults(before, [
-      {
-        'name': 'outbounds',
-        'nodes': [
-          {'name': 'a', 'latency_ms': 12},
-        ],
-      },
-    ]);
-    expect(after.first['nodes'].map((n) => n['latency_ms']), [12, 4]);
-  });
+  test(
+    'partial results preserve other lines and the last group decision',
+    () async {
+      final controller = LatencyController(
+        ({nodes, group}) async => {
+          'groups': [
+            {
+              'name': group ?? 'outbounds',
+              'fastest': 'a',
+              'nodes': [
+                {'name': 'a', 'latency_ms': group == null ? 12 : 3},
+                if (group != null) {'name': 'b', 'latency_ms': 4},
+              ],
+            },
+          ],
+        },
+      );
+      addTearDown(controller.dispose);
+      await controller.measure(const LatencyTarget.group('auto'));
+      await controller.measure(LatencyTarget.node('a'));
+      expect(controller['a']?.ms, 12);
+      expect(controller['b']?.ms, 4);
+      expect(controller['auto']?.fastest, 'a');
+      expect(controller['auto']?.ms, 3);
+    },
+  );
 }

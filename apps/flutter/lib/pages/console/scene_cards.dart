@@ -11,6 +11,7 @@ class SceneCard extends StatelessWidget {
     required this.active,
     required this.paused,
     required this.targetTitle,
+    this.latency,
     required this.onToggle,
     required this.onEdit,
   });
@@ -19,6 +20,7 @@ class SceneCard extends StatelessWidget {
   final int active;
   final bool paused;
   final String targetTitle;
+  final Widget? latency;
   final VoidCallback? onToggle;
   final VoidCallback onEdit;
 
@@ -136,20 +138,22 @@ class SceneCard extends StatelessWidget {
                 ],
               ),
               const SizedBox(height: 9),
-              Row(
-                children: [
-                  Expanded(
-                    child: Align(
-                      alignment: Alignment.centerLeft,
-                      child: routePill('→ $targetTitle', palette),
+              ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 30),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        child: Tooltip(
+                          message: targetTitle,
+                          child: routePill('→ $targetTitle', palette),
+                        ),
+                      ),
                     ),
-                  ),
-                  const SizedBox(width: 8),
-                  Text(
-                    '$rules 条规则',
-                    style: monoStyle(fontSize: 10, color: palette.textMuted),
-                  ),
-                ],
+                    ?latency,
+                  ],
+                ),
               ),
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 9),
@@ -173,6 +177,10 @@ class SceneCard extends StatelessWidget {
                             : palette.textMuted,
                       ),
                     ),
+                  ),
+                  Text(
+                    '$rules 条规则',
+                    style: monoStyle(fontSize: 10, color: palette.textMuted),
                   ),
                   const SizedBox(width: 6),
                   Material(

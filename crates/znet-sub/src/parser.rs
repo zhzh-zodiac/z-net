@@ -84,11 +84,9 @@ fn flag(value: &str) -> bool {
 
 /// 从小写化的 key 里取布尔 True/1。
 fn flag_param(pairs: &[(String, String)], keys: &[&str]) -> bool {
-    pairs.iter().any(|(k, v)| {
-        keys.iter()
-            .any(|want| k.eq_ignore_ascii_case(want))
-            && flag(v)
-    })
+    pairs
+        .iter()
+        .any(|(k, v)| keys.iter().any(|want| k.eq_ignore_ascii_case(want)) && flag(v))
 }
 
 fn param<'a>(pairs: &'a [(String, String)], keys: &[&str]) -> Option<&'a str> {
@@ -197,11 +195,7 @@ fn parse_vmess(line: &str) -> NetResult<(String, String, Outbound)> {
         .as_u64()
         .or_else(|| json["alterId"].as_u64())
         .or_else(|| json["aid"].as_str().and_then(|s| s.trim().parse().ok()))
-        .or_else(|| {
-            json["alterId"]
-                .as_str()
-                .and_then(|s| s.trim().parse().ok())
-        })
+        .or_else(|| json["alterId"].as_str().and_then(|s| s.trim().parse().ok()))
         .unwrap_or(0);
     if alter_id != 0 {
         return Err(NetError::Unsupported(format!(
@@ -347,9 +341,15 @@ fn uri(line: &str) -> NetResult<(String, String, Outbound)> {
                 .ok_or_else(|| config("trojan URI missing password"))?;
             let mut o = TrojanOutbound::new("", addr, password);
             o.sni = param(&pairs, &["sni", "peer", "servername"]).map(str::to_owned);
-            o.skip_cert_verify = flag_param(&pairs, &["allowInsecure", "insecure", "skip-cert-verify"]);
+            o.skip_cert_verify =
+                flag_param(&pairs, &["allowInsecure", "insecure", "skip-cert-verify"]);
             o.alpn = param(&pairs, &["alpn"])
-                .map(|v| v.split(',').filter(|s| !s.is_empty()).map(str::to_owned).collect())
+                .map(|v| {
+                    v.split(',')
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
                 .unwrap_or_default();
             let trojan_network = param(&pairs, &["type", "network"]).unwrap_or("tcp");
             check_transport(trojan_network)?;
@@ -422,7 +422,8 @@ fn uri(line: &str) -> NetResult<(String, String, Outbound)> {
                 .ok_or_else(|| config("hysteria2 URI missing password"))?;
             let mut o = Hysteria2Outbound::new("", addr, password);
             o.sni = param(&pairs, &["sni", "peer", "servername"]).map(str::to_owned);
-            o.skip_cert_verify = flag_param(&pairs, &["insecure", "allowInsecure", "skip-cert-verify"]);
+            o.skip_cert_verify =
+                flag_param(&pairs, &["insecure", "allowInsecure", "skip-cert-verify"]);
             o.obfs = param(&pairs, &["obfs"])
                 .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("none"))
                 .map(str::to_owned);
@@ -530,7 +531,10 @@ fn yaml_node(v: &serde_yaml::Value) -> NetResult<(String, String, Outbound)> {
             Outbound::Trojan(o)
         }
         "vmess" => {
-            let alter_id = v["alterId"].as_u64().or_else(|| v["alterid"].as_u64()).unwrap_or(0);
+            let alter_id = v["alterId"]
+                .as_u64()
+                .or_else(|| v["alterid"].as_u64())
+                .unwrap_or(0);
             if alter_id != 0 {
                 return Err(NetError::Unsupported(format!(
                     "vmess alterId={alter_id} (AEAD requires alterId=0)"
@@ -680,10 +684,7 @@ fn yaml_u32(v: &serde_yaml::Value) -> Option<u32> {
         .chars()
         .take_while(|c| c.is_ascii_digit() || *c == '.')
         .collect();
-    number
-        .parse::<f64>()
-        .ok()
-        .map(|f| f.round() as u32)
+    number.parse::<f64>().ok().map(|f| f.round() as u32)
 }
 pub fn classify_region(name: &str) -> (&'static str, &'static str) {
     static PATTERNS: std::sync::OnceLock<Vec<regex::Regex>> = std::sync::OnceLock::new();
@@ -715,7 +716,9 @@ fn clash_rules(entries: &[serde_yaml::Value]) -> crate::ParsedSubscriptionRules 
     let mut proxy = HashSet::new();
     let mut seen = 0;
     for entry in entries {
-        let raw = entry.as_str().map(|line| line.split('#').next().unwrap_or_default().trim());
+        let raw = entry
+            .as_str()
+            .map(|line| line.split('#').next().unwrap_or_default().trim());
         if raw == Some("") {
             continue;
         }
@@ -740,7 +743,12 @@ fn clash_rules(entries: &[serde_yaml::Value]) -> crate::ParsedSubscriptionRules 
         }
         result.skipped_count += 1;
         if result.skipped_samples.len() < 50 {
-            result.skipped_samples.push(raw.unwrap_or("<non-string rule>").chars().take(512).collect());
+            result.skipped_samples.push(
+                raw.unwrap_or("<non-string rule>")
+                    .chars()
+                    .take(512)
+                    .collect(),
+            );
         }
     }
     result
@@ -757,11 +765,13 @@ fn clash_rule(raw: &str) -> Option<(String, &str)> {
     }
     let ip = match kind.as_str() {
         "IP-CIDR" | "IP-CIDR6" => true,
-        "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "PROCESS-NAME" | "PROCESS-PATH-REGEX" => false,
+        "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "PROCESS-NAME" | "PROCESS-PATH-REGEX" => {
+            false
+        }
         _ => return None,
     };
     if ip {
-        let cidr = znet_proxy::rules::IpCidr::parse(value).ok()?;
+        let cidr = znet_rules::IpCidr::parse(value).ok()?;
         if cidr.network().is_ipv6() != (kind == "IP-CIDR6") {
             return None;
         }
@@ -773,7 +783,7 @@ fn clash_rule(raw: &str) -> Option<(String, &str)> {
         }
         rule.push_str(",no-resolve");
     }
-    znet_proxy::rules::Rule::parse(&rule).ok()?;
+    znet_rules::Rule::parse(&rule).ok()?;
     Some((rule, policy))
 }
 
@@ -941,7 +951,10 @@ mod clash_rule_tests {
 
     #[test]
     fn imports_supported_rules_in_order_and_reports_skips() {
-        let config = SubscriptionConfig { id: "rules".into(), ..Default::default() };
+        let config = SubscriptionConfig {
+            id: "rules".into(),
+            ..Default::default()
+        };
         let body = r#"
 proxies:
   - {name: HK, type: socks5, server: 192.0.2.1, port: 1080}
@@ -961,21 +974,39 @@ rules:
   - " "
 "#;
         let cache = parse_subscription(&config, body).unwrap();
-        assert_eq!(cache.rules.direct, ["DOMAIN-SUFFIX,apple.com", "IP-CIDR,192.0.2.0/24,no-resolve"]);
-        assert_eq!(cache.rules.proxy, ["IP-CIDR6,2001:db8::/32,no-resolve", "DOMAIN,example.net"]);
+        assert_eq!(
+            cache.rules.direct,
+            ["DOMAIN-SUFFIX,apple.com", "IP-CIDR,192.0.2.0/24,no-resolve"]
+        );
+        assert_eq!(
+            cache.rules.proxy,
+            ["IP-CIDR6,2001:db8::/32,no-resolve", "DOMAIN,example.net"]
+        );
         assert_eq!(cache.rules.rejected_count, 2);
         assert_eq!(cache.rules.skipped_count, 5);
         assert_eq!(cache.rules.skipped_samples[2], "MATCH,节点选择");
 
-        let disabled = SubscriptionConfig { import_rules: false, ..config.clone() };
-        assert_eq!(parse_subscription(&disabled, body).unwrap().rules, cache.rules);
+        let disabled = SubscriptionConfig {
+            import_rules: false,
+            ..config.clone()
+        };
+        assert_eq!(
+            parse_subscription(&disabled, body).unwrap().rules,
+            cache.rules
+        );
 
         let mut legacy = serde_json::to_value(cache).unwrap();
         legacy.as_object_mut().unwrap().remove("rules");
         let restored: SubscriptionCache = serde_json::from_value(legacy).unwrap();
         assert_eq!(restored.rules, crate::ParsedSubscriptionRules::default());
-        let uri = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, "socks5://192.0.2.1:1080#HK");
-        assert_eq!(parse_subscription(&config, &uri).unwrap().rules, restored.rules);
+        let uri = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            "socks5://192.0.2.1:1080#HK",
+        );
+        assert_eq!(
+            parse_subscription(&config, &uri).unwrap().rules,
+            restored.rules
+        );
     }
 
     #[test]
@@ -1000,7 +1031,10 @@ rules:
 
     #[test]
     fn caps_rules_and_skip_samples() {
-        let entries = vec![serde_yaml::Value::String("DOMAIN,example.test,PROXY".into()); MAX_RULES_PER_SUBSCRIPTION + 60];
+        let entries = vec![
+            serde_yaml::Value::String("DOMAIN,example.test,PROXY".into());
+            MAX_RULES_PER_SUBSCRIPTION + 60
+        ];
         let parsed = clash_rules(&entries);
         assert_eq!(parsed.proxy, ["DOMAIN,example.test"]);
         assert_eq!(parsed.skipped_count, 60);

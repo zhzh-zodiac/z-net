@@ -6,11 +6,13 @@ import 'dart:ui' show AppExitResponse;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import 'remote_credentials.dart';
+import 'application/mobile_daemon_adapter.dart';
+import 'application/tunnel_controller.dart';
 import 'auto_start.dart';
 import 'browser_tabs.dart';
 import 'daemon_client.dart';
 import 'daemon_launcher.dart';
+import 'latency.dart';
 import 'mesh_topology.dart';
 import 'metrics_widgets.dart';
 import 'pages/console/diagnostics.dart';
@@ -22,6 +24,10 @@ import 'pages/console/scene_cards.dart';
 import 'pages/console/scene_drafts.dart';
 import 'pages/console/scene_editor.dart';
 import 'pages/console/scene_group_drawer.dart';
+import 'remote_credentials.dart';
+import 'services/platform_capabilities.dart';
+import 'services/tunnel_service.dart';
+import 'shell/responsive_shell.dart';
 import 'subscription_ui.dart';
 import 'target_picker.dart';
 import 'theme.dart';
@@ -30,6 +36,8 @@ import 'updater_applier.dart';
 import 'widgets/badges.dart';
 import 'widgets/dispose_on_unmount.dart';
 import 'widgets/znet_logo_mark.dart';
+
+export 'services/platform_capabilities.dart';
 
 part 'pages/capture_sheet.dart';
 part 'pages/console_page.dart';
@@ -42,6 +50,7 @@ class ZnetApp extends StatefulWidget {
   const ZnetApp({
     super.key,
     required this.client,
+    this.capabilities = PlatformCapabilities.desktop,
     this.demoClient,
     this.launcher,
     this.onEnsureDaemon,
@@ -55,6 +64,7 @@ class ZnetApp extends StatefulWidget {
     this.onDisposeDaemon,
   });
   final DaemonClient client;
+  final PlatformCapabilities capabilities;
   final DaemonClient? demoClient;
   final DaemonLauncher? launcher;
   final Future<void> Function()? onEnsureDaemon;
@@ -106,7 +116,10 @@ class _ZnetAppState extends State<ZnetApp> {
     theme: znetTheme(Brightness.light),
     darkTheme: znetTheme(Brightness.dark),
     themeMode: mode,
+    builder: (context, child) =>
+        PlatformScope(capabilities: widget.capabilities, child: child!),
     home: Dashboard(
+      capabilities: widget.capabilities,
       client: widget.client,
       demoClient: widget.demoClient,
       launcher: widget.launcher,
@@ -128,6 +141,7 @@ class Dashboard extends StatefulWidget {
   const Dashboard({
     super.key,
     required this.client,
+    this.capabilities = PlatformCapabilities.desktop,
     this.demoClient,
     this.launcher,
     this.onEnsureDaemon,
@@ -142,6 +156,7 @@ class Dashboard extends StatefulWidget {
     this.onThemeChanged,
   });
   final DaemonClient client;
+  final PlatformCapabilities capabilities;
   final DaemonClient? demoClient;
   final DaemonLauncher? launcher;
   final Future<void> Function()? onEnsureDaemon;
@@ -161,6 +176,14 @@ class Dashboard extends StatefulWidget {
 }
 
 class _DashboardState extends State<Dashboard> with _PanelStyle {
+  bool get _mobile => widget.capabilities.isMobile;
+  MobileTunnelService? get _tunnel => _client is MobileDaemonAdapter
+      ? (_client as MobileDaemonAdapter).tunnel
+      : null;
+  TunnelController? _controller;
+  String _demoMode = 'gateway-only';
+  List<String> get _labels =>
+      _mobile ? const ['控制台', '组网', '连接', '设置'] : _shortTitles;
   final _probes = RemoteProbeCache();
   final _probing = <Object>{};
   final _scaffold = GlobalKey<ScaffoldState>();
@@ -175,7 +198,6 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
   int _autoStartGeneration = 0;
   AppLifecycleListener? _resumeListener;
   bool? _takeoverPendingTarget;
-  bool _testing = false;
   String? _speedtestRunningKey;
   int _speedtestSeq = 0;
   final Map<String, Map<String, dynamic>> _speedtestResults = {};
@@ -198,7 +220,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
   List<Map<String, dynamic>> _lines = [];
   List<Map<String, dynamic>> _routes = [];
   List<Map<String, dynamic>> _conns = [];
-  List<Map<String, dynamic>> _groups = [];
+  late LatencyController _latency = LatencyController(_client.urltest);
   List<Map<String, dynamic>> _subscriptions = [];
   Map<String, dynamic>? _metricsOverview;
   Map<String, dynamic>? _metricsBreakdown;
@@ -378,6 +400,25 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
   @override
   void initState() {
     super.initState();
+    if (_mobile) {
+      final controller = TunnelController(
+        refresh: _refresh,
+        invalidate: () {
+          ++_version;
+        },
+        needsTelemetry: () =>
+            !_busy &&
+            !_loading &&
+            (_page == 0 || _page == 2) &&
+            _status.isNotEmpty,
+      );
+      _controller = controller;
+      _resumeListener = AppLifecycleListener(
+        onStateChange: controller.lifecycle,
+      );
+      controller.start();
+      return;
+    }
     if (widget.onLoadAutoStart != null) unawaited(_refreshAutoStart());
     _resumeListener = AppLifecycleListener(
       onResume: () {
@@ -409,22 +450,31 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
     ++_speedtestSeq;
     _demo = useDemo;
     _client = client;
+    _resetLatency();
     _resetMetricsClient();
     _speedtestRunningKey = null;
     _speedtestResults.clear();
     _status = {};
     _probes.clear();
     _resetDiagnostics();
+    if (_mobile) {
+      _controller
+        ?..detach()
+        ..start();
+      return;
+    }
     unawaited(_refresh());
   }
 
   @override
   void dispose() {
+    _controller?.dispose();
     _resumeListener?.dispose();
     _poll?.cancel();
     _updateStartup?.cancel();
     _ruleInput.dispose();
     _connSearchController.dispose();
+    _latency.dispose();
     _diagnosticsSessionChanges.dispose();
     super.dispose();
   }
@@ -531,6 +581,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
   }
 
   Future<void> _refresh({bool silent = false}) async {
+    if (_controller?.foreground == false) return;
     final version = ++_version;
     final client = _client;
     if (!silent && mounted) setState(() => _loading = true);
@@ -553,6 +604,30 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
       _probePeers(status);
       statusReceived = true;
       if (notice != null) _toast(notice!);
+      if (_tunnel case final tunnel?) {
+        _controller?.observe(tunnel);
+        final page = _page;
+        setState(() {
+          _scenes = DaemonProtocol.objects(status['scenes'] ?? []);
+          _lines = DaemonProtocol.objects(status['outbounds'] ?? []);
+          _subscriptions = DaemonProtocol.objects(
+            status['subscriptions'] ?? [],
+          );
+          _loading = false;
+          _loadError = null;
+        });
+        if (page == 0 || page == 2) {
+          final traffic = await tunnel.getTraffic();
+          if (!mounted || version != _version) return;
+          final connections = page == 2 ? await tunnel.getConnections() : null;
+          if (!mounted || version != _version) return;
+          setState(() {
+            _metricsOverview = traffic;
+            if (connections != null) _conns = connections;
+          });
+        }
+        return;
+      }
       final result = await Future.wait([
         client.sceneList(),
         client.outboundList(),
@@ -567,6 +642,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
         _routes = result[2];
         _conns = result[3];
         _subscriptions = result[4];
+        _latency.syncSubscriptions(_subscriptions);
         if (_takeoverPendingTarget != null) {
           final expected = _takeoverPendingTarget! ? 'running' : 'paused';
           if (_status['phase'] == expected) {
@@ -588,6 +664,15 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
     } catch (error) {
       if (!mounted || version != _version) return;
       if (!statusReceived && _diagnostics != null) setState(_resetDiagnostics);
+      if (_mobile && !statusReceived) {
+        _probes.clear();
+        setState(() {
+          _status = {};
+          _loading = false;
+          _loadError = '隧道状态不可用，请检查原生 VPN 服务后重试';
+        });
+        return;
+      }
       if (silent) return;
       setState(() {
         _loadError = error.toString();
@@ -811,37 +896,30 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
     }
   }
 
-  Future<void> _runTest({String? group, List<String>? nodes}) async {
-    if (_busy) return;
-    setState(() {
-      _busy = true;
-      _testing = true;
-    });
+  void _resetLatency() {
+    _latency.dispose();
+    _latency = LatencyController(_client.urltest);
+    _subscriptions = [];
+  }
+
+  Future<void> _runTest() async {
+    final controller = _latency;
+    const all = LatencyTarget.all();
+    if (_busy || !controller.canTest(all)) return;
     try {
-      final result = await _client.urltest(group: group, nodes: nodes);
-      if (!mounted) return;
-      final fresh = DaemonProtocol.objects(result['groups']);
-      setState(
-        () => _groups = group == null && nodes == null
-            ? fresh
-            : mergeProbeResults(_groups, fresh),
-      );
-      await _refresh(silent: true);
-      _toast('测速已完成');
+      await controller.measure(all);
+      if (mounted && controller == _latency) _toast('测速已完成');
     } catch (error) {
-      _toast('测速失败：$error');
-    } finally {
-      if (mounted) {
-        setState(() {
-          _busy = false;
-          _testing = false;
-        });
-      }
+      if (mounted && controller == _latency) _toast('测速失败：$error');
     }
   }
 
   void _selectPage(int index) {
     setState(() => _page = index);
+    if (_mobile) {
+      unawaited(_refresh());
+      return;
+    }
     if (index == 2 || index == 3) unawaited(_refreshMetrics());
     if (index == 3) unawaited(_refreshAutoStart(silent: true));
   }
@@ -917,6 +995,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
     ++_metricsGeneration;
     ++_speedtestSeq;
     setState(() {
+      _controller?.detach();
       _demo = value;
       _client = value ? widget.demoClient! : widget.client;
       _speedtestRunningKey = null;
@@ -925,11 +1004,17 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
       _status = {};
       _probes.clear();
       _snapshot = null;
-      _groups = [];
+      _resetLatency();
       _resetMetricsClient();
     });
     await _refresh();
-    _toast(value ? '已进入演示模式' : '已返回本机 daemon');
+    _toast(
+      value
+          ? '已进入演示模式'
+          : _mobile
+          ? '已返回移动隧道'
+          : '已返回本机 daemon',
+    );
   }
 
   /// 暂停 / 恢复单 TUN 接管。
@@ -945,6 +1030,12 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
   }
 
   Future<void> _toggleTakeover(bool enabled) async {
+    if (_mobile) {
+      return _action(
+        () => _client.setTakeover(enabled),
+        (_) => enabled ? '已请求连接' : '已请求断开',
+      );
+    }
     if (_busy) return;
     if (!enabled) {
       final confirmed = await showDialog<bool>(
@@ -1162,6 +1253,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
           _takeoverPendingTarget = null;
           _helperOutdated = false;
           _loadError = '后台服务已$verb';
+          _resetLatency();
           _resetDiagnostics();
         });
       }
@@ -1213,6 +1305,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
     if (_status['phase'] == 'running') return true;
     final takeover = _status['takeover'];
     if (takeover is bool) return takeover;
+    if (_mobile) return false;
     return _status['phase'] != 'paused' && _status['phase'] != 'degraded';
   }
 
@@ -1230,107 +1323,96 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
   // ------------------------------------------------------------------ 布局
 
   @override
-  Widget build(BuildContext context) => LayoutBuilder(
-    builder: (context, size) {
-      final desktop = size.maxWidth >= 700;
-      final palette = ZnetColors.of(context);
-      return Scaffold(
-        key: _scaffold,
-        backgroundColor: palette.bg,
-        endDrawer: _inspectedSceneGroup != null
-            ? _sceneGroupDrawer(_inspectedSceneGroup!, size.maxWidth)
-            : _editing == null
-            ? null
-            : SizedBox(width: 400, child: _editDrawer()),
-        body: SafeArea(
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              if (desktop) _sidebar(),
-              Expanded(
-                child: _loading && _status.isEmpty
-                    ? const Center(child: CircularProgressIndicator())
-                    : _loadError != null && _status.isEmpty && _page != 3
-                    ? _offline()
-                    : SingleChildScrollView(
-                        child: Align(
-                          alignment: Alignment.topCenter,
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 1040),
-                            child: Padding(
-                              padding: const EdgeInsets.fromLTRB(
-                                20,
-                                18,
-                                20,
-                                24,
-                              ),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  _pageHeader(palette),
-                                  if (_update['state'] == 'available' &&
-                                      isVersionNewer(
-                                        '${_update['manifest']?['version'] ?? ''}',
-                                        _appVersion,
-                                      ) &&
-                                      _update['manifest']?['version'] !=
-                                          _update['config']?['ignored_version'])
-                                    UpdateBanner(
-                                      version:
-                                          '${_update['manifest']?['version']}',
-                                      onDetails: _showUpdateDetails,
-                                      onDownload: _downloadUpdate,
-                                      onIgnore: () => _updateAction(
-                                        () => _client.updateIgnore(
-                                          _update['manifest']?['version']
-                                              as String?,
-                                        ),
-                                      ),
-                                    ),
-                                  if (_helperOutdated &&
-                                      !_demo &&
-                                      widget.onInstallService != null) ...[
-                                    const SizedBox(height: 12),
-                                    _helperUpgradeBanner(palette),
-                                  ],
-                                  const SizedBox(height: 16),
-                                  switch (_page) {
-                                    0 => _console(desktop),
-                                    1 => _network(),
-                                    2 => _connections(desktop),
-                                    _ => _settings(),
-                                  },
-                                ],
-                              ),
+  Widget build(BuildContext context) => ResponsiveShell(
+    select: _selectPage,
+    refresh: () => _refresh(),
+    scaffoldKey: _scaffold,
+    page: _page,
+    icons: _icons,
+    labels: _labels,
+    sidebar: _sidebar,
+    drawer: (width) => _inspectedSceneGroup != null
+        ? _sceneGroupDrawer(_inspectedSceneGroup!, width)
+        : _editing == null
+        ? null
+        : SizedBox(width: 400, child: _editDrawer()),
+    inspector: _page == 1 || _page == 2
+        ? Container(
+            key: const Key('inspector'),
+            width: 212,
+            color: ZnetColors.of(context).sidebar,
+            padding: const EdgeInsets.all(18),
+            child: ListView(
+              children: [
+                Text(
+                  '实时概览',
+                  style: TextStyle(color: ZnetColors.of(context).accent),
+                ),
+                const Divider(),
+                Text('隧道 · $_phaseShort'),
+                Text('虚拟 IP · ${_status['virtual_ipv4'] ?? '—'}'),
+                Text('组网节点 · $_peerCount'),
+                Text('活动连接 · ${_status['connections'] ?? _conns.length}'),
+                if (_status['generation'] != null)
+                  Text('配置代际 · ${_status['generation']}'),
+              ],
+            ),
+          )
+        : null,
+    content: (desktop, palette) => _loading && _status.isEmpty
+        ? const Center(child: CircularProgressIndicator())
+        : _loadError != null && _status.isEmpty && _page != 3
+        ? _offline()
+        : SingleChildScrollView(
+            child: Align(
+              alignment: Alignment.topCenter,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 1040),
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 18, 20, 24),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      _pageHeader(palette),
+                      if (_update['state'] == 'available' &&
+                          isVersionNewer(
+                            '${_update['manifest']?['version'] ?? ''}',
+                            _appVersion,
+                          ) &&
+                          _update['manifest']?['version'] !=
+                              _update['config']?['ignored_version'])
+                        UpdateBanner(
+                          version: '${_update['manifest']?['version']}',
+                          onDetails: _showUpdateDetails,
+                          onDownload: _downloadUpdate,
+                          onIgnore: () => _updateAction(
+                            () => _client.updateIgnore(
+                              _update['manifest']?['version'] as String?,
                             ),
                           ),
                         ),
-                      ),
-              ),
-            ],
-          ),
-        ),
-        bottomNavigationBar: desktop
-            ? null
-            : Container(
-                decoration: BoxDecoration(
-                  color: palette.sidebar,
-                  border: Border(top: BorderSide(color: palette.border)),
-                ),
-                child: NavigationBar(
-                  selectedIndex: _page,
-                  onDestinationSelected: _selectPage,
-                  destinations: List.generate(
-                    4,
-                    (index) => NavigationDestination(
-                      icon: Icon(_icons[index], size: 20),
-                      label: _shortTitles[index],
-                    ),
+                      if (_helperOutdated &&
+                          !_demo &&
+                          widget.onInstallService != null) ...[
+                        const SizedBox(height: 12),
+                        _helperUpgradeBanner(palette),
+                      ],
+                      const SizedBox(height: 16),
+                      switch (_page) {
+                        0 => _console(desktop),
+                        1 => _mobile ? _mobileNetwork() : _network(),
+                        2 =>
+                          _mobile
+                              ? _connectionsListView(false, palette)
+                              : _connections(desktop),
+                        _ => _settings(),
+                      },
+                    ],
                   ),
                 ),
               ),
-      );
-    },
+            ),
+          ),
   );
 
   Widget _pageHeader(ZnetPalette palette) => Row(
@@ -1349,7 +1431,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
         ),
       ),
       if (_demo) ...[_pill('演示模式', palette.accent), const SizedBox(width: 8)],
-      if (_page == 1) ...[
+      if (_page == 1 && !_mobile) ...[
         _headerAction(
           icon: Icons.refresh_rounded,
           label: '刷新',
@@ -1734,7 +1816,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
             ),
             const SizedBox(height: 14),
             Text(
-              '无法连接本机服务',
+              _mobile ? '移动隧道离线' : '无法连接本机服务',
               style: TextStyle(
                 fontSize: 15,
                 fontWeight: FontWeight.w600,

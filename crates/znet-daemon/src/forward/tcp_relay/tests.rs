@@ -393,8 +393,36 @@ fn backpressure_packet(seq: u32, ack: Option<u32>, control: TcpControl, data: &[
 fn test_chunk(data: &[u8]) -> Chunk {
     Chunk {
         data: data.to_vec(),
-        _budget: TCP_BYTES.try_acquire_many(data.len() as u32).unwrap(),
+        _budget: Arc::new(RelayBudget::desktop_default())
+            .semaphore
+            .clone()
+            .try_acquire_many_owned(data.len() as u32)
+            .unwrap(),
     }
+}
+
+#[tokio::test]
+async fn relay_budgets_are_isolated_and_release_permits() {
+    let first = RelayBudget::new(4, 1, 1);
+    let second = RelayBudget::new(4, 1, 1);
+    let held = first.semaphore.clone().acquire_many_owned(4).await.unwrap();
+    assert_eq!(first.semaphore.available_permits(), 0);
+    assert_eq!(second.semaphore.available_permits(), 4);
+    let waiting = first.semaphore.clone().acquire_many_owned(1);
+    tokio::pin!(waiting);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), &mut waiting)
+            .await
+            .is_err()
+    );
+    drop(held);
+    let recovered = tokio::time::timeout(Duration::from_secs(1), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.semaphore.available_permits(), 3);
+    drop(recovered);
+    assert_eq!(first.semaphore.available_permits(), 4);
 }
 
 // Complete a real TUN handshake, then control the upstream channels directly.
@@ -592,6 +620,7 @@ async fn cancellation_interrupts_blocked_writer_and_full_downlink() {
         tx,
         s.cancellation.clone(),
         None,
+        Arc::clone(&relay.budget),
     );
     tokio::time::timeout(Duration::from_secs(1), async {
         peer.write_all(b"ab").await.unwrap();

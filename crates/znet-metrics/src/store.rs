@@ -11,18 +11,7 @@ use super::{
     OTHER_BUCKET_KEY,
 };
 
-impl TimeRange {
-    pub(crate) fn since(self, now_ts: u64) -> u64 {
-        match self {
-            TimeRange::Today => align_day(now_ts),
-            TimeRange::Hour1 => now_ts.saturating_sub(3600),
-            TimeRange::Hours24 => now_ts.saturating_sub(86400),
-            TimeRange::Days7 => now_ts.saturating_sub(7 * 86400),
-            TimeRange::Days30 => now_ts.saturating_sub(30 * 86400),
-            TimeRange::Session => now_ts,
-        }
-    }
-}
+pub use znet_telemetry::align_day;
 
 const SCHEMA_VERSION: &str = "1";
 
@@ -726,11 +715,6 @@ pub fn align_minute(ts: u64) -> u64 {
 #[inline]
 pub fn align_hour(ts: u64) -> u64 {
     ts - (ts % 3600)
-}
-
-#[inline]
-pub fn align_day(ts: u64) -> u64 {
-    ts - (ts % 86400)
 }
 
 #[cfg(test)]

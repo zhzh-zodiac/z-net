@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import 'daemon_client.dart';
+import 'latency.dart';
 import 'theme.dart';
 
 typedef TargetLabel = ({String title, String subtitle});
@@ -55,16 +56,66 @@ Map<String, dynamic>? fastestSubscriptionNode(
   return fastest;
 }
 
-String nodeDetails(Map<String, dynamic> node, num? latency) => [
+String nodeDetails(Map<String, dynamic> node) => [
   node['region_label'],
   (node['protocol'] as String?)?.toUpperCase(),
-  if (latency != null)
-    '$latency ms'
-  else if (node['tested_at_millis'] != null && node['available'] == false)
-    '不可用'
-  else
-    '暂无延迟',
 ].whereType<Object>().join(' · ');
+
+/// A scene can reference a concrete node, follow a manual selection, or use
+/// the actual URLTest group. Only the last case should retest the whole group.
+LatencyTarget? subscriptionLatencyTarget(
+  Map<String, dynamic> sub,
+  String target,
+) {
+  if (sub['enabled'] != true) return null;
+  final region = targetRegion(target);
+  final fixed = target.startsWith('sub:${sub['id']}/');
+  final locked = fixed ? target : subscriptionLockedNode(sub, region);
+  final nodes = subscriptionNodes(
+    sub,
+  ).where((n) => region == null || n['region_code'] == region);
+  if (locked != null) {
+    return nodes.any((n) => n['outbound_name'] == locked)
+        ? LatencyTarget.node(locked)
+        : null;
+  }
+  return nodes.isEmpty ? null : LatencyTarget.group(target);
+}
+
+Widget subscriptionBatchButton({
+  required LatencyController latency,
+  required Map<String, dynamic> sub,
+  required String? region,
+  required String query,
+  required List<Map<String, dynamic>> nodes,
+  bool enabled = true,
+}) {
+  final filtered = query.trim().isNotEmpty;
+  final group = 'sub:${sub['id']}${region == null ? '' : ':$region'}';
+  final scope = filtered ? '筛选结果' : subscriptionRegionLabel(sub, region);
+  return LatencyButton(
+    key: ValueKey('probe-batch-$group'),
+    controller: latency,
+    target: filtered
+        ? LatencyTarget.nodes([
+            for (final n in nodes) n['outbound_name'] as String,
+          ])
+        : LatencyTarget.group(group),
+    label: '测$scope (${nodes.length})',
+    enabled: enabled && sub['enabled'] == true && nodes.isNotEmpty,
+  );
+}
+
+Widget nodeLatencyButton(
+  LatencyController latency,
+  String name, {
+  bool enabled = true,
+}) => LatencyButton(
+  key: ValueKey('probe-node-$name'),
+  controller: latency,
+  target: LatencyTarget.node(name),
+  enabled: enabled,
+);
 
 TargetLabel formatTarget(
   String target, {
@@ -79,10 +130,9 @@ TargetLabel formatTarget(
       final node = subscriptionNodes(
         sub,
       ).where((n) => n['outbound_name'] == target).firstOrNull;
-      final latency = node?['latency_ms'];
       return (
         title: '$name · ${subscriptionNodeName(target, node)}',
-        subtitle: latency == null ? '固定节点' : '固定节点 · $latency ms',
+        subtitle: '固定节点',
       );
     }
     final region = targetRegion(target);
@@ -118,12 +168,14 @@ class TargetChoice extends StatelessWidget {
     super.key,
     required this.title,
     this.subtitle,
+    this.trailing,
     required this.selected,
     required this.onTap,
   });
 
   final String title;
   final String? subtitle;
+  final Widget? trailing;
   final bool selected;
   final VoidCallback? onTap;
 
@@ -143,15 +195,23 @@ class TargetChoice extends StatelessWidget {
         dense: true,
         selected: selected,
         leading: Icon(
-          selected ? Icons.radio_button_checked : Icons.radio_button_unchecked,
+          selected ? Icons.check : Icons.radio_button_unchecked,
           color: selected ? palette.accent : palette.textMuted,
           size: 18,
         ),
-        title: Text(title),
+        minLeadingWidth: 18,
+        horizontalTitleGap: 10,
+        contentPadding: const EdgeInsets.symmetric(horizontal: 10),
+        title: Tooltip(
+          message: title,
+          child: Text(title, maxLines: 1, overflow: TextOverflow.ellipsis),
+        ),
         subtitle: subtitle == null || subtitle!.isEmpty
             ? null
             : Text(subtitle!),
-        trailing: selected ? Icon(Icons.check, color: palette.accent) : null,
+        trailing: trailing == null
+            ? null
+            : SizedBox(width: 88, child: trailing),
         onTap: onTap,
       ),
     );
@@ -162,12 +222,14 @@ typedef SubscriptionNodeSelection = ({String? region, String? node});
 
 Future<SubscriptionNodeSelection?> showSubscriptionNodePicker(
   BuildContext context, {
+  required LatencyController latency,
   required Map<String, dynamic> subscription,
   required String currentExit,
   required String currentExitLabel,
 }) => showDialog<SubscriptionNodeSelection>(
   context: context,
   builder: (context) => _SubscriptionNodePicker(
+    latency: latency,
     subscription: subscription,
     currentExit: currentExit,
     currentExitLabel: currentExitLabel,
@@ -176,11 +238,13 @@ Future<SubscriptionNodeSelection?> showSubscriptionNodePicker(
 
 class _SubscriptionNodePicker extends StatefulWidget {
   const _SubscriptionNodePicker({
+    required this.latency,
     required this.subscription,
     required this.currentExit,
     required this.currentExitLabel,
   });
 
+  final LatencyController latency;
   final Map<String, dynamic> subscription;
   final String currentExit;
   final String currentExitLabel;
@@ -240,7 +304,26 @@ class _SubscriptionNodePickerState extends State<_SubscriptionNodePicker> {
     final usesScope = current == target;
 
     return AlertDialog(
-      title: Text('$name · 选择节点'),
+      insetPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 16),
+      contentPadding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+      title: Row(
+        children: [
+          Expanded(
+            child: Text(
+              '$name · 选择节点',
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          subscriptionBatchButton(
+            latency: widget.latency,
+            sub: sub,
+            region: region,
+            query: query,
+            nodes: visibleNodes,
+          ),
+        ],
+      ),
       content: SizedBox(
         width: 560,
         height: MediaQuery.sizeOf(context).height * 0.6,
@@ -263,28 +346,6 @@ class _SubscriptionNodePickerState extends State<_SubscriptionNodePicker> {
                 ),
               ),
             ),
-            if (scopes.isNotEmpty) ...[
-              const SizedBox(height: 10),
-              const Text('策略范围', style: TextStyle(fontSize: 12)),
-              Wrap(
-                spacing: 8,
-                runSpacing: 6,
-                children: [
-                  for (final code in <String?>[
-                    null,
-                    ...scopes.map((r) => r['code'] as String),
-                  ])
-                    ChoiceChip(
-                      label: Text(subscriptionRegionLabel(sub, code)),
-                      selected: region == code,
-                      onSelected: (_) => setState(() {
-                        regionTouched = true;
-                        selectedRegion = code;
-                      }),
-                    ),
-                ],
-              ),
-            ],
             const SizedBox(height: 8),
             TextField(
               key: const Key('target-search'),
@@ -300,6 +361,37 @@ class _SubscriptionNodePickerState extends State<_SubscriptionNodePicker> {
             Expanded(
               child: CustomScrollView(
                 slivers: [
+                  if (scopes.isNotEmpty)
+                    SliverToBoxAdapter(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const SizedBox(height: 10),
+                          const Text('策略范围', style: TextStyle(fontSize: 12)),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 6,
+                            children: [
+                              for (final code in <String?>[
+                                null,
+                                ...scopes.map((r) => r['code'] as String),
+                              ])
+                                ChoiceChip(
+                                  label: Text(
+                                    subscriptionRegionLabel(sub, code),
+                                  ),
+                                  selected: region == code,
+                                  onSelected: (_) => setState(() {
+                                    regionTouched = true;
+                                    selectedRegion = code;
+                                  }),
+                                ),
+                            ],
+                          ),
+                          const SizedBox(height: 8),
+                        ],
+                      ),
+                    ),
                   if (autoMatches)
                     SliverToBoxAdapter(
                       child: TargetChoice(
@@ -323,10 +415,8 @@ class _SubscriptionNodePickerState extends State<_SubscriptionNodePicker> {
                       return TargetChoice(
                         key: ValueKey('target-option-$outbound'),
                         title: '${node['raw_name']}',
-                        subtitle: nodeDetails(
-                          node,
-                          node['latency_ms'] as num?,
-                        ),
+                        subtitle: nodeDetails(node),
+                        trailing: nodeLatencyButton(widget.latency, outbound),
                         selected: locked == outbound,
                         onTap: () => Navigator.pop<SubscriptionNodeSelection>(
                           context,
@@ -365,6 +455,7 @@ class _SubscriptionNodePickerState extends State<_SubscriptionNodePicker> {
 
 Future<String?> showTargetPicker(
   BuildContext context, {
+  required LatencyController latency,
   required String currentTarget,
   required List<Map<String, dynamic>> lines,
   required List<Map<String, dynamic>> subscriptions,
@@ -372,6 +463,7 @@ Future<String?> showTargetPicker(
 }) => showDialog<String>(
   context: context,
   builder: (context) => _TargetPicker(
+    latency: latency,
     currentTarget: currentTarget,
     lines: lines,
     subscriptions: subscriptions.where((s) => s['enabled'] == true).toList(),
@@ -381,12 +473,14 @@ Future<String?> showTargetPicker(
 
 class _TargetPicker extends StatefulWidget {
   const _TargetPicker({
+    required this.latency,
     required this.currentTarget,
     required this.lines,
     required this.subscriptions,
     required this.initialSubscriptionId,
   });
 
+  final LatencyController latency;
   final String currentTarget;
   final List<Map<String, dynamic>> lines;
   final List<Map<String, dynamic>> subscriptions;
@@ -441,7 +535,13 @@ class _TargetPickerState extends State<_TargetPicker> {
               .toList()
         : const <Map<String, dynamic>>[];
 
-    Widget choice(String target, String title, String subtitle) => TargetChoice(
+    Widget choice(
+      String target,
+      String title,
+      String subtitle, {
+      Widget? trailing,
+    }) => TargetChoice(
+      trailing: trailing,
       key: ValueKey('target-option-$target'),
       title: title,
       subtitle: subtitle,
@@ -531,7 +631,23 @@ class _TargetPickerState extends State<_TargetPicker> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              if (effectiveSource == 'all') heading('${sub['name']}'),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      '${sub['name']}',
+                      style: Theme.of(context).textTheme.titleSmall,
+                    ),
+                  ),
+                  subscriptionBatchButton(
+                    latency: widget.latency,
+                    sub: sub,
+                    region: region,
+                    query: query,
+                    nodes: visibleNodes,
+                  ),
+                ],
+              ),
               if (scopes.isNotEmpty)
                 Padding(
                   padding: const EdgeInsets.only(top: 6, bottom: 4),
@@ -570,7 +686,11 @@ class _TargetPickerState extends State<_TargetPicker> {
             return choice(
               '${node['outbound_name']}',
               '${node['raw_name']}',
-              nodeDetails(node, node['latency_ms'] as num?),
+              nodeDetails(node),
+              trailing: nodeLatencyButton(
+                widget.latency,
+                '${node['outbound_name']}',
+              ),
             );
           },
         ),
@@ -578,6 +698,8 @@ class _TargetPickerState extends State<_TargetPicker> {
     }
 
     return AlertDialog(
+      insetPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 16),
+      contentPadding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
       title: const Text('选择目标线路'),
       content: SizedBox(
         width: 560,
@@ -595,39 +717,50 @@ class _TargetPickerState extends State<_TargetPicker> {
                 query = value.trim().toLowerCase();
               }),
             ),
-            if (subscriptions.isNotEmpty && query.isEmpty) ...[
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 8,
-                runSpacing: 6,
-                children: [
-                  ChoiceChip(
-                    key: const Key('target-source-all'),
-                    label: const Text('全部'),
-                    selected: effectiveSource == 'all',
-                    onSelected: (_) => setState(() => sourceFilter = 'all'),
-                  ),
-                  ChoiceChip(
-                    key: const Key('target-source-base'),
-                    label: const Text('基础线路'),
-                    selected: effectiveSource == 'base',
-                    onSelected: (_) => setState(() => sourceFilter = 'base'),
-                  ),
-                  for (final sub in subscriptions)
-                    ChoiceChip(
-                      key: Key('target-source-sub:${sub['id']}'),
-                      label: Text('${sub['name']}'),
-                      selected: effectiveSource == 'sub:${sub['id']}',
-                      onSelected: (_) =>
-                          setState(() => sourceFilter = 'sub:${sub['id']}'),
-                    ),
-                ],
-              ),
-            ],
-            const SizedBox(height: 8),
             Expanded(
               child: CustomScrollView(
                 slivers: [
+                  SliverToBoxAdapter(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        if (subscriptions.isNotEmpty && query.isEmpty) ...[
+                          const SizedBox(height: 8),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 6,
+                            children: [
+                              ChoiceChip(
+                                key: const Key('target-source-all'),
+                                label: const Text('全部'),
+                                selected: effectiveSource == 'all',
+                                onSelected: (_) =>
+                                    setState(() => sourceFilter = 'all'),
+                              ),
+                              ChoiceChip(
+                                key: const Key('target-source-base'),
+                                label: const Text('基础线路'),
+                                selected: effectiveSource == 'base',
+                                onSelected: (_) =>
+                                    setState(() => sourceFilter = 'base'),
+                              ),
+                              for (final sub in subscriptions)
+                                ChoiceChip(
+                                  key: Key('target-source-sub:${sub['id']}'),
+                                  label: Text('${sub['name']}'),
+                                  selected:
+                                      effectiveSource == 'sub:${sub['id']}',
+                                  onSelected: (_) => setState(
+                                    () => sourceFilter = 'sub:${sub['id']}',
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ],
+                        const SizedBox(height: 8),
+                      ],
+                    ),
+                  ),
                   if (base.isNotEmpty && focused == null)
                     SliverList.list(
                       children: [

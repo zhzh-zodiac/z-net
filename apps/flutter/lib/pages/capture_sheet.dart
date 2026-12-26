@@ -347,11 +347,6 @@ extension _CaptureSheetExt on _DashboardState {
             final panelWidth = width >= 600 ? 520.0 : width;
             final totalSelected =
                 selectedAppRules.length + selectedDomainRules.length;
-            final outboundLabel = formatTarget(
-              outbound,
-              subscriptions: _subscriptions,
-              lines: _targetLines.reversed.toList(),
-            );
 
             return Align(
               alignment: Alignment.centerRight,
@@ -460,35 +455,27 @@ extension _CaptureSheetExt on _DashboardState {
                                   ),
                                 ),
                                 const SizedBox(height: 6),
-                                OutlinedButton(
-                                  key: const Key('capture-outbound-picker'),
-                                  onPressed: () async {
-                                    final picked = await _pickTarget(outbound);
-                                    if (picked != null &&
-                                        picked != outbound &&
-                                        dialogContext.mounted) {
-                                      setDialogState(() {
-                                        outbound = picked;
-                                        if (mode == 'append') {
-                                          appendOutboundExplicitlyChanged =
-                                              true;
-                                          return;
-                                        }
-                                        newSceneOutbound = picked;
-                                        if (!nameTouched) {
-                                          nameController.text =
-                                              _defaultCaptureSceneName(picked);
-                                        }
-                                      });
+                                _targetField(
+                                  const Key('capture-outbound-picker'),
+                                  outbound,
+                                  (picked) {
+                                    if (picked == outbound ||
+                                        !dialogContext.mounted) {
+                                      return;
                                     }
+                                    setDialogState(() {
+                                      outbound = picked;
+                                      if (mode == 'append') {
+                                        appendOutboundExplicitlyChanged = true;
+                                        return;
+                                      }
+                                      newSceneOutbound = picked;
+                                      if (!nameTouched) {
+                                        nameController.text =
+                                            _defaultCaptureSceneName(picked);
+                                      }
+                                    });
                                   },
-                                  child: ListTile(
-                                    contentPadding: EdgeInsets.zero,
-                                    dense: true,
-                                    title: Text(outboundLabel.title),
-                                    subtitle: Text(outboundLabel.subtitle),
-                                    trailing: const Icon(Icons.unfold_more),
-                                  ),
                                 ),
                                 const SizedBox(height: 10),
                                 Row(

@@ -17,12 +17,15 @@
 pub mod device;
 pub mod dns;
 pub mod error;
+mod limits;
 pub mod nat;
 pub mod tcp;
 pub mod udp;
 
 pub use device::{QueueDevice, DEFAULT_MTU};
 pub use error::StackError;
+pub use limits::StackLimits;
 pub use nat::{UdpKey, UdpNat, DEFAULT_IDLE_TIMEOUT_MILLIS};
 pub use tcp::{FourTuple, TcpEvent, TcpTerminator, LISTEN_TIMEOUT_MILLIS, SOCKET_BUF};
-pub use udp::{build_udp, parse_udp, UdpDatagram, UDP_MTU};
+pub use udp::{build_udp, build_udp_with_mtu, parse_udp, UdpDatagram, UDP_MTU};
+pub use smoltcp::iface::SocketHandle;

@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+znet-overlay-api.workspace = true
 znet-core.workspace = true
 znet-transport.workspace = true
 ipnet = { version = "2", features = ["serde"] }

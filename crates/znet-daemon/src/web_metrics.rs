@@ -289,6 +289,7 @@ fn json_api(state: &DaemonState, req: &Request) -> HttpResponse {
     if matches!(req, Request::Status) {
         if let Some(serde_json::Value::Object(data)) = &mut resp.data {
             data.remove("remote_control");
+            data.remove("mobile_gateway");
         }
     }
     match serde_json::to_string(&resp) {

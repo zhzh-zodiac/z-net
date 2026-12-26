@@ -37,11 +37,19 @@ impl UdpDatagram {
     pub fn check_mtu(&self) -> Result<(), StackError> {
         check_len(self.payload.len())
     }
+
+    pub fn check_mtu_with(&self, mtu: usize) -> Result<(), StackError> {
+        check_len_with(self.payload.len(), mtu)
+    }
 }
 
 fn check_len(len: usize) -> Result<(), StackError> {
-    if len > UDP_MTU {
-        return Err(StackError::DatagramTooLarge { len, mtu: UDP_MTU });
+    check_len_with(len, UDP_MTU)
+}
+
+fn check_len_with(len: usize, mtu: usize) -> Result<(), StackError> {
+    if len > mtu {
+        return Err(StackError::DatagramTooLarge { len, mtu });
     }
     Ok(())
 }
@@ -105,7 +113,16 @@ fn parse_v6(packet: &[u8]) -> Result<UdpDatagram, StackError> {
 ///
 /// 载荷超过 [`UDP_MTU`] 时返回 [`StackError::DatagramTooLarge`]。
 pub fn build_udp(src: SocketAddr, dst: SocketAddr, payload: &[u8]) -> Result<Vec<u8>, StackError> {
-    check_len(payload.len())?;
+    build_udp_with_mtu(src, dst, payload, UDP_MTU)
+}
+
+pub fn build_udp_with_mtu(
+    src: SocketAddr,
+    dst: SocketAddr,
+    payload: &[u8],
+    mtu: usize,
+) -> Result<Vec<u8>, StackError> {
+    check_len_with(payload.len(), mtu)?;
     match (src.ip(), dst.ip()) {
         (IpAddr::V4(src_ip), IpAddr::V4(dst_ip)) => {
             Ok(build_v4(src_ip, dst_ip, src.port(), dst.port(), payload))
@@ -250,6 +267,17 @@ mod tests {
                 len,
                 mtu
             } if len == UDP_MTU + 1 && mtu == UDP_MTU
+        ));
+    }
+
+    #[test]
+    fn custom_mtu_is_enforced() {
+        let src = "10.0.0.2:1".parse().unwrap();
+        let dst = "1.1.1.1:2".parse().unwrap();
+        assert!(build_udp_with_mtu(src, dst, &[0; 1280], 1280).is_ok());
+        assert!(matches!(
+            build_udp_with_mtu(src, dst, &[0; 1281], 1280),
+            Err(StackError::DatagramTooLarge { mtu: 1280, .. })
         ));
     }
 

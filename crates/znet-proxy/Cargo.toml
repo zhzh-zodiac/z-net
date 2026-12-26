@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = ["hysteria2"]
+hysteria2 = ["dep:quinn", "dep:quinn-proto", "dep:h3", "dep:h3-quinn", "dep:blake2", "dep:bytes"]
+
 [dependencies]
 znet-core.workspace = true
 znet-transport.workspace = true
@@ -20,8 +24,6 @@ rustls = { version = "0.23", default-features = false, features = [
     "logging",
 ] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
-# 非 skip-cert-verify 节点使用系统根证书。
-rustls-native-certs = "0.8"
 sha2 = "0.10"
 
 # Shadowsocks AEAD（SIP004）：MD5 派生主密钥 + HKDF-SHA1 派生子密钥。
@@ -45,19 +47,24 @@ sha3 = "0.10"
 crc32fast = "1"
 
 # Hysteria 2：QUIC + HTTP/3 认证。
-quinn = { version = "0.11", default-features = false, features = [
+quinn = { version = "0.11", optional = true, default-features = false, features = [
     "runtime-tokio",
     "rustls-ring",
 ] }
-quinn-proto = { version = "0.11", default-features = false }
-h3 = "0.0.8"
-h3-quinn = "0.0.10"
+quinn-proto = { version = "0.11", optional = true, default-features = false }
+h3 = { version = "0.0.8", optional = true }
+h3-quinn = { version = "0.0.10", optional = true }
 http = "1"
-bytes = "1"
-blake2 = "0.10"
+bytes = { version = "1", optional = true }
+blake2 = { version = "0.10", optional = true }
 
-# 规则引擎的 PROCESS-PATH-REGEX。
-regex = "1"
+znet-rules.workspace = true
+
+[target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
+webpki-roots = "1"
+
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+rustls-native-certs = "0.8"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }

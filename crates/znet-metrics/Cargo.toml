@@ -9,7 +9,7 @@ publish.workspace = true
 
 [dependencies]
 znet-platform.workspace = true
-serde.workspace = true
+znet-telemetry.workspace = true
 rusqlite = { version = "0.32", features = ["bundled"] }
 
 [dev-dependencies]

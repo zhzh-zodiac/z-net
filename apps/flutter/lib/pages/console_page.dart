@@ -18,8 +18,39 @@ extension _ConsolePageExt on _DashboardState {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         ConsoleHeroCard(
+          modeSelector: !_mobile
+              ? null
+              : DropdownButton<String>(
+                  key: const Key('tunnel-mode'),
+                  isExpanded: true,
+                  hint: const Text('选择隧道模式'),
+                  value: _tunnel == null
+                      ? _demoMode
+                      : tunnelModes.contains(_status['mode'])
+                      ? _status['mode']
+                      : null,
+                  items: [
+                    for (final mode in tunnelModes)
+                      DropdownMenuItem(value: mode, child: Text(mode)),
+                  ],
+                  onChanged: _busy
+                      ? null
+                      : (mode) {
+                          if (mode == null) return;
+                          if (_tunnel == null) {
+                            _updateState(() => _demoMode = mode);
+                            return;
+                          }
+                          _action(() async {
+                            await _tunnel!.setMode(mode);
+                            return {};
+                          }, (_) => '已切换到 $mode');
+                        },
+                ),
           status: _status,
-          connectionCount: _conns.length,
+          connectionCount: _mobile
+              ? (_status['connections'] as int? ?? _conns.length)
+              : _conns.length,
           targetTitle: _targetTitle,
           pending: _effectiveTakeoverPending,
           takeoverOn: _takeoverOn,
@@ -27,120 +58,211 @@ extension _ConsolePageExt on _DashboardState {
           onToggle: _busy ? null : _toggleTakeover,
           metricsOverview: _metricsOverview,
         ),
-        if (_diagnostics case final diagnostics?) ...[
-          const SizedBox(height: 8),
-          DiagnosticsCard(diagnostics: diagnostics, onTap: _showDiagnostics),
-        ],
-        const SizedBox(height: 18),
-        if (showExitSuggestion)
-          Card(
-            color: palette.accentSoft,
-            child: ListTile(
-              title: const Text('已启用订阅分流规则，建议将默认出口切换为直连，避免国内应用绕行。'),
-              trailing: TextButton(
-                key: const Key('scene-group-direct-exit'),
-                onPressed: _busy
-                    ? null
-                    : () => _action(
-                        () => _client.exitSet(direct),
-                        (_) => '默认出口已切换为直连',
+        if (_mobile &&
+            hasProcessRule([_scenes, _status['scene_groups'], _subscriptions]))
+          const Align(
+            alignment: Alignment.centerLeft,
+            child: Chip(label: Text('移动端不兼容进程规则')),
+          ),
+        if (_tunnel != null) ...[
+          const SizedBox(height: 16),
+          _section(
+            '默认出口与线路',
+            _card(
+              Column(
+                children: [
+                  if (_lines.isEmpty) const Text('暂无可选线路'),
+                  for (final line in _lines)
+                    if (line['name'] case final String name)
+                      TextButton.icon(
+                        onPressed: _busy
+                            ? null
+                            : () => _action(
+                                () => _client.exitSet(name),
+                                (_) => '已选择 $name',
+                              ),
+                        icon: Icon(
+                          _status['exit'] == name
+                              ? Icons.check_circle
+                              : Icons.circle_outlined,
+                        ),
+                        label: Text(name),
                       ),
-                child: const Text('一键切换为直连'),
+                ],
               ),
             ),
           ),
-        if (showExitSuggestion) const SizedBox(height: 12),
-        _section(
-          '快捷场景',
-          LayoutBuilder(
-            builder: (context, size) {
-              final columns = size.maxWidth >= 470 ? 2 : 1;
-              final gap = 10.0;
-              return Wrap(
-                spacing: gap,
-                runSpacing: gap,
+          _section(
+            '场景规则',
+            Material(
+              type: MaterialType.transparency,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  for (final scene in _scenes)
-                    SizedBox(
-                      width: (size.maxWidth - gap * (columns - 1)) / columns,
-                      child: _sceneCard(scene),
+                  for (final scene in [
+                    ..._scenes,
+                    ...DaemonProtocol.objects(_status['scene_groups'] ?? []),
+                  ])
+                    ExpansionTile(
+                      title: Text('${scene['name'] ?? scene['id']}'),
+                      children: [
+                        for (final rule in [
+                          ...(scene['rules'] as List? ?? []),
+                          for (final nested in DaemonProtocol.objects(
+                            scene['scenes'] ?? [],
+                          ))
+                            ...(nested['rules'] as List? ?? []),
+                        ])
+                          Column(
+                            children: [
+                              Text('$rule'),
+                              if (hasProcessRule(rule))
+                                const Chip(label: Text('移动端不兼容')),
+                            ],
+                          ),
+                      ],
                     ),
-                  for (final group in _sceneGroups)
-                    SizedBox(
-                      width: (size.maxWidth - gap * (columns - 1)) / columns,
-                      child: _sceneGroupCard(group),
+                  TextButton.icon(
+                    key: const Key('mobile-import'),
+                    icon: const Icon(Icons.download),
+                    label: const Text('导入订阅'),
+                    onPressed: () => showSubscriptionImport(
+                      context,
+                      _client,
+                      () => _refresh(),
                     ),
+                  ),
                 ],
-              );
-            },
+              ),
+            ),
           ),
-          action: Wrap(
-            spacing: 2,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              TextButton.icon(
-                key: const Key('query-domain-scenes'),
-                onPressed: _showDomainLookupDialog,
-                icon: const Icon(Icons.manage_search_rounded, size: 15),
-                label: const Text('查域名归属'),
-                style: TextButton.styleFrom(
-                  foregroundColor: palette.textSecondary,
-                ),
-              ),
-              TextButton.icon(
-                key: const Key('capture-active-targets'),
-                onPressed: _busy ? null : _showCaptureSheet,
-                icon: const Icon(Icons.radar_rounded, size: 15),
-                label: const Text('一键捕获分流'),
-                style: TextButton.styleFrom(foregroundColor: palette.accent),
-              ),
-              TextButton.icon(
-                key: const Key('add-scene'),
-                onPressed: _busy ? null : () => _openEditor(null),
-                icon: const Icon(Icons.add_rounded, size: 15),
-                label: const Text('新增场景'),
-                style: TextButton.styleFrom(
-                  foregroundColor: palette.textSecondary,
-                ),
-              ),
-            ],
-          ),
-        ),
-        _section(
-          '默认出口与线路',
-          _outboundPanel(),
-          action: Wrap(
-            spacing: 2,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              TextButton.icon(
-                key: const Key('urltest-button'),
-                onPressed: _busy ? null : _runTest,
-                icon: _testing
-                    ? SizedBox(
-                        width: 13,
-                        height: 13,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 1.8,
-                          color: palette.accent,
+        ] else ...[
+          if (_diagnostics case final diagnostics?) ...[
+            const SizedBox(height: 8),
+            DiagnosticsCard(diagnostics: diagnostics, onTap: _showDiagnostics),
+          ],
+          const SizedBox(height: 18),
+          if (showExitSuggestion)
+            Card(
+              color: palette.accentSoft,
+              child: ListTile(
+                title: const Text('已启用订阅分流规则，建议将默认出口切换为直连，避免国内应用绕行。'),
+                trailing: TextButton(
+                  key: const Key('scene-group-direct-exit'),
+                  onPressed: _busy
+                      ? null
+                      : () => _action(
+                          () => _client.exitSet(direct),
+                          (_) => '默认出口已切换为直连',
                         ),
-                      )
-                    : const Icon(Icons.bolt_rounded, size: 15),
-                label: const Text('一键测速'),
-                style: TextButton.styleFrom(foregroundColor: palette.accent),
-              ),
-              TextButton.icon(
-                key: const Key('add-outbound'),
-                onPressed: _busy ? null : _openOutboundDialog,
-                icon: const Icon(Icons.add_rounded, size: 15),
-                label: const Text('新增线路'),
-                style: TextButton.styleFrom(
-                  foregroundColor: palette.textSecondary,
+                  child: const Text('一键切换为直连'),
                 ),
               ),
-            ],
+            ),
+          if (showExitSuggestion) const SizedBox(height: 12),
+          _section(
+            '快捷场景',
+            LayoutBuilder(
+              builder: (context, size) {
+                final columns = size.maxWidth >= 470 ? 2 : 1;
+                final gap = 10.0;
+                return Wrap(
+                  spacing: gap,
+                  runSpacing: gap,
+                  children: [
+                    for (final scene in _scenes)
+                      SizedBox(
+                        width: (size.maxWidth - gap * (columns - 1)) / columns,
+                        child: _sceneCard(scene),
+                      ),
+                    for (final group in _sceneGroups)
+                      SizedBox(
+                        width: (size.maxWidth - gap * (columns - 1)) / columns,
+                        child: _sceneGroupCard(group),
+                      ),
+                  ],
+                );
+              },
+            ),
+            action: Wrap(
+              spacing: 2,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                TextButton.icon(
+                  key: const Key('query-domain-scenes'),
+                  onPressed: _showDomainLookupDialog,
+                  icon: const Icon(Icons.manage_search_rounded, size: 15),
+                  label: const Text('查域名归属'),
+                  style: TextButton.styleFrom(
+                    foregroundColor: palette.textSecondary,
+                  ),
+                ),
+                if (!_mobile)
+                  TextButton.icon(
+                    key: const Key('capture-active-targets'),
+                    onPressed: _busy ? null : _showCaptureSheet,
+                    icon: const Icon(Icons.radar_rounded, size: 15),
+                    label: const Text('一键捕获分流'),
+                    style: TextButton.styleFrom(
+                      foregroundColor: palette.accent,
+                    ),
+                  ),
+                TextButton.icon(
+                  key: const Key('add-scene'),
+                  onPressed: _busy ? null : () => _openEditor(null),
+                  icon: const Icon(Icons.add_rounded, size: 15),
+                  label: const Text('新增场景'),
+                  style: TextButton.styleFrom(
+                    foregroundColor: palette.textSecondary,
+                  ),
+                ),
+              ],
+            ),
           ),
-        ),
+          _section(
+            '默认出口与线路',
+            _outboundPanel(),
+            action: Wrap(
+              spacing: 2,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                ListenableBuilder(
+                  listenable: _latency,
+                  builder: (context, _) => TextButton.icon(
+                    key: const Key('urltest-button'),
+                    onPressed:
+                        _busy || !_latency.canTest(const LatencyTarget.all())
+                        ? null
+                        : _runTest,
+                    icon: _latency.running(const LatencyTarget.all())
+                        ? SizedBox(
+                            width: 13,
+                            height: 13,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 1.8,
+                              color: palette.accent,
+                            ),
+                          )
+                        : const Icon(Icons.bolt_rounded, size: 15),
+                    label: const Text('一键测速'),
+                    style: TextButton.styleFrom(
+                      foregroundColor: palette.accent,
+                    ),
+                  ),
+                ),
+                TextButton.icon(
+                  key: const Key('add-outbound'),
+                  onPressed: _busy ? null : _openOutboundDialog,
+                  icon: const Icon(Icons.add_rounded, size: 15),
+                  label: const Text('新增线路'),
+                  style: TextButton.styleFrom(
+                    foregroundColor: palette.textSecondary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
       ],
     );
   }
@@ -167,6 +289,7 @@ extension _ConsolePageExt on _DashboardState {
       active: _activeFor(scene['id']),
       paused: _status['phase'] == 'paused',
       targetTitle: _targetTitle('${scene['outbound']}'),
+      latency: _targetLatency('${scene['outbound']}'),
       onEdit: () => _openEditor(scene),
       onToggle: _busy
           ? null
@@ -255,6 +378,7 @@ extension _ConsolePageExt on _DashboardState {
         ruleInput: _ruleInput,
         targetField: _targetField,
         targetTitle: _targetTitle,
+        targetLatency: _targetLatency,
         busy: _busy,
         update: _updateState,
         onClose: () => _scaffold.currentState?.closeEndDrawer(),
@@ -365,8 +489,7 @@ extension _ConsolePageExt on _DashboardState {
       if (_status['urltest_groups'] is List)
         ...List<String>.from(_status['urltest_groups'])
       else
-        for (final g in _groups)
-          if (g['name'] != 'outbounds') '${g['name']}',
+        ..._latency.groups,
       ..._scenes.map((scene) => '${scene['outbound']}'),
       if (_status['exit'] is String) _status['exit'] as String,
     };
@@ -397,11 +520,39 @@ extension _ConsolePageExt on _DashboardState {
   Future<String?> _pickTarget(String current, {String? subscriptionId}) =>
       showTargetPicker(
         context,
+        latency: _latency,
         currentTarget: current,
         lines: _targetLines,
         subscriptions: _subscriptions,
         initialSubscriptionId: subscriptionId,
       );
+
+  Widget? _targetLatency(String target) {
+    if (_tunnel != null || target.isEmpty || target == 'direct') return null;
+    final id = targetSubscriptionId(target);
+    final LatencyTarget? request;
+    if (id != null) {
+      final sub = _subscriptions.where((s) => s['id'] == id).firstOrNull;
+      request = sub == null ? null : subscriptionLatencyTarget(sub, target);
+    } else {
+      final line = _lines.where((l) => l['name'] == target).firstOrNull;
+      if (line?['type'] == 'direct') return null;
+      request =
+          line?['type'] == 'urltest' ||
+              (_status['urltest_groups'] as List? ?? []).contains(target)
+          ? LatencyTarget.group(target)
+          : line == null
+          ? null
+          : LatencyTarget.node(target);
+    }
+    if (request == null) return null;
+    return LatencyButton(
+      key: ValueKey('probe-target-$target'),
+      controller: _latency,
+      target: request,
+      enabled: !_busy,
+    );
+  }
 
   Widget _targetField(Key key, String target, ValueChanged<String> changed) {
     final label = formatTarget(
@@ -409,21 +560,42 @@ extension _ConsolePageExt on _DashboardState {
       subscriptions: _subscriptions,
       lines: _targetLines.reversed.toList(),
     );
-    return OutlinedButton(
-      key: key,
-      onPressed: _busy
-          ? null
-          : () async {
-              final value = await _pickTarget(target);
-              if (mounted && value != null) changed(value);
-            },
-      child: ListTile(
-        contentPadding: EdgeInsets.zero,
-        dense: true,
-        title: Text(label.title),
-        subtitle: Text(label.subtitle),
-        trailing: const Icon(Icons.unfold_more),
-      ),
+    return Row(
+      children: [
+        Expanded(
+          child: OutlinedButton(
+            key: key,
+            style: OutlinedButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+            ),
+            onPressed: _busy
+                ? null
+                : () async {
+                    final value = await _pickTarget(target);
+                    if (mounted && value != null) changed(value);
+                  },
+            child: ListTile(
+              contentPadding: EdgeInsets.zero,
+              dense: true,
+              title: Tooltip(
+                message: label.title,
+                child: Text(
+                  label.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              subtitle: Text(
+                label.subtitle,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              trailing: const Icon(Icons.unfold_more),
+            ),
+          ),
+        ),
+        ?_targetLatency(target),
+      ],
     );
   }
 
@@ -432,14 +604,13 @@ extension _ConsolePageExt on _DashboardState {
   Widget _outboundPanel() => _card(
     OutboundPanel(
       paused: _status['phase'] == 'paused',
-      onProbe: _runTest,
+      latency: _latency,
       peerNames: {
         for (final p in DaemonProtocol.objects(_status['peers'] ?? []))
           "${p['vip'] ?? p['virtualIp']}": "${p['hostname'] ?? ''}",
       },
       currentExit: _status['exit'] as String?,
       rows: _routeRows,
-      groups: _groups,
       subscriptions: _subscriptions,
       scenes: _scenes,
       outboundMetrics: _outboundMetrics,
@@ -459,6 +630,7 @@ extension _ConsolePageExt on _DashboardState {
         final picked = await showSubscriptionNodePicker(
           context,
           subscription: sub,
+          latency: _latency,
           currentExit: currentExit,
           currentExitLabel: _targetLabel(currentExit).title,
         );
@@ -466,10 +638,16 @@ extension _ConsolePageExt on _DashboardState {
           await _selectSubscriptionNode(sub, picked);
         }
       },
-      onManage: (sub, currentExit) =>
-          showSubscriptionDetail(context, _client, sub, () {
-            _refresh(silent: true);
-          }, currentExit: currentExit),
+      onManage: (sub, currentExit) => showSubscriptionDetail(
+        context,
+        _client,
+        sub,
+        () {
+          _refresh(silent: true);
+        },
+        latency: _latency,
+        currentExit: currentExit,
+      ),
     ),
     padding: EdgeInsets.zero,
   );

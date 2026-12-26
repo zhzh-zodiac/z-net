@@ -409,6 +409,7 @@ extension _NetworkPageExt on _DashboardState {
       return;
     }
     _probes.reconcile(keys);
+    if (_mobile) return;
     for (final key in keys) {
       final session = _probes.session(key);
       if (session == null || !_probes.due(key) || !_probing.add(session)) {
@@ -447,7 +448,14 @@ extension _NetworkPageExt on _DashboardState {
           local: client,
           peer: peer,
           network: key.$1,
-          port: catalog?['remote_control_port'],
+          credentials: client is MobileDaemonAdapter
+              ? client.credentials
+              : _mobile
+              ? MobileCredentialStore()
+              : null,
+          port: _mobile
+              ? peer['control_port'] ?? peer['remote_control_port']
+              : catalog?['remote_control_port'],
           exits: previous,
           isCurrent: current,
           // Rebind only after a confirmed restart request, for this exact peer.
@@ -463,6 +471,10 @@ extension _NetworkPageExt on _DashboardState {
       ),
     );
     if (!current() || !changed) return;
+    if (_mobile) {
+      await _refresh();
+      return;
+    }
     try {
       final fresh = await client.discoverPeerExits(key.$3);
       if (!current() || !_probes.put(key, session!, fresh)) return;
@@ -658,6 +670,32 @@ extension _NetworkPageExt on _DashboardState {
     null => '未知',
     _ => type!,
   };
+
+  Widget _mobileNetwork() {
+    final peers = DaemonProtocol.objects(_status['peers'] ?? []);
+    return _section(
+      '网关与节点',
+      _card(
+        Material(
+          type: MaterialType.transparency,
+          child: Column(
+            children: [
+              if (peers.isEmpty) const Text('暂无可管理节点，请连接网关'),
+              for (final peer in peers)
+                ListTile(
+                  title: Text('${peer['hostname'] ?? peer['peer_id']}'),
+                  subtitle: Text('${peer['vip']}'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: _probes.session(_probeKey(peer)) == null
+                      ? null
+                      : () => _manage(peer),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 
   Widget _network() {
     final palette = ZnetColors.of(context);

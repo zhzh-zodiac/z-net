@@ -119,7 +119,7 @@ void main() {
       await tap(tester, find.text('设为默认出口'));
       expect((await client.status())['exit'], 'sub:demo/sg-01');
       expect(find.text('✓ 当前默认出口'), findsOneWidget);
-      await tap(tester, find.text('测试延迟'));
+      await tap(tester, find.text('测新加坡 (1)'));
       expect(client.testRuns, 1);
       await tester.enterText(
         find.byKey(const Key('subscription-search')),
@@ -187,7 +187,14 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('target-option-sub:demo/hk-01')), findsNothing);
     await tap(tester, find.byKey(const Key('target-option-sub:demo/sg-01')));
-    expect(find.text('固定节点 · 46 ms'), findsOneWidget);
+    expect(find.text('固定节点'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('probe-target-sub:demo/sg-01')),
+        matching: find.text('46 ms'),
+      ),
+      findsOneWidget,
+    );
     await tap(tester, find.byKey(const Key('save-scene')));
     expect((await client.sceneList()).first['outbound'], 'sub:demo/sg-01');
     expect(find.text('→ AnyTLS 订阅 · 新加坡 01'), findsOneWidget);

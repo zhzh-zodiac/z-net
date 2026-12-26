@@ -5,9 +5,7 @@
 //! 1. **上游仍在迭代**：`portable-core` / `DATA_PLANE_ABI` 还在变，
 //!    把接入面收在一个 trait 后面，上游漂移的影响面就只在这一个模块；
 //! 2. **可测试**：`znet-daemon` 的编排、`OverlayTransport` 的桥接都能在没有 EasyTier
-//!    的情况下用 [`crate::mock::MockEasyTierProvider`] 跑通。
-//!
-//! 真实接入由 `easytier-native` feature 打开，见 [`crate::native`]。
+//!    的情况下用 `znet_overlay::mock::MockEasyTierProvider` 跑通。
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -18,9 +16,21 @@ use serde::{Deserialize, Serialize};
 use znet_core::NetResult;
 use znet_transport::{BoxDatagram, BoxFuture, BoxStreamAcceptor, BoxStreamConn};
 
-use crate::cli_json::LocalNodeInfo;
 use crate::config::EasyTierConfig;
 use crate::routes::SubnetRoute;
+
+/// 本机节点实时信息（来自 `easytier-cli -o json node`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalNodeInfo {
+    /// 实时虚拟 IP（静态或 DHCP 分配，含前缀，如 `10.144.144.10/24`）。
+    pub vip: Option<IpNet>,
+    /// 实例名 / 主机名。
+    pub hostname: Option<String>,
+    /// 上游版本号。
+    pub version: Option<String>,
+    /// NAT 类型。
+    pub nat_type: Option<String>,
+}
 
 /// EasyTier 对端 ID（上游 `peer_id`，`u64`）。
 pub type PeerId = u64;

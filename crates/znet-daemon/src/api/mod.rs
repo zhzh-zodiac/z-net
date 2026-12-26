@@ -15,7 +15,7 @@ mod auth;
 mod dispatch;
 mod handlers;
 mod network;
-mod remote;
+pub(crate) mod remote;
 mod routing;
 pub(crate) use dispatch::scoped;
 pub(crate) use remote::authorize;

@@ -8,14 +8,31 @@
 
 /* Begin PBXBuildFile section */
 		1498D2341E8E89220040F4C2 /* GeneratedPluginRegistrant.m in Sources */ = {isa = PBXBuildFile; fileRef = 1498D2331E8E89220040F4C2 /* GeneratedPluginRegistrant.m */; };
+		1EC3C1A5528CC3B4A37763BF /* PacketTunnelProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC3568568D1A337D981F6BCC /* PacketTunnelProvider.swift */; };
+		1F7C29FF664D6772AE2FEF7D /* MobileBridgePlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = E89E3A8E921D120F1C835B0A /* MobileBridgePlugin.swift */; };
+		23BB555753B32DB775645FF1 /* ConfigTransaction.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0F6ED55321F12035B0E8ABB /* ConfigTransaction.swift */; };
 		331C808B294A63AB00263BE5 /* RunnerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 331C807B294A618700263BE5 /* RunnerTests.swift */; };
 		3B3967161E833CAA004F5970 /* AppFrameworkInfo.plist in Resources */ = {isa = PBXBuildFile; fileRef = 3B3967151E833CAA004F5970 /* AppFrameworkInfo.plist */; };
+		3B6B26CA47B54F44ED82DE22 /* PathObserver.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4539476E120D3A0D7B2134C9 /* PathObserver.swift */; };
+		4F67F5609413EEDC221B5207 /* libZNetAppleControlKit.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 42BAEE51428686991F7081AA /* libZNetAppleControlKit.a */; };
+		5D660461457ED28C20FAF019 /* ZNetAppIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = C60266A9F7C6C898CEBD35C5 /* ZNetAppIntents.swift */; };
 		74858FAF1ED2DC5600515810 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 74858FAE1ED2DC5600515810 /* AppDelegate.swift */; };
 		7884E8682EC3CC0700C636F2 /* SceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7884E8672EC3CC0400C636F2 /* SceneDelegate.swift */; };
 		78A318202AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage in Frameworks */ = {isa = PBXBuildFile; productRef = 78A3181F2AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage */; };
+		8382BE2428BAB8DADE3D310F /* PacketFlowBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8CBEB20796A69C9F7EB4679D /* PacketFlowBridge.swift */; };
 		97C146FC1CF9000F007C117D /* Main.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FA1CF9000F007C117D /* Main.storyboard */; };
 		97C146FE1CF9000F007C117D /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FD1CF9000F007C117D /* Assets.xcassets */; };
 		97C147011CF9000F007C117D /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FF1CF9000F007C117D /* LaunchScreen.storyboard */; };
+		98FA6E4A73F66626105C4BF0 /* ZNetMobileEngine.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 598C175D10F0F90A37F46FF8 /* ZNetMobileEngine.xcframework */; };
+		9A1BFB90273877A7382482C5 /* ZNetHostFFI.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = F3A396C4455F90326F276530 /* ZNetHostFFI.xcframework */; };
+		9A9BD2E374A7C738B73D14AB /* AppGroupLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = E7B1CC2720653FA807D89F77 /* AppGroupLayout.swift */; };
+		AA66A83AEE757477007324F6 /* PacketTunnel.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = 62A5AC75A3084BCECA037E31 /* PacketTunnel.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		B805D3C245CC80E0EA7520C6 /* TunnelCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3B53ACDE0021EC900C59BADD /* TunnelCoordinator.swift */; };
+		BB46D99AEF1B4FC60E50BC3B /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 48DF4DB795B05FDE3581AE51 /* Foundation.framework */; };
+		D4A2258249012CB1630A2525 /* ProfileImporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = F5F19D296E14FA8C7388FCC4 /* ProfileImporter.swift */; };
+		E2A5A4AE1AEB6668F6E87500 /* KeychainStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 716DE43F2BDA19DF452C0670 /* KeychainStore.swift */; };
+		EEA3EAF2B5303D9EE929F70D /* libZNetAppleControlKit.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 42BAEE51428686991F7081AA /* libZNetAppleControlKit.a */; };
+		F6E0306562686E64723796F7 /* NetworkSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6243A09CC8CDB0097C74A8C8 /* NetworkSettings.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -26,9 +43,41 @@
 			remoteGlobalIDString = 97C146ED1CF9000F007C117D;
 			remoteInfo = Runner;
 		};
+		4317E395DC834BFADC0460BA /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 97C146E61CF9000F007C117D /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = A08BE0D612357A8613D80871;
+			remoteInfo = ZNetAppleControlKit;
+		};
+		653EE43D3BF845EC4DC40FED /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 97C146E61CF9000F007C117D /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = B258D867C1F1B6A83646589B;
+			remoteInfo = PacketTunnel;
+		};
+		A826BD693F92552C8816EDDE /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 97C146E61CF9000F007C117D /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = A08BE0D612357A8613D80871;
+			remoteInfo = ZNetAppleControlKit;
+		};
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXCopyFilesBuildPhase section */
+		70D060B235FB40E709999615 /* Embed App Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				AA66A83AEE757477007324F6 /* PacketTunnel.appex in Embed App Extensions */,
+			);
+			name = "Embed App Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		9705A1C41CF9048500538489 /* Embed Frameworks */ = {
 			isa = PBXCopyFilesBuildPhase;
 			buildActionMask = 2147483647;
@@ -42,16 +91,27 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		01E598C854C35AB12911C07B /* PacketTunnel.entitlements */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.plist.entitlements; path = PacketTunnel.entitlements; sourceTree = "<group>"; };
 		1498D2321E8E86230040F4C2 /* GeneratedPluginRegistrant.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = GeneratedPluginRegistrant.h; sourceTree = "<group>"; };
 		1498D2331E8E89220040F4C2 /* GeneratedPluginRegistrant.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = GeneratedPluginRegistrant.m; sourceTree = "<group>"; };
 		331C807B294A618700263BE5 /* RunnerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunnerTests.swift; sourceTree = "<group>"; };
 		331C8081294A63A400263BE5 /* RunnerTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = RunnerTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		3B3967151E833CAA004F5970 /* AppFrameworkInfo.plist */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.plist.xml; name = AppFrameworkInfo.plist; path = Flutter/AppFrameworkInfo.plist; sourceTree = "<group>"; };
+		3B53ACDE0021EC900C59BADD /* TunnelCoordinator.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = TunnelCoordinator.swift; sourceTree = "<group>"; };
+		42BAEE51428686991F7081AA /* libZNetAppleControlKit.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; includeInIndex = 0; path = libZNetAppleControlKit.a; sourceTree = BUILT_PRODUCTS_DIR; };
+		4539476E120D3A0D7B2134C9 /* PathObserver.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = PathObserver.swift; sourceTree = "<group>"; };
+		48DF4DB795B05FDE3581AE51 /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = System/Library/Frameworks/Foundation.framework; sourceTree = SDKROOT; };
+		598C175D10F0F90A37F46FF8 /* ZNetMobileEngine.xcframework */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = wrapper.xcframework; path = ZNetMobileEngine.xcframework; sourceTree = "<group>"; };
+		6243A09CC8CDB0097C74A8C8 /* NetworkSettings.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = NetworkSettings.swift; sourceTree = "<group>"; };
+		62A5AC75A3084BCECA037E31 /* PacketTunnel.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = PacketTunnel.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		716DE43F2BDA19DF452C0670 /* KeychainStore.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = KeychainStore.swift; sourceTree = "<group>"; };
 		74858FAD1ED2DC5600515810 /* Runner-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "Runner-Bridging-Header.h"; sourceTree = "<group>"; };
 		74858FAE1ED2DC5600515810 /* AppDelegate.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 		7884E8672EC3CC0400C636F2 /* SceneDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SceneDelegate.swift; sourceTree = "<group>"; };
 		78E0A7A72DC9AD7400C4905E /* FlutterGeneratedPluginSwiftPackage */ = {isa = PBXFileReference; lastKnownFileType = wrapper; name = FlutterGeneratedPluginSwiftPackage; path = Flutter/ephemeral/Packages/FlutterGeneratedPluginSwiftPackage; sourceTree = "<group>"; };
 		7AFA3C8E1D35360C0083082E /* Release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = Release.xcconfig; path = Flutter/Release.xcconfig; sourceTree = "<group>"; };
+		7EEA6C920C52EC266EB4AF46 /* Info.plist */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		8CBEB20796A69C9F7EB4679D /* PacketFlowBridge.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = PacketFlowBridge.swift; sourceTree = "<group>"; };
 		9740EEB21CF90195004384FC /* Debug.xcconfig */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.xcconfig; name = Debug.xcconfig; path = Flutter/Debug.xcconfig; sourceTree = "<group>"; };
 		9740EEB31CF90195004384FC /* Generated.xcconfig */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.xcconfig; name = Generated.xcconfig; path = Flutter/Generated.xcconfig; sourceTree = "<group>"; };
 		97C146EE1CF9000F007C117D /* Runner.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Runner.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -59,26 +119,90 @@
 		97C146FD1CF9000F007C117D /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		97C147001CF9000F007C117D /* Base */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; name = Base; path = Base.lproj/LaunchScreen.storyboard; sourceTree = "<group>"; };
 		97C147021CF9000F007C117D /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		9D79627D7A2A4A3214BC1F2D /* Runner.entitlements */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.plist.entitlements; path = Runner.entitlements; sourceTree = "<group>"; };
+		A0F6ED55321F12035B0E8ABB /* ConfigTransaction.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ConfigTransaction.swift; sourceTree = "<group>"; };
+		C60266A9F7C6C898CEBD35C5 /* ZNetAppIntents.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ZNetAppIntents.swift; sourceTree = "<group>"; };
+		CC3568568D1A337D981F6BCC /* PacketTunnelProvider.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = PacketTunnelProvider.swift; sourceTree = "<group>"; };
+		E7B1CC2720653FA807D89F77 /* AppGroupLayout.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AppGroupLayout.swift; sourceTree = "<group>"; };
+		E89E3A8E921D120F1C835B0A /* MobileBridgePlugin.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = MobileBridgePlugin.swift; sourceTree = "<group>"; };
+		F3A396C4455F90326F276530 /* ZNetHostFFI.xcframework */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = wrapper.xcframework; path = ZNetHostFFI.xcframework; sourceTree = "<group>"; };
+		F5F19D296E14FA8C7388FCC4 /* ProfileImporter.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ProfileImporter.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
+		08712D213B335885E91A7527 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		17605797EED93A75FE6DA641 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				BB46D99AEF1B4FC60E50BC3B /* Foundation.framework in Frameworks */,
+				4F67F5609413EEDC221B5207 /* libZNetAppleControlKit.a in Frameworks */,
+				98FA6E4A73F66626105C4BF0 /* ZNetMobileEngine.xcframework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		97C146EB1CF9000F007C117D /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
 				78A318202AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage in Frameworks */,
+				EEA3EAF2B5303D9EE929F70D /* libZNetAppleControlKit.a in Frameworks */,
+				9A1BFB90273877A7382482C5 /* ZNetHostFFI.xcframework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
+		168D5B54C6BD7C5DC7EFC244 /* ZNetAppleControlKit */ = {
+			isa = PBXGroup;
+			children = (
+				E7B1CC2720653FA807D89F77 /* AppGroupLayout.swift */,
+				A0F6ED55321F12035B0E8ABB /* ConfigTransaction.swift */,
+				716DE43F2BDA19DF452C0670 /* KeychainStore.swift */,
+				3B53ACDE0021EC900C59BADD /* TunnelCoordinator.swift */,
+				C60266A9F7C6C898CEBD35C5 /* ZNetAppIntents.swift */,
+			);
+			name = ZNetAppleControlKit;
+			path = ZNetAppleControlKit;
+			sourceTree = "<group>";
+		};
 		331C8082294A63A400263BE5 /* RunnerTests */ = {
 			isa = PBXGroup;
 			children = (
 				331C807B294A618700263BE5 /* RunnerTests.swift */,
 			);
 			path = RunnerTests;
+			sourceTree = "<group>";
+		};
+		4BC9ED0933C27C73A5A11BE4 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				F3A396C4455F90326F276530 /* ZNetHostFFI.xcframework */,
+				598C175D10F0F90A37F46FF8 /* ZNetMobileEngine.xcframework */,
+			);
+			name = Frameworks;
+			path = Frameworks;
+			sourceTree = "<group>";
+		};
+		5C23E95AB0CD2BF224913D8D /* PacketTunnel */ = {
+			isa = PBXGroup;
+			children = (
+				6243A09CC8CDB0097C74A8C8 /* NetworkSettings.swift */,
+				8CBEB20796A69C9F7EB4679D /* PacketFlowBridge.swift */,
+				CC3568568D1A337D981F6BCC /* PacketTunnelProvider.swift */,
+				4539476E120D3A0D7B2134C9 /* PathObserver.swift */,
+				01E598C854C35AB12911C07B /* PacketTunnel.entitlements */,
+				7EEA6C920C52EC266EB4AF46 /* Info.plist */,
+			);
+			name = PacketTunnel;
+			path = PacketTunnel;
 			sourceTree = "<group>";
 		};
 		9740EEB11CF90186004384FC /* Flutter */ = {
@@ -100,6 +224,10 @@
 				97C146F01CF9000F007C117D /* Runner */,
 				97C146EF1CF9000F007C117D /* Products */,
 				331C8082294A63A400263BE5 /* RunnerTests */,
+				F11A351ABE44708372C3EE25 /* Frameworks */,
+				4BC9ED0933C27C73A5A11BE4 /* Frameworks */,
+				5C23E95AB0CD2BF224913D8D /* PacketTunnel */,
+				168D5B54C6BD7C5DC7EFC244 /* ZNetAppleControlKit */,
 			);
 			sourceTree = "<group>";
 		};
@@ -108,6 +236,8 @@
 			children = (
 				97C146EE1CF9000F007C117D /* Runner.app */,
 				331C8081294A63A400263BE5 /* RunnerTests.xctest */,
+				62A5AC75A3084BCECA037E31 /* PacketTunnel.appex */,
+				42BAEE51428686991F7081AA /* libZNetAppleControlKit.a */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -124,11 +254,40 @@
 				74858FAE1ED2DC5600515810 /* AppDelegate.swift */,
 				7884E8672EC3CC0400C636F2 /* SceneDelegate.swift */,
 				74858FAD1ED2DC5600515810 /* Runner-Bridging-Header.h */,
+				E89E3A8E921D120F1C835B0A /* MobileBridgePlugin.swift */,
+				F5F19D296E14FA8C7388FCC4 /* ProfileImporter.swift */,
+				9D79627D7A2A4A3214BC1F2D /* Runner.entitlements */,
 			);
 			path = Runner;
 			sourceTree = "<group>";
 		};
+		B09CF619B9BBFF2A4BC95E70 /* iOS */ = {
+			isa = PBXGroup;
+			children = (
+				48DF4DB795B05FDE3581AE51 /* Foundation.framework */,
+			);
+			name = iOS;
+			sourceTree = "<group>";
+		};
+		F11A351ABE44708372C3EE25 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				B09CF619B9BBFF2A4BC95E70 /* iOS */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
 /* End PBXGroup section */
+
+/* Begin PBXHeadersBuildPhase section */
+		C33F10D795D0F72B35465BD7 /* Headers */ = {
+			isa = PBXHeadersBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXHeadersBuildPhase section */
 
 /* Begin PBXNativeTarget section */
 		331C8080294A63A400263BE5 /* RunnerTests */ = {
@@ -157,11 +316,14 @@
 				97C146EB1CF9000F007C117D /* Frameworks */,
 				97C146EC1CF9000F007C117D /* Resources */,
 				9705A1C41CF9048500538489 /* Embed Frameworks */,
+				70D060B235FB40E709999615 /* Embed App Extensions */,
 				3B06AD1E1E4923F5004D2608 /* Thin Binary */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				F3D026C1DFE125CEEC95EC94 /* PBXTargetDependency */,
+				91EEE392BC9C19184BAEA245 /* PBXTargetDependency */,
 			);
 			name = Runner;
 			packageProductDependencies = (
@@ -170,6 +332,41 @@
 			productName = Runner;
 			productReference = 97C146EE1CF9000F007C117D /* Runner.app */;
 			productType = "com.apple.product-type.application";
+		};
+		A08BE0D612357A8613D80871 /* ZNetAppleControlKit */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 4E082BFC8DD91EA9CDBDD6C0 /* Build configuration list for PBXNativeTarget "ZNetAppleControlKit" */;
+			buildPhases = (
+				C33F10D795D0F72B35465BD7 /* Headers */,
+				E040D577FCF1398A3EAAAC92 /* Sources */,
+				08712D213B335885E91A7527 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = ZNetAppleControlKit;
+			productName = ZNetAppleControlKit;
+			productReference = 42BAEE51428686991F7081AA /* libZNetAppleControlKit.a */;
+			productType = "com.apple.product-type.library.static";
+		};
+		B258D867C1F1B6A83646589B /* PacketTunnel */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = BC2BF6F2C5D9D8CD2B28E91A /* Build configuration list for PBXNativeTarget "PacketTunnel" */;
+			buildPhases = (
+				1A99C367544E451783050467 /* Sources */,
+				17605797EED93A75FE6DA641 /* Frameworks */,
+				C434F8C0CFD19A3F51BC140D /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				5C6EB7986C99B4987960E68D /* PBXTargetDependency */,
+			);
+			name = PacketTunnel;
+			productName = PacketTunnel;
+			productReference = 62A5AC75A3084BCECA037E31 /* PacketTunnel.appex */;
+			productType = "com.apple.product-type.app-extension";
 		};
 /* End PBXNativeTarget section */
 
@@ -201,7 +398,7 @@
 			);
 			mainGroup = 97C146E51CF9000F007C117D;
 			packageReferences = (
-				781AD8BC2B33823900A9FFBB /* XCLocalSwiftPackageReference "Flutter/ephemeral/Packages/FlutterGeneratedPluginSwiftPackage" */,
+				781AD8BC2B33823900A9FFBB /* XCLocalSwiftPackageReference "FlutterGeneratedPluginSwiftPackage" */,
 			);
 			productRefGroup = 97C146EF1CF9000F007C117D /* Products */;
 			projectDirPath = "";
@@ -209,6 +406,8 @@
 			targets = (
 				97C146ED1CF9000F007C117D /* Runner */,
 				331C8080294A63A400263BE5 /* RunnerTests */,
+				B258D867C1F1B6A83646589B /* PacketTunnel */,
+				A08BE0D612357A8613D80871 /* ZNetAppleControlKit */,
 			);
 		};
 /* End PBXProject section */
@@ -229,6 +428,13 @@
 				3B3967161E833CAA004F5970 /* AppFrameworkInfo.plist in Resources */,
 				97C146FE1CF9000F007C117D /* Assets.xcassets in Resources */,
 				97C146FC1CF9000F007C117D /* Main.storyboard in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C434F8C0CFD19A3F51BC140D /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -269,6 +475,17 @@
 /* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
+		1A99C367544E451783050467 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F6E0306562686E64723796F7 /* NetworkSettings.swift in Sources */,
+				8382BE2428BAB8DADE3D310F /* PacketFlowBridge.swift in Sources */,
+				1EC3C1A5528CC3B4A37763BF /* PacketTunnelProvider.swift in Sources */,
+				3B6B26CA47B54F44ED82DE22 /* PathObserver.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		331C807D294A63A400263BE5 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -284,6 +501,20 @@
 				74858FAF1ED2DC5600515810 /* AppDelegate.swift in Sources */,
 				1498D2341E8E89220040F4C2 /* GeneratedPluginRegistrant.m in Sources */,
 				7884E8682EC3CC0700C636F2 /* SceneDelegate.swift in Sources */,
+				1F7C29FF664D6772AE2FEF7D /* MobileBridgePlugin.swift in Sources */,
+				D4A2258249012CB1630A2525 /* ProfileImporter.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		E040D577FCF1398A3EAAAC92 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				9A9BD2E374A7C738B73D14AB /* AppGroupLayout.swift in Sources */,
+				23BB555753B32DB775645FF1 /* ConfigTransaction.swift in Sources */,
+				E2A5A4AE1AEB6668F6E87500 /* KeychainStore.swift in Sources */,
+				B805D3C245CC80E0EA7520C6 /* TunnelCoordinator.swift in Sources */,
+				5D660461457ED28C20FAF019 /* ZNetAppIntents.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -294,6 +525,24 @@
 			isa = PBXTargetDependency;
 			target = 97C146ED1CF9000F007C117D /* Runner */;
 			targetProxy = 331C8085294A63A400263BE5 /* PBXContainerItemProxy */;
+		};
+		5C6EB7986C99B4987960E68D /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			name = ZNetAppleControlKit;
+			target = A08BE0D612357A8613D80871 /* ZNetAppleControlKit */;
+			targetProxy = A826BD693F92552C8816EDDE /* PBXContainerItemProxy */;
+		};
+		91EEE392BC9C19184BAEA245 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			name = PacketTunnel;
+			target = B258D867C1F1B6A83646589B /* PacketTunnel */;
+			targetProxy = 653EE43D3BF845EC4DC40FED /* PBXContainerItemProxy */;
+		};
+		F3D026C1DFE125CEEC95EC94 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			name = ZNetAppleControlKit;
+			target = A08BE0D612357A8613D80871 /* ZNetAppleControlKit */;
+			targetProxy = 4317E395DC834BFADC0460BA /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -317,6 +566,49 @@
 /* End PBXVariantGroup section */
 
 /* Begin XCBuildConfiguration section */
+		17587E683B8B1BEE6912AB4A /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				CODE_SIGN_ENTITLEMENTS = PacketTunnel/PacketTunnel.entitlements;
+				ENABLE_DEBUG_DYLIB = NO;
+				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = "i386 x86_64";
+				INFOPLIST_FILE = PacketTunnel/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.example.znet.PacketTunnel;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SWIFT_INCLUDE_PATHS = "$(inherited) $(BUILT_PRODUCTS_DIR)/include/ZNetMobileEngine";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				ZNET_GROUP = group.com.znet.shared;
+			};
+			name = Debug;
+		};
+		1AD4238BEBAFC39174CCC202 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				CODE_SIGN_ENTITLEMENTS = PacketTunnel/PacketTunnel.entitlements;
+				ENABLE_DEBUG_DYLIB = NO;
+				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = "i386 x86_64";
+				INFOPLIST_FILE = PacketTunnel/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.example.znet.PacketTunnel;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SWIFT_INCLUDE_PATHS = "$(inherited) $(BUILT_PRODUCTS_DIR)/include/ZNetMobileEngine";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				VALIDATE_PRODUCT = YES;
+				ZNET_GROUP = group.com.znet.shared;
+			};
+			name = Release;
+		};
 		249021D3217E4FDB00AE95B9 /* Profile */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -360,7 +652,7 @@
 				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
-				IPHONEOS_DEPLOYMENT_TARGET = 13.0;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				SDKROOT = iphoneos;
 				SUPPORTED_PLATFORMS = iphoneos;
@@ -375,18 +667,31 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_ENTITLEMENTS = Runner/Runner.entitlements;
 				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
 				ENABLE_BITCODE = NO;
+				ENABLE_DEBUG_DYLIB = NO;
+				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = "i386 x86_64";
 				INFOPLIST_FILE = Runner/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-Wl,-u,_znet_host_parse_subscription",
+					"-Wl,-u,_znet_host_string_free",
+					"-Wl,-export_dynamic",
+				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.example.znet;
 				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_INCLUDE_PATHS = "$(inherited) $(BUILT_PRODUCTS_DIR)/include/ZNetHostFFI";
 				SWIFT_OBJC_BRIDGING_HEADER = "Runner/Runner-Bridging-Header.h";
 				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
 				VERSIONING_SYSTEM = "apple-generic";
+				ZNET_GROUP = group.com.znet.shared;
 			};
 			name = Profile;
 		};
@@ -437,6 +742,65 @@
 			};
 			name = Profile;
 		};
+		3DA030D0ED457C24430B8425 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				DEFINES_MODULE = YES;
+				ENABLE_DEBUG_DYLIB = NO;
+				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = "i386 x86_64";
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				OTHER_LDFLAGS = "-ObjC";
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		62C418B73653BD46611CC1AC /* Profile */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				CODE_SIGN_ENTITLEMENTS = PacketTunnel/PacketTunnel.entitlements;
+				ENABLE_DEBUG_DYLIB = NO;
+				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = "i386 x86_64";
+				INFOPLIST_FILE = PacketTunnel/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.example.znet.PacketTunnel;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SWIFT_INCLUDE_PATHS = "$(inherited) $(BUILT_PRODUCTS_DIR)/include/ZNetMobileEngine";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				VALIDATE_PRODUCT = YES;
+				ZNET_GROUP = group.com.znet.shared;
+			};
+			name = Profile;
+		};
+		76BC13877606FE8081990A4E /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				DEFINES_MODULE = YES;
+				ENABLE_DEBUG_DYLIB = NO;
+				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = "i386 x86_64";
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				OTHER_LDFLAGS = "-ObjC";
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
 		97C147031CF9000F007C117D /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -486,7 +850,7 @@
 				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
-				IPHONEOS_DEPLOYMENT_TARGET = 13.0;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				MTL_ENABLE_DEBUG_INFO = YES;
 				ONLY_ACTIVE_ARCH = YES;
 				SDKROOT = iphoneos;
@@ -537,7 +901,7 @@
 				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
-				IPHONEOS_DEPLOYMENT_TARGET = 13.0;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				SDKROOT = iphoneos;
 				SUPPORTED_PLATFORMS = iphoneos;
@@ -554,19 +918,32 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_ENTITLEMENTS = Runner/Runner.entitlements;
 				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
 				ENABLE_BITCODE = NO;
+				ENABLE_DEBUG_DYLIB = NO;
+				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = "i386 x86_64";
 				INFOPLIST_FILE = Runner/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-Wl,-u,_znet_host_parse_subscription",
+					"-Wl,-u,_znet_host_string_free",
+					"-Wl,-export_dynamic",
+				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.example.znet;
 				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_INCLUDE_PATHS = "$(inherited) $(BUILT_PRODUCTS_DIR)/include/ZNetHostFFI";
 				SWIFT_OBJC_BRIDGING_HEADER = "Runner/Runner-Bridging-Header.h";
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
 				VERSIONING_SYSTEM = "apple-generic";
+				ZNET_GROUP = group.com.znet.shared;
 			};
 			name = Debug;
 		};
@@ -576,20 +953,52 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_ENTITLEMENTS = Runner/Runner.entitlements;
 				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
 				ENABLE_BITCODE = NO;
+				ENABLE_DEBUG_DYLIB = NO;
+				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = "i386 x86_64";
 				INFOPLIST_FILE = Runner/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-Wl,-u,_znet_host_parse_subscription",
+					"-Wl,-u,_znet_host_string_free",
+					"-Wl,-export_dynamic",
+				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.example.znet;
 				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_INCLUDE_PATHS = "$(inherited) $(BUILT_PRODUCTS_DIR)/include/ZNetHostFFI";
 				SWIFT_OBJC_BRIDGING_HEADER = "Runner/Runner-Bridging-Header.h";
 				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
 				VERSIONING_SYSTEM = "apple-generic";
+				ZNET_GROUP = group.com.znet.shared;
 			};
 			name = Release;
+		};
+		DFFDDD4B7AB123F49178B410 /* Profile */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				DEFINES_MODULE = YES;
+				ENABLE_DEBUG_DYLIB = NO;
+				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = "i386 x86_64";
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				OTHER_LDFLAGS = "-ObjC";
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Profile;
 		};
 /* End XCBuildConfiguration section */
 
@@ -600,6 +1009,16 @@
 				331C8088294A63A400263BE5 /* Debug */,
 				331C8089294A63A400263BE5 /* Release */,
 				331C808A294A63A400263BE5 /* Profile */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		4E082BFC8DD91EA9CDBDD6C0 /* Build configuration list for PBXNativeTarget "ZNetAppleControlKit" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				76BC13877606FE8081990A4E /* Release */,
+				3DA030D0ED457C24430B8425 /* Debug */,
+				DFFDDD4B7AB123F49178B410 /* Profile */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
@@ -624,10 +1043,20 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
+		BC2BF6F2C5D9D8CD2B28E91A /* Build configuration list for PBXNativeTarget "PacketTunnel" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				1AD4238BEBAFC39174CCC202 /* Release */,
+				17587E683B8B1BEE6912AB4A /* Debug */,
+				62C418B73653BD46611CC1AC /* Profile */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
 /* End XCConfigurationList section */
 
 /* Begin XCLocalSwiftPackageReference section */
-		781AD8BC2B33823900A9FFBB /* XCLocalSwiftPackageReference "Flutter/ephemeral/Packages/FlutterGeneratedPluginSwiftPackage" */ = {
+		781AD8BC2B33823900A9FFBB /* XCLocalSwiftPackageReference "FlutterGeneratedPluginSwiftPackage" */ = {
 			isa = XCLocalSwiftPackageReference;
 			relativePath = Flutter/ephemeral/Packages/FlutterGeneratedPluginSwiftPackage;
 		};

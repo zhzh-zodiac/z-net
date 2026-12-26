@@ -1,0 +1,20 @@
+[package]
+name = "znet-profile"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+ipnet = { version = "2", features = ["serde"] }
+znet-rules.workspace = true
+znet-core.workspace = true
+znet-engine.workspace = true
+serde_json = "1"
+sha2 = "0.10"
+hex = "0.4"

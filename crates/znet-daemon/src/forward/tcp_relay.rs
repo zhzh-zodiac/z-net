@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use smoltcp::iface::SocketHandle;
-use tokio::sync::{mpsc, Semaphore, SemaphorePermit};
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use znet_core::{NetResult, Target};
 use znet_stack::{TcpEvent, TcpTerminator};
 use znet_transport::BoxStreamConn;
@@ -30,17 +30,47 @@ pub struct TcpRelayStats {
     pub dropped_syn_conn_limit: u64,
 }
 
+#[cfg(test)]
 const TCP_QUEUE: usize = 32;
 const HALF_CLOSE_IDLE: Duration = Duration::from_secs(120);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(200);
-static TCP_BYTES: Semaphore = Semaphore::const_new(64 * 1024 * 1024);
+/// Per-relay byte and queue budget.
+#[derive(Debug)]
+pub struct RelayBudget {
+    semaphore: Arc<Semaphore>,
+    pub max_bytes: usize,
+    pub queue_depth: usize,
+    pub reader_buf_bytes: usize,
+}
+
+impl RelayBudget {
+    pub fn new(max_bytes: usize, queue_depth: usize, reader_buf_bytes: usize) -> Self {
+        assert!(max_bytes > 0 && max_bytes <= Semaphore::MAX_PERMITS);
+        assert!(queue_depth > 0 && reader_buf_bytes > 0 && reader_buf_bytes <= max_bytes);
+        Self {
+            semaphore: Arc::new(Semaphore::new(max_bytes)),
+            max_bytes,
+            queue_depth,
+            reader_buf_bytes,
+        }
+    }
+    pub fn desktop_default() -> Self {
+        Self::new(64 * 1024 * 1024, 32, 16 * 1024)
+    }
+    pub fn ios_proxy_only() -> Self {
+        Self::new(5 * 1024 * 1024 / 2, 4, 8 * 1024)
+    }
+    pub fn ios_hybrid() -> Self {
+        Self::new(7 * 1024 * 1024 / 4, 4, 8 * 1024)
+    }
+}
 
 #[derive(Debug)]
 struct Chunk {
     data: Vec<u8>,
     // Includes partial writes and the chunk in write_all.
-    _budget: SemaphorePermit<'static>,
+    _budget: OwnedSemaphorePermit,
 }
 
 #[derive(Default)]
@@ -89,6 +119,7 @@ impl Session {
 pub struct TcpRelay {
     diagnostics: Option<(crate::diagnostics::Observer, Arc<str>, bool)>,
     terminator: TcpTerminator,
+    budget: Arc<RelayBudget>,
     router: Arc<LineRouter>,
     registry: Arc<ConnectionRegistry>,
     scene: Option<String>,
@@ -102,7 +133,7 @@ pub struct TcpRelay {
     // TIME-WAIT frees the handle before the last upstream write necessarily completes.
     finishing: Vec<Session>,
     scan: Vec<SocketHandle>,
-    reservations: std::collections::VecDeque<SemaphorePermit<'static>>,
+    reservations: std::collections::VecDeque<OwnedSemaphorePermit>,
     stats: TcpRelayStats,
     last_syn_limit_warn: Option<(Instant, znet_stack::tcp::TerminatorStats)>,
     established: Arc<AtomicU64>,
@@ -124,6 +155,7 @@ impl TcpRelay {
         Self {
             diagnostics: None,
             terminator: TcpTerminator::new(),
+            budget: Arc::new(RelayBudget::desktop_default()),
             router,
             registry,
             scene: None,
@@ -139,6 +171,11 @@ impl TcpRelay {
             established: Arc::new(AtomicU64::new(0)),
             dial_failures: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub fn with_budget(mut self, budget: Arc<RelayBudget>) -> Self {
+        self.budget = budget;
+        self
     }
 
     /// 接上场景路由：新连接按反查域名 / 目标 IP / 进程实时命中规则组。
@@ -230,6 +267,7 @@ impl TcpRelay {
         let sessions = &self.sessions;
         let now = Instant::now();
         let reservations = &mut self.reservations;
+        let budget = &self.budget;
         let events = self.terminator.poll_with_budget(now_millis, |handle, len| {
             if let Some(session) = sessions.get(&handle) {
                 if session
@@ -240,7 +278,7 @@ impl TcpRelay {
                     return false;
                 }
             }
-            let Ok(permit) = TCP_BYTES.try_acquire_many(len as u32) else {
+            let Ok(permit) = budget.semaphore.clone().try_acquire_many_owned(len as u32) else {
                 return false;
             };
             reservations.push_back(permit);
@@ -328,8 +366,8 @@ impl TcpRelay {
 
     /// 登记连接并异步拨号，避免阻塞 TUN 报文循环。
     fn establish(&mut self, handle: SocketHandle, tuple: znet_stack::FourTuple) {
-        let (upstream_tx, upstream_rx) = mpsc::channel(TCP_QUEUE);
-        let (inbound_tx, inbound_rx) = mpsc::channel(TCP_QUEUE);
+        let (upstream_tx, upstream_rx) = mpsc::channel(self.budget.queue_depth);
+        let (inbound_tx, inbound_rx) = mpsc::channel(self.budget.queue_depth);
         let writer = Arc::new(WriterState::default());
         let (id, cancellation) = if self.scene_router.is_some() {
             self.registry.register_pending(tuple.server.to_string())
@@ -375,6 +413,7 @@ impl TcpRelay {
         let mut line = self.line.clone();
         let established = Arc::clone(&self.established);
         let dial_failures = Arc::clone(&self.dial_failures);
+        let budget = Arc::clone(&self.budget);
         tokio::spawn(async move {
             // No writer was started. Publish failure before waking the pump.
             let fail_dial = |upstream_rx, inbound_tx| {
@@ -490,7 +529,7 @@ impl TcpRelay {
                             Arc::clone(&cancellation),
                             metric_handle.clone(),
                         );
-                        spawn_reader(read_half, inbound_tx, cancellation, metric_handle);
+                        spawn_reader(read_half, inbound_tx, cancellation, metric_handle, budget);
                         established.fetch_add(1, Ordering::Relaxed);
                         return;
                     }
@@ -706,9 +745,14 @@ fn spawn_reader(
     tx: mpsc::Sender<Chunk>,
     cancellation: Arc<Cancellation>,
     metric_handle: Option<crate::metrics::MetricHandle>,
+    budget: Arc<RelayBudget>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut buf = vec![0u8; 16 * 1024];
+        let _reader_budget = tokio::select! {
+            _ = cancellation.cancelled() => return,
+            permit = budget.semaphore.clone().acquire_many_owned(budget.reader_buf_bytes as u32) => permit.expect("TCP budget closed"),
+        };
+        let mut buf = vec![0u8; budget.reader_buf_bytes];
         loop {
             let n = tokio::select! {
                 biased;
@@ -725,7 +769,7 @@ fn spawn_reader(
                 biased;
                 _ = cancellation.cancelled() => break,
                 sent = async {
-                    let permit = TCP_BYTES.acquire_many(n as u32).await.expect("static TCP budget");
+                    let permit = budget.semaphore.clone().acquire_many_owned(n as u32).await.expect("TCP budget closed");
                     tx.send(Chunk { data: buf[..n].to_vec(), _budget: permit }).await
                 } => if sent.is_err() { break; }
             }

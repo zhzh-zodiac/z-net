@@ -25,9 +25,14 @@
 pub mod anytls;
 pub mod exit;
 pub mod http;
+#[cfg(feature = "hysteria2")]
 pub mod hysteria2;
 pub mod relay;
-pub mod rules;
+pub use rules::{
+    CompiledGroup, FastEval, IpCidr, MatchContext, RouteDecision, Rule, RuleEngine, RuleKind,
+    RuleTable,
+};
+pub use znet_rules as rules;
 pub mod socks5;
 pub mod ss;
 pub mod tls;
@@ -41,6 +46,7 @@ mod util;
 
 pub use exit::{ExitDispatcher, ExitProtocol, ExitRoute};
 pub use http::{HttpConnectClient, HttpConnectServer, ProxyAuth};
+#[cfg(feature = "hysteria2")]
 pub use hysteria2::Hysteria2UdpSocket;
 pub use relay::relay_bidirectional;
 pub use socks5::{Auth, Socks5Client, Socks5Request, Socks5Server, Socks5UdpAssociation};

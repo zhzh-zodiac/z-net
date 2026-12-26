@@ -38,8 +38,9 @@ use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use znet_core::{
     AnyTlsOutbound, DirectOutbound, HttpOutbound, Hysteria2Outbound, NetError, NetResult, Outbound,
-    PeerExitOutbound, SceneGroup, SceneRuleGroup, ShadowsocksOutbound, Socks5Outbound, TrojanOutbound,
-    VlessOutbound, VmessOutbound, DEFAULT_EXIT_DISCOVERY_PORT, DEFAULT_PEER_EXIT_PORT,
+    PeerExitOutbound, SceneGroup, SceneRuleGroup, ShadowsocksOutbound, Socks5Outbound,
+    TrojanOutbound, VlessOutbound, VmessOutbound, DEFAULT_EXIT_DISCOVERY_PORT,
+    DEFAULT_PEER_EXIT_PORT,
 };
 use znet_overlay::{EasyTierConfig, PeerUri};
 
@@ -115,9 +116,8 @@ pub struct ZnetConfig {
 /// 返回 `(去除 UTF-8 BOM 后的文本, 是否经历了 GBK/GB18030 转码)`。
 pub fn read_config_text(path: impl AsRef<Path>) -> NetResult<(String, bool)> {
     let path = path.as_ref();
-    let bytes = std::fs::read(path).map_err(|err| {
-        NetError::Config(format!("cannot read config {}: {err}", path.display()))
-    })?;
+    let bytes = std::fs::read(path)
+        .map_err(|err| NetError::Config(format!("cannot read config {}: {err}", path.display())))?;
     match String::from_utf8(bytes) {
         Ok(text) => {
             let cleaned = text
@@ -177,7 +177,8 @@ impl ConfigFileLock {
         write_text_atomic_mode(
             &self.path,
             &text,
-            !config.daemon.remote_control.is_default(),
+            !config.daemon.remote_control.is_default()
+                || !config.daemon.mobile_gateway.is_default(),
         )
     }
 }
@@ -478,26 +479,37 @@ impl ZnetConfig {
         let mut scene_group_ids = std::collections::HashSet::new();
         for group in &self.scene_groups {
             if group.id.trim().is_empty() || !scene_group_ids.insert(&group.id) {
-                return Err(NetError::Config(format!("empty or duplicate scene group ID {:?}", group.id)));
+                return Err(NetError::Config(format!(
+                    "empty or duplicate scene group ID {:?}",
+                    group.id
+                )));
             }
             if let Some(id) = group.subscription_id() {
                 if group.id != format!("sub:{id}")
-                    || !self.subscriptions.iter().any(|sub| sub.id == id && sub.enabled && sub.import_rules)
+                    || !self
+                        .subscriptions
+                        .iter()
+                        .any(|sub| sub.id == id && sub.enabled && sub.import_rules)
                 {
-                    return Err(NetError::Config(format!("invalid subscription scene group {:?}", group.id)));
+                    return Err(NetError::Config(format!(
+                        "invalid subscription scene group {:?}",
+                        group.id
+                    )));
                 }
             }
             let mut child_ids = std::collections::HashSet::new();
             for scene in &group.scenes {
                 if scene.id.trim().is_empty() || !child_ids.insert(&scene.id) {
                     return Err(NetError::Config(format!(
-                        "empty or duplicate scene ID {:?} in group {:?}", scene.id, group.id
+                        "empty or duplicate scene ID {:?} in group {:?}",
+                        scene.id, group.id
                     )));
                 }
                 let target = &scene.outbound;
                 if !(targets.contains(target) || group.is_subscription() && target == "direct") {
                     return Err(NetError::Config(format!(
-                        "scene {}/{} references unknown outbound {target:?}", group.id, scene.id
+                        "scene {}/{} references unknown outbound {target:?}",
+                        group.id, scene.id
                     )));
                 }
             }
@@ -1132,9 +1144,7 @@ impl OutboundConfig {
             | OutboundConfig::Trojan { transport, .. }
             | OutboundConfig::Vmess { transport, .. }
             | OutboundConfig::Vless { transport, .. }
-            | OutboundConfig::Hysteria2 { transport, .. } => {
-                *transport == TransportKind::Overlay
-            }
+            | OutboundConfig::Hysteria2 { transport, .. } => *transport == TransportKind::Overlay,
             OutboundConfig::PeerExit { .. } => true,
         }
     }
@@ -1943,10 +1953,156 @@ impl RemoteControlConfig {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MobileGatewayConfig {
+    pub enabled: bool,
+    pub interface: String,
+    pub listen_ip: Option<IpAddr>,
+    pub tunnel_cidr: Option<IpNet>,
+    pub control_port: u16,
+    pub dns_port: u16,
+    pub secret: String,
+    pub devices: Vec<MobileDeviceConfig>,
+    pub dns_internal_suffixes: Vec<String>,
+    pub lan_dns_suffixes: Vec<String>,
+    pub magic_dns_upstream: Option<SocketAddr>,
+    pub lan_dns_upstreams: Vec<SocketAddr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MobileDeviceConfig {
+    pub id: String,
+    pub name: String,
+    pub public_key: String,
+    pub tunnel_ip: IpAddr,
+    #[serde(default)]
+    pub revoked: bool,
+    #[serde(default)]
+    pub allow_remote_control: bool,
+    #[serde(default)]
+    pub allowed_forward_peers: Vec<IpAddr>,
+}
+
+impl std::fmt::Debug for MobileGatewayConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MobileGatewayConfig")
+            .field("enabled", &self.enabled)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for MobileGatewayConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interface: "wg-znet0".into(),
+            listen_ip: None,
+            tunnel_cidr: None,
+            control_port: 10797,
+            dns_port: 5353,
+            secret: String::new(),
+            devices: vec![],
+            dns_internal_suffixes: vec!["et.net".into()],
+            lan_dns_suffixes: vec![],
+            magic_dns_upstream: Some(SocketAddr::from(([100, 100, 100, 101], 53))),
+            lan_dns_upstreams: vec![],
+        }
+    }
+}
+
+impl MobileGatewayConfig {
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+    pub fn env_var_name(&self) -> Option<&str> {
+        self.secret
+            .strip_prefix("env:")
+            .filter(|s| !s.is_empty() && !s.contains(['=', '\0']))
+    }
+    pub fn resolve_secret(&self) -> NetResult<SecretToken> {
+        RemoteControlConfig {
+            secret: self.secret.clone(),
+            ..Default::default()
+        }
+        .resolve_secret()
+        .map_err(|_| {
+            NetError::Config(
+                "daemon.mobile_gateway.secret requires 64 hex digits or a valid env reference"
+                    .into(),
+            )
+        })
+    }
+    pub(crate) fn validate(&self) -> NetResult<()> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use std::collections::HashSet;
+        if !self.enabled {
+            return Ok(());
+        }
+        let invalid =
+            |field: &str| NetError::Config(format!("invalid daemon.mobile_gateway.{field}"));
+        if self.interface.is_empty()
+            || self.interface.len() > 15
+            || !self
+                .interface
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
+        {
+            return Err(invalid("interface"));
+        }
+        let cidr = self.tunnel_cidr.ok_or_else(|| invalid("tunnel_cidr"))?;
+        let valid = |ip: IpAddr| cidr.contains(&ip) && !ip.is_unspecified() && !ip.is_multicast();
+        if !self.listen_ip.is_some_and(valid) {
+            return Err(invalid("listen_ip"));
+        }
+        if matches!(self.control_port, 0 | 10798..=10801)
+            || self.dns_port == 0
+            || self.control_port == self.dns_port
+        {
+            return Err(invalid("ports"));
+        }
+        self.resolve_secret()?;
+        let (mut ids, mut ips, mut keys) = (HashSet::new(), HashSet::new(), HashSet::new());
+        for d in &self.devices {
+            if d.id.trim().is_empty()
+                || !ids.insert(&d.id)
+                || !ips.insert(d.tunnel_ip)
+                || !keys.insert(&d.public_key)
+                || !valid(d.tunnel_ip)
+                || Some(d.tunnel_ip) == self.listen_ip
+                || !STANDARD
+                    .decode(&d.public_key)
+                    .is_ok_and(|k| k.len() == 32 && k != [0; 32])
+            {
+                return Err(invalid("devices"));
+            }
+        }
+        for suffix in self
+            .dns_internal_suffixes
+            .iter()
+            .chain(&self.lan_dns_suffixes)
+        {
+            if suffix.trim_end_matches('.').split('.').any(|s| {
+                s.is_empty()
+                    || s.len() > 63
+                    || !s
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+            }) {
+                return Err(invalid("dns_suffixes"));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// 运行时参数。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DaemonConfig {
+    #[serde(default, skip_serializing_if = "MobileGatewayConfig::is_default")]
+    pub mobile_gateway: MobileGatewayConfig,
     #[serde(default, skip_serializing_if = "RemoteControlConfig::is_default")]
     pub remote_control: RemoteControlConfig,
     /// EasyTier core executable; defaults to `easytier-core` on PATH.
@@ -1989,6 +2145,7 @@ pub struct DaemonConfig {
 impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
+            mobile_gateway: MobileGatewayConfig::default(),
             remote_control: RemoteControlConfig::default(),
             easytier_bin: None,
             easytier_socks5_port: None,
@@ -2019,6 +2176,7 @@ impl DaemonConfig {
         urltest: &[UrlTestGroupConfig],
     ) -> NetResult<()> {
         self.remote_control.validate()?;
+        self.mobile_gateway.validate()?;
         if self
             .easytier_bin
             .as_ref()
@@ -2290,10 +2448,14 @@ virtual_ipv4 = "10.144.0.3/24"
         };
         assert!(acl.validate().is_ok());
         acl.username = Some(oversized.clone());
-        assert!(matches!(acl.validate(), Err(NetError::Config(message)) if message.contains("255")));
+        assert!(
+            matches!(acl.validate(), Err(NetError::Config(message)) if message.contains("255"))
+        );
         acl.username = Some(limit);
         acl.password = Some(oversized);
-        assert!(matches!(acl.validate(), Err(NetError::Config(message)) if message.contains("255")));
+        assert!(
+            matches!(acl.validate(), Err(NetError::Config(message)) if message.contains("255"))
+        );
     }
 
     use super::*;
@@ -2600,10 +2762,39 @@ virtual_ipv4 = "10.144.0.3/24"
         let token = remote.resolve_secret().unwrap();
         assert_eq!(token.as_str(), value);
         assert_eq!(format!("{token:?}"), "[REDACTED]");
+        config.daemon.mobile_gateway.secret = format!("env:{NAME}");
+        assert_eq!(
+            config
+                .daemon
+                .mobile_gateway
+                .resolve_secret()
+                .unwrap()
+                .as_str(),
+            value
+        );
         config.validate().unwrap();
         let text = toml::to_string(&config).unwrap();
         assert!(text.contains(&format!("env:{NAME}")));
         assert!(!text.contains(&value));
+    }
+
+    #[test]
+    fn mobile_gateway_private_save() {
+        let path = std::env::temp_dir().join(format!("znet-mobile-{}.toml", std::process::id()));
+        let mut config = remote_test_config();
+        std::fs::write(&path, MINIMAL).unwrap();
+        config.daemon.mobile_gateway.secret = "env:MOBILE_TOKEN".into();
+        config.save_atomic(&path).unwrap();
+        assert_eq!(
+            ZnetConfig::load(&path).unwrap().daemon.mobile_gateway,
+            config.daemon.mobile_gateway
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -2785,29 +2976,39 @@ skip_cert_verify = true
         let ss = &outbounds[0];
         assert_eq!(ss.kind().as_str(), "ss");
         assert_eq!(ss.server().unwrap().port(), 8388);
-        let Outbound::Shadowsocks(ss) = ss else { panic!() };
+        let Outbound::Shadowsocks(ss) = ss else {
+            panic!()
+        };
         assert_eq!(ss.cipher, "aes-256-gcm");
         assert!(ss.udp);
 
-        let Outbound::Trojan(tj) = &outbounds[1] else { panic!() };
+        let Outbound::Trojan(tj) = &outbounds[1] else {
+            panic!()
+        };
         assert_eq!(tj.sni.as_deref(), Some("tj.example"));
         assert!(tj.skip_cert_verify);
         assert_eq!(tj.alpn, vec!["h2"]);
         assert_eq!(tj.ws_path.as_deref(), Some("/tj"));
         assert_eq!(tj.ws_host.as_deref(), Some("cdn.example"));
 
-        let Outbound::Vmess(vm) = &outbounds[2] else { panic!() };
+        let Outbound::Vmess(vm) = &outbounds[2] else {
+            panic!()
+        };
         assert_eq!(vm.security, "auto", "default security");
         assert!(vm.tls);
         assert_eq!(vm.ws_path.as_deref(), Some("/vm"));
 
-        let Outbound::Hysteria2(hy) = &outbounds[3] else { panic!() };
+        let Outbound::Hysteria2(hy) = &outbounds[3] else {
+            panic!()
+        };
         assert_eq!(hy.obfs.as_deref(), Some("salamander"));
         assert_eq!(hy.up_mbps, Some(50));
         assert_eq!(hy.down_mbps, Some(100));
         assert!(!hy.skip_cert_verify);
 
-        let Outbound::Vless(vl) = &outbounds[4] else { panic!() };
+        let Outbound::Vless(vl) = &outbounds[4] else {
+            panic!()
+        };
         assert_eq!(vl.flow.as_deref(), Some("xtls-rprx-vision"));
         assert!(vl.tls);
         assert!(vl.skip_cert_verify);
@@ -2926,7 +3127,11 @@ skip_cert_verify = true
 
         assert!(ZnetConfig::load_validated_and_normalize_encoding(&path).is_err());
         let after = std::fs::read(&path).unwrap();
-        assert_eq!(after, gbk_bytes.as_ref(), "invalid config must not be overwritten");
+        assert_eq!(
+            after,
+            gbk_bytes.as_ref(),
+            "invalid config must not be overwritten"
+        );
 
         let _ = std::fs::remove_file(&path);
     }

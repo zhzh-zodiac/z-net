@@ -119,7 +119,7 @@ fn failure(code: &str) -> Response {
     }
 }
 
-async fn frame(
+pub(crate) async fn frame(
     conn: &mut znet_transport::BoxStreamConn,
     max: usize,
 ) -> Result<String, &'static str> {
@@ -305,7 +305,17 @@ pub(super) fn apply(state: &DaemonState) -> Response {
     if !cli.is_file() {
         return Response::err("znet-cli missing beside daemon");
     }
+    let mobile_env = state.runtime().and_then(|r| {
+        r.config()
+            .daemon
+            .mobile_gateway
+            .env_var_name()
+            .map(str::to_owned)
+    });
     let launch = |command: &mut Command| {
+        if let Some(name) = &mobile_env {
+            command.env_remove(name);
+        }
         command
             .arg(&cli)
             .arg("--socket")
@@ -326,7 +336,11 @@ pub(super) fn apply(state: &DaemonState) -> Response {
             let _guard = guard;
             loop {
                 std::thread::sleep(Duration::from_secs(1));
-                if !Command::new("systemctl")
+                let mut status = Command::new("systemctl");
+                if let Some(name) = &mobile_env {
+                    status.env_remove(name);
+                }
+                if !status
                     .args(["is-active", "--quiet", &unit])
                     .status()
                     .is_ok_and(|s| s.success())

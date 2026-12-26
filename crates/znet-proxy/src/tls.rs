@@ -181,7 +181,8 @@ pub async fn open_tls(
                 }
                 write_half.write_all(&buf[..n]).await?;
             }
-        }.await;
+        }
+        .await;
         let _ = notify.send(result);
     });
 
@@ -257,6 +258,9 @@ fn load_roots() -> NetResult<Arc<rustls::RootCertStore>> {
         return Ok(roots.clone());
     }
     let mut roots = rustls::RootCertStore::empty();
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     for cert in rustls_native_certs::load_native_certs().certs {
         let _ = roots.add(cert);
     }

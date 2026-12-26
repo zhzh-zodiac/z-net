@@ -22,6 +22,7 @@ pub struct QueueDevice {
     rx: VecDeque<Vec<u8>>,
     tx: VecDeque<Vec<u8>>,
     mtu: usize,
+    max_queue: usize,
 }
 
 impl QueueDevice {
@@ -30,16 +31,29 @@ impl QueueDevice {
     }
 
     pub fn with_mtu(mtu: usize) -> Self {
+        Self::with_mtu_and_queue(mtu, MAX_QUEUE)
+    }
+
+    pub fn with_mtu_and_queue(mtu: usize, max_queue: usize) -> Self {
         Self {
             rx: VecDeque::new(),
             tx: VecDeque::new(),
             mtu,
+            max_queue,
         }
+    }
+
+    pub fn with_limits(limits: crate::StackLimits) -> Self {
+        Self::with_mtu_and_queue(DEFAULT_MTU, limits.device_queue_depth)
+    }
+
+    pub fn queue_depth(&self) -> usize {
+        self.max_queue
     }
 
     /// 收到一个来自 TUN 的 IP 报文。
     pub fn push_rx(&mut self, packet: Vec<u8>) {
-        if self.rx.len() < MAX_QUEUE {
+        if self.rx.len() < self.max_queue {
             self.rx.push_back(packet);
         }
     }
@@ -73,7 +87,7 @@ impl Device for QueueDevice {
     type TxToken<'a> = TxBuf<'a>;
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        if self.tx.len() >= MAX_QUEUE {
+        if self.tx.len() >= self.max_queue {
             return None;
         }
         let packet = self.rx.pop_front()?;
@@ -82,7 +96,7 @@ impl Device for QueueDevice {
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
-        (self.tx.len() < MAX_QUEUE).then_some(TxBuf(&mut self.tx))
+        (self.tx.len() < self.max_queue).then_some(TxBuf(&mut self.tx))
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -162,5 +176,20 @@ mod tests {
         assert_eq!(device.tx_len(), 1);
         assert_eq!(device.pop_tx().as_deref(), Some(&b"abc"[..]));
         assert_eq!(device.tx_len(), 0);
+    }
+
+    #[test]
+    fn custom_queue_bounds_both_directions() {
+        let mut device = QueueDevice::with_mtu_and_queue(1280, 2);
+        for _ in 0..3 {
+            device.push_rx(vec![1]);
+        }
+        assert_eq!(device.rx_len(), 2);
+        for _ in 0..2 {
+            device.transmit(Instant::ZERO).unwrap().consume(1, |_| ());
+        }
+        assert_eq!(device.tx_len(), 2);
+        assert!(device.transmit(Instant::ZERO).is_none());
+        assert!(device.receive(Instant::ZERO).is_none());
     }
 }

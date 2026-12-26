@@ -10,6 +10,13 @@ license = "UNLICENSED"
 publish = false
 
 [workspace.dependencies]
+znet-host-ffi = { path = "crates/znet-host-ffi" }
+znet-mobile-ffi = { path = "crates/znet-mobile-ffi" }
+znet-engine = { path = "crates/znet-engine" }
+znet-profile = { path = "crates/znet-profile" }
+znet-overlay-api = { path = "crates/znet-overlay-api" }
+znet-telemetry = { path = "crates/znet-telemetry" }
+znet-rules = { path = "crates/znet-rules" }
 znet-updater = { path = "crates/znet-updater" }
 znet-sub = { path = "crates/znet-sub" }
 znet-core = { path = "crates/znet-core" }
@@ -17,7 +24,7 @@ znet-transport = { path = "crates/znet-transport" }
 znet-overlay = { path = "crates/znet-overlay" }
 znet-platform = { path = "crates/znet-platform" }
 znet-stack = { path = "crates/znet-stack" }
-znet-proxy = { path = "crates/znet-proxy" }
+znet-proxy = { path = "crates/znet-proxy", default-features = false }
 znet-metrics = { path = "crates/znet-metrics" }
 znet-diagnostics = { path = "crates/znet-diagnostics" }
 znet-daemon = { path = "crates/znet-daemon" }
@@ -31,3 +38,11 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+[profile.mobile-release]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"

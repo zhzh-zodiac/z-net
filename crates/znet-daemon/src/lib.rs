@@ -15,6 +15,7 @@ pub mod dns_resolver;
 pub mod exit_server;
 pub mod forward;
 pub mod logging;
+pub use server::mobile_gateway;
 pub use znet_metrics as metrics;
 pub mod pipeline;
 pub mod runtime;

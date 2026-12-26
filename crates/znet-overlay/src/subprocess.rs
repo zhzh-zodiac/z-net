@@ -83,16 +83,16 @@ pub trait EasyTierCli: Send + Sync {
 /// 真机实现：fork 一次 `easytier-cli` 并读取 stdout。
 #[derive(Debug, Clone)]
 pub struct ProcessEasyTierCli {
-    token_env: Option<String>,
+    token_env: Vec<String>,
     bin: PathBuf,
     timeout: Duration,
     cancelled: Arc<AtomicBool>,
 }
 
-fn remove_control_tokens(cmd: &mut Command, extra: Option<&str>) {
+fn remove_control_tokens(cmd: &mut Command, extra: &[String]) {
     cmd.env_remove("ZNET_CONTROL_TOKEN")
         .env_remove("ZNET_REMOTE_CONTROL_TOKEN");
-    if let Some(name) = extra {
+    for name in extra {
         cmd.env_remove(name);
     }
 }
@@ -100,11 +100,12 @@ fn remove_control_tokens(cmd: &mut Command, extra: Option<&str>) {
 #[test]
 fn control_tokens_are_removed_from_child_environment() {
     let mut cmd = Command::new("easytier");
-    remove_control_tokens(&mut cmd, Some("CUSTOM_TOKEN"));
+    remove_control_tokens(&mut cmd, &["CUSTOM_TOKEN".into(), "MOBILE_SECRET".into()]);
     for name in [
         "ZNET_CONTROL_TOKEN",
         "ZNET_REMOTE_CONTROL_TOKEN",
         "CUSTOM_TOKEN",
+        "MOBILE_SECRET",
     ] {
         assert!(cmd
             .get_envs()
@@ -114,14 +115,14 @@ fn control_tokens_are_removed_from_child_environment() {
 
 impl ProcessEasyTierCli {
     pub fn without_token_env(mut self, name: Option<&str>) -> Self {
-        self.token_env = name.map(str::to_owned);
+        self.token_env.extend(name.map(str::to_owned));
         self
     }
 
     /// 用指定二进制构造。
     pub fn new(bin: impl Into<PathBuf>) -> Self {
         Self {
-            token_env: None,
+            token_env: Vec::new(),
             bin: bin.into(),
             timeout: DEFAULT_READINESS_TIMEOUT,
             cancelled: Arc::default(),
@@ -158,7 +159,7 @@ impl ProcessEasyTierCli {
 
     fn query(&self, rpc_portal: &SocketAddr, sub: &str) -> NetResult<String> {
         let mut cmd = Command::new(&self.bin);
-        remove_control_tokens(&mut cmd, self.token_env.as_deref());
+        remove_control_tokens(&mut cmd, &self.token_env);
         cmd.arg("-p")
             .arg(rpc_portal.to_string())
             .arg("-o")
@@ -288,7 +289,7 @@ impl EasyTierCli for ProcessEasyTierCli {
 /// - `stop` 幂等，未启动时返回 `Ok`；先 `SIGTERM` 再 `SIGKILL`，并回收子进程；
 /// - `Drop` 兜底强杀，防止 daemon 崩溃后留下抢占端口的 `easytier-core`。
 pub struct SubprocessEasyTierProvider {
-    token_env: Option<String>,
+    token_env: Vec<String>,
     core_bin: PathBuf,
     cli: Arc<dyn EasyTierCli>,
     socks5: SocketAddr,
@@ -318,7 +319,7 @@ struct RunningCore {
 
 impl SubprocessEasyTierProvider {
     pub fn without_token_env(mut self, name: Option<&str>) -> Self {
-        self.token_env = name.map(str::to_owned);
+        self.token_env.extend(name.map(str::to_owned));
         self
     }
 
@@ -327,7 +328,7 @@ impl SubprocessEasyTierProvider {
         let core_bin = core_bin.into();
         let cli = Arc::new(ProcessEasyTierCli::beside_core(&core_bin));
         Self {
-            token_env: None,
+            token_env: Vec::new(),
             core_bin,
             cli,
             socks5: SocketAddr::new(IpAddr::from([127, 0, 0, 1]), DEFAULT_SOCKS5_PORT),
@@ -464,7 +465,7 @@ impl EasyTierProvider for SubprocessEasyTierProvider {
         };
 
         let mut cmd = Command::new(&self.core_bin);
-        remove_control_tokens(&mut cmd, self.token_env.as_deref());
+        remove_control_tokens(&mut cmd, &self.token_env);
         cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

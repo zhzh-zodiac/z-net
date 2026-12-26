@@ -37,3 +37,4 @@ Thumbs.db
 .idea/
 .atomcode/
 .workbuddy/
+/apps/flutter/ios/Frameworks/*.xcframework/

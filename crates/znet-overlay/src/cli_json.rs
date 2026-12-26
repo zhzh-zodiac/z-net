@@ -28,6 +28,7 @@ use znet_core::{NetError, NetResult};
 
 use crate::provider::{PeerCost, PeerId, PeerInfo};
 use crate::routes::SubnetRoute;
+pub(crate) use crate::LocalNodeInfo;
 
 /// `easytier-cli peer -o json` 的单行。
 ///
@@ -244,19 +245,6 @@ pub fn attach_subnets(peers: &mut [PeerInfo], routes: &[SubnetRoute]) {
             }
         }
     }
-}
-
-/// 本机节点实时信息（来自 `easytier-cli -o json node`）。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct LocalNodeInfo {
-    /// 实时虚拟 IP（静态或 DHCP 分配，含前缀，如 `10.144.144.10/24`）。
-    pub vip: Option<IpNet>,
-    /// 实例名 / 主机名。
-    pub hostname: Option<String>,
-    /// 上游版本号。
-    pub version: Option<String>,
-    /// NAT 类型。
-    pub nat_type: Option<String>,
 }
 
 /// 解析 `easytier-cli node -o json` 输出。

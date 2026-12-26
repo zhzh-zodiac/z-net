@@ -1,0 +1,21 @@
+[package]
+name = "znet-host-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[lints.rust]
+unsafe_code = "allow"
+unsafe_op_in_unsafe_fn = "deny"
+
+[dependencies]
+serde_json = "1"
+znet-profile.workspace = true
+znet-sub.workspace = true
+znet-metrics.workspace = true
+serde.workspace = true

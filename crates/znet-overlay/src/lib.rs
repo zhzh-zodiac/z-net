@@ -15,30 +15,21 @@
 //!   保留用于兼容/Mock 数据面测试。
 
 mod cli_json;
-mod config;
 mod instance;
 pub mod mock;
-mod provider;
-mod routes;
 mod socks5;
 mod subprocess;
 mod transport;
 
-pub use cli_json::{
-    parse_node_info, parse_node_ipv4, parse_peers_json, parse_routes_json, LocalNodeInfo,
-};
-pub use config::{EasyTierConfig, PeerScheme, PeerUri, DEFAULT_MTU, DEFAULT_RPC_PORTAL};
+pub use cli_json::{parse_node_info, parse_node_ipv4, parse_peers_json, parse_routes_json};
 pub use instance::EasyTierInstance;
-pub use provider::{EasyTierProvider, OverlayDataPlane, OverlayStatus, PeerCost, PeerId, PeerInfo};
-pub use routes::{
-    parse_cidr, OverlayRoutes, RouteKind, SubnetRoute, CAPTURE_ROUTE_A, CAPTURE_ROUTE_B,
-};
 pub use subprocess::{
     core_args, EasyTierCli, ProcessEasyTierCli, SubprocessDataPlane, SubprocessEasyTierProvider,
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_READINESS_TIMEOUT, DEFAULT_SHUTDOWN_TIMEOUT,
     DEFAULT_SOCKS5_PORT,
 };
 pub use transport::{OverlayOsTransport, OverlayTransport, OVERLAY_TRANSPORT_NAME};
+pub use znet_overlay_api::*;
 
 /// CI 打包与默认兼容的 EasyTier 目标版本（同步 `.github/workflows/release.yml`）。
 pub const EASYTIER_TARGET_VERSION: &str = "2.6.4";

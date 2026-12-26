@@ -24,13 +24,18 @@ use smoltcp::socket::tcp;
 use smoltcp::time::Instant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpProtocol};
 
-use crate::device::{QueueDevice, MAX_QUEUE};
+use crate::device::QueueDevice;
+#[cfg(test)]
+use crate::device::MAX_QUEUE;
+use crate::StackLimits;
 
 /// 单条连接每个方向的 smoltcp 缓冲区。
 pub const SOCKET_BUF: usize = 64 * 1024;
 /// 只创建了监听 socket 却迟迟没有完成握手的回收时限。
 pub const LISTEN_TIMEOUT_MILLIS: i64 = 10_000;
+#[cfg(test)]
 const MAX_PENDING_LISTENERS: usize = 512;
+#[cfg(test)]
 const MAX_ESTABLISHED_CONNS: usize = 2048;
 /// AnyIP 的占位地址（与 fake-ip 段一致）；实际接受任意目的地址。
 const PLACEHOLDER_LOCAL: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
@@ -106,6 +111,7 @@ pub struct TcpTerminator {
     /// 最近一次 `poll` 的时间，用于给 `feed` 创建的监听打时间戳。
     now_millis: i64,
     stats: TerminatorStats,
+    limits: StackLimits,
 }
 
 impl TcpTerminator {
@@ -116,7 +122,11 @@ impl TcpTerminator {
 
     /// 用指定本机地址构造（AnyIP 会同时接受其它目的地址）。
     pub fn with_local(local: Ipv4Addr) -> Self {
-        let mut device = QueueDevice::new();
+        Self::with_limits(local, StackLimits::desktop_default())
+    }
+
+    pub fn with_limits(local: Ipv4Addr, limits: StackLimits) -> Self {
+        let mut device = QueueDevice::with_limits(limits);
         let config = Config::new(HardwareAddress::Ip);
         let mut iface = Interface::new(config, &mut device, Instant::from_millis(0));
         iface.update_ip_addrs(|addrs| {
@@ -135,6 +145,7 @@ impl TcpTerminator {
             tuples: HashMap::new(),
             now_millis: 0,
             stats: TerminatorStats::default(),
+            limits,
         }
     }
 
@@ -143,7 +154,7 @@ impl TcpTerminator {
     /// 必须先识别新 SYN 并建好监听 socket，再入队：smoltcp 在 `poll` 时
     /// 若发现无人监听会直接丢弃该 SYN，晚一步就得等客户端重传。
     pub fn feed(&mut self, packet: Vec<u8>) {
-        if self.device.rx_len() < MAX_QUEUE && self.maybe_listen(&packet) {
+        if self.device.rx_len() < self.limits.device_queue_depth && self.maybe_listen(&packet) {
             self.device.push_rx(packet);
         }
     }
@@ -159,18 +170,18 @@ impl TcpTerminator {
         if self.tuples.contains_key(&tuple) {
             return true;
         }
-        if self.listeners.len() >= MAX_PENDING_LISTENERS {
+        if self.listeners.len() >= self.limits.max_pending_listeners {
             self.stats.dropped_syn_pending_limit += 1;
             return false;
         }
-        if self.conns.len() + self.listeners.len() >= MAX_ESTABLISHED_CONNS {
+        if self.conns.len() + self.listeners.len() >= self.limits.max_established_conns {
             self.stats.dropped_syn_conn_limit += 1;
             return false;
         }
 
         let mut socket = tcp::Socket::new(
-            tcp::SocketBuffer::new(vec![0u8; SOCKET_BUF]),
-            tcp::SocketBuffer::new(vec![0u8; SOCKET_BUF]),
+            tcp::SocketBuffer::new(vec![0u8; self.limits.socket_buf_bytes]),
+            tcp::SocketBuffer::new(vec![0u8; self.limits.socket_buf_bytes]),
         );
         let endpoint = smoltcp::wire::IpListenEndpoint {
             addr: Some(to_smoltcp_ip(tuple.server.ip())),
@@ -716,6 +727,46 @@ mod tests {
         terminator.feed(packet(40_000, TcpControl::Syn, None, &[]));
         assert_eq!(terminator.device.rx_len(), 2);
         assert_eq!(terminator.stats().dropped_syn_pending_limit, 1);
+        assert_eq!(terminator.stats().dropped_syn_conn_limit, 1);
+    }
+
+    #[test]
+    fn custom_pending_and_connection_limits_reject_new_syns() {
+        let limits = StackLimits {
+            max_pending_listeners: 2,
+            max_established_conns: 3,
+            ..StackLimits::ios_proxy_only()
+        };
+        let mut terminator = TcpTerminator::with_limits(PLACEHOLDER_LOCAL, limits);
+        for port in 1..=2 {
+            terminator.feed(packet(port, TcpControl::Syn, None, &[]));
+        }
+        assert_eq!(terminator.pending_count(), 2);
+        terminator.feed(packet(3, TcpControl::Syn, None, &[]));
+        assert_eq!(terminator.pending_count(), 2);
+        assert_eq!(terminator.stats().dropped_syn_pending_limit, 1);
+
+        let handle = *terminator.listeners.keys().next().unwrap();
+        let pending = terminator.listeners.remove(&handle).unwrap();
+        terminator.conns.insert(
+            handle,
+            Connection {
+                tuple: pending.tuple,
+                read_closed: false,
+            },
+        );
+        terminator.feed(packet(3, TcpControl::Syn, None, &[]));
+        assert_eq!(terminator.pending_count(), 2);
+        let handle = *terminator.listeners.keys().next().unwrap();
+        let pending = terminator.listeners.remove(&handle).unwrap();
+        terminator.conns.insert(
+            handle,
+            Connection {
+                tuple: pending.tuple,
+                read_closed: false,
+            },
+        );
+        terminator.feed(packet(4, TcpControl::Syn, None, &[]));
         assert_eq!(terminator.stats().dropped_syn_conn_limit, 1);
     }
 }

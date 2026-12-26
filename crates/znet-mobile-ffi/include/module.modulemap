@@ -1,0 +1,4 @@
+module ZNetMobileFFI {
+    header "znet_mobile.h"
+    export *
+}
