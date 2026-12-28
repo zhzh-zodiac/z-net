@@ -3,22 +3,23 @@
 #include <windows.h>
 #include <shellapi.h>
 
-#include <cstdio>
+#include <flutter_windows.h>
+
 #include <cwchar>
+#include <filesystem>
+#include <fstream>
 #include <optional>
 #include <string>
 
 #include "flutter/generated_plugin_registrant.h"
 #include "resource.h"
+#include "window_geometry.h"
 
 namespace {
 
-// Bounds smaller than this are treated as corrupt and ignored, so a bad state
-// file can never make the window unrecoverably tiny.
-constexpr LONG kMinWindowWidth = 600;
-constexpr LONG kMinWindowHeight = 450;
 constexpr UINT kTrayCallbackMessage = WM_APP + 1;
 constexpr UINT kRestoreWindowMessage = WM_APP + 2;
+constexpr UINT kFitWindowMessage = WM_APP + 3;
 constexpr UINT kShowWindowMenuItem = 1;
 constexpr UINT kExitMenuItem = 2;
 
@@ -27,11 +28,11 @@ constexpr const wchar_t kStateFileName[] = L"\\window_state.txt";
 
 // Returns `%APPDATA%\z-net\window_state.txt`, creating the parent directory if
 // needed. Empty on failure.
-std::wstring WindowStatePath() {
+std::filesystem::path WindowStatePath() {
   wchar_t appdata[MAX_PATH] = {};
   const DWORD len = GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH);
   if (len == 0 || len >= MAX_PATH) {
-    return std::wstring();
+    return {};
   }
   std::wstring dir(appdata, len);
   dir += kStateDirName;
@@ -39,70 +40,60 @@ std::wstring WindowStatePath() {
   return dir + kStateFileName;
 }
 
-bool LoadSavedRect(RECT* out) {
-  const std::wstring path = WindowStatePath();
-  if (path.empty()) {
-    return false;
-  }
-  HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
-                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
-                            nullptr);
-  if (file == INVALID_HANDLE_VALUE) {
-    return false;
-  }
-  wchar_t buffer[128] = {};
-  DWORD read = 0;
-  const DWORD bytes_to_read =
-      static_cast<DWORD>((sizeof(buffer) / sizeof(wchar_t)) - 1) *
-      static_cast<DWORD>(sizeof(wchar_t));
-  const BOOL ok = ReadFile(file, buffer, bytes_to_read, &read, nullptr);
-  CloseHandle(file);
-  if (!ok || read == 0) {
-    return false;
-  }
-  buffer[read / sizeof(wchar_t)] = L'\0';
-
-  LONG values[4] = {};
-  const wchar_t* cursor = buffer;
-  for (LONG& value : values) {
-    wchar_t* end = nullptr;
-    const long parsed = std::wcstol(cursor, &end, 10);
-    if (end == cursor) {
-      return false;
-    }
-    value = static_cast<LONG>(parsed);
-    cursor = end;
-  }
-  out->left = values[0];
-  out->top = values[1];
-  out->right = values[2];
-  out->bottom = values[3];
-  return true;
+window_geometry::Bounds BoundsOf(const RECT& rect) {
+  return {
+      rect.left, rect.top, {rect.right - rect.left, rect.bottom - rect.top}};
 }
 
-void SaveRect(const RECT& rect) {
-  const std::wstring path = WindowStatePath();
-  if (path.empty()) {
+UINT MonitorDpi(HMONITOR monitor) {
+  const UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
+  return dpi == 0 ? 96 : dpi;
+}
+
+using window_geometry::Placement;
+
+void PlaceWindow(HWND hwnd, Placement reason) {
+  if (IsIconic(hwnd) || IsZoomed(hwnd)) {
     return;
   }
-  wchar_t text[128] = {};
-  const int length =
-      swprintf_s(text, sizeof(text) / sizeof(wchar_t), L"%ld %ld %ld %ld\n",
-                 static_cast<long>(rect.left), static_cast<long>(rect.top),
-                 static_cast<long>(rect.right), static_cast<long>(rect.bottom));
-  if (length <= 0) {
+  const auto monitor =
+      reason == Placement::kStartup
+          ? MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY)
+          : MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+  MONITORINFO info{};
+  info.cbSize = sizeof(info);
+  RECT rect{};
+  if (!GetMonitorInfoW(monitor, &info) || !GetWindowRect(hwnd, &rect)) {
     return;
   }
-  HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
-                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (file == INVALID_HANDLE_VALUE) {
+  const auto work = BoundsOf(info.rcWork);
+  if (work.size.width <= 0 || work.size.height <= 0) {
     return;
   }
-  DWORD written = 0;
-  const DWORD bytes = static_cast<DWORD>(length) *
-                      static_cast<DWORD>(sizeof(wchar_t));
-  WriteFile(file, text, bytes, &written, nullptr);
-  CloseHandle(file);
+  auto current = BoundsOf(rect);
+  if (reason == Placement::kStartup) {
+    std::ifstream state(WindowStatePath());
+    current.size = window_geometry::Scale(
+        window_geometry::ReadPreference(state), 96, MonitorDpi(monitor));
+  }
+  if (auto target = window_geometry::Plan(work, current, reason)) {
+    SetWindowPos(hwnd, nullptr, target->x, target->y, target->size.width,
+                 target->size.height, SWP_NOZORDER | SWP_NOACTIVATE);
+  }
+}
+
+void SaveUserSize(HWND hwnd) {
+  RECT rect{};
+  if (IsIconic(hwnd) || IsZoomed(hwnd) || !GetWindowRect(hwnd, &rect)) {
+    return;
+  }
+  const auto monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+  const auto size = window_geometry::Scale(BoundsOf(rect).size,
+                                           MonitorDpi(monitor), 96);
+  if (window_geometry::ValidPreference(size)) {
+    std::ofstream state(WindowStatePath());
+    state << "dip " << size.width << ' ' << size.height << '\n';
+  }
 }
 
 }  // namespace
@@ -119,7 +110,7 @@ bool FlutterWindow::OnCreate() {
 
   // Place the window before the Flutter view is created so the initial surface
   // already has the final size (no resize flash, no extra surface churn).
-  RestoreWindowPlacement();
+  PlaceWindow(GetHandle(), Placement::kStartup);
 
   RECT frame = GetClientArea();
 
@@ -156,77 +147,7 @@ bool FlutterWindow::OnCreate() {
   return true;
 }
 
-void FlutterWindow::RestoreWindowPlacement() {
-  HWND handle = GetHandle();
-  if (handle == nullptr) {
-    return;
-  }
-
-  RECT saved{};
-  if (LoadSavedRect(&saved)) {
-    const LONG width = saved.right - saved.left;
-    const LONG height = saved.bottom - saved.top;
-    const bool usable_size =
-        width >= kMinWindowWidth && height >= kMinWindowHeight;
-    const bool on_monitor =
-        MonitorFromRect(&saved, MONITOR_DEFAULTTONULL) != nullptr;
-    if (usable_size && on_monitor) {
-      SetWindowPos(handle, nullptr, saved.left, saved.top, width, height,
-                   SWP_NOZORDER | SWP_NOACTIVATE);
-      return;
-    }
-  }
-
-  // First launch, corrupt state, or the remembered monitor is gone: center on
-  // the primary monitor's work area (physical pixels, DPI-safe).
-  RECT work{};
-  if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0)) {
-    return;
-  }
-  RECT current{};
-  if (!GetWindowRect(handle, &current)) {
-    return;
-  }
-  const LONG work_width = work.right - work.left;
-  const LONG work_height = work.bottom - work.top;
-  LONG window_width = current.right - current.left;
-  LONG window_height = current.bottom - current.top;
-  if (work_width > 0 && window_width > work_width) {
-    window_width = work_width;
-  }
-  if (work_height > 0 && window_height > work_height) {
-    window_height = work_height;
-  }
-  LONG x = work.left + (work_width - window_width) / 2;
-  LONG y = work.top + (work_height - window_height) / 2;
-  if (x < work.left) {
-    x = work.left;
-  }
-  if (y < work.top) {
-    y = work.top;
-  }
-  SetWindowPos(handle, nullptr, x, y, window_width, window_height,
-               SWP_NOZORDER | SWP_NOACTIVATE);
-}
-
-void FlutterWindow::SaveWindowPlacement() {
-  HWND handle = GetHandle();
-  if (handle == nullptr) {
-    return;
-  }
-  // `rcNormalPosition` is the true desktop bounds even when the window is
-  // minimized or maximized at close time.
-  WINDOWPLACEMENT placement{};
-  placement.length = static_cast<UINT>(sizeof(placement));
-  if (!GetWindowPlacement(handle, &placement)) {
-    return;
-  }
-  SaveRect(placement.rcNormalPosition);
-}
-
 void FlutterWindow::OnDestroy() {
-  SaveWindowPlacement();
-
   if (tray_icon_added_) {
     Shell_NotifyIconW(NIM_DELETE, &tray_icon_);
     tray_icon_added_ = false;
@@ -240,8 +161,8 @@ void FlutterWindow::OnDestroy() {
 }
 
 void FlutterWindow::RestoreFromTray(HWND hwnd) {
-  ShowWindow(hwnd, SW_SHOW);
-  ShowWindow(hwnd, SW_RESTORE);
+  ShowWindow(hwnd, IsIconic(hwnd) ? SW_RESTORE : SW_SHOW);
+  PlaceWindow(hwnd, Placement::kRestore);
   SetForegroundWindow(hwnd);
 }
 
@@ -278,9 +199,48 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  // Let Win32 apply the suggested DPI rectangle before checking the new
+  // work area. Never pull the window away from a drag in progress.
+  switch (message) {
+    case WM_ENTERSIZEMOVE:
+      in_size_move_ = true;
+      break;
+    case WM_SIZING:
+      user_resized_ = true;
+      break;
+    case WM_EXITSIZEMOVE:
+      in_size_move_ = false;
+      if (user_resized_) {
+        SaveUserSize(hwnd);
+        user_resized_ = false;
+      }
+      break;
+    case WM_DISPLAYCHANGE:
+    case WM_DPICHANGED:
+      display_changed_ = true;
+      break;
+    case WM_SETTINGCHANGE:
+      if (wparam == SPI_SETWORKAREA) {
+        display_changed_ = true;
+      }
+      break;
+    case kFitWindowMessage:
+      if (display_changed_ && !in_size_move_ && !IsIconic(hwnd) &&
+          !IsZoomed(hwnd)) {
+        display_changed_ = false;
+        PlaceWindow(hwnd, Placement::kDisplayChange);
+      }
+      return 0;
+  }
+  if (display_changed_ && !in_size_move_ &&
+      (message == WM_DISPLAYCHANGE || message == WM_DPICHANGED ||
+       message == WM_SETTINGCHANGE || message == WM_EXITSIZEMOVE ||
+       (message == WM_SIZE && wparam == SIZE_RESTORED))) {
+    PostMessageW(hwnd, kFitWindowMessage, 0, 0);
+  }
+
   // Handle close before Flutter or the base window can destroy the runner.
   if (message == WM_CLOSE && !allow_close_ && tray_icon_added_) {
-    SaveWindowPlacement();
     ShowWindow(hwnd, SW_HIDE);
     return 0;
   }

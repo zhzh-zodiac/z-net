@@ -7,26 +7,48 @@ class MainFlutterWindow: NSWindow {
 
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
-    self.contentViewController = flutterViewController
-    self.contentMinSize = Self.minContentSize
+    contentViewController = flutterViewController
 
-    var targetFrame = self.frameRect(
-      forContentRect: NSRect(origin: .zero, size: Self.defaultContentSize)
-    )
-    if let visibleFrame = (self.screen ?? NSScreen.main)?.visibleFrame {
-      let maxWidth = max(Self.minContentSize.width, visibleFrame.width - 32)
-      let maxHeight = max(Self.minContentSize.height, visibleFrame.height - 32)
-      targetFrame.size.width = min(targetFrame.size.width, maxWidth)
-      targetFrame.size.height = min(targetFrame.size.height, maxHeight)
-      targetFrame.origin.x =
-        visibleFrame.origin.x + (visibleFrame.width - targetFrame.size.width) / 2
-      targetFrame.origin.y =
-        visibleFrame.origin.y + (visibleFrame.height - targetFrame.size.height) / 2
+    if let visible = (screen ?? NSScreen.main)?.visibleFrame {
+      fitWindow(to: visible, initial: true)
     }
-    self.setFrame(targetFrame, display: true)
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(screenChanged(_:)),
+      name: NSWindow.didChangeScreenNotification, object: self)
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(screenChanged(_:)),
+      name: NSApplication.didChangeScreenParametersNotification, object: nil)
 
     RegisterGeneratedPlugins(registry: flutterViewController)
-
     super.awakeFromNib()
+  }
+
+  @objc private func screenChanged(_ notification: Notification) {
+    guard !styleMask.contains(.fullScreen), let visible = screen?.visibleFrame else { return }
+    fitWindow(to: visible, initial: false)
+  }
+
+  func fitWindow(to visible: NSRect, initial: Bool) {
+    let available = visible.insetBy(dx: 16, dy: 16)
+    // AppKit applies contentMinSize inside the title bar and window borders.
+    let limit = contentRect(forFrameRect: available).size
+    guard limit.width > 0, limit.height > 0 else { return }
+    contentMinSize = NSSize(
+      width: min(Self.minContentSize.width, limit.width),
+      height: min(Self.minContentSize.height, limit.height))
+
+    // Leave user-sized windows alone unless the new display is too small.
+    if !initial && frame.width <= visible.width && frame.height <= visible.height {
+      return
+    }
+    let requested = initial
+      ? frameRect(forContentRect: NSRect(origin: .zero, size: Self.defaultContentSize))
+      : frame
+    let width = min(requested.width, available.width)
+    let height = min(requested.height, available.height)
+    let target = NSRect(
+      x: visible.midX - width / 2, y: visible.midY - height / 2,
+      width: width, height: height)
+    setFrame(target, display: true)
   }
 }

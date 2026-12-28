@@ -4,6 +4,7 @@
 
 #include "flutter_window.h"
 #include "utils.h"
+#include "window_geometry.h"
 
 int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
                       _In_ wchar_t *command_line, _In_ int show_command) {
@@ -32,7 +33,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
 
   FlutterWindow window(project);
   Win32Window::Point origin(10, 10);
-  Win32Window::Size size(1200, 760);
+  constexpr auto initial = window_geometry::kDefaultSize;
+  Win32Window::Size size(initial.width, initial.height);
   if (!window.Create(L"z-net", origin, size)) {
     return EXIT_FAILURE;
   }
