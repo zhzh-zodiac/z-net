@@ -384,6 +384,7 @@ restore_disabled=1
     String configPath, {
     int? controlUid,
     bool autoStart = true,
+    bool migrateNewerConfig = false,
   }) {
     final daemon = _shQuote(daemonPath);
     final config = _shQuote(configPath);
@@ -425,7 +426,7 @@ for companion in easytier-core easytier-cli; do
   fi
 done
 
-if [[ ! -f "\$target_cfg" || ( -f "\$source_cfg" && "\$source_cfg" -nt "\$target_cfg" ) ]]; then
+if [[ ! -f "\$target_cfg" || ( $migrateNewerConfig == true && -f "\$source_cfg" && "\$source_cfg" -nt "\$target_cfg" ) ]]; then
   install -m 600 "\$source_cfg" "\$target_cfg"
   if [[ -d "\$source_dir/subscriptions" ]]; then
     install -d -m 700 "\$target_dir/subscriptions"
@@ -490,13 +491,17 @@ exit 1
     if (!Platform.isMacOS) return false;
     final daemonPath = _findDaemonBinary();
     if (daemonPath == null) return false;
+    // Only a UI-owned daemon uses the user config. During a service upgrade
+    // _ensureConfigFile may create a newer file containing just defaults.
+    final owned = _ownedProcess != null;
     final configPath = await _ensureConfigFile();
-    if (_ownedProcess != null) await shutdownGracefully();
+    if (owned) await shutdownGracefully();
 
     try {
       final script = macosHelperInstallScript(
         daemonPath,
         configPath,
+        migrateNewerConfig: owned,
         autoStart: autoStart ?? !await probeDaemonDisabledForReinstall(),
         controlUid: int.parse(
           (await _commandRunner('/usr/bin/id', [
@@ -534,6 +539,7 @@ exit 1
     String daemonPath,
     String configPath, {
     bool autoStart = true,
+    bool migrateNewerConfig = false,
   }) {
     final daemon = _psQuote(daemonPath);
     final config = _psQuote(configPath);
@@ -614,7 +620,7 @@ if (-not (Test-Path -LiteralPath \$target) -and (Test-Path -LiteralPath \$legacy
     (-not (Test-Path -LiteralPath \$source) -or ((Get-Item -LiteralPath \$legacy).LastWriteTimeUtc -gt (Get-Item -LiteralPath \$source).LastWriteTimeUtc))) {
   \$source = \$legacy
 }
-if (-not (Test-Path -LiteralPath \$target) -or ((Test-Path -LiteralPath \$source) -and ((Get-Item -LiteralPath \$source).LastWriteTimeUtc -gt (Get-Item -LiteralPath \$target).LastWriteTimeUtc))) {
+if (-not (Test-Path -LiteralPath \$target) -or (\$$migrateNewerConfig -and (Test-Path -LiteralPath \$source) -and ((Get-Item -LiteralPath \$source).LastWriteTimeUtc -gt (Get-Item -LiteralPath \$target).LastWriteTimeUtc))) {
   if (Test-Path -LiteralPath \$target) {
     Set-ItemProperty -LiteralPath \$target -Name IsReadOnly -Value \$false -ErrorAction SilentlyContinue
   }
@@ -682,8 +688,9 @@ $_windowsErrorHandler
     if (!Platform.isWindows) return false;
     final daemonPath = _findDaemonBinary();
     if (daemonPath == null) return false;
+    final owned = _ownedProcess != null;
     final configPath = await _ensureConfigFile();
-    if (_ownedProcess != null) await shutdownGracefully();
+    if (owned) await shutdownGracefully();
 
     DaemonException? installError;
     try {
@@ -691,6 +698,7 @@ $_windowsErrorHandler
         windowsServiceInstallScript(
           daemonPath,
           configPath,
+          migrateNewerConfig: owned,
           autoStart: autoStart ?? !await probeDaemonDisabledForReinstall(),
         ),
         passControlUserSid: true,
@@ -1200,15 +1208,20 @@ auto_takeover = false
   /// Stops an owned daemon or pauses takeover on an external service.
   void dispose() => unawaited(shutdownGracefully());
 
-  static Future<void> _waitUntilRestored(
-    Future<Map<String, dynamic>> Function() status,
-  ) async {
+  static Future<void> _waitForStableNetwork(
+    Future<Map<String, dynamic>> Function() status, {
+    required bool allowRunning,
+  }) async {
     final elapsed = Stopwatch()..start();
     while (elapsed.elapsed < const Duration(seconds: 45)) {
       final current = await status();
       final error = current['restore_error'];
       if (error != null || current['phase'] == 'restore-failed') {
         throw DaemonException('网络恢复失败 ${error ?? ''}');
+      }
+      if (allowRunning &&
+          (current['phase'] == 'running' || current['phase'] == 'degraded')) {
+        return;
       }
       if (current['takeover'] == false &&
           (current['phase'] == 'paused' || current['phase'] == 'stopped')) {
@@ -1226,8 +1239,9 @@ auto_takeover = false
   }) async {
     try {
       await request('pause-takeover');
-      await _waitUntilRestored(
+      await _waitForStableNetwork(
         () async => DaemonProtocol.object(await request('status')),
+        allowRunning: false,
       );
     } catch (_) {
       // An update requires positive confirmation. On normal exit an older
@@ -1246,8 +1260,13 @@ auto_takeover = false
           endpoint,
           timeout: const Duration(seconds: 2),
         );
-        await client.setTakeover(false);
-        if (forUpdate) await _waitUntilRestored(client.status);
+        if (forUpdate) {
+          // The service outlives the app update. Even a runtime-only pause
+          // would leave it paused when the new client reconnects.
+          await _waitForStableNetwork(client.status, allowRunning: true);
+        } else {
+          await client.setTakeover(false);
+        }
       } catch (_) {
         if (forUpdate) rethrow;
         // The external service may already be stopped.

@@ -666,8 +666,8 @@ extension _SettingsPageExt on _DashboardState {
           ],
           const SizedBox(height: 12),
           Text(
-            '开机自启仅控制程序随系统启动；是否自动恢复流量接管由主控台总开关（auto_takeover）决定。'
-            '显式退出应用或在线更新会暂停外部服务接管；Windows 关闭窗口至托盘不受影响。',
+            '开机自启仅控制程序随系统启动。在线更新会保留主控台的系统接管开关。'
+            '手动退出应用会关闭后台服务的接管，Windows 最小化到托盘不受影响。',
             style: TextStyle(fontSize: 11, color: palette.textMuted),
           ),
         ],

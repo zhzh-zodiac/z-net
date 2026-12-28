@@ -1366,29 +1366,6 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
         : _editing == null
         ? null
         : SizedBox(width: 400, child: _editDrawer()),
-    inspector: _page == 1 || _page == 2
-        ? Container(
-            key: const Key('inspector'),
-            width: 212,
-            color: ZnetColors.of(context).sidebar,
-            padding: const EdgeInsets.all(18),
-            child: ListView(
-              children: [
-                Text(
-                  '实时概览',
-                  style: TextStyle(color: ZnetColors.of(context).accent),
-                ),
-                const Divider(),
-                Text('隧道 · $_phaseShort'),
-                Text('虚拟 IP · ${_status['virtual_ipv4'] ?? '—'}'),
-                Text('组网节点 · $_peerCount'),
-                Text('活动连接 · ${_status['connections'] ?? _conns.length}'),
-                if (_status['generation'] != null)
-                  Text('配置代际 · ${_status['generation']}'),
-              ],
-            ),
-          )
-        : null,
     content: (desktop, palette) => _loading && _status.isEmpty
         ? const Center(child: CircularProgressIndicator())
         : _loadError != null && _status.isEmpty && _page != 3

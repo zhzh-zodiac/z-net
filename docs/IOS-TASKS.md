@@ -13,7 +13,7 @@
 | **WP2** | 抽离 `znet-rules`、`znet-telemetry`、`znet-overlay-api`（切断重型依赖） | M1 | `DONE` | `znet-telemetry` 仅依赖 `serde`；`znet-sub` 零 `quinn`/`h3`；`cargo test --workspace`（1020 passed, 0 failed） |
 | **WP3** | 落地 `znet-engine`（含 `boringtun` + Hybrid L3 分类器 + DNS Dispatcher）、`znet-profile` 与双 FFI（`znet-mobile-ffi` / `znet-host-ffi`）+ `XCFramework` 构建 | M0 / M1 | `DONE` | `scripts/check-mobile-deps.sh` 全绿；两套 iOS `.xcframework` 真机+模拟器实测构建通过且 Extension 零 `sqlite3_` 符号；`cargo test --workspace`（1036 passed, 0 failed） |
 | **WP4** | Linux `MobileGateway` 角色：WireGuard 内网管理入口、DNS 转发器与网关部署脚本 | M0 / M1 | `DONE` | WP4 专项 7 项通过，全量 1043 通过、0 失败、3 忽略。Linux 实机 L3 验收待执行 |
-| **WP5** | `apps/flutter` 桌面/移动解耦（`bootstrap` / `application` / `services` / `CredentialStore`）与四档响应式布局 | M1 / M3 | `DONE` | `flutter analyze` 0 问题；`flutter test` 195/195 全绿（桌面 185 零回归 + 移动 10）；零新增依赖 |
+| **WP5** | `apps/flutter` 桌面/移动解耦（`bootstrap` / `application` / `services` / `CredentialStore`）与三档响应式布局 | M1 / M3 | `DONE` | `flutter analyze` 0 问题；`flutter test` 195/195 全绿（桌面 185 零回归 + 移动 10）；零新增依赖 |
 | **WP6** | iOS `PacketTunnel` Extension、`ZNetAppleControlKit`、App Group 四阶段事务、真机 M0 Spike（S0–S8）与 Apple 原生入口 | M0 / M2 / M3 | `DONE (本地构建验收)` | `PacketTunnel.appex` 真机+模拟器 `xcodebuild` 双 `BUILD SUCCEEDED` 且零 `Flutter`/`sqlite3_` 符号；`Runner` Swift/OC 编译与符号导出通过（仅剩本机 Xcode 下载 `iOS 26.5` Platform 编译 storyboard）；真机 M0/M2 实测待组织签名后执行 |
 
 ---
@@ -98,7 +98,7 @@ sudo scripts/teardown-linux-mobile-gateway.sh wg-znet0
 
 - **WP2**：从 `znet-proxy` 拆出 `znet-rules`；从 `znet-metrics` 拆出无 SQLite/无 `znet-platform` 的 `znet-telemetry`；从 `znet-overlay` 拆出 `znet-overlay-api`（新增 `OverlayPacketPlane` trait）；切断 `znet-sub` 对 `quinn`/`h3` 的传递依赖。
 - **WP3**：新建 `znet-engine`（L3 分类器 + `gateway-only`/`proxy-only`/`hybrid` + `boringtun::noise::Tunn` + DNS Dispatcher）、`znet-profile`、`znet-mobile-ffi`（显式批次所有权 + `engine_id` + stopping 排空）、`znet-host-ffi`（`dart:ffi`）及 `scripts/build-ios-xcframework.sh`。
-- **WP5**：重构 `apps/flutter/lib/`（`bootstrap/`、`application/`、`services/`、`CredentialStore`、`RemoteControlTransport`）并实现 Compact / Medium / Expanded / Large 四档响应式 UI。
+- **WP5**：重构 `apps/flutter/lib/`（`bootstrap/`、`application/`、`services/`、`CredentialStore`、`RemoteControlTransport`）并实现 Compact / Medium / Expanded 三档响应式 UI。
 - **WP6**：在 `apps/flutter/ios/` 接入 `PacketTunnel` Extension、`ZNetAppleControlKit`、App Group 四阶段配置事务、`NWPathMonitor`、Widget / Control Center / App Intents，并执行真机 M0/M2 量化门禁测试。
 
 ## WP6 本地记录（2026-12-22，IN_PROGRESS）

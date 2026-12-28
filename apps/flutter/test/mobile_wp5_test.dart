@@ -105,16 +105,14 @@ void main() {
             .width,
         width == 768 ? 72 : 212,
       );
-      expect(
-        find.byKey(const Key('inspector')),
-        width == 1366 ? findsOneWidget : findsNothing,
-      );
+      expect(find.text('实时概览'), findsNothing);
     }
     await t.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
     await t.sendKeyEvent(LogicalKeyboardKey.digit3);
     await t.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
     await t.pumpAndSettle();
     expect(calls.last.method, 'getConnections');
+    expect(find.text('实时概览'), findsNothing);
   });
   testWidgets('stream invalidates status and import flags process rules', (
     t,

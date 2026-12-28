@@ -3,7 +3,7 @@ import 'package:flutter/services.dart';
 
 import '../theme.dart';
 
-enum ShellWidth { compact, medium, expanded, large }
+enum ShellWidth { compact, medium, expanded }
 
 class ResponsiveShell extends StatelessWidget {
   const ResponsiveShell({
@@ -17,7 +17,6 @@ class ResponsiveShell extends StatelessWidget {
     required this.icons,
     required this.drawer,
     required this.content,
-    this.inspector,
   });
   final ValueChanged<int> select;
   final VoidCallback refresh;
@@ -28,7 +27,6 @@ class ResponsiveShell extends StatelessWidget {
   final List<IconData> icons;
   final Widget? Function(double) drawer;
   final Widget Function(bool, ZnetPalette) content;
-  final Widget? inspector;
   @override
   Widget build(BuildContext context) {
     final meta = {
@@ -67,8 +65,7 @@ class ResponsiveShell extends StatelessWidget {
               final layout = switch (size.maxWidth) {
                 < 600 => ShellWidth.compact,
                 < 900 => ShellWidth.medium,
-                < 1200 => ShellWidth.expanded,
-                _ => ShellWidth.large,
+                _ => ShellWidth.expanded,
               };
               final desktop = layout != ShellWidth.compact;
               return Scaffold(
@@ -100,8 +97,6 @@ class ResponsiveShell extends StatelessWidget {
                       else if (desktop)
                         sidebar(),
                       Expanded(child: content(desktop, palette)),
-                      if (layout == ShellWidth.large && inspector != null)
-                        inspector!,
                     ],
                   ),
                 ),

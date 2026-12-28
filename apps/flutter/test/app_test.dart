@@ -175,6 +175,28 @@ void main() {
     addTearDown(tester.view.resetDevicePixelRatio);
   }
 
+  testWidgets('宽屏组网和监控页在左侧导航外使用全部可用宽度', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1200, 900);
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(ZnetApp(client: MockDaemonClient()));
+    await tester.pumpAndSettle();
+
+    for (final page in ['组网与设备', '监控与连接']) {
+      final sidebar = find.byKey(const Key('sidebar'));
+      await tester.tap(find.descendant(of: sidebar, matching: find.text(page)));
+      await tester.pumpAndSettle();
+      final content = find.ancestor(
+        of: find.text(page).last,
+        matching: find.byType(SingleChildScrollView),
+      );
+      expect(tester.getRect(content).left, tester.getRect(sidebar).right);
+      expect(tester.getRect(content).right, 1200);
+      expect(find.text('实时概览'), findsNothing);
+    }
+    expect(find.text('实时总览'), findsOneWidget);
+  });
+
   group('开机启动', () {
     const off = AutoStartStatus(
       daemonInstallState: ServiceInstallState.installed,

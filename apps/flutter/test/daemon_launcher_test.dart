@@ -60,6 +60,69 @@ void main() {
     expect(script, contains('<key>ZNET_CONTROL_UID</key><string>501</string>'));
   });
 
+  test(
+    'helper upgrade keeps the service config even if defaults are newer',
+    () async {
+      if (Platform.isWindows) return;
+      final temp = await Directory.systemTemp.createTemp('znet-upgrade-');
+      addTearDown(() => temp.delete(recursive: true));
+      final source = File('${temp.path}/user.toml');
+      final target = File('${temp.path}/service.toml');
+      await source.writeAsString('auto_takeover = false');
+      await target.writeAsString('auto_takeover = true');
+      await target.setLastModified(DateTime.utc(2020));
+
+      Future<void> migrate({bool owned = false}) async {
+        final script = DaemonLauncher.macosHelperInstallScript(
+          'bin',
+          source.path,
+          migrateNewerConfig: owned,
+        );
+        final copy = script.substring(
+          script.indexOf(r'if [[ ! -f "$target_cfg"'),
+          script.indexOf(r'cat > "$plist"'),
+        );
+        final result = await Process.run('/bin/bash', [
+          '-c',
+          'set -eu\nsource_cfg="\$1"\ntarget_cfg="\$2"\nsource_dir="\$3"\n$copy',
+          'migrate',
+          source.path,
+          target.path,
+          temp.path,
+        ]);
+        expect(result.exitCode, 0, reason: result.stderr.toString());
+      }
+
+      await migrate();
+      expect(await target.readAsString(), 'auto_takeover = true');
+      await migrate(owned: true);
+      expect(await target.readAsString(), 'auto_takeover = false');
+      await target.delete();
+      await migrate();
+      expect(await target.readAsString(), 'auto_takeover = false');
+    },
+  );
+
+  test(
+    'Windows service upgrade only migrates newer config from an owned daemon',
+    () {
+      for (final owned in [true, false]) {
+        final script = DaemonLauncher.windowsServiceInstallScript(
+          'bin',
+          'cfg',
+          migrateNewerConfig: owned,
+        );
+        expect(
+          script,
+          contains(
+            r'if (-not (Test-Path -LiteralPath $target) -or ('
+            '\$$owned -and ',
+          ),
+        );
+      }
+    },
+  );
+
   test('Windows stop waits for the service and stops stray processes', () {
     final script = DaemonLauncher.windowsServiceStopScript();
     expect(script, contains("Invoke-Sc @('stop', 'ZNetDaemon')"));
@@ -254,6 +317,46 @@ void main() {
       expect(commands, ['pause-takeover', 'status']);
     },
   );
+
+  for (final phase in ['running', 'paused', 'restore-failed']) {
+    test('client update only reads external service status ($phase)', () async {
+      final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(server.close);
+      final commands = <String>[];
+      var current = phase;
+      server.listen((socket) async {
+        final line = await socket
+            .cast<List<int>>()
+            .transform(utf8.decoder)
+            .transform(const LineSplitter())
+            .first;
+        final cmd = jsonDecode(line)['cmd'] as String;
+        commands.add(cmd);
+        if (cmd != 'status') current = 'paused';
+        socket.writeln(
+          jsonEncode({
+            'ok': true,
+            'data': {
+              'phase': current,
+              'takeover': current == 'running',
+            },
+          }),
+        );
+        await socket.close();
+      });
+      final launcher = DaemonLauncher(
+        endpoint: 'tcp://127.0.0.1:${server.port}',
+      );
+      final update = launcher.shutdownGracefully(forUpdate: true);
+      if (phase == 'restore-failed') {
+        await expectLater(update, throwsA(isA<DaemonException>()));
+      } else {
+        await update;
+      }
+      expect(commands, ['status']);
+      expect(current, phase);
+    });
+  }
 
   test('external TCP daemon receives pause request on graceful exit', () async {
     final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);

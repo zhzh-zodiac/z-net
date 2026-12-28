@@ -43,7 +43,7 @@
 ```mermaid
 flowchart TB
     subgraph UI["apps/flutter（统一 UI 层，M1 完成桌面/移动解耦）"]
-        SHELL["DesktopShell / MobileShell（四档响应式）"]
+        SHELL["DesktopShell / MobileShell（三档响应式）"]
         CTRL["共享业务控制器（Tunnel / Profile / Connection / RemotePeer）"]
         SHELL --> CTRL
     end
@@ -307,7 +307,7 @@ apps/flutter/lib/
 
 - **移动端刷新纪律**：前台由 `EventChannel` 状态流 + 按页按需拉取驱动；进入后台立即停止 UI 轮询；回到前台重新核对隧道状态、配置代际与最新快照。
 
-### 7.2 四档响应式布局与 iPadOS 规范
+### 7.2 三档响应式布局与 iPadOS 规范
 
 延续 [`UI-DESIGN.md`](../UI-DESIGN.md) 的「精密网络仪器」视觉规范（`#0B0E14` / `#141923` / `#10B981` / `tabular-nums`）：
 
@@ -315,8 +315,7 @@ apps/flutter/lib/
 | --- | --- | --- |
 | `< 600 dp`（Compact） | iPhone、iPad Slide Over / 1/3 Split View、Android 手机 | 底部 4 Tab（控制台 / 组网 / 连接 / 设置）+ 单栏 `Navigator` + 底部抽屉 |
 | `600 – 899 dp`（Medium） | iPad 竖屏 / 1/2 Split View、Android 折叠屏/小平板 | 左侧紧凑 `NavigationRail`（72px）+ 主内容区 |
-| `900 – 1199 dp`（Expanded） | iPad 横屏、Stage Manager 标准窗、Android 大平板 | 左侧 212px 导航栏 + 主内容区 + 右侧详情面板 |
-| `≥ 1200 dp`（Large） | iPad Pro 横屏 / 外接显示器、macOS / Windows 桌面 | 三栏（导航 + 列表/拓扑 + 常驻 Inspector 面板与远程管理台） |
+| `≥ 900 dp`（Expanded） | iPad 横屏、Stage Manager 标准窗、Android 大平板、外接显示器、macOS / Windows 桌面 | 左侧 212px 导航栏 + 主内容区，详情按需展开 |
 
 - **iPadOS V1 明确边界**：保持 `UIApplicationSupportsMultipleScenes = false`（单 Scene、单 FlutterEngine），**完整支持 Split View、Slide Over、Stage Manager 动态窗口缩放与键鼠快捷键**（`⌘1–4`、`⌘K`、`⌘F`、`⌘R`、`⌘,`、Pointer Hover、右键菜单、拖拽导入配置）；多独立窗口（多 Scene）作为 V2 专项。
 - **Apple 原生系统入口**（基于 `ZNetAppleControlKit`，零 Flutter Engine）：
@@ -400,7 +399,7 @@ crates/
 - 验收：真机 24 小时连跑、100 次 Wi-Fi/5G 切换、100 次启停、划掉 Host App 持续运行、`hybrid` 峰值 ≤ 40 MiB。
 
 ### M3：Flutter 响应式多端 UI 与 Apple 原生入口（第 9–11 周）
-- 落地四档响应式布局（iPhone 4 Tab + iPadOS 三栏/分屏/Stage Manager/外接屏/键鼠快捷键）；
+- 落地三档响应式布局（iPhone 4 Tab + iPadOS 双栏/分屏/Stage Manager/外接屏/键鼠快捷键）；
 - 接入移动端订阅、场景编辑、`metrics.sqlite` 历史流量与远程节点管理台；
 - 落地 App Intents / Shortcuts、Widget、Control Center 开关（iOS 18+）与 On-Demand Rules。
 
