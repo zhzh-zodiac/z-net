@@ -20,6 +20,8 @@ use std::sync::{Arc, RwLock};
 mod linux_mode;
 #[cfg(target_os = "macos")]
 mod macos_mode;
+#[cfg(any(windows, target_os = "macos"))]
+mod recovery;
 mod tun_common;
 mod tun_runner;
 mod underlay;
@@ -61,6 +63,8 @@ znetd - z-net 常驻守护进程
   --dry-run            只做配置校验与运行期装配，不需要 root，不改系统路由 / DNS
   --service            作为系统服务运行
   --socket <path>      覆盖本地控制地址（Unix socket 或 tcp://127.0.0.1:port）
+  --check-config <path>  只读校验配置并返回版本和升级摘要
+  --recover-network     独占恢复已确认归属的桌面网络改动
   --web-listen <addr>  开启内嵌只读 Web 监控面板（例如 127.0.0.1:17780 或 EasyTier 虚拟 IP）
   -h, --help           显示本帮助
 ";
@@ -123,12 +127,24 @@ fn main() {
         );
         return;
     }
-    #[cfg(target_os = "macos")]
-    if std::env::args()
-        .skip(1)
-        .eq(["--restore-macos-dns".to_owned()])
+    if std::env::args().len() == 3 && std::env::args().nth(1).as_deref() == Some("--check-config") {
+        let path = PathBuf::from(std::env::args_os().nth(2).unwrap());
+        match znet_daemon::handoff::check_file(&path) {
+            Ok(data) => println!("{data}"),
+            Err(_) => {
+                eprintln!("znetd: configuration preflight failed");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    #[cfg(any(target_os = "macos", windows))]
+    if std::env::args().len() == 2
+        && std::env::args().nth(1).is_some_and(|v| {
+            v == "--recover-network" || (cfg!(target_os = "macos") && v == "--restore-macos-dns")
+        })
     {
-        if let Err(err) = znet_platform::macos::reset::restore_and_verify_dns() {
+        if let Err(err) = recover_offline() {
             eprintln!("znetd: {err}");
             std::process::exit(1);
         }
@@ -160,6 +176,21 @@ fn main() {
         eprintln!("znetd: {err}");
         std::process::exit(1);
     }
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn recover_offline() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let _owner = znet_daemon::server::exclusive_file_lock(std::path::Path::new(
+        "/var/run/znetd.instance.lock",
+    ))
+    .map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    let _owner = znet_platform::windows::daemon_instance().map_err(|e| e.to_string())?;
+    recovery::recover()?;
+    #[cfg(target_os = "macos")]
+    znet_platform::macos::reset::restore_and_verify_dns()?;
+    Ok(())
 }
 
 fn run_with_runtime(args: Args) -> Result<(), String> {
@@ -255,6 +286,13 @@ where
 }
 
 async fn run(args: Args) -> Result<(), String> {
+    // Already holding the machine lease. Recovery must work with damaged TOML or a missing driver.
+    #[cfg(any(windows, target_os = "macos"))]
+    let recovery_error = if args.dry_run {
+        None
+    } else {
+        recovery::recover().err()
+    };
     let (config, converted_from_gbk) =
         ZnetConfig::load_validated_and_normalize_encoding(&args.config)
             .map_err(|err| format!("config {}: {err}", args.config.display()))?;
@@ -485,7 +523,7 @@ async fn run(args: Args) -> Result<(), String> {
     let outbounds = config
         .outbounds()
         .map_err(|err| format!("outbounds: {err}"))?;
-    let state = DaemonState::new()
+    let mut state = DaemonState::new()
         .with_control_socket(socket.clone())
         .with_overlay_slot(overlay_slot)
         .with_config_path(args.config.clone())
@@ -495,7 +533,21 @@ async fn run(args: Args) -> Result<(), String> {
         .with_scenes(config.scenes());
     // 首次启动默认不接管：只有配置里显式写 `auto_takeover = true`（用户上次
     // 打开过总开关）才进入接管循环，否则 daemon 停在 Paused 等用户操作。
-    state.set_takeover_desired(config.daemon.auto_takeover);
+    state.launch_mode = if args.dry_run {
+        "dry-run"
+    } else if args.service {
+        "service"
+    } else {
+        "standalone"
+    };
+    let desired = state
+        .startup_intent(&config)
+        .map_err(|e| format!("upgrade handoff: {e}"))?;
+    state.set_takeover_desired(desired);
+    #[cfg(any(windows, target_os = "macos"))]
+    if let Some(err) = recovery_error {
+        state.retain_failed_restore(err, Box::new(recovery::recover));
+    }
     if let Some(default_exit) = config.default_exit() {
         state
             .set_exit(&default_exit)
@@ -547,6 +599,20 @@ async fn run(args: Args) -> Result<(), String> {
         metrics_store,
     )));
     let state = Arc::new(state);
+    if !args.service && std::env::var("ZNET_DESKTOP_OWNER_STDIN").as_deref() == Ok("1") {
+        let owner = Arc::downgrade(&state);
+        std::thread::Builder::new()
+            .name("desktop-owner".into())
+            .spawn(move || {
+                // Only a daemon launched with an owned pipe participates. The OS closes
+                // the last writer when the UI dies, including forced process termination.
+                let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+                if let Some(state) = owner.upgrade() {
+                    state.set_phase(Phase::Stopping);
+                }
+            })
+            .map_err(|e| e.to_string())?;
+    }
     let _subscription_refresh = ExitServerTask(tokio::spawn(
         znet_daemon::subscriptions::scheduled_refresh(Arc::clone(&state)),
     ));
@@ -586,8 +652,66 @@ async fn run(args: Args) -> Result<(), String> {
             );
         }
     }
+    // A non-privileged desktop still needs read-only interface discovery
+    // for editing local lines and validating sync mappings before installation.
+    let link_watch = {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let mut was_active = false;
+            let mut revision = None;
+            loop {
+                if state.phase() == Phase::Stopping {
+                    break;
+                }
+                let active = state.runtime().is_some_and(|r| {
+                    znet_daemon::desktop_links::configured(r.config())
+                        .next()
+                        .is_some()
+                });
+                if active || was_active {
+                    let epoch = (
+                        state.epoch(),
+                        state
+                            .link_revision
+                            .load(std::sync::atomic::Ordering::Acquire),
+                    );
+                    let rows = if active {
+                        match tokio::task::spawn_blocking(znet_daemon::desktop_links::discover)
+                            .await
+                        {
+                            Ok(Ok(rows)) => rows,
+                            _ => Vec::new(),
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    if epoch
+                        == (
+                            state.epoch(),
+                            state
+                                .link_revision
+                                .load(std::sync::atomic::Ordering::Acquire),
+                        )
+                    {
+                        // A scene edit changes epoch but does not invalidate an
+                        // unchanged physical path or its in-flight DNS queries.
+                        state.refresh_links(rows, revision != Some(epoch.1));
+                        revision = Some(epoch.1);
+                        was_active = active;
+                    }
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {},
+                    _ = state.links_changed.notified() => {},
+                }
+            }
+        })
+    };
     if args.dry_run {
-        return dry_run(config, runtime, state, socket, server).await;
+        let outcome = dry_run(config, runtime, state, socket, server).await;
+        link_watch.abort();
+        let _ = link_watch.await;
+        return outcome;
     }
     state.set_network_reset_hook(Arc::new(|| {
         let mut runner = znet_platform::SystemRunner;
@@ -626,6 +750,8 @@ async fn run(args: Args) -> Result<(), String> {
     .await;
     supervisor_stop.store(true, std::sync::atomic::Ordering::Release);
     shutdown_state.set_phase(Phase::Stopping);
+    link_watch.abort();
+    let _ = link_watch.await;
     supervisor_notify.notify_one();
     let supervisor_result = supervisor.await;
     let metrics_state = Arc::clone(&shutdown_state);
@@ -872,6 +998,7 @@ async fn supervise_overlay(
             }
         };
         if reconcile {
+            state.invalidate_overlay_session();
             remote.stop(&state, None).await;
             remote_vip = None;
             let target = (generation, network.clone(), egress.clone());
@@ -945,7 +1072,6 @@ async fn supervise_overlay(
             live_vip = (!network.dhcp).then_some(network.virtual_ipv4);
             speedtest_vip = live_vip;
             state.set_overlay_status(true, None);
-            refresh_overlay_transport(&state, &provider, &overlay_os, live_vip);
             force_reprobe = true;
         }
 
@@ -958,22 +1084,18 @@ async fn supervise_overlay(
                         Ok(vip) => {
                             speedtest_vip =
                                 vip.or_else(|| (!network.dhcp).then_some(network.virtual_ipv4));
+                            live_vip = speedtest_vip;
                             if let Some(vip) = vip {
-                                live_vip = Some(vip);
                                 state.set_live_virtual_ipv4(vip);
                             }
                         }
                         Err(err) => eprintln!("znetd: warning: EasyTier VIP query failed: {err}"),
                     }
-                    refresh_overlay_transport(&state, &provider, &overlay_os, live_vip);
                     state.update_overlay_snapshot(peers, routes);
                 }
                 // 查询失败不代表子进程已死（例如 RPC 门户刚好在重启），
                 // 保留运行态等下一轮，避免把一次抖动误报成「覆盖网挂了」。
                 Err(err) => {
-                    if force_reprobe {
-                        refresh_overlay_transport(&state, &provider, &overlay_os, live_vip);
-                    }
                     eprintln!("znetd: warning: EasyTier snapshot failed: {err}");
                 }
             }
@@ -981,20 +1103,27 @@ async fn supervise_overlay(
         if should_stop() {
             break;
         }
+        let ready = refresh_overlay_transport(&state, &provider, &overlay_os, live_vip);
+        let usable_vip = live_vip.filter(|_| ready);
         remote
-            .reconcile(&state, remote_vip, provider.data_plane().is_none())
+            .reconcile(
+                &state,
+                remote_vip.filter(|_| ready),
+                provider.data_plane().is_none(),
+            )
             .await;
         reconcile_speedtest_and_exits(
             &state,
             &mut speedtest,
             &mut exit_servers,
             &provider,
-            speedtest_vip,
-            live_vip,
+            speedtest_vip.filter(|_| ready),
+            usable_vip,
         )
         .await;
     }
 
+    state.invalidate_overlay_session();
     remote.stop(&state, None).await;
     speedtest.stop(&state).await;
     exit_servers.stop(&state).await;
@@ -1067,24 +1196,17 @@ fn active_tun_index(ip: std::net::Ipv4Addr) -> Option<std::num::NonZeroU32> {
         }
     }
     #[cfg(target_os = "macos")]
+    if !znet_platform::active_ipv4_interfaces()
+        .iter()
+        .any(|(name, i, addr)| {
+            *addr == ip && *i == index && (name.starts_with("utun") || name.starts_with("tun"))
+        })
     {
-        let out = std::process::Command::new("/sbin/ifconfig")
-            .arg("-u")
-            .arg("-a")
-            .output()
-            .ok()?;
-        let mut tun = false;
-        let found = String::from_utf8_lossy(&out.stdout).lines().any(|line| {
-            if !line.starts_with(char::is_whitespace) {
-                tun = line.starts_with("utun") || line.starts_with("tun");
-            }
-            let mut words = line.split_whitespace();
-            tun && words.next() == Some("inet")
-                && words.next().and_then(|s| s.parse().ok()) == Some(ip)
-        });
-        if !found {
-            return None;
-        }
+        return None;
+    }
+    #[cfg(windows)]
+    if !znet_platform::windows::is_active_tunnel(index.get()) {
+        return None;
     }
     Some(index)
 }
@@ -1204,23 +1326,31 @@ fn refresh_overlay_transport(
     provider: &Arc<dyn EasyTierProvider>,
     overlay_os: &Arc<OverlayOsTransport>,
     live_vip: Option<ipnet::IpNet>,
-) {
+) -> bool {
     if let Some(plane) = provider.data_plane() {
         state.set_overlay_transport(Some(
             Arc::new(OverlayTransport::new(plane)) as Arc<dyn Transport>
         ));
-        return;
+        return true;
     }
-    // 双 TUN 解耦模式：把 OverlayOsTransport 强绑定到 EasyTier 原生 TUN 接口索引，
-    // 未就绪或断线时传 None 触发防环路拦截。
+    // Authorize listeners and the transport using the same device lookup.
+    // A second unqualified lookup can select an overlapping LAN during a switch.
+    let desktop = provider.requires_physical_underlay();
     let binding = live_vip
         .and_then(|net| match net.addr() {
-            std::net::IpAddr::V4(v4) => znet_platform::find_interface_index_by_ipv4(v4),
-            std::net::IpAddr::V6(_) => None,
+            IpAddr::V4(v4) if desktop && state.remote_snapshot_valid() => active_tun_index(v4),
+            IpAddr::V4(v4) if !desktop => znet_platform::find_interface_index_by_ipv4(v4),
+            _ => None,
         })
         .map(znet_transport::InterfaceBinding::Index);
+    let ready = !desktop || binding.is_some();
     overlay_os.update_interface(binding);
-    state.set_overlay_transport(Some(Arc::clone(overlay_os) as Arc<dyn Transport>));
+    if ready {
+        state.set_overlay_transport(Some(Arc::clone(overlay_os) as Arc<dyn Transport>));
+    } else if state.overlay_transport().is_some() {
+        state.set_overlay_transport(None);
+    }
+    ready
 }
 
 enum ExitListener {
@@ -1582,10 +1712,10 @@ impl ExitServerManager {
             self.runtime = Some(runtime.clone());
             self.dns = dns;
         }
-        let Some(vip) = live_vip
-            .map(|net| net.addr())
-            .or_else(|| (!network.dhcp).then(|| network.virtual_ipv4.addr()))
-        else {
+        let Some(vip) = live_vip.map(|net| net.addr()).or_else(|| {
+            (!provider.requires_physical_underlay() && !network.dhcp)
+                .then(|| network.virtual_ipv4.addr())
+        }) else {
             self.remove_stale(&HashMap::new()).await;
             self.active.write().unwrap().clear();
             state.set_shared_exit_status(Vec::new(), false, None);
@@ -1976,6 +2106,17 @@ async fn dry_run(
             result.map_err(|err| format!("control server: {err}"))
         }
         _ = shutdown_signal() => {
+            state.set_phase(Phase::Stopped);
+            Ok(())
+        }
+        // The owner pipe and the control shutdown request both set Stopping.
+        // Keep serving until the response has had a chance to flush.
+        _ = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if state.phase() == Phase::Stopping { break; }
+            }
+        } => {
             state.set_phase(Phase::Stopped);
             Ok(())
         }
@@ -2601,6 +2742,43 @@ type = "direct"
             .iter()
             .map(|entry| entry.exit.port)
             .collect()
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[tokio::test]
+    async fn desktop_exits_wait_for_a_live_vip_and_withdraw_when_it_disappears() {
+        let provider: Arc<dyn EasyTierProvider> =
+            Arc::new(SubprocessEasyTierProvider::new("unused"));
+        let transport: Arc<dyn Transport> = Arc::new(OsTransport::new());
+        let port = free_loopback_port();
+        let state = speedtest_test_state(&transport, port, true);
+        let vip = "127.0.0.1/32".parse::<ipnet::IpNet>().unwrap();
+        let overlay = Arc::new(OverlayOsTransport::new());
+        let mut exits = ExitServerManager::default();
+        state.set_overlay_status(true, None);
+        // A configured address found on loopback must not pass the TUN check.
+        assert!(!refresh_overlay_transport(
+            &state,
+            &provider,
+            &overlay,
+            Some(vip)
+        ));
+        assert!(state.overlay_transport().is_none());
+        // Inject the post-check address at the listener boundary. A real local
+        // socket verifies publication, withdrawal, and re-binding.
+        for live in [None, Some(vip), None, Some(vip), None] {
+            exits.reconcile(&state, &provider, live).await;
+            let addr = (std::net::Ipv4Addr::LOCALHOST, port);
+            if live.is_some() {
+                assert_eq!(advertised_ports(&exits), vec![port]);
+                assert!(tokio::net::TcpStream::connect(addr).await.is_ok());
+            } else {
+                assert!(exits.tasks.is_empty());
+                assert!(advertised_ports(&exits).is_empty());
+                assert!(state.status().shared_exit_status.is_empty());
+                assert!(std::net::TcpListener::bind(addr).is_ok());
+            }
+        }
     }
 
     #[tokio::test]

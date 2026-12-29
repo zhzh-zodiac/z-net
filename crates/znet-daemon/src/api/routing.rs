@@ -129,7 +129,25 @@ pub(super) fn list_outbounds(state: &DaemonState) -> Response {
                 .config()
                 .outbounds
                 .iter()
-                .map(outbound_view)
+                .map(|o| {
+                    let mut view = outbound_view(o);
+                    if let OutboundConfig::DirectInterface { interface_id, .. } = o {
+                        match runtime.links().get(interface_id) {
+                            Ok(p) => {
+                                view["interface"] = json!(p.interface);
+                                if p.interface.dns.is_empty() {
+                                    view["binding_error"] =
+                                        json!("该网卡没有可用 DNS，仅可访问真实 IPv4 地址");
+                                }
+                            }
+                            Err(_) => {
+                                view["binding_error"] =
+                                    json!("网卡不可用，线路已暂停。更换设备后请重新选择")
+                            }
+                        }
+                    }
+                    view
+                })
                 .chain(
                     runtime
                         .config()
@@ -324,7 +342,7 @@ pub(super) fn delete_outbound(state: &DaemonState, name: &str) -> Response {
             .iter()
             .position(|item| item.name() == name)
             .ok_or_else(|| NetError::Config(format!("unknown outbound {name:?}")))?;
-        if matches!(config.outbounds[index], OutboundConfig::Direct { .. }) {
+        if name == "direct" && matches!(config.outbounds[index], OutboundConfig::Direct { .. }) {
             return Err(NetError::Config(format!(
                 "cannot delete direct outbound {name:?}"
             )));
@@ -405,8 +423,15 @@ pub(super) fn delete_scene(state: &DaemonState, id: &str) -> Response {
 
 fn outbound_view(outbound: &OutboundConfig) -> Value {
     match outbound {
-        OutboundConfig::Direct { name, .. } => {
-            json!({"name": name, "type": "direct", "server": null, "peer": null, "port": null, "sni": null, "skip_cert_verify": false, "has_auth": false})
+        OutboundConfig::DirectInterface { name, interface_id } => {
+            json!({"name":name,"type":"direct-interface","interface_id":interface_id,"has_auth":false})
+        }
+        OutboundConfig::Direct {
+            name,
+            bind_interface,
+            ..
+        } => {
+            json!({"name": name, "type": "direct", "legacy_interface":bind_interface,"server": null, "peer": null, "port": null, "sni": null, "skip_cert_verify": false, "has_auth": false})
         }
         OutboundConfig::Socks5 {
             name,

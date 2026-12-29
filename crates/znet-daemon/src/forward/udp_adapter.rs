@@ -33,7 +33,8 @@ impl Line {
 
     pub fn supports_udp(&self) -> bool {
         match self {
-            Line::Direct { .. } | Line::OverlayDirect { .. } | Line::Socks5 { .. } => true,
+            Line::Direct { .. } | Line::Interface { .. } | Line::OverlayDirect { .. } => true,
+            Line::Socks5 { udp, .. } => *udp,
             Line::AnyTls { udp, .. }
             | Line::Shadowsocks { udp, .. }
             | Line::Trojan { udp, .. }
@@ -73,24 +74,40 @@ impl Line {
                     logical_dest,
                 }))
             }
-            Line::Direct {
-                transport,
-                resolver,
-            } => {
+            Line::Direct { .. } | Line::Interface { .. } => {
+                let (transport, resolver, path) = self.direct_path(target)?;
+                let generation = resolver.as_ref().map(|r| r.generation());
                 let resolved = resolve_direct(target, resolver.as_deref(), filter).await?;
+                if let Some(p) = path {
+                    p.check(resolved.ip())?;
+                }
+                if resolver.as_ref().map(|r| r.generation()) != generation {
+                    return Err(NetError::Dns(
+                        "network changed before direct UDP bind".into(),
+                    ));
+                }
                 let local = if resolved.is_ipv4() {
                     SocketAddr::from(([0; 4], 0))
                 } else {
                     SocketAddr::from(([0; 8], 0))
                 };
                 let inner = transport.bind_udp(Endpoint::direct(local)).await?;
+                if resolver.as_ref().map(|r| r.generation()) != generation {
+                    return Err(NetError::Dns(
+                        "network changed during direct UDP bind".into(),
+                    ));
+                }
                 Ok(Box::new(FixedRemoteDatagram {
                     inner,
                     remote: Endpoint::direct(resolved),
                     logical_dest,
                 }))
             }
+            Line::Socks5 { udp: false, .. } => {
+                Err(NetError::Unsupported("SOCKS5 UDP disabled".into()))
+            }
             Line::Socks5 {
+                udp: true,
                 transport,
                 proxy,
                 resolver,
@@ -532,6 +549,27 @@ impl UdpRegistration {
             .with_outbound(outbound);
         if let Some(sc) = scene {
             record = record.with_scene(sc);
+        }
+        self.registry.finish_routing(self.id, record)
+    }
+
+    pub fn finish_route(
+        &self,
+        route: Option<&crate::pipeline::SceneRoute>,
+        outbound: String,
+        member: String,
+        interface: Option<String>,
+    ) -> bool {
+        let mut record = ConnectionRecord::new(self.target.clone())
+            .with_protocol("udp")
+            .with_outbound(outbound);
+        record.member = Some(member);
+        record.interface = interface;
+        if let Some(route) = route {
+            record.scene = route.scene.clone();
+            record.process_name = route.process.clone();
+            record.rule = route.rule.clone();
+            record.domain = route.domain.clone();
         }
         self.registry.finish_routing(self.id, record)
     }

@@ -502,7 +502,12 @@ impl TcpRelay {
                 result = dial => result,
             };
             match result {
-                Ok(Ok((line_name, conn))) => {
+                Ok(Ok((line_name, member, conn))) => {
+                    let interface = router.path_description(
+                        &member,
+                        diagnostics.as_ref().map(|d| d.physical.as_ref()),
+                    );
+                    registry.record_path(id, member, interface);
                     let dial_ms = dial_started.elapsed().as_millis().min(u32::MAX as u128) as u32;
                     registry.set_dial_latency(id, dial_ms);
                     if let Some(metrics) = registry.metrics() {

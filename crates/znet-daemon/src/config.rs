@@ -530,6 +530,7 @@ impl ZnetConfig {
 
         self.dns.validate()?;
         self.bypass.validate()?;
+        crate::desktop_links::validate(self)?;
         self.sharing.validate(&names)?;
         self.daemon
             .validate_targets(&self.outbounds, &self.subscription_names(), &self.urltest)?;
@@ -934,7 +935,10 @@ pub enum TransportKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum OutboundConfig {
-    /// 直连（可绑定物理接口 + `no-resolve`）。
+    /// Strict desktop binding is a distinct tag. A legacy reader must refuse
+    /// it, even if it knows the old (advisory) bind_interface property.
+    DirectInterface { name: String, interface_id: String },
+    /// Automatic physical path. Legacy bind_interface values are advisory.
     Direct {
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1120,7 +1124,8 @@ impl OutboundConfig {
     /// 线路名。
     pub fn name(&self) -> &str {
         match self {
-            OutboundConfig::Direct { name, .. }
+            OutboundConfig::DirectInterface { name, .. }
+            | OutboundConfig::Direct { name, .. }
             | OutboundConfig::Socks5 { name, .. }
             | OutboundConfig::Http { name, .. }
             | OutboundConfig::AnyTls { name, .. }
@@ -1136,6 +1141,7 @@ impl OutboundConfig {
     /// 线路类型标签。
     pub fn kind(&self) -> &'static str {
         match self {
+            OutboundConfig::DirectInterface { .. } => "direct-interface",
             OutboundConfig::Direct { .. } => "direct",
             OutboundConfig::Socks5 { .. } => "socks5",
             OutboundConfig::Http { .. } => "http",
@@ -1152,7 +1158,7 @@ impl OutboundConfig {
     /// 是否经 EasyTier。
     pub fn is_overlay(&self) -> bool {
         match self {
-            OutboundConfig::Direct { .. } => false,
+            OutboundConfig::Direct { .. } | OutboundConfig::DirectInterface { .. } => false,
             OutboundConfig::Socks5 { transport, .. }
             | OutboundConfig::Http { transport, .. }
             | OutboundConfig::AnyTls { transport, .. }
@@ -1172,6 +1178,13 @@ impl OutboundConfig {
             return Err(NetError::Config("outbound name must not be empty".into()));
         }
         Ok(match self {
+            OutboundConfig::DirectInterface { name, interface_id } => {
+                Outbound::Direct(DirectOutbound {
+                    name: name.clone(),
+                    bind_interface: Some(interface_id.clone()),
+                    no_resolve: false,
+                })
+            }
             OutboundConfig::Direct {
                 name,
                 bind_interface,

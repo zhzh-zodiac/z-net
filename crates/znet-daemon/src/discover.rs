@@ -545,6 +545,8 @@ mod tests {
             dst_ip: None,
             scene: None,
             outbound: outbound.map(str::to_owned),
+            member: None,
+            interface: None,
             peer: None,
             process_name: process.map(str::to_owned),
             rule: None,

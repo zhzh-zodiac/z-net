@@ -166,6 +166,7 @@ pub(super) fn apply_net_join(
 fn disable_takeover_and_overlay(state: &DaemonState) -> Result<(), String> {
     state.set_takeover_desired(false);
     state.set_takeover_error(None);
+    state.abort_upgrade_for_reset().map_err(|e| e.to_string())?;
     if state.runtime().is_some() {
         state
             .update_config(None, |config| {
@@ -266,7 +267,7 @@ pub(super) async fn reset_network_async(state: std::sync::Arc<DaemonState>) -> R
     state.set_takeover_desired(false);
     let lifecycle = std::sync::Arc::clone(&state.takeover_lifecycle);
     let guard = match tokio::time::timeout(
-        std::time::Duration::from_secs(12),
+        std::time::Duration::from_secs(45),
         lifecycle.lock_owned(),
     )
     .await

@@ -310,7 +310,9 @@ fn sanitize_outbound(outbound: &OutboundConfig) -> Option<OutboundConfig> {
         | OutboundConfig::Vless { .. }
         | OutboundConfig::Hysteria2 { .. } => None,
         // 物理承载的 SOCKS5 / HTTP 是本机私有出口，快照里同样不出现。
-        OutboundConfig::Socks5 { .. } | OutboundConfig::Http { .. } => None,
+        OutboundConfig::DirectInterface { .. }
+        | OutboundConfig::Socks5 { .. }
+        | OutboundConfig::Http { .. } => None,
     }
 }
 

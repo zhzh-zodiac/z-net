@@ -6,6 +6,8 @@
 //! 3. 每轮接管创建 Wintun 适配器、下发 IP/MTU/路由/NRPT，暂停时有序关闭并还原；
 //! 4. 周期巡检物理网卡变化（热刷新 `IP_UNICAST_IF` 与物理 DNS）以及 Wintun 关键接管路由丢失自愈。
 
+mod restore;
+pub(crate) use restore::restore_desktop;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,8 +25,8 @@ use znet_platform::windows::{
     WindowsRoutePlan, WindowsTakeoverPlan, WintunDevice,
 };
 use znet_platform::{
-    ipv4_bypass_cidrs, CommandExecutor, CommandPair, CommandRunner, NetworkMonitor, SystemCommand,
-    SystemExecutor, SystemRunner, Takeover, MAX_PACKET_LEN,
+    CommandExecutor, CommandPair, CommandRunner, NetworkMonitor, SystemExecutor, SystemRunner,
+    MAX_PACKET_LEN,
 };
 
 use super::tun_common::{proxy_virtual_routes, FAKE_DNS_IP, PROXY_TUN_IPV4, PROXY_TUN_PREFIX};
@@ -43,7 +45,6 @@ impl PacketWriter for WintunWriter {
 pub(super) struct WindowsBackend {
     active_wintun_index: RwLock<Option<u32>>,
     active_route_pairs: RwLock<Vec<CommandPair>>,
-    active_dns: RwLock<Option<WindowsDnsPlan>>,
 }
 
 impl WindowsBackend {
@@ -51,24 +52,18 @@ impl WindowsBackend {
         Self {
             active_wintun_index: RwLock::new(None),
             active_route_pairs: RwLock::new(Vec::new()),
-            active_dns: RwLock::new(None),
         }
     }
 }
 
-fn windows_restore(
-    mut takeover: Takeover,
-    tun: Arc<WintunDevice>,
-) -> impl FnMut() -> Result<(), String> {
+fn windows_restore(tun: Arc<WintunDevice>) -> impl FnMut() -> Result<(), String> {
     let mut tun = Some(tun);
     move || {
         // Stop the reader, but keep the adapter available for address/route retries.
         if let Some(tun) = &tun {
             tun.close();
         }
-        takeover
-            .restore(&mut SystemRunner)
-            .map_err(|err| format!("Windows restore: {err}"))?;
+        restore_desktop()?;
         tun.take();
         Ok(())
     }
@@ -98,8 +93,6 @@ impl PlatformBackend for WindowsBackend {
                 dll.display()
             ));
         }
-        let mut runner = SystemRunner;
-        let _ = runner.run(&cleanup_managed_nrpt());
         Ok(None)
     }
 
@@ -109,9 +102,17 @@ impl PlatformBackend for WindowsBackend {
         let index = NonZeroU32::new(physical.index)?;
         let dns_upstreams = physical_dns_upstreams(index.get());
         Some(PhysicalEndpoint {
+            address: znet_platform::windows::probe_adapter_snapshot(index.get())
+                .ok()
+                .and_then(|s| s.address)
+                .map(|(ip, _)| ip.into()),
             name: physical.name,
             index: Some(index),
-            gateway: None,
+            gateway: znet_platform::windows::physical_adapters()
+                .ok()?
+                .into_iter()
+                .find(|a| a.index == index.get())?
+                .gateway,
             dns_upstreams,
         })
     }
@@ -131,7 +132,11 @@ impl PlatformBackend for WindowsBackend {
         );
 
         let mut runner = SystemRunner;
-        let _ = runner.run(&cleanup_managed_nrpt());
+        runner
+            .run(&cleanup_managed_nrpt())
+            .map_err(|e| e.to_string())?;
+        let mut journal =
+            crate::recovery::Journal::<restore::Saved>::begin(&crate::recovery::path()?)?;
 
         let tun = Arc::new(
             WintunDevice::open("znet0", "z-net", None)
@@ -155,39 +160,52 @@ impl PlatformBackend for WindowsBackend {
         // EasyTier 虚拟网与对端子网由 EasyTier 原生 TUN 自行维护。
         let routes = WindowsRoutePlan::build(
             index,
-            proxy_virtual_routes(&config.dns),
+            // Assigning the address creates its connected route. It is not
+            // an independent resource to add or delete via netsh.
+            proxy_virtual_routes(&config.dns)
+                .into_iter()
+                .filter(|net| net.to_string() != super::tun_common::PROXY_TUN_NET),
             std::iter::empty::<IpNet>(),
             config.daemon.capture_internet,
         )
         .map_err(|e| format!("Windows route plan: {e}"))?;
-        let route_pairs = routes.pairs();
         let dns = if config.dns.enabled {
             Some(
                 WindowsDnsPlan::new(".", vec![IpAddr::V4(FAKE_DNS_IP)], None, dns_snapshot)
-                    .map_err(|e| format!("Windows DNS plan: {e}"))?,
+                    .map_err(|e| format!("Windows DNS plan: {e}"))?
+                    .for_session(&journal.session),
             )
         } else {
             None
         };
         if config.daemon.capture_internet {
             if let Some(physical_index) = physical.index.map(NonZeroU32::get) {
-                if let Some(gateway) = physical
-                    .gateway
-                    .or_else(|| physical_gateway(physical_index))
-                {
+                if let Some(gateway) = physical.gateway {
                     let output = windows_ipv4_route_table(&AtomicBool::new(false))
                         .map_err(|e| format!("read Windows IPv4 route table: {e}"))?;
                     let existing = parse_windows_route_prefixes(&output, physical_index);
                     pairs.extend(
-                        ipv4_bypass_cidrs(&physical.dns_upstreams, &config.network.peers)
-                            .into_iter()
-                            .filter(|cidr| !existing.contains(cidr))
-                            .map(|cidr| windows_gateway_bypass_pair(cidr, physical_index, gateway)),
+                        znet_daemon::desktop_links::gateway_bypasses(
+                            config,
+                            &physical.dns_upstreams,
+                        )
+                        .into_iter()
+                        .filter(|cidr| !existing.contains(cidr))
+                        .map(|cidr| windows_gateway_bypass_pair(cidr, physical_index, gateway)),
                     );
                 }
             }
         }
-        pairs.extend(WindowsTakeoverPlan::new(routes, dns.clone()).pairs());
+        pairs.extend(WindowsTakeoverPlan::new(routes, dns).pairs());
+
+        restore::prepare(
+            &mut journal,
+            index,
+            physical.index.ok_or("no physical index")?.get(),
+            u32::from(config.daemon.mtu),
+            config.dns.enabled,
+            &pairs,
+        )?;
 
         // 先起读线程再下发捕获路由与 DNS，尽量压缩接管瞬间的黑洞窗口。
         let (tx, rx) = mpsc::channel::<Result<Vec<u8>, String>>(256);
@@ -209,17 +227,21 @@ impl PlatformBackend for WindowsBackend {
             }
         });
 
-        let mut takeover = Takeover::default();
-        if let Err(err) = takeover.apply_pairs(&pairs, &mut runner) {
-            tun.close();
-            let message = format!("Windows takeover: {err}");
-            if !takeover.is_empty() {
-                state.retain_failed_restore(
-                    message.clone(),
-                    Box::new(windows_restore(takeover, tun)),
-                );
+        let applied = pairs
+            .iter()
+            .try_for_each(|pair| {
+                if !state.takeover_requested() || state.phase() == znet_daemon::Phase::Stopping {
+                    return Err("takeover cancelled".to_owned());
+                }
+                runner.run(&pair.apply).map_err(|e| e.to_string())
+            })
+            .and_then(|_| restore::verify(&journal));
+        if let Err(err) = applied {
+            let mut restore = windows_restore(tun);
+            if let Err(failure) = restore() {
+                state.retain_failed_restore(failure, Box::new(restore));
             }
-            return Err(message);
+            return Err(format!("Windows takeover: {err}"));
         }
         *self
             .active_wintun_index
@@ -228,11 +250,16 @@ impl PlatformBackend for WindowsBackend {
         *self
             .active_route_pairs
             .write()
-            .unwrap_or_else(|e| e.into_inner()) = route_pairs;
-        *self.active_dns.write().unwrap_or_else(|e| e.into_inner()) = dns;
+            .unwrap_or_else(|e| e.into_inner()) = pairs
+            .into_iter()
+            .filter(|pair| {
+                pair.apply.program == "netsh"
+                    && pair.apply.args.get(3).is_some_and(|arg| arg == "route")
+            })
+            .collect();
         println!("tun          znet0 (index {index})");
 
-        let restore = windows_restore(takeover, Arc::clone(&tun));
+        let restore = windows_restore(Arc::clone(&tun));
         Ok(TakeoverSession::new(
             "znet0".to_owned(),
             Arc::new(WintunWriter(tun)),
@@ -246,28 +273,33 @@ impl PlatformBackend for WindowsBackend {
     fn check_and_heal(
         &self,
         _tun_name: &str,
-        config: &ZnetConfig,
+        _config: &ZnetConfig,
         active_physical: Option<&PhysicalEndpoint>,
         stop: &AtomicBool,
     ) -> HealthCheck {
         if stop.load(Ordering::Acquire) {
             return HealthCheck::Healthy;
         }
-        let repair = |cmd: &SystemCommand| {
-            SystemExecutor.run_cancellable(&cmd.program, &cmd.args, Duration::from_secs(10), stop)
-        };
-        // 1) 物理网卡变化时热刷新 IP_UNICAST_IF 与上游物理 DNS，不断开 Wintun。
-        if let Some(latest) = self.probe_physical() {
-            let changed = match active_physical {
-                Some(prev) => prev.index != latest.index || prev.name != latest.name,
-                None => true,
-            };
-            if changed {
-                return HealthCheck::PhysicalRefreshed(latest);
+        match self.probe_physical() {
+            Some(ep)
+                if active_physical.is_none_or(|prev| {
+                    prev.index != ep.index || prev.name != ep.name || prev.gateway != ep.gateway
+                }) =>
+            {
+                return HealthCheck::NeedReapply {
+                    reason: "physical route changed".into(),
+                    next_physical: Some(ep),
+                }
             }
+            Some(ep) if active_physical != Some(&ep) => return HealthCheck::PhysicalRefreshed(ep),
+            None => {
+                return HealthCheck::NeedReapply {
+                    reason: "physical route offline".into(),
+                    next_physical: None,
+                }
+            }
+            _ => {}
         }
-
-        // 2) 检查 Wintun 关键接管路由是否丢失，缺失则自动补回。
         let Some(wintun_index) = *self
             .active_wintun_index
             .read()
@@ -275,88 +307,59 @@ impl PlatformBackend for WindowsBackend {
         else {
             return HealthCheck::Healthy;
         };
-        let missing = check_missing_windows_routes(
-            stop,
-            wintun_index,
-            config.dns.enabled,
-            config.daemon.capture_internet,
-        );
-        let mut healed = Vec::new();
-        let mut mismatches = Vec::new();
-        let mut unverified = None;
-        if !missing.is_empty() {
-            let pairs = self
-                .active_route_pairs
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            for pair in &pairs {
-                if stop.load(Ordering::Acquire) {
-                    return HealthCheck::Healthy;
-                }
-                let _ = repair(&pair.apply);
-            }
-            let remaining = check_missing_windows_routes(
-                stop,
-                wintun_index,
-                config.dns.enabled,
-                config.daemon.capture_internet,
-            );
-            if remaining.is_empty() {
-                healed.push(format!(
-                    "restored Windows routes {missing:?} on index {wintun_index}"
-                ));
-            } else {
-                mismatches.push(format!("Windows routes still mismatched after repair on index {wintun_index}: {remaining:?}"));
-            }
+        match restore::inspect(wintun_index, stop) {
+            Ok(missing) if missing.is_empty() => HealthCheck::Healthy,
+            Ok(_) => HealthCheck::RepairNeeded,
+            Err(err) => HealthCheck::Unverified(err),
         }
-        let dns = self
-            .active_dns
+    }
+
+    // The adapter plan and its rollback record both require the primary GUID,
+    // even when the profile only captures DNS and the virtual subnets.
+    fn requires_physical(&self, _config: &ZnetConfig) -> bool {
+        true
+    }
+
+    fn repair_missing(&self, valid: &dyn Fn() -> bool) -> HealthCheck {
+        let Some(index) = *self
+            .active_wintun_index
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+        else {
+            return HealthCheck::Unverified("Wintun offline".into());
+        };
+        let pairs = self
+            .active_route_pairs
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        if let Some(plan) = dns {
-            match windows_dns_health(wintun_index, stop) {
-                Ok((true, true, true)) => {}
-                Ok((nrpt_ok, managed_ok, adapter_ok)) => {
-                    let pairs = plan.pairs();
-                    // Repair only z-net's own rule and adapter. The takeover journal
-                    // already holds the original adapter DNS settings for rollback.
-                    if stop.load(Ordering::Acquire) {
-                        return HealthCheck::Healthy;
-                    }
-                    if !managed_ok
-                        && pairs[0]
-                            .restore
-                            .as_ref()
-                            .is_some_and(|cmd| repair(cmd).is_ok())
-                    {
-                        let _ = repair(&pairs[0].apply);
-                    }
-                    if !adapter_ok {
-                        let _ = repair(&pairs[1].apply);
-                    }
-                    let msg = format!("Windows DNS drift on index {wintun_index} (effective NRPT .: {nrpt_ok}, z-net rule: {managed_ok}, adapter: {adapter_ok})");
-                    if matches!(
-                        windows_dns_health(wintun_index, stop),
-                        Ok((true, true, true))
-                    ) {
-                        healed.push(msg);
-                    } else {
-                        mismatches.push(format!("{msg}; repair could not be verified"));
-                    }
-                }
-                Err(error) => unverified = Some(error),
+        let stop = AtomicBool::new(false);
+        let mut repaired = 0;
+        loop {
+            if !valid() {
+                return HealthCheck::Unverified("cancelled".into());
             }
-        }
-        if !mismatches.is_empty() {
-            HealthCheck::Mismatch(mismatches.join("; "))
-        } else if !healed.is_empty() {
-            HealthCheck::Healed(healed.join("; "))
-        } else if let Some(reason) = unverified {
-            HealthCheck::Unverified(reason)
-        } else {
-            HealthCheck::Healthy
+            let missing = match restore::inspect(index, &stop) {
+                Ok(missing) => missing,
+                Err(e) => return HealthCheck::Unverified(e),
+            };
+            let Some((iface, prefix)) = missing.first() else {
+                return HealthCheck::Healed(format!("verified {repaired} repaired Windows routes"));
+            };
+            let Some(pair) = pairs.iter().find(|pair| {
+                let args = &pair.apply.args;
+                args.iter().any(|a| a == &format!("interface={iface}"))
+                    && args.iter().any(|a| a == &format!("prefix={prefix}"))
+            }) else {
+                return HealthCheck::Mismatch("no matching route in the active takeover".into());
+            };
+            if repaired >= pairs.len() || !valid() {
+                return HealthCheck::Unverified("route restoration cancelled or unverified".into());
+            }
+            if let Err(e) = SystemRunner.run(&pair.apply) {
+                return HealthCheck::Mismatch(e.to_string());
+            }
+            repaired += 1;
         }
     }
 }
@@ -378,56 +381,6 @@ fn health_powershell(
     )
 }
 
-fn windows_dns_health(index: u32, stop: &AtomicBool) -> Result<(bool, bool, bool), String> {
-    if stop.load(Ordering::Acquire) {
-        return Err("cancelled".into());
-    }
-    let adapter = znet_platform::windows::probe_adapter_snapshot(index)
-        .map_err(|error| format!("read Wintun DNS on index {index}: {error}"))?;
-    let script = "$ErrorActionPreference = 'Stop';         $effective = Get-DnsClientNrptPolicy -Effective | Where-Object { $_.Namespace -contains '.' };         $managed = Get-DnsClientNrptRule | Where-Object { $_.Comment -eq 'z-net-managed' -and $_.Namespace -contains '.' };         Write-Output ('effective=' + ($effective.NameServers -join ','));         Write-Output ('managed=' + ($managed.NameServers -join ','));";
-    let output = health_powershell(script, stop)
-        .map_err(|error| format!("read effective Windows NRPT policy: {error}"))?;
-    let expected_dns = FAKE_DNS_IP.to_string();
-    let matches = |key: &str| {
-        output
-            .lines()
-            .find_map(|line| line.trim().strip_prefix(key))
-            .map(|values| {
-                let mut servers = values
-                    .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
-                    .filter(|value| !value.is_empty())
-                    .peekable();
-                servers.peek().is_some() && servers.all(|server| server == expected_dns)
-            })
-            .ok_or_else(|| format!("Windows NRPT output missing {key}"))
-    };
-    let adapter_matches = adapter.dns_servers.contains(&IpAddr::V4(FAKE_DNS_IP))
-        && adapter
-            .dns_servers
-            .iter()
-            .filter(|ip| ip.is_ipv4())
-            .all(|ip| *ip == IpAddr::V4(FAKE_DNS_IP));
-    Ok((
-        matches("effective=")?,
-        matches("managed=")?,
-        adapter_matches,
-    ))
-}
-
-/// Look up the IPv4 default next hop on the selected physical adapter.
-fn physical_gateway(index: u32) -> Option<Ipv4Addr> {
-    let script = format!(
-        "Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -InterfaceIndex {index} -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object {{ $_.NextHop -ne '0.0.0.0' }} | Sort-Object RouteMetric | Select-Object -First 1 -ExpandProperty NextHop"
-    );
-    let output = znet_platform::macos::route::run_network_command_with_timeout(
-        "powershell.exe",
-        &["-NoProfile", "-NonInteractive", "-Command", &script],
-        std::time::Duration::from_secs(15),
-    )
-    .ok()?;
-    output.trim().parse().ok()
-}
-
 fn windows_ipv4_route_table(stop: &AtomicBool) -> Result<String, znet_platform::PlatformError> {
     SystemExecutor.run_cancellable(
         "netsh",
@@ -435,39 +388,6 @@ fn windows_ipv4_route_table(stop: &AtomicBool) -> Result<String, znet_platform::
         Duration::from_secs(3),
         stop,
     )
-}
-
-fn check_missing_windows_routes(
-    stop: &AtomicBool,
-    wintun_index: u32,
-    dns_enabled: bool,
-    capture_internet: bool,
-) -> Vec<&'static str> {
-    let mut missing = Vec::new();
-    if dns_enabled
-        && fake_dns_route_index(stop).is_some_and(|index| index != i64::from(wintun_index))
-    {
-        missing.push("198.18.0.1");
-    }
-    if capture_internet {
-        if let Ok(output) = windows_ipv4_route_table(stop) {
-            let prefixes = parse_windows_route_prefixes(&output, wintun_index);
-            for prefix in ["0.0.0.0/1", "128.0.0.0/1"] {
-                if !prefixes.contains(&prefix.parse().expect("valid capture prefix")) {
-                    missing.push(prefix);
-                }
-            }
-        }
-    }
-    missing
-}
-
-fn fake_dns_route_index(stop: &AtomicBool) -> Option<i64> {
-    let script = "$r = Find-NetRoute -RemoteIPAddress '198.18.0.1' -ErrorAction SilentlyContinue | Select-Object -First 1; if ($r) { $r.InterfaceIndex } else { -1 }";
-    let Ok(output) = health_powershell(script, stop) else {
-        return None;
-    };
-    output.trim().parse().ok()
 }
 
 /// Capture the values that the platform command pairs must restore via native Win32 IP Helper API.
@@ -515,7 +435,7 @@ mod tests {
     #[test]
     fn cancelled_health_skips_adapter_and_nrpt_probes() {
         let stop = AtomicBool::new(true);
-        assert_eq!(windows_dns_health(0, &stop).unwrap_err(), "cancelled");
+        assert_eq!(restore::inspect(0, &stop).unwrap_err(), "cancelled");
         assert!(health_powershell("throw 'must not execute'", &stop)
             .unwrap_err()
             .to_string()

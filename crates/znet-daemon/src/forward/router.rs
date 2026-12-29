@@ -31,6 +31,7 @@ struct SelectLine {
 pub enum UdpDialPlan {
     Direct {
         requested_name: String,
+        path_token: u64,
         transport: Arc<dyn Transport>,
     },
     Routed {
@@ -240,7 +241,9 @@ impl LineRouter {
         name: Option<&str>,
         target: &Target,
     ) -> NetResult<(String, BoxStreamConn)> {
-        self.dial_observed(name, target, None).await
+        self.dial_observed(name, target, None)
+            .await
+            .map(|(line, _, conn)| (line, conn))
     }
 
     pub(super) async fn dial_observed(
@@ -248,7 +251,7 @@ impl LineRouter {
         name: Option<&str>,
         target: &Target,
         diagnostics: Option<&DirectDiagnostics>,
-    ) -> NetResult<(String, BoxStreamConn)> {
+    ) -> NetResult<(String, String, BoxStreamConn)> {
         self.dial_filtered(name, target, diagnostics, None).await
     }
 
@@ -260,6 +263,7 @@ impl LineRouter {
     ) -> NetResult<(String, BoxStreamConn)> {
         self.dial_filtered(Some(name), target, None, Some(filter))
             .await
+            .map(|(line, _, conn)| (line, conn))
     }
 
     async fn dial_filtered(
@@ -268,7 +272,7 @@ impl LineRouter {
         target: &Target,
         diagnostics: Option<&DirectDiagnostics>,
         filter: Option<DirectFilter>,
-    ) -> NetResult<(String, BoxStreamConn)> {
+    ) -> NetResult<(String, String, BoxStreamConn)> {
         let requested = self.requested_name(name)?;
         if let Some(line) = self.lines.get(&requested) {
             let conn = line
@@ -278,7 +282,7 @@ impl LineRouter {
                     filter,
                 )
                 .await?;
-            return Ok((requested, conn));
+            return Ok((requested.clone(), requested, conn));
         }
         if let Some(group) = self.urltest.get(&requested) {
             let candidates = self.urltest_candidates(group);
@@ -303,7 +307,7 @@ impl LineRouter {
                     )
                     .await
                 {
-                    Ok(conn) => return Ok((requested, conn)),
+                    Ok(conn) => return Ok((requested, node.clone(), conn)),
                     Err(err) => {
                         group.test.report_failure(node);
                         last_error = Some(err);
@@ -332,7 +336,7 @@ impl LineRouter {
                 filter,
             )
             .await?;
-        Ok((requested, conn))
+        Ok((requested, node, conn))
     }
 
     /// UDP 版本：`URLTest` 组同样选当前最快节点，AnyTLS 走 UoT。
@@ -350,6 +354,41 @@ impl LineRouter {
             .is_ok_and(|(_, line)| line.supports_udp())
     }
 
+    pub fn live_path(&self, token: u64) -> bool {
+        token == 0 || self.lines.values().any(|line|
+            matches!(line,Line::Interface{links,id} if links.get(id).is_ok_and(|p|p.token==token)))
+    }
+    pub fn path_description(&self, name: &str, default: Option<&str>) -> Option<String> {
+        match self.lines.get(name)? {
+            Line::Interface { links, id } => links.get(id).ok().map(|p| p.interface.label),
+            Line::Direct { .. } => default.map(str::to_owned),
+            Line::OverlayDirect { .. } => Some("EasyTier".into()),
+            Line::Socks5 { proxy, .. } | Line::Http { proxy, .. } if proxy.is_overlay() => {
+                Some("EasyTier".into())
+            }
+            Line::Socks5 { proxy, .. } | Line::Http { proxy, .. }
+                if proxy
+                    .as_endpoint()
+                    .and_then(|p| p.as_socket_addr())
+                    .is_some_and(|a| a.ip().is_loopback()) =>
+            {
+                Some("loopback".into())
+            }
+            _ => None,
+        }
+    }
+
+    pub fn udp_member(&self, requested: &str, selected: &Line) -> String {
+        if self.lines.contains_key(requested) {
+            return requested.to_string();
+        }
+        self.lines
+            .iter()
+            .find(|(_, l)| std::ptr::eq(*l, selected))
+            .map(|(n, _)| n.clone())
+            .unwrap_or_else(|| requested.to_string())
+    }
+
     pub fn plan_udp_dial(&self, name: Option<&str>) -> NetResult<UdpDialPlan> {
         self.plan_udp_dial_with_line(name).map(|(plan, _)| plan)
     }
@@ -358,8 +397,17 @@ impl LineRouter {
     pub fn plan_udp_dial_with_line(&self, name: Option<&str>) -> NetResult<(UdpDialPlan, &Line)> {
         let (requested_name, line) = self.udp_line(name)?;
         let plan = match line {
+            Line::Interface { links, id } => {
+                let path = links.get(id)?;
+                UdpDialPlan::Direct {
+                    requested_name,
+                    transport: path.transport,
+                    path_token: path.token,
+                }
+            }
             Line::Direct { transport, .. } => UdpDialPlan::Direct {
                 requested_name,
+                path_token: 0,
                 transport: Arc::clone(transport),
             },
             _ => UdpDialPlan::Routed { requested_name },

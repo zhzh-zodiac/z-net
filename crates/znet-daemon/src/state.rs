@@ -177,6 +177,12 @@ pub struct RemoteControlStatus {
 /// `status` 报告。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatusReport {
+    #[serde(default)]
+    pub auto_takeover: bool,
+    #[serde(default)]
+    pub takeover_requested: bool,
+    #[serde(default)]
+    pub overlay_snapshot_fresh: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_control: Option<RemoteControlStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -334,6 +340,7 @@ struct Inner {
     restore_retry_pending: bool,
     /// 组网配置世代：`net join` 每次推进它，触发 supervisor 热重启 EasyTier。
     overlay_generation: u64,
+    overlay_session: u64,
 }
 
 pub(crate) struct NetworkResetGuard<'a>(&'a std::sync::atomic::AtomicBool);
@@ -471,6 +478,8 @@ pub type NetworkResetHook = Arc<dyn Fn() -> znet_platform::NetworkResetReport + 
 
 /// 守护进程共享状态。
 pub struct DaemonState {
+    pub instance_id: String,
+    pub launch_mode: &'static str,
     pub updater: znet_updater::Manager,
     pub diagnostics: Arc<crate::diagnostics::DiagnosticsAggregator>,
     inner: Mutex<Inner>,
@@ -482,16 +491,19 @@ pub struct DaemonState {
     overlay_transport: crate::runtime::OverlaySlot,
     remote_control_notify: Arc<tokio::sync::Notify>,
     overlay_changed: tokio::sync::Notify,
+    pub links_changed: tokio::sync::Notify,
+    pub link_revision: AtomicU64,
     speedtest_lock: Arc<tokio::sync::Semaphore>,
     pub(crate) control_socket: PathBuf,
-    config_path: Option<PathBuf>,
-    mutation: Mutex<()>,
+    pub(crate) config_path: Option<PathBuf>,
+    pub(crate) mutation: Mutex<()>,
     network_reset_hook: Mutex<Option<NetworkResetHook>>,
     /// Held from the start of takeover until all healing and rollback have finished.
     pub takeover_lifecycle: Arc<tokio::sync::Mutex<()>>,
     /// Active rollback action, kept until it completes successfully.
     pub pending_restore: Arc<Mutex<Option<RestoreAction>>>,
-    takeover_intent: Mutex<()>,
+    pub(crate) takeover_intent: Mutex<()>,
+    pub(crate) handoff: crate::handoff::Window,
     reset_in_progress: std::sync::atomic::AtomicBool,
 }
 
@@ -522,6 +534,8 @@ impl DaemonState {
                 }),
             )),
             published_epoch: AtomicU64::new(0),
+            instance_id: crate::private_state::new_id().expect("daemon instance id"),
+            launch_mode: "embedded",
             inner: Mutex::new(Inner {
                 phase: Phase::Stopped,
                 tun: None,
@@ -553,6 +567,7 @@ impl DaemonState {
                 restore_error: None,
                 restore_retry_pending: false,
                 overlay_generation: 0,
+                overlay_session: 0,
             }),
             registry,
             metrics: Mutex::new(metrics),
@@ -560,6 +575,8 @@ impl DaemonState {
             overlay_transport: Default::default(),
             remote_control_notify: Default::default(),
             overlay_changed: Default::default(),
+            links_changed: Default::default(),
+            link_revision: AtomicU64::new(0),
             speedtest_lock: Arc::new(tokio::sync::Semaphore::new(1)),
             updater,
             control_socket: crate::default_socket_path(),
@@ -569,6 +586,7 @@ impl DaemonState {
             takeover_lifecycle: Arc::default(),
             pending_restore: Arc::default(),
             takeover_intent: Mutex::new(()),
+            handoff: Default::default(),
             reset_in_progress: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -693,10 +711,40 @@ impl DaemonState {
 
     fn apply_config(
         &self,
-        mut config: crate::config::ZnetConfig,
+        config: crate::config::ZnetConfig,
         persist: bool,
         scene: Option<&str>,
     ) -> NetResult<ReloadOutcome> {
+        self.apply_with_writer(config, scene, |c| {
+            if persist {
+                self.persist(c)
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    pub(crate) fn effective_config(
+        &self,
+        rt: &crate::runtime::Runtime,
+    ) -> crate::config::ZnetConfig {
+        let mut cfg = rt.config().clone();
+        cfg.source_path = self.config_path.clone();
+        if let Some(pref) = self.inner.lock().unwrap().auto_takeover_override {
+            cfg.daemon.auto_takeover = pref;
+        }
+        cfg
+    }
+
+    /// The caller owns mutation. The writer runs after a successful, side-effect
+    /// free runtime build and before any connection, DNS or epoch change.
+    pub(crate) fn apply_with_writer(
+        &self,
+        mut config: crate::config::ZnetConfig,
+        scene: Option<&str>,
+        writer: impl FnOnce(&crate::config::ZnetConfig) -> NetResult<()>,
+    ) -> NetResult<ReloadOutcome> {
+        self.ensure_writable()?;
         if let Some(path) = &self.config_path {
             config.source_path = Some(path.clone());
         }
@@ -713,11 +761,27 @@ impl DaemonState {
             None => None,
         };
 
-        if persist {
-            self.persist(config)?;
-        }
+        writer(config)?;
 
+        let network_only = current
+            .as_ref()
+            .zip(rebuilt.as_ref())
+            .is_some_and(|(old, new)| {
+                let mut previous = old.config().clone();
+                previous.daemon.auto_takeover = config.daemon.auto_takeover;
+                let changed = previous.network != config.network;
+                previous.network = config.network.clone();
+                changed && &previous == config && old.subscriptions() == new.subscriptions()
+            });
         let cancelled = match scene {
+            None if network_only => 0,
+            _ if self.takeover_active()
+                && current.as_ref().is_some_and(|old| {
+                    crate::desktop_links::gateway_plan_changed(old.config(), config)
+                }) =>
+            {
+                self.registry.converge_all()
+            }
             Some(scope) if scope.starts_with("@subscriptions:") => {
                 let ids: Vec<_> = scope
                     .trim_start_matches("@subscriptions:")
@@ -750,46 +814,13 @@ impl DaemonState {
                         .zip(rebuilt.as_ref())
                         .and_then(|(old, new)| {
                             let mut previous = old.config().clone();
-                            let old_scenes =
-                                std::mem::replace(&mut previous.scenes, config.scenes.clone());
-                            let old_groups = std::mem::replace(
-                                &mut previous.scene_groups,
-                                config.scene_groups.clone(),
-                            );
+                            previous.daemon.auto_takeover = config.daemon.auto_takeover;
+                            previous.scenes = config.scenes.clone();
+                            previous.scene_groups = config.scene_groups.clone();
                             if &previous != config || old.subscriptions() != new.subscriptions() {
                                 return None;
                             }
-                            // Scene edits only converge local routing scopes. Shared exits have their
-                            // own listener policy and track changes to their selected outbound.
-                            let mut changed = std::collections::HashSet::new();
-                            for (before, after) in
-                                [(&old_scenes, &config.scenes), (&config.scenes, &old_scenes)]
-                            {
-                                changed.extend(
-                                    before
-                                        .iter()
-                                        .enumerate()
-                                        .filter(|(index, scene)| after.get(*index) != Some(*scene))
-                                        .map(|(_, scene)| scene.id.clone()),
-                                );
-                            }
-                            for (before, after) in [
-                                (&old_groups, &config.scene_groups),
-                                (&config.scene_groups, &old_groups),
-                            ] {
-                                for (_, group) in before
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(index, group)| after.get(*index) != Some(*group))
-                                {
-                                    changed.extend(
-                                        group
-                                            .scenes
-                                            .iter()
-                                            .map(|scene| format!("{}/{}", group.id, scene.id)),
-                                    );
-                                }
-                            }
+                            let changed = Self::scene_changes(old.config(), config);
                             Some(changed)
                         });
                 match scene_changes {
@@ -808,7 +839,7 @@ impl DaemonState {
         // 即使没有存量连接被断开（例如刚开启公司内网场景），也要刷新一次系统 DNS 缓存，
         // 清除 OS 侧的公网 NXDOMAIN 负缓存；同时保留内存中的 FakeIpPool 反查表，避免
         // 已有假 IP 映射在 1~3s TTL 过期前失联。
-        if cancelled == 0 {
+        if cancelled == 0 && !network_only {
             let reason = match scene {
                 Some(scope) => format!("scene:{scope}"),
                 None => "config-change".to_owned(),
@@ -842,6 +873,13 @@ impl DaemonState {
             }
             self.advance_epoch(&mut inner);
         }
+        if current.as_ref().is_some_and(|r| {
+            r.config().dns.upstream_timeout_millis != config.dns.upstream_timeout_millis
+                || !crate::desktop_links::configured(r.config())
+                    .eq(crate::desktop_links::configured(config))
+        }) {
+            self.links_changed.notify_one();
+        }
         if current
             .as_ref()
             .is_some_and(|r| r.config().network != config.network)
@@ -858,6 +896,42 @@ impl DaemonState {
         })
     }
 
+    fn scene_changes(
+        old: &crate::config::ZnetConfig,
+        config: &crate::config::ZnetConfig,
+    ) -> std::collections::HashSet<String> {
+        // Scene edits only converge local routing scopes. Shared exits have their
+        // own listener policy and track changes to their selected outbound.
+        let mut changed = std::collections::HashSet::new();
+        for (before, after) in [(&old.scenes, &config.scenes), (&config.scenes, &old.scenes)] {
+            changed.extend(
+                before
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, scene)| after.get(*index) != Some(*scene))
+                    .map(|(_, scene)| scene.id.clone()),
+            );
+        }
+        for (before, after) in [
+            (&old.scene_groups, &config.scene_groups),
+            (&config.scene_groups, &old.scene_groups),
+        ] {
+            for (_, group) in before
+                .iter()
+                .enumerate()
+                .filter(|(index, group)| after.get(*index) != Some(*group))
+            {
+                changed.extend(
+                    group
+                        .scenes
+                        .iter()
+                        .map(|scene| format!("{}/{}", group.id, scene.id)),
+                );
+            }
+        }
+        changed
+    }
+
     /// 场景/规则变更后的连接收敛：
     /// 1. 保留 `shared-exit:*` 共享出口连接（由共享出口策略独立管理）；
     /// 2. 断开旧连接归属在 `changed` 场景里的连接（处理禁用场景 / 删规则 / 换线路）；
@@ -869,6 +943,14 @@ impl DaemonState {
         rebuilt: Option<&crate::runtime::Runtime>,
         reason: &str,
     ) -> usize {
+        self.registry
+            .converge_where(reason, Self::affected_scenes(changed, rebuilt))
+    }
+
+    fn affected_scenes<'a>(
+        changed: &'a std::collections::HashSet<String>,
+        rebuilt: Option<&crate::runtime::Runtime>,
+    ) -> impl Fn(&ConnectionRecord) -> bool + 'a {
         use znet_proxy::rules::{FastEval, RuleKind};
 
         let new_table = rebuilt.map(|runtime| runtime.rules().snapshot());
@@ -885,7 +967,7 @@ impl DaemonState {
             })
         });
 
-        self.registry.converge_where(reason, |record| {
+        move |record| {
             if record
                 .scene
                 .as_deref()
@@ -945,7 +1027,7 @@ impl DaemonState {
                     true
                 }
             }
-        })
+        }
     }
 
     fn persist(&self, config: &crate::config::ZnetConfig) -> NetResult<()> {
@@ -956,6 +1038,7 @@ impl DaemonState {
     }
 
     pub fn persist_required(&self, config: &crate::config::ZnetConfig) -> NetResult<()> {
+        self.ensure_writable()?;
         let path = self
             .config_path
             .as_ref()
@@ -979,10 +1062,22 @@ impl DaemonState {
             return Err(NetError::Config("network reset is in progress".into()));
         }
         let _mutation = self.mutation.lock().unwrap();
+        if enabled {
+            self.ensure_writable()?;
+        }
         if let (Some(path), Some(runtime)) = (&self.config_path, self.runtime()) {
-            let mut config = runtime.config().clone();
+            // During an upgrade a user may still switch off takeover. Never
+            // overwrite a concurrent edit with the old in-memory configuration.
+            let lock = crate::config::ConfigFileLock::acquire(path)?;
+            let bytes = std::fs::read(path)?;
+            let mut config = crate::config::ZnetConfig::load(path)?;
+            if enabled && config != self.effective_config(&runtime) {
+                return Err(NetError::Config(
+                    "磁盘配置已变化，请重新加载后再开启接管".into(),
+                ));
+            }
             config.daemon.auto_takeover = enabled;
-            config.save_atomic(path)?;
+            lock.save_checked(&config, Some(&bytes))?;
         }
         let mut inner = self.inner.lock().unwrap();
         inner.auto_takeover_override = Some(enabled);
@@ -1022,7 +1117,8 @@ impl DaemonState {
         let runtime = self
             .runtime()
             .ok_or_else(|| NetError::Config("configuration changes require a runtime".into()))?;
-        let mut config = runtime.config().clone();
+        self.ensure_writable()?;
+        let mut config = self.effective_config(&runtime);
         let prev_auto_takeover = config.daemon.auto_takeover;
         edit(&mut config)?;
         for exit in &config.daemon.shared_exits {
@@ -1042,7 +1138,16 @@ impl DaemonState {
             }
         }
         if config.daemon.auto_takeover != prev_auto_takeover {
+            // Publish a new preference only after the new profile has been
+            // validated and persisted. Failed edits retain any prior override.
+            let outcome = self.apply_with_writer(config, scene, |c| {
+                if let Some(path) = &self.config_path {
+                    c.save_atomic(path)?;
+                }
+                Ok(())
+            })?;
             self.inner.lock().unwrap().auto_takeover_override = None;
+            return Ok(outcome);
         }
         self.apply_config(config, true, scene)
     }
@@ -1089,7 +1194,8 @@ impl DaemonState {
                 "fake-ip filter limit reached (256)".into(),
             ));
         }
-        let updated = Arc::new(runtime.with_added_fake_ip_filter(&pattern));
+        self.ensure_writable()?;
+        let updated = Arc::new(runtime.with_added_fake_ip_filter(&pattern)?);
         self.persist(updated.config())?;
         {
             let mut current = self.runtime.lock().unwrap();
@@ -1118,6 +1224,7 @@ impl DaemonState {
         F: FnOnce(&mut crate::config::ZnetConfig) -> NetResult<Vec<znet_sub::SubscriptionCache>>,
     {
         let _guard = self.mutation.lock().unwrap();
+        self.ensure_writable()?;
         let runtime = self
             .runtime()
             .ok_or_else(|| NetError::Config("subscriptions require a runtime".into()))?;
@@ -1305,6 +1412,10 @@ impl DaemonState {
         self.inner.lock().unwrap().takeover_desired
     }
 
+    pub(crate) fn takeover_active(&self) -> bool {
+        self.inner.lock().unwrap().takeover_active
+    }
+
     pub fn takeover_requested(&self) -> bool {
         !self.reset_in_progress() && self.takeover_desired()
     }
@@ -1331,8 +1442,17 @@ impl DaemonState {
     /// UI-owned daemon is about to exit. Keep the persisted preference and its pending override.
     pub fn pause_takeover(&self) {
         let _intent = self.takeover_intent.lock().unwrap();
+        self.pause_for_upgrade();
+    }
+    pub(crate) fn resume_after_cancel(&self) {
+        Self::set_takeover_intent(&mut self.inner.lock().unwrap(), true);
+    }
+    pub(crate) fn pause_for_upgrade(&self) {
         let mut inner = self.inner.lock().unwrap();
         Self::set_takeover_intent(&mut inner, false);
+        if self.launch_mode == "dry-run" && inner.phase == Phase::Degraded {
+            inner.phase = Phase::Paused;
+        }
         inner.restore_retry_pending = inner.restore_error.is_some();
     }
 
@@ -1364,6 +1484,9 @@ impl DaemonState {
     /// 记录数据面是否已真正接管。
     pub fn set_takeover_active(&self, active: bool) {
         let mut inner = self.inner.lock().unwrap();
+        if !active {
+            self.set_network_verified(false);
+        }
         if inner.takeover_active != active {
             self.diagnostics.advance_takeover();
             inner.takeover_active = active;
@@ -1379,6 +1502,18 @@ impl DaemonState {
         self.inner.lock().unwrap().restore_error.clone()
     }
 
+    pub fn request_restore_retry(&self) -> NetResult<()> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.restore_error.is_none()
+            || inner.takeover_active
+            || inner.phase != Phase::RestoreFailed
+        {
+            return Err(NetError::Config("no failed restoration to retry".into()));
+        }
+        inner.restore_retry_pending = true;
+        Ok(())
+    }
+
     pub fn restore_retry_pending(&self) -> bool {
         self.inner.lock().unwrap().restore_retry_pending
     }
@@ -1391,6 +1526,13 @@ impl DaemonState {
             } else {
                 Phase::Paused
             };
+        }
+        // A new session must pass its own route/DNS read-back. Restoration
+        // completes outside set_takeover_active(), including on failure.
+        self.set_network_verified(false);
+        self.set_waiting_network(false);
+        if inner.takeover_active {
+            self.diagnostics.advance_takeover();
         }
         inner.takeover_active = false;
         inner.restore_error = error;
@@ -1419,6 +1561,9 @@ impl DaemonState {
     pub fn overlay_routes(&self) -> OverlayRoutes {
         let inner = self.inner.lock().unwrap();
         let mut table = OverlayRoutes::new(inner.virtual_ipv4);
+        if Self::expired(&inner) {
+            return table;
+        }
         for route in &inner.routes {
             table.insert(route.clone());
         }
@@ -1485,10 +1630,119 @@ impl DaemonState {
         inner.virtual_ipv4 = Some(virtual_ipv4);
     }
 
+    pub fn physical_event(&self, wake: bool) {
+        self.set_network_verified(false);
+        self.link_revision.fetch_add(1, Ordering::AcqRel);
+        if wake {
+            // An unchanged address after sleep is not proof of the same network.
+            self.refresh_links(Vec::new(), true);
+        } else if let Some(rt) = self.runtime() {
+            for (_, id) in crate::desktop_links::configured(rt.config()) {
+                if let Ok(path) = rt.links().get(id) {
+                    path.resolver.invalidate_all();
+                }
+            }
+        }
+        self.links_changed.notify_one();
+    }
+
+    pub fn refresh_links(
+        &self,
+        rows: Vec<crate::desktop_links::Interface>,
+        recheck: bool,
+    ) -> usize {
+        let Some(runtime) = self.runtime() else {
+            return 0;
+        };
+        let config = runtime.config();
+        let timeout = match config.dns.upstream_timeout_millis {
+            0 => crate::dns_resolver::DEFAULT_TIMEOUT,
+            ms => std::time::Duration::from_millis(ms),
+        };
+        let changed = runtime.links().update(rows, timeout, recheck);
+        if changed.is_empty() {
+            return 0;
+        }
+        let names: std::collections::HashSet<_> = crate::desktop_links::configured(config)
+            .filter(|(_, id)| changed.contains(*id))
+            .map(|(name, _)| name)
+            .collect();
+        self.registry.close_path("physical-interface", |r| {
+            r.outbound.as_deref().is_some_and(|n| names.contains(n))
+        })
+    }
+
+    pub fn close_automatic_paths(&self) -> usize {
+        let rt = self.runtime();
+        let mut keep = std::collections::HashSet::new();
+        if let Some(runtime) = rt {
+            keep.extend(
+                crate::desktop_links::configured(runtime.config())
+                    .map(|(name, _)| name.to_string()),
+            );
+            keep.extend(
+                runtime
+                    .all_outbounds()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|o| o.is_overlay())
+                    .map(|o| o.name().to_string()),
+            );
+        }
+        self.registry.close_path("default-interface", |r| {
+            r.member
+                .as_ref()
+                .or(r.outbound.as_ref())
+                .is_none_or(|n| !keep.contains(n))
+                && r.interface.as_deref() != Some("loopback")
+        })
+    }
+
+    pub fn overlay_session(&self) -> u64 {
+        self.inner.lock().unwrap().overlay_session
+    }
+
+    /// Invalidate even when the same VIP or peer name will be reused.
+    pub fn invalidate_overlay_session(&self) {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.overlay_session = inner.overlay_session.wrapping_add(1);
+            inner.peers_at = None;
+            inner.peers.clear();
+            inner.routes.clear();
+            inner.overlay_running = false;
+        }
+        let Some(runtime) = self.runtime() else {
+            return;
+        };
+        let mut names: std::collections::HashSet<_> = runtime
+            .all_outbounds()
+            .unwrap_or_default()
+            .iter()
+            .filter(|o| o.is_overlay())
+            .map(|o| o.name().to_string())
+            .collect();
+        for group in &runtime.config().urltest {
+            if group.nodes.iter().any(|n| names.contains(n)) {
+                names.insert(group.name.clone());
+            }
+        }
+        self.registry.close_path("overlay-session", |r| {
+            r.origin == crate::metrics::TrafficOrigin::Shared
+                || r.peer.is_some()
+                || r.member
+                    .as_ref()
+                    .or(r.outbound.as_ref())
+                    .is_some_and(|n| names.contains(n))
+        });
+    }
+
     /// 记录 EasyTier 子进程状态（后台 supervisor 维护）。
     pub fn set_overlay_status(&self, running: bool, error: Option<String>) {
         let mut inner = self.inner.lock().unwrap();
         if !running {
+            inner.peers.clear();
+            inner.routes.clear();
             inner.peers_at = None;
         }
         inner.overlay_running = running;
@@ -1709,12 +1963,20 @@ impl DaemonState {
     /// 路由清单（已按优先级排序）。
     pub fn route_entries(&self) -> Vec<RouteEntry> {
         let inner = self.inner.lock().unwrap();
+        if Self::expired(&inner) {
+            return Vec::new();
+        }
         inner.routes.iter().map(RouteEntry::from_route).collect()
     }
 
     /// 对端清单。
     pub fn peers(&self) -> Vec<PeerInfo> {
-        self.inner.lock().unwrap().peers.clone()
+        let inner = self.inner.lock().unwrap();
+        if Self::expired(&inner) {
+            Vec::new()
+        } else {
+            inner.peers.clone()
+        }
     }
 
     pub fn scene_groups(
@@ -1781,6 +2043,9 @@ impl DaemonState {
 
     pub fn remote_snapshot_valid(&self) -> bool {
         Self::fresh_snapshot(&self.inner.lock().unwrap())
+    }
+    fn expired(inner: &Inner) -> bool {
+        inner.overlay_running && !Self::fresh_snapshot(inner)
     }
     fn fresh_snapshot(inner: &Inner) -> bool {
         inner.overlay_running
@@ -1883,6 +2148,13 @@ impl DaemonState {
         let inner = self.inner.lock().unwrap();
         let remote = runtime.as_ref().map(|r| &r.config().daemon.remote_control);
         let mut report = StatusReport {
+            auto_takeover: inner.auto_takeover_override.unwrap_or_else(|| {
+                runtime
+                    .as_ref()
+                    .is_some_and(|r| r.config().daemon.auto_takeover)
+            }),
+            takeover_requested: inner.takeover_desired,
+            overlay_snapshot_fresh: Self::fresh_snapshot(&inner),
             remote_control: Some(RemoteControlStatus {
                 enabled: remote.is_some_and(|c| c.enabled),
                 running: inner.remote_control_running,
@@ -1906,8 +2178,16 @@ impl DaemonState {
                 .iter()
                 .flat_map(|r| r.config().urltest.iter().map(|g| g.name.clone()))
                 .collect(),
-            peers: inner.peers.clone(),
-            routes: inner.routes.iter().map(RouteEntry::from_route).collect(),
+            peers: if Self::expired(&inner) {
+                Vec::new()
+            } else {
+                inner.peers.clone()
+            },
+            routes: if Self::expired(&inner) {
+                Vec::new()
+            } else {
+                inner.routes.iter().map(RouteEntry::from_route).collect()
+            },
             scenes: inner.scenes.clone(),
             scene_groups,
             connections,
@@ -2184,6 +2464,31 @@ mod tests {
     }
 
     #[test]
+    fn stale_snapshot_hides_routes_and_recovers_without_restart() {
+        let state = state();
+        state.set_overlay_status(true, None);
+        let peer = PeerInfo::new(1, "router")
+            .with_vip(ip("10.144.0.2"))
+            .with_subnets([net("192.168.0.0/24")]);
+        state.update_overlay_snapshot(vec![peer.clone()], vec![]);
+        let session = state.overlay_session();
+        assert!(state.remote_snapshot_valid());
+        state.inner.lock().unwrap().peers_at =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(11));
+        assert!(state.status().overlay_running);
+        assert!(!state.status().overlay_snapshot_fresh);
+        assert!(state.status().peers.is_empty() && state.status().routes.is_empty());
+        assert!(!state.remote_peer_online(ip("10.144.0.2")));
+        assert!(state.peers().is_empty() && state.route_entries().is_empty());
+        state.update_overlay_snapshot(vec![peer], vec![]);
+        assert_eq!(state.overlay_session(), session);
+        assert!(state.remote_peer_online(ip("10.144.0.2")));
+        state.invalidate_overlay_session();
+        assert_ne!(state.overlay_session(), session);
+        assert!(state.peers().is_empty());
+    }
+
+    #[test]
     fn update_overlay_replaces_routes_wholesale() {
         let state = state();
         state.update_overlay(
@@ -2306,12 +2611,7 @@ mod tests {
         assert!(remote.get("shared_exits").is_some());
         assert!(remote.get("sharing_acl").is_some());
         for view in [remote, state.remote_update_status()] {
-            for key in [
-                "remote_control",
-                "secret",
-                "path",
-                "10.0.0.7",
-            ] {
+            for key in ["remote_control", "secret", "path", "10.0.0.7"] {
                 assert!(!view.to_string().contains(key));
             }
         }

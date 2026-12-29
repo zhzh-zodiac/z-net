@@ -80,7 +80,7 @@ fn offline_import_registers_nodes_groups_dns_and_survives_restart() {
     query.extend_from_slice(&[0, 0, 1, 0, 1]);
     assert!(matches!(
         rt.dns().handle_query(&query, 0).unwrap(),
-        znet_stack::dns::DnsDecision::Bypass
+        znet_stack::dns::DnsDecision::FakeIp { .. }
     ));
     let loaded = ZnetConfig::load_validated(f.dir.join("znet.toml")).unwrap();
     let rebuilt = Runtime::build(loaded, f.transport.clone()).unwrap();

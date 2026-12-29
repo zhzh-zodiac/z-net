@@ -6,6 +6,8 @@
 //! 3. 下发 `ifconfig` -> `-ifscope` 默认路由 -> `utun` 路由 -> DNS，退出时逆序还原；
 //! 4. 巡检 `(name, gateway)` 变化与丢失路由自愈。
 
+mod restore;
+pub(crate) use restore::restore_desktop;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,15 +22,14 @@ use znet_daemon::config::ZnetConfig;
 use znet_daemon::logging;
 use znet_daemon::state::DaemonState;
 use znet_platform::macos::{
-    check_missing_takeover_routes, cleanup_stale_fake_dns, ensure_ifscope_default_route,
-    has_ifscope_default_route, macos_gateway_bypass_pair, macos_ifscope_default_pair,
-    parse_netstat_ipv4_prefixes, probe_default_gateway, reapply_route_specs, resolve_dns_service,
-    snapshot_service_dns, utun_address_pair, DnsPlan, RoutePlan, RouteSpec, TakeoverPlan,
-    TunDevice,
+    check_missing_takeover_routes, dns::cleanup_stale_fake_dns_for, has_ifscope_default_route,
+    macos_gateway_bypass_pair, macos_ifscope_default_pair, parse_netstat_ipv4_prefixes,
+    probe_default_gateway, resolve_dns_service, snapshot_service_dns, utun_address_pair, DnsPlan,
+    RoutePlan, RouteSpec, TakeoverPlan, TunDevice,
 };
 use znet_platform::{
-    ipv4_bypass_cidrs, CommandPair, CommandRunner, MacNetworkMonitor, NetworkMonitor,
-    PlatformError, SystemRunner, Takeover, FRAME_HEADER_LEN, MAX_PACKET_LEN,
+    CommandPair, CommandRunner, MacNetworkMonitor, NetworkMonitor, PlatformError, SystemRunner,
+    FRAME_HEADER_LEN, MAX_PACKET_LEN,
 };
 
 use super::tun_common::{proxy_virtual_routes, FAKE_DNS_IP, PROXY_TUN_IPV4, PROXY_TUN_PREFIX};
@@ -38,7 +39,8 @@ use super::tun_runner::{
 
 /// 探测当前活跃物理网卡及接口索引（供 `main.rs` 启动初始化使用）。
 pub(super) fn probe_physical_interface() -> Option<znet_platform::PhysicalInterface> {
-    MacNetworkMonitor::new().probe().ok().flatten()
+    MacNetworkMonitor::new().probe().ok().flatten().filter(|iface|
+        iface.kind.is_physical() && iface.index!=0 && matches!(iface.address,Some(IpAddr::V4(ip)) if !ip.is_loopback() && !ip.is_unspecified()))
 }
 
 /// 读取当前 macOS 物理网卡的真实 IPv4 上游 DNS。
@@ -126,8 +128,8 @@ fn read_packets(
     }
 }
 
-fn recover_dns() -> Result<(), String> {
-    cleanup_stale_fake_dns(IpAddr::V4(FAKE_DNS_IP))
+fn recover_dns(service: Option<&str>) -> Result<(), String> {
+    cleanup_stale_fake_dns_for(IpAddr::V4(FAKE_DNS_IP), service)
         .map_err(|err| format!("macOS DNS recovery: {err}"))
         .map(|service| {
             if let Some(service) = service {
@@ -139,7 +141,6 @@ fn recover_dns() -> Result<(), String> {
 pub(super) struct MacosBackend {
     startup_physical_device: Option<String>,
     reader: Mutex<Option<UtunReader>>,
-    active_route_specs: RwLock<Vec<RouteSpec>>,
     active_dns: RwLock<Option<DnsPlan>>,
 }
 
@@ -148,7 +149,6 @@ impl MacosBackend {
         Self {
             startup_physical_device,
             reader: Mutex::new(None),
-            active_route_specs: RwLock::new(Vec::new()),
             active_dns: RwLock::new(None),
         }
     }
@@ -204,7 +204,9 @@ impl MacosBackend {
 }
 
 fn physical_changed(previous: Option<&PhysicalEndpoint>, latest: &PhysicalEndpoint) -> bool {
-    previous.is_none_or(|prev| prev.name != latest.name || prev.gateway != latest.gateway)
+    previous.is_none_or(|prev| {
+        prev.name != latest.name || prev.index != latest.index || prev.gateway != latest.gateway
+    })
 }
 
 impl PlatformBackend for MacosBackend {
@@ -221,10 +223,6 @@ impl PlatformBackend for MacosBackend {
         if !znet_platform::tun_available() {
             return Err("real TUN is not available on this platform; use --dry-run".into());
         }
-        if let Err(err) = recover_dns() {
-            logging::error("macos-dns", &err);
-            state.retain_failed_restore(err, Box::new(recover_dns));
-        }
         self.refresh_persistent_reader(state)
     }
 
@@ -240,8 +238,16 @@ impl PlatformBackend for MacosBackend {
     fn probe_physical(&self) -> Option<PhysicalEndpoint> {
         let iface = probe_physical_interface()?;
         let gateway = probe_default_gateway(&iface.name);
-        let dns_upstreams = physical_dns_upstreams();
+        let dns_upstreams = znet_platform::macos::route::run_network_command(
+            "networksetup",
+            &["-listnetworkserviceorder"],
+        )
+        .ok()
+        .and_then(|s| znet_platform::parse_network_service_for_device(&s, &iface.name))
+        .and_then(|s| znet_platform::macos::dns::interface_dns(&iface.name, &s).ok())
+        .unwrap_or_default();
         Some(PhysicalEndpoint {
+            address: iface.address,
             name: iface.name,
             index: NonZeroU32::new(iface.index),
             gateway,
@@ -249,8 +255,8 @@ impl PlatformBackend for MacosBackend {
         })
     }
 
-    fn requires_physical_for_capture(&self) -> bool {
-        true
+    fn requires_physical(&self, config: &ZnetConfig) -> bool {
+        config.daemon.capture_internet || config.dns.enabled
     }
 
     fn platform_takeover_config_changed(&self, installed: &ZnetConfig, next: &ZnetConfig) -> bool {
@@ -292,7 +298,6 @@ impl PlatformBackend for MacosBackend {
             config.daemon.capture_internet,
         )
         .map_err(|err| format!("route plan: {err}"))?;
-        let route_specs = route_plan.sorted_specs();
 
         let dns_plan = if config.dns.enabled {
             let dns_service =
@@ -359,80 +364,27 @@ impl PlatformBackend for MacosBackend {
                     &fallback_dns
                 };
                 pairs.extend(
-                    ipv4_bypass_cidrs(dns_upstreams, &config.network.peers)
+                    znet_daemon::desktop_links::gateway_bypasses(config, dns_upstreams)
                         .into_iter()
                         .filter(|cidr| !existing.contains(cidr))
                         .map(|cidr| macos_gateway_bypass_pair(cidr, gw)),
                 );
             }
         }
-        let has_dns = dns_plan.is_some();
-        if let Some(plan) = &dns_plan {
-            plan.persist_snapshot()
-                .map_err(|err| format!("persist original DNS: {err}"))?;
-        }
         pairs.extend(TakeoverPlan::new(route_plan, dns_plan.clone()).pairs());
-        for pair in &pairs {
-            logging::debug(
-                "macos-takeover",
-                format!("apply: {}", pair.apply.display_line()),
-            );
-        }
-
-        let mut runner = SystemRunner;
-        let mut takeover = Takeover::default();
-        let apply = takeover.apply_pairs(&pairs, &mut runner);
-        let rollback_pending = !takeover.is_empty();
-        let mut restore = move || {
-            takeover
-                .restore(&mut SystemRunner)
-                .map_err(|err| format!("macOS restore: {err}"))?;
-            if has_dns {
-                recover_dns()?;
-            }
-            Ok(())
-        };
-        if let Err(err) = apply {
-            let message = format!("macOS takeover: {err}");
-            if rollback_pending {
-                state.retain_failed_restore(message.clone(), Box::new(restore));
-            } else if let Err(restore_err) = restore() {
+        let restore = || restore_desktop(true);
+        if let Err(err) = restore::apply(&pairs, active_dev.as_deref(), dns_plan.as_ref(), state) {
+            if let Err(restore_err) = restore() {
                 state.retain_failed_restore(restore_err, Box::new(restore));
             }
-            return Err(message);
+            return Err(format!("macOS takeover: {err}"));
         }
-
-        let missing_after_apply = check_missing_takeover_routes(
-            tun.name(),
-            config.dns.enabled,
-            config.daemon.capture_internet,
-        );
-        if !missing_after_apply.is_empty() {
-            let summary = missing_after_apply
-                .iter()
-                .map(|(label, got)| format!("{label} -> {}", got.as_deref().unwrap_or("none")))
-                .collect::<Vec<_>>()
-                .join(", ");
-            logging::warn(
-                "macos-route",
-                format!("routes missing right after apply ({summary}); reapplying"),
-            );
-            let (restored, errs) = reapply_route_specs(&route_specs);
-            logging::warn(
-                "macos-route",
-                format!("reapplied {restored} route(s); errors={}", errs.join("; ")),
-            );
-        }
-
-        *self
-            .active_route_specs
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = route_specs;
         *self.active_dns.write().unwrap_or_else(|e| e.into_inner()) = dns_plan;
         println!("takeover     {} command(s) applied", pairs.len());
 
         let active_physical = physical.cloned().or_else(|| {
             active_dev.map(|name| PhysicalEndpoint {
+                address: None,
                 name,
                 index: None,
                 gateway: active_gw,
@@ -458,114 +410,69 @@ impl PlatformBackend for MacosBackend {
         tun_name: &str,
         config: &ZnetConfig,
         active_physical: Option<&PhysicalEndpoint>,
-        _stop: &AtomicBool,
+        stop: &AtomicBool,
     ) -> HealthCheck {
-        if let Some(latest) = self.probe_physical() {
-            if physical_changed(active_physical, &latest) {
-                return HealthCheck::NeedReapply {
-                    reason: format!(
-                        "physical endpoint changed to ({}, {:?})",
-                        latest.name, latest.gateway
-                    ),
-                    next_physical: Some(latest),
-                };
-            }
+        if stop.load(Ordering::Acquire) {
+            return HealthCheck::Healthy;
         }
-
-        let mut healed_notes = Vec::new();
-        let mut mismatches = Vec::new();
-        let mut unverified = None;
-        if config.daemon.capture_internet {
-            if let Some(prev) = active_physical {
-                if let Some(gw) = prev.gateway {
-                    match ensure_ifscope_default_route(gw, &prev.name) {
-                        Ok(true) if has_ifscope_default_route(&prev.name) => healed_notes.push(
-                            format!("restored ifscope default via {gw} -ifscope {}", prev.name),
-                        ),
-                        Ok(false) if has_ifscope_default_route(&prev.name) => {}
-                        Ok(_) => mismatches.push(format!(
-                            "ifscope default on {} remains unavailable",
-                            prev.name
-                        )),
-                        Err(err) => {
-                            mismatches.push(format!("ifscope default on {}: {err}", prev.name))
-                        }
-                    }
+        match self.probe_physical() {
+            Some(latest) if physical_changed(active_physical, &latest) => {
+                return HealthCheck::NeedReapply {
+                    reason: "default route changed".into(),
+                    next_physical: Some(latest),
                 }
             }
-        }
-
-        let missing = check_missing_takeover_routes(
-            tun_name,
-            config.dns.enabled,
-            config.daemon.capture_internet,
-        );
-        if !missing.is_empty() {
-            let summary = missing
-                .iter()
-                .map(|(label, got)| format!("{label} -> {}", got.as_deref().unwrap_or("none")))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let specs = self
-                .active_route_specs
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            let (restored, errs) = reapply_route_specs(&specs);
-            let remaining = check_missing_takeover_routes(
-                tun_name,
-                config.dns.enabled,
-                config.daemon.capture_internet,
-            );
-            if remaining.is_empty() {
-                healed_notes.push(format!(
-                    "restored {restored} routes onto {tun_name} after drift [{summary}]"
-                ));
-            } else {
-                mismatches.push(format!("routes on {tun_name} still mismatched after repair of [{summary}]: {remaining:?}, {errs:?}"));
+            Some(latest) if active_physical != Some(&latest) => {
+                return HealthCheck::PhysicalRefreshed(latest)
             }
+            None if self.requires_physical(config) => {
+                return HealthCheck::NeedReapply {
+                    reason: "no default physical route".into(),
+                    next_physical: None,
+                }
+            }
+            _ => {}
         }
-
-        let dns = self
+        if let Some(plan) = self
             .active_dns
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(plan) = dns {
+            .as_ref()
+        {
             match snapshot_service_dns(plan.service()) {
                 Ok(actual) if actual != plan.servers() => {
-                    let mut runner = SystemRunner;
-                    let repaired = plan
-                        .pairs()
-                        .iter()
-                        .try_for_each(|pair| runner.run(&pair.apply));
-                    let verified = snapshot_service_dns(plan.service())
-                        .is_ok_and(|servers| servers == plan.servers());
-                    let msg = format!("DNS service {} drifted to {actual:?}", plan.service());
-                    if repaired.is_ok() && verified {
-                        healed_notes.push(msg);
-                    } else {
-                        mismatches.push(format!("{msg}; repair or verification failed"));
-                    }
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    unverified = Some(format!(
-                        "DNS service {} could not be checked: {err}",
+                    return HealthCheck::Mismatch(format!(
+                        "external DNS change preserved on {}",
                         plan.service()
                     ))
                 }
+                Err(e) => return HealthCheck::Unverified(e.to_string()),
+                _ => {}
             }
         }
+        let missing = match check_missing_takeover_routes(
+            tun_name,
+            config.dns.enabled,
+            config.daemon.capture_internet,
+        ) {
+            Ok(missing) => missing,
+            Err(err) => return HealthCheck::Unverified(err.to_string()),
+        };
+        if !missing.is_empty()
+            || (config.daemon.capture_internet
+                && active_physical
+                    .is_some_and(|ep| ep.gateway.is_some() && !has_ifscope_default_route(&ep.name)))
+        {
+            return HealthCheck::RepairNeeded;
+        }
+        HealthCheck::Healthy
+    }
 
-        if !mismatches.is_empty() {
-            HealthCheck::Mismatch(mismatches.join("; "))
-        } else if !healed_notes.is_empty() {
-            HealthCheck::Healed(healed_notes.join("; "))
-        } else if let Some(reason) = unverified {
-            HealthCheck::Unverified(reason)
-        } else {
-            HealthCheck::Healthy
+    fn repair_missing(&self, valid: &dyn Fn() -> bool) -> HealthCheck {
+        match restore::repair_missing(valid) {
+            Ok(n) if n > 0 => HealthCheck::Healed(format!("restored {n} owned routes")),
+            Ok(_) => HealthCheck::Unverified("no missing route owned by this session".into()),
+            Err(e) => HealthCheck::Mismatch(e),
         }
     }
 }
@@ -578,8 +485,15 @@ mod tests {
     #[test]
     fn capture_waits_for_physical_and_reapplies_on_first_endpoint() {
         let backend = MacosBackend::new(Some("stale0".into()));
-        assert!(backend.requires_physical_for_capture());
+        let mut config =
+            ZnetConfig::parse(include_str!("../../../examples/znet.example.toml")).unwrap();
+        config.daemon.capture_internet = false;
+        config.dns.enabled = true;
+        assert!(backend.requires_physical(&config));
+        config.dns.enabled = false;
+        assert!(!backend.requires_physical(&config));
         let ep = PhysicalEndpoint {
+            address: None,
             name: "en0".into(),
             index: None,
             gateway: None,

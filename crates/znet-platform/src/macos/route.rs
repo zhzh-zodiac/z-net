@@ -421,25 +421,38 @@ pub fn route_get_interface(ip: &str) -> Option<String> {
     parse_route_get_interface(&output)
 }
 
-/// 检查关键接管路由是否仍指向当前 `utun`，返回已丢失/漂移的探测目标。
+/// 仅在成功读取路由时报告缺失项。探测失败不能通过升级核验或触发补路由。
 pub fn check_missing_takeover_routes(
     tun_name: &str,
     dns_enabled: bool,
     capture_internet: bool,
-) -> Vec<(&'static str, Option<String>)> {
+) -> Result<Vec<(&'static str, Option<String>)>, PlatformError> {
+    inspect_routes(tun_name, dns_enabled, capture_internet, run_network_command)
+}
+
+fn inspect_routes(
+    tun_name: &str,
+    dns_enabled: bool,
+    capture_internet: bool,
+    mut run: impl FnMut(&str, &[&str]) -> Result<String, PlatformError>,
+) -> Result<Vec<(&'static str, Option<String>)>, PlatformError> {
     let mut missing = Vec::new();
     if dns_enabled {
-        let got = route_get_interface("198.18.0.1");
-        if got.as_deref() != Some(tun_name) {
-            missing.push(("198.18.0.1 (fake-dns)", got));
+        let output = run("route", &["-n", "get", "198.18.0.1"])?;
+        let got = parse_route_get_interface(&output)
+            .ok_or_else(|| PlatformError::Plan("unreadable DNS route".into()))?;
+        if got != tun_name {
+            missing.push(("198.18.0.1 (fake-dns)", Some(got)));
         }
     }
     if capture_internet {
-        if let Ok(output) = run_network_command("netstat", &["-rn", "-f", "inet"]) {
-            missing.extend(missing_capture_routes(&output, tun_name));
+        let output = run("netstat", &["-rn", "-f", "inet"])?;
+        if netstat_ipv4_routes(&output).next().is_none() {
+            return Err(PlatformError::Plan("unreadable IPv4 routing table".into()));
         }
+        missing.extend(missing_capture_routes(&output, tun_name));
     }
-    missing
+    Ok(missing)
 }
 
 fn missing_capture_routes(output: &str, tun_name: &str) -> Vec<(&'static str, Option<String>)> {
@@ -520,6 +533,34 @@ default            172.20.54.1        UGScg               en8
         assert_eq!(prefixes.len(), 8);
         assert!(!prefixes.contains(&"192.168.0.0/16".parse().unwrap()));
         assert!(!prefixes.contains(&"10.144.144.1/32".parse().unwrap()));
+    }
+
+    #[test]
+    fn failed_probes_cannot_confirm_takeover_or_authorize_route_repair() {
+        for (dns, capture) in [(true, false), (false, true), (true, true)] {
+            assert!(inspect_routes("utun7", dns, capture, |_, _| {
+                Err(PlatformError::Plan("timeout".into()))
+            })
+            .is_err());
+            assert!(
+                inspect_routes("utun7", dns, capture, |_, _| Ok("unexpected output".into()))
+                    .is_err()
+            );
+        }
+        let mut read = |program: &str, _: &[&str]| match program {
+            "route" => Ok("interface: utun7".into()),
+            "netstat" => Err(PlatformError::Plan("timeout".into())),
+            _ => unreachable!(),
+        };
+        assert!(inspect_routes("utun7", true, false, &mut read)
+            .unwrap()
+            .is_empty());
+        assert!(inspect_routes("utun7", true, true, read).is_err());
+        let missing = inspect_routes("utun7", false, true, |_, _| {
+            Ok("default 192.0.2.1 UGScg en0\n0/1 utun7 USc utun7\n".into())
+        })
+        .unwrap();
+        assert_eq!(missing, vec![("128.0.0.0/1", None)]);
     }
 
     #[test]

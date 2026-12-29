@@ -20,12 +20,12 @@ use tokio::time::Instant;
 use znet_core::{Endpoint, NetError, Target};
 use znet_daemon::conns::{Cancellation, ConnectionRegistry};
 use znet_daemon::diagnostics::{self, Counter, Observation, Observer};
-use znet_stack::dns::is_fake_ip;
 use znet_daemon::forward::{LineRouter, UdpDialPlan, UdpRegistration};
 use znet_daemon::metrics::MetricHandle;
 use znet_daemon::pipeline::{SceneRoute, SceneRouter, SharedDns};
 use znet_overlay::OverlayRoutes;
 use znet_platform::SocketProto;
+use znet_stack::dns::is_fake_ip;
 use znet_stack::{build_udp, UdpDatagram, UdpKey, UDP_MTU};
 use znet_transport::{BoxDatagram, Transport};
 
@@ -238,7 +238,11 @@ pub(super) fn matches_magic_dns_zone(payload: &[u8], zone: &str) -> bool {
     domain == zone || domain.ends_with(&format!(".{zone}"))
 }
 
-pub(super) type DnsJobs = JoinSet<(u64, Option<Vec<u8>>)>;
+pub(super) type DnsJobs = JoinSet<(
+    u64,
+    Option<Vec<u8>>,
+    Option<znet_daemon::desktop_links::DnsGuard>,
+)>;
 
 /// Forward MagicDNS through EasyTier's overlay interface.
 pub(super) fn spawn_magic_dns(
@@ -258,7 +262,7 @@ pub(super) fn spawn_magic_dns(
             forward_dns(&transport, &datagram, &query, upstream, upstream).await
         })
         .await;
-        (generation, result.ok().and_then(Result::ok))
+        (generation, result.ok().and_then(Result::ok), None)
     });
 }
 
@@ -274,7 +278,7 @@ pub(super) fn spawn_bypass_dns(
     }
     jobs.spawn(async move {
         let reply = bypass_dns(&transport, &datagram, &upstreams).await.ok();
-        (generation, reply)
+        (generation, reply, None)
     });
 }
 
@@ -490,6 +494,7 @@ const CONE_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct ConeKey {
+    path_token: u64,
     client: SocketAddr,
     is_ipv6: bool,
 }
@@ -500,6 +505,7 @@ impl ConeKey {
         (client.is_ipv4() == remote.is_ipv4() && !mapped(client.ip()) && !mapped(remote.ip()))
             .then_some(Self {
                 client,
+                path_token: 0,
                 is_ipv6: remote.is_ipv6(),
             })
     }
@@ -605,7 +611,7 @@ impl DirectConePool {
         key: ConeKey,
         generation: u64,
         transport: &Arc<dyn Transport>,
-        replies: &mpsc::Sender<Vec<u8>>,
+        replies: &mpsc::Sender<RoutedReply>,
         flow_cancel: &Cancellation,
         diagnostics: Option<&Observer>,
     ) -> Option<ConeSocketHandle> {
@@ -711,7 +717,7 @@ struct ConeSocketWorker {
     generation: u64,
     pool: DirectConePool,
     cancel: Arc<Cancellation>,
-    replies: mpsc::Sender<Vec<u8>>,
+    replies: mpsc::Sender<RoutedReply>,
 }
 
 impl Drop for ConeSocketWorker {
@@ -864,12 +870,17 @@ impl ConeSocketWorker {
                     let now = Instant::now();
                     let exact = permissions.get(&source);
                     let exact_live = exact.is_some_and(|p| p.allows_reply(now));
-                    let allowed = exact_live || (!exact.is_some_and(|p| p.flow.cancel.is_cancelled())
-                        && permissions.iter().any(|(addr, permission)| {
-                            addr.ip() == source.ip() && permission.allows_reply(now)
-                        }));
+                    // Keep the flow that admitted this reply, including an IP-only
+                    // match for a different port. The shared socket can outlive it.
+                    let permission = match exact {
+                        Some(p) if exact_live => Some(p),
+                        Some(p) if p.flow.cancel.is_cancelled() => None,
+                        _ => permissions.iter().find_map(|(addr, p)| {
+                            (addr.ip() == source.ip() && p.allows_reply(now)).then_some(p)
+                        }),
+                    };
                     if let Some(observer) = &self.diagnostics {
-                        if allowed {
+                        if permission.is_some() {
                             stranger_run = None;
                         } else {
                             let reason = if exact.is_some_and(|p| p.flow.cancel.is_cancelled()) {
@@ -892,7 +903,7 @@ impl ConeSocketWorker {
                             }
                         }
                     }
-                    if !allowed { continue; }
+                    let Some(flow) = permission.map(|p| p.flow.cancel.clone()) else { continue; };
                     if let Ok(packet) = build_udp(source, self.key.client, &buf[..len]) {
                         if self.pool.generation() != self.generation || self.cancel.is_cancelled() {
                             return;
@@ -910,7 +921,10 @@ impl ConeSocketWorker {
                                 }
                             }
                         }
-                        let _ = self.replies.try_send(packet);
+                        let _ = self.replies.try_send(RoutedReply {
+                            packet, path_token: self.key.path_token, cancel: Some(flow),
+                            socket: Some(self.cancel.clone()),
+                        });
                         deadline = now + CONE_SOCKET_IDLE;
                     }
                 }
@@ -1115,6 +1129,36 @@ impl UdpPortGuard {
     }
 }
 
+/// A datagram may already be in the TUN queue when its path is retired.
+/// A cone socket is shared, so its lifetime and the flow permission differ.
+pub(super) struct RoutedReply {
+    packet: Vec<u8>,
+    path_token: u64,
+    cancel: Option<Arc<Cancellation>>,
+    socket: Option<Arc<Cancellation>>,
+}
+impl RoutedReply {
+    fn icmp(packet: Vec<u8>) -> Self {
+        Self {
+            packet,
+            path_token: 0,
+            cancel: None,
+            socket: None,
+        }
+    }
+    fn live(&self, router: &LineRouter) -> bool {
+        !self.cancel.as_ref().is_some_and(|c| c.is_cancelled())
+            && !self.socket.as_ref().is_some_and(|c| c.is_cancelled())
+            && router.live_path(self.path_token)
+    }
+}
+impl std::ops::Deref for RoutedReply {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.packet
+    }
+}
+
 pub(super) struct RoutedUdpTable {
     pub(super) diagnostics: Option<Observer>,
     pub(super) fake_ip_enabled: bool,
@@ -1126,7 +1170,7 @@ pub(super) struct RoutedUdpTable {
     scene_router: Arc<SceneRouter>,
     dns: Arc<SharedDns>,
     registry: Arc<ConnectionRegistry>,
-    replies: mpsc::Sender<Vec<u8>>,
+    replies: mpsc::Sender<RoutedReply>,
     setup_slots: Arc<Semaphore>,
     last_fallback_log: Arc<Mutex<Option<Instant>>>,
     capacity: usize,
@@ -1140,12 +1184,16 @@ impl Drop for RoutedUdpTable {
 }
 
 impl RoutedUdpTable {
+    pub(super) fn accepts(&self, reply: &RoutedReply) -> bool {
+        reply.live(&self.router)
+    }
+
     pub(super) fn new(
         router: Arc<LineRouter>,
         scene_router: Arc<SceneRouter>,
         dns: Arc<SharedDns>,
         registry: Arc<ConnectionRegistry>,
-        replies: mpsc::Sender<Vec<u8>>,
+        replies: mpsc::Sender<RoutedReply>,
     ) -> Self {
         Self {
             diagnostics: None,
@@ -1166,9 +1214,19 @@ impl RoutedUdpTable {
         }
     }
 
-    /// Swap out the receiver too. A worker racing the generation change can only
-    /// publish into the old channel, even if it already passed the atomic check.
-    pub(super) fn reset_network(&mut self) -> mpsc::Receiver<Vec<u8>> {
+    /// Keep interface-bound sockets and their queued replies alive.
+    pub(super) fn reset_automatic(&mut self) {
+        self.cone_pool
+            .0
+            .lock()
+            .unwrap()
+            .sockets
+            .retain(|key, _| key.path_token != 0);
+        self.purge_finished();
+    }
+
+    /// A worker racing the generation change can only publish into the old channel.
+    pub(super) fn reset_network(&mut self) -> mpsc::Receiver<RoutedReply> {
         self.clear();
         let (tx, rx) = mpsc::channel(self.replies.max_capacity());
         self.replies = tx;
@@ -1200,6 +1258,12 @@ impl RoutedUdpTable {
             !session.io.worker.is_finished() && !session.registration.cancellation.is_cancelled()
         });
         self.cone_pool.purge_finished();
+        self.cone_pool
+            .0
+            .lock()
+            .unwrap()
+            .sockets
+            .retain(|k, _| self.router.live_path(k.path_token));
         self.port_guard.lock().unwrap().purge(Instant::now());
     }
 
@@ -1325,7 +1389,7 @@ struct RoutedUdpWorker {
     raw_packet: Vec<u8>,
     router: Arc<LineRouter>,
     scene_router: Arc<SceneRouter>,
-    replies: mpsc::Sender<Vec<u8>>,
+    replies: mpsc::Sender<RoutedReply>,
     last_fallback_log: Arc<Mutex<Option<Instant>>>,
     activity: Arc<FlowActivity>,
     idle: Duration,
@@ -1341,6 +1405,7 @@ impl RoutedUdpWorker {
     ) {
         let remote = Endpoint::direct(self.key.remote);
         let mut process = None;
+        let mut path_token = 0;
         let setup = async {
             let route = match self.route.take() {
                 Some(route) => route,
@@ -1362,17 +1427,40 @@ impl RoutedUdpWorker {
                     .map(Arc::<str>::from);
             }
             let outbound = route.as_ref().map(|route| route.outbound.as_str());
-            let scene = route.as_ref().and_then(|route| route.scene.clone());
+            let (plan, line) = self.router.plan_udp_dial_with_line(outbound)?;
+            if let UdpDialPlan::Direct {
+                path_token: token, ..
+            } = &plan
+            {
+                path_token = *token;
+            }
+            let finish = |name: String| {
+                let member = self.router.udp_member(&name, line);
+                let interface = self
+                    .router
+                    .path_description(&member, Some(&self.diagnostics_scope));
+                registration.finish_route(route.as_ref(), name, member, interface)
+            };
             if matches!(self.target, Target::Ip(_)) {
-                let Some(key) = ConeKey::new(self.key.client, self.key.remote) else {
+                let Some(mut key) = ConeKey::new(self.key.client, self.key.remote) else {
                     return Ok(None);
                 };
-                let (plan, line) = self.router.plan_udp_dial_with_line(outbound)?;
                 match plan {
                     UdpDialPlan::Direct {
                         requested_name,
                         transport,
+                        path_token,
                     } => {
+                        key.path_token = path_token;
+                        if path_token != 0 {
+                            if let znet_daemon::forward::Line::Interface { links, id } = line {
+                                let path = links.get(id)?;
+                                if path.token != path_token {
+                                    return Ok(None);
+                                }
+                                path.check(self.key.remote.ip())?;
+                            }
+                        }
                         let ip = normalize_udp_guard_ip(self.key.remote.ip());
                         if is_public_udp_guard_ip(ip) {
                             let admission = {
@@ -1395,7 +1483,7 @@ impl RoutedUdpWorker {
                                 return Ok(None);
                             }
                         }
-                        if !registration.finish_routing(scene, requested_name) {
+                        if !finish(requested_name) {
                             return Ok(None);
                         }
                         return Ok(self
@@ -1416,7 +1504,7 @@ impl RoutedUdpWorker {
                             }));
                     }
                     UdpDialPlan::Routed { requested_name } => {
-                        if !registration.finish_routing(scene, requested_name) {
+                        if !finish(requested_name) {
                             return Ok(None);
                         }
                         return line
@@ -1426,14 +1514,14 @@ impl RoutedUdpWorker {
                     }
                 }
             }
-            let name = self.router.requested_name(outbound)?;
-            if !registration.finish_routing(scene, name) {
+            let (UdpDialPlan::Direct { requested_name, .. }
+            | UdpDialPlan::Routed { requested_name }) = plan;
+            if !finish(requested_name) {
                 return Ok(None);
             }
-            self.router
-                .dial_udp_target(outbound, &self.target, self.key.remote)
+            line.connect_udp_target(&self.target, self.key.remote)
                 .await
-                .map(|(_, socket)| Some(RoutedUdpSetup::Routed(socket)))
+                .map(|socket| Some(RoutedUdpSetup::Routed(socket)))
         };
         let result = tokio::time::timeout(UDP_SETUP_TIMEOUT, setup).await;
         let socket = match result {
@@ -1519,7 +1607,9 @@ impl RoutedUdpWorker {
                         m.add_down(len as u64);
                     }
                     if let Ok(packet) = build_udp(self.key.remote, self.key.client, &buf[..len]) {
-                        let _ = self.replies.try_send(packet);
+                        let _ = self.replies.try_send(RoutedReply {
+                            packet, path_token, cancel: Some(registration.cancellation.clone()), socket: None,
+                        });
                     }
                 }
             }
@@ -1597,14 +1687,14 @@ impl RoutedUdpWorker {
 }
 
 fn udp_fallback(
-    replies: &mpsc::Sender<Vec<u8>>,
+    replies: &mpsc::Sender<RoutedReply>,
     last_log: &Mutex<Option<Instant>>,
     packet: &[u8],
     dst: SocketAddr,
     reason: &str,
 ) {
     if let Some(reply) = build_icmp_port_unreachable(packet) {
-        let _ = replies.try_send(reply);
+        let _ = replies.try_send(RoutedReply::icmp(reply));
     }
     if znet_daemon::logging::is_enabled() {
         let mut last_log = last_log.lock().unwrap();
@@ -1917,7 +2007,7 @@ mod tests {
         }
     }
 
-    fn test_routed_table(line: Line, rule: &str) -> (RoutedUdpTable, mpsc::Receiver<Vec<u8>>) {
+    fn test_routed_table(line: Line, rule: &str) -> (RoutedUdpTable, mpsc::Receiver<RoutedReply>) {
         test_routed_table_with_process(line, rule, MockProcessResolver::new())
     }
 
@@ -1925,7 +2015,7 @@ mod tests {
         line: Line,
         rule: &str,
         process: impl znet_platform::ProcessResolver + 'static,
-    ) -> (RoutedUdpTable, mpsc::Receiver<Vec<u8>>) {
+    ) -> (RoutedUdpTable, mpsc::Receiver<RoutedReply>) {
         let dns = Arc::new(SharedDns::with_settings(60, 16, &[]));
         let mut router = LineRouter::new();
         router.insert(
@@ -2174,7 +2264,7 @@ mod tests {
     }
 
     async fn assert_cone_reply(
-        replies: &mut mpsc::Receiver<Vec<u8>>,
+        replies: &mut mpsc::Receiver<RoutedReply>,
         source: SocketAddr,
         client: SocketAddr,
         payload: &[u8],
@@ -2490,6 +2580,31 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn cone_same_client_shares_only_one_live_physical_binding() {
+        let transport = Arc::new(CountingTransport::new());
+        let outbound: Arc<dyn Transport> = transport.clone();
+        let pool = DirectConePool::default();
+        let (tx, _rx) = mpsc::channel(8);
+        let cancel = Cancellation::new();
+        let client = "10.0.0.1:50000".parse().unwrap();
+        let remote = "192.0.2.10:1000".parse().unwrap();
+        let bind = |path_token: u64, addr| {
+            let key = ConeKey {
+                path_token,
+                ..ConeKey::new(client, addr).unwrap()
+            };
+            pool.get_or_bind(key, pool.generation(), &outbound, &tx, &cancel, None)
+        };
+        let one = bind(1, remote).await.unwrap();
+        let two = bind(2, remote).await.unwrap();
+        let same = bind(1, "192.0.2.11:2000".parse().unwrap()).await.unwrap();
+        assert!(!one.uplink.same_channel(&two.uplink));
+        assert!(one.uplink.same_channel(&same.uplink));
+        assert_eq!(transport.binds.load(Ordering::SeqCst), 2);
+        pool.clear();
+    }
+
+    #[tokio::test]
     async fn cone_bind_singleflight_failure_and_generation_reset() {
         let transport = Arc::new(CountingTransport {
             bind_gate: Some(Semaphore::new(0)),
@@ -2550,13 +2665,66 @@ mod tests {
         let previous = table.replies.clone();
         let mut replies = table.reset_network();
         drop(previous_rx);
-        assert!(previous.try_send(b"late".to_vec()).is_err());
+        assert!(previous
+            .try_send(RoutedReply::icmp(b"late".to_vec()))
+            .is_err());
 
         forward_test_packet(&mut table, client, remote);
         let new = recv_mock(&mut peer).await;
         assert_ne!(old, new);
         peer.send_to(b"current", new).await.unwrap();
         assert_cone_reply(&mut replies, remote, client, b"current").await;
+    }
+
+    #[tokio::test]
+    async fn queued_cone_replies_expire_with_the_authorizing_flow() {
+        let transport = Arc::new(znet_transport::MockTransport::new());
+        let (mut table, mut replies) =
+            test_routed_table(Line::direct(transport.clone()), "IP-CIDR,192.0.2.0/24");
+        let client = "10.0.0.1:50000".parse().unwrap();
+        let remote = "192.0.2.10:1000".parse().unwrap();
+        let mut peer = transport.bind_udp(Endpoint::direct(remote)).await.unwrap();
+        let mut alt = transport
+            .bind_udp(Endpoint::direct(
+                "192.0.2.10:1001".parse::<SocketAddr>().unwrap(),
+            ))
+            .await
+            .unwrap();
+        forward_test_packet(&mut table, client, remote);
+        let endpoint = recv_mock(&mut peer).await;
+        peer.send_to(b"exact", endpoint).await.unwrap();
+        alt.send_to(b"same IP", endpoint).await.unwrap();
+        let mut queued = Vec::new();
+        for _ in 0..2 {
+            let reply = tokio::time::timeout(TEST_WAIT, replies.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(table.accepts(&reply));
+            queued.push(reply);
+        }
+        assert_eq!(table.registry.converge_outbound("selected"), 1);
+        assert!(queued.iter().all(|q| !table.accepts(q)));
+    }
+
+    #[tokio::test]
+    async fn automatic_interface_reset_rejects_already_queued_replies() {
+        let transport = Arc::new(znet_transport::MockTransport::new());
+        let (mut table, mut replies) =
+            test_routed_table(Line::direct(transport.clone()), "IP-CIDR,192.0.2.0/24");
+        let client = "10.0.0.1:50000".parse().unwrap();
+        let remote = "192.0.2.10:1000".parse().unwrap();
+        let mut peer = transport.bind_udp(Endpoint::direct(remote)).await.unwrap();
+        forward_test_packet(&mut table, client, remote);
+        let endpoint = recv_mock(&mut peer).await;
+        peer.send_to(b"queued", endpoint).await.unwrap();
+        let queued = tokio::time::timeout(TEST_WAIT, replies.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(table.accepts(&queued));
+        table.reset_automatic();
+        assert!(!table.accepts(&queued));
     }
 
     #[tokio::test(start_paused = true)]

@@ -53,6 +53,8 @@ pub struct UrlTestNodeView {
 #[derive(Clone)]
 pub struct Runtime {
     config: ZnetConfig,
+    links: Arc<crate::desktop_links::Links>,
+    early_dns: crate::desktop_links::EarlyDns,
     transport: Arc<dyn Transport>,
     dns: Arc<SharedDns>,
     direct_resolver: Arc<DirectDnsResolver>,
@@ -202,7 +204,8 @@ impl Runtime {
         } else {
             "direct"
         };
-        let mut cidrs = config.bypass.effective_cidrs();
+        let mut cidrs =
+            crate::desktop_links::remaining_bypasses(&config, config.bypass.effective_cidrs())?;
         for cidr in crate::bypass::DEFAULT_BYPASS {
             let cidr = cidr.parse().expect("valid built-in bypass CIDR");
             if !cidrs.contains(&cidr) {
@@ -260,7 +263,19 @@ impl Runtime {
         ));
         let resolver: Arc<dyn HostResolver> = split_proxy_resolver.clone();
         let mut router = LineRouter::new();
+        let links = previous.map(|old| old.links.clone()).unwrap_or_default();
+        let bindings: HashMap<_, _> = crate::desktop_links::configured(&config).collect();
         for outbound in &outbounds {
+            if let Some(id) = bindings.get(outbound.name()) {
+                router.insert(
+                    outbound.name().to_owned(),
+                    Line::Interface {
+                        links: Arc::clone(&links),
+                        id: id.to_string(),
+                    },
+                );
+                continue;
+            }
             router.insert(
                 outbound.name().to_owned(),
                 Line::from_outbound_with_resolvers(
@@ -377,11 +392,13 @@ impl Runtime {
             .map(|old| Arc::clone(&old.dns))
             .unwrap_or_else(|| Arc::new(SharedDns::from_config(&config.dns)));
         dns_filter_patterns.extend(rules.snapshot().active_fake_ip_filter());
-        dns_filter_patterns.extend(
-            outbounds
-                .iter()
-                .filter_map(|outbound| outbound.domain_host().map(str::to_owned)),
-        );
+        let early_dns = crate::desktop_links::EarlyDns::compile(
+            &config,
+            &rules.snapshot(),
+            &dns_filter_patterns,
+        )?;
+        // Endpoint resolution uses split_proxy_resolver on the underlay. The
+        // same name in an application's query must still receive Fake-IP.
         let process = if config.daemon.process_matching {
             #[cfg(target_os = "windows")]
             let resolver: Arc<dyn ProcessResolver> =
@@ -406,6 +423,8 @@ impl Runtime {
             config,
             transport,
             dns,
+            links,
+            early_dns,
             direct_resolver,
             proxy_resolver,
             split_proxy_resolver,
@@ -487,7 +506,11 @@ impl Runtime {
         let concrete = self.router.resolve_node(&requested)?;
         let is_direct = self.config.outbounds.iter().any(|outbound| {
             outbound.name() == concrete
-                && matches!(outbound, crate::config::OutboundConfig::Direct { .. })
+                && matches!(
+                    outbound,
+                    crate::config::OutboundConfig::Direct { .. }
+                        | crate::config::OutboundConfig::DirectInterface { .. }
+                )
         });
         (!is_direct).then_some(concrete)
     }
@@ -510,6 +533,23 @@ impl Runtime {
             .await
             .map(|(_, conn)| conn)
     }
+    pub fn guards_early_dns(&self, host: &str) -> bool {
+        self.early_dns.needs_guard(host)
+    }
+
+    pub async fn guarded_dns_reply(
+        &self,
+        q: &znet_stack::dns::DnsQuery,
+    ) -> (Vec<u8>, Option<crate::desktop_links::DnsGuard>) {
+        self.early_dns
+            .answer(q, &self.links, &self.rules.snapshot())
+            .await
+    }
+
+    pub fn links(&self) -> &Arc<crate::desktop_links::Links> {
+        &self.links
+    }
+
     /// 原始配置。
     pub fn config(&self) -> &ZnetConfig {
         &self.config
@@ -520,11 +560,16 @@ impl Runtime {
         &self.transport
     }
 
-    pub(crate) fn with_added_fake_ip_filter(&self, pattern: &str) -> Self {
+    pub(crate) fn with_added_fake_ip_filter(&self, pattern: &str) -> NetResult<Self> {
         let mut runtime = self.clone();
         runtime.config.dns.fake_ip_filter.push(pattern.to_owned());
         runtime.dns_filter_patterns.push(pattern.to_owned());
-        runtime
+        runtime.early_dns = crate::desktop_links::EarlyDns::compile(
+            &runtime.config,
+            &runtime.rules.snapshot(),
+            &runtime.dns_filter_patterns,
+        )?;
+        Ok(runtime)
     }
 
     pub(crate) fn apply_dns_filter(&self) {
@@ -616,6 +661,11 @@ impl Runtime {
         let mut seen = std::collections::HashSet::new();
         let mut selected = Vec::new();
         for name in nodes {
+            if crate::desktop_links::configured(&self.config).any(|(n, _)| n == name) {
+                return Err(NetError::Unsupported(
+                    "strict interface lines do not support the public speed test".into(),
+                ));
+            }
             if !known.contains(name.as_str()) {
                 return Err(NetError::Config(format!("unknown outbound {name:?}")));
             }
@@ -694,7 +744,10 @@ impl Runtime {
                 .all_outbounds()?
                 .into_iter()
                 .map(|outbound| outbound.name().to_owned())
-                .filter(|name| !covered.contains(name.as_str()))
+                .filter(|name| {
+                    !covered.contains(name.as_str())
+                        && !crate::desktop_links::configured(&self.config).any(|(n, _)| n == name)
+                })
                 .collect();
             if !uncovered.is_empty() {
                 out.push(self.probe_nodes(uncovered, self.all_outbounds()?).await?);
@@ -1240,7 +1293,7 @@ server = "127.0.0.1:1080"
     }
 
     #[test]
-    fn domain_servers_are_validated_and_excluded_from_fake_ip() {
+    fn domain_servers_are_validated_without_overriding_application_fake_ip() {
         let source = r#"
 [network]
 instance_name = "test"
@@ -1260,7 +1313,7 @@ nodes = ["proxy"]
         let query = crate::dns_resolver::dns_a_query("proxy.example").unwrap();
         assert!(matches!(
             runtime.dns().handle_query(&query, 0).unwrap(),
-            znet_stack::dns::DnsDecision::Bypass
+            znet_stack::dns::DnsDecision::FakeIp { .. }
         ));
         assert!(ZnetConfig::parse(
             &source.replace(r#"transport = "direct""#, r#"transport = "overlay""#)

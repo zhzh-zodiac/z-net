@@ -81,6 +81,145 @@ async fn direct_dial_records_physical_exit_and_classifies_socket_timeout() {
     .unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn direct_multi_a_retries_only_within_selected_line_and_deadline() {
+    let slow = "192.0.2.1:80".parse().unwrap();
+    let fast: SocketAddr = "192.0.2.2:80".parse().unwrap();
+    let transport = Arc::new(HangingDialTransport {
+        inner: MockTransport::new(),
+        slow,
+        entered: Arc::new(tokio::sync::Notify::new()),
+    });
+    let _listener = transport.listen(Endpoint::direct(fast)).await.unwrap();
+    let started = tokio::time::Instant::now();
+    let mut dns = transport
+        .bind_udp(Endpoint::direct(
+            "192.0.2.53:53".parse::<SocketAddr>().unwrap(),
+        ))
+        .await
+        .unwrap();
+    let line = Line::direct_with_dns(transport.clone(), "192.0.2.53:53".parse().unwrap());
+    let target = Target::domain("cdn.example", 80).unwrap();
+    let (outcome, ()) = tokio::join!(line.connect(&target), async {
+        let mut buf = [0; 512];
+        let (n, from) = dns.recv_from(&mut buf).await.unwrap();
+        let mut reply = buf[..n].to_vec();
+        reply[2] = 0x81;
+        reply[7] = 2;
+        for i in 1..=2 {
+            reply.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 6, 0, 4, 192, 0, 2, i]);
+        }
+        dns.send_to(&reply, from).await.unwrap();
+    });
+    assert!(outcome.is_ok());
+    assert_eq!(started.elapsed(), Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn network_change_during_direct_socket_setup_discards_the_result() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use znet_transport::HostResolver;
+    #[derive(Default)]
+    struct SwitchingPath(MockTransport, AtomicU64);
+    impl HostResolver for SwitchingPath {
+        fn generation(&self) -> u64 {
+            self.1.load(Ordering::Acquire)
+        }
+        fn resolve<'a>(&'a self, _: &'a str) -> BoxFuture<'a, NetResult<std::net::IpAddr>> {
+            Box::pin(async { Ok("192.0.2.10".parse().unwrap()) })
+        }
+    }
+    impl Transport for SwitchingPath {
+        fn name(&self) -> &str {
+            "switching"
+        }
+        fn listen(&self, addr: Endpoint) -> BoxFuture<'_, NetResult<BoxStreamAcceptor>> {
+            self.0.listen(addr)
+        }
+        fn dial(&self, addr: Endpoint) -> BoxFuture<'_, NetResult<BoxStreamConn>> {
+            Box::pin(async move {
+                let conn = self.0.dial(addr).await?;
+                self.1.fetch_add(1, Ordering::Release);
+                Ok(conn)
+            })
+        }
+        fn bind_udp(&self, addr: Endpoint) -> BoxFuture<'_, NetResult<Box<dyn Datagram>>> {
+            Box::pin(async move {
+                let conn = self.0.bind_udp(addr).await?;
+                self.1.fetch_add(1, Ordering::Release);
+                Ok(conn)
+            })
+        }
+    }
+    let path = Arc::new(SwitchingPath::default());
+    let dest: SocketAddr = "192.0.2.10:443".parse().unwrap();
+    let _listener = path.listen(Endpoint::direct(dest)).await.unwrap();
+    let line = Line::Direct {
+        transport: path.clone(),
+        resolver: Some(path.clone()),
+    };
+    let host = Target::domain("portal.example", 443).unwrap();
+    let tcp = line.connect(&host).await;
+    let udp = line.connect_udp_target(&host, dest).await;
+    assert_eq!(path.generation(), 2);
+    assert!(matches!(tcp, Err(NetError::Dns(_))));
+    assert!(matches!(udp, Err(NetError::Dns(_))));
+}
+
+#[tokio::test]
+async fn direct_dns_negative_and_timeout_are_visible_without_dial_failure() {
+    let agg = Arc::new(crate::diagnostics::DiagnosticsAggregator::default());
+    let transport = Arc::new(MockTransport::new());
+    let server = "192.0.2.53:53".parse().unwrap();
+    let mut socket = transport.bind_udp(Endpoint::direct(server)).await.unwrap();
+    let resolver = crate::dns_resolver::DirectDnsResolver::new(
+        transport.clone(),
+        vec![server],
+        Duration::from_millis(100),
+    );
+    let line = Line::Direct {
+        transport,
+        resolver: Some(Arc::new(resolver)),
+    };
+    let diag = DirectDiagnostics {
+        observer: agg.observer(),
+        physical: Arc::from("en8"),
+        deadline: tokio::time::Instant::now() + Duration::from_secs(2),
+    };
+    let target = Target::domain("negative.example", 443).unwrap();
+    let (result, ()) = tokio::join!(
+        line.connect_observed(&target, Some((&diag, "work")), None),
+        async {
+            let mut b = [0; 512];
+            let (n, from) = socket.recv_from(&mut b).await.unwrap();
+            b[2] = 0x81;
+            b[3] = 0x83;
+            socket.send_to(&b[..n], from).await.unwrap();
+        }
+    );
+    assert!(matches!(result, Err(NetError::Dns(_))));
+    let result = line
+        .connect_observed(&target, Some((&diag, "work")), None)
+        .await;
+    assert!(matches!(result, Err(NetError::Timeout(_))));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(exit) = agg.details(None, None).direct_exits.first() {
+                let c = &exit.last_ten_minutes;
+                if c.dns_timeouts == 1 {
+                    assert_eq!(c.dns_negative, 1);
+                    assert_eq!(c.timeouts + c.connected + c.other_errors, 0);
+                    assert_eq!(agg.summary().active_count, 0);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[test]
 fn select_switches_and_falls_back_to_first_registered_member() {
     let transport = transport();
@@ -138,7 +277,7 @@ async fn udp_dial_plan_resolves_direct_proxy_and_groups() {
     for name in ["direct", "auto", "manual"] {
         assert!(matches!(
             router.plan_udp_dial(Some(name)),
-            Ok(UdpDialPlan::Direct { requested_name, transport: selected })
+            Ok(UdpDialPlan::Direct { requested_name, transport: selected, .. })
                 if requested_name == name && Arc::ptr_eq(&selected, &transport)
         ));
     }

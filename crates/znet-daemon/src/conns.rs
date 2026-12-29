@@ -108,6 +108,10 @@ pub struct ConnectionRecord {
     /// 实际使用的线路名。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outbound: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<String>,
     /// 入站对端（共享出口代转时的对端 VIP）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer: Option<String>,
@@ -136,6 +140,8 @@ impl ConnectionRecord {
             dst_ip: None,
             scene: None,
             outbound: None,
+            member: None,
+            interface: None,
             peer: None,
             process_name: None,
             rule: None,
@@ -224,6 +230,10 @@ pub struct ConnectionSnapshot {
     pub scene: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outbound: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -582,6 +592,13 @@ impl ConnectionRegistry {
         ))
     }
 
+    pub fn record_path(&self, id: ConnectionId, member: String, interface: Option<String>) {
+        if let Some(entry) = self.inner.lock().unwrap().entries.get_mut(&id.0) {
+            entry.record.member = Some(member);
+            entry.record.interface = interface;
+        }
+    }
+
     /// 记录该连接的建连耗时（ms）。
     pub fn set_dial_latency(&self, id: ConnectionId, ms: u32) {
         let mut inner = self.inner.lock().unwrap();
@@ -765,6 +782,8 @@ impl ConnectionRegistry {
                     dst_ip: entry.record.dst_ip.clone(),
                     scene: entry.record.scene.clone(),
                     outbound: entry.record.outbound.clone(),
+                    member: entry.record.member.clone(),
+                    interface: entry.record.interface.clone(),
                     peer: entry.record.peer.clone(),
                     process_name: entry.record.process_name.clone(),
                     rule: entry.record.rule.clone(),
@@ -792,17 +811,42 @@ impl ConnectionRegistry {
     }
 
     /// 按自定义条件收敛连接：取消并移除满足谓词（或仍在路由判定中）的连接。
-    pub fn converge_where<F>(&self, reason: &str, mut predicate: F) -> usize
+    pub fn converge_where<F>(&self, reason: &str, predicate: F) -> usize
     where
         F: FnMut(&ConnectionRecord) -> bool,
     {
+        self.close_matching(reason, true, predicate)
+    }
+
+    /// A link changed without a rule change. Flows still choosing a line will
+    /// see the replacement binding. Leave the system resolver and Fake-IP alone.
+    pub fn close_path(
+        &self,
+        reason: &str,
+        predicate: impl FnMut(&ConnectionRecord) -> bool,
+    ) -> usize {
+        self.close_matching(reason, false, predicate)
+    }
+
+    fn close_matching(
+        &self,
+        reason: &str,
+        rules_changed: bool,
+        mut predicate: impl FnMut(&ConnectionRecord) -> bool,
+    ) -> usize {
         let removed_entries: Vec<(u64, Entry)> = {
             let mut inner = self.inner.lock().unwrap();
             let ids: Vec<u64> = inner
                 .entries
                 .iter()
                 // A pending route may select the changed scene or outbound.
-                .filter(|(_, entry)| entry.routing_pending || predicate(&entry.record))
+                .filter(|(_, entry)| {
+                    if entry.routing_pending {
+                        rules_changed
+                    } else {
+                        predicate(&entry.record)
+                    }
+                })
                 .map(|(id, _)| *id)
                 .collect();
             let mut removed = Vec::with_capacity(ids.len());
@@ -820,7 +864,7 @@ impl ConnectionRegistry {
             self.finalize_closed_entry(id, entry, Some(format!("converge:{reason}")));
         }
 
-        if cancelled != 0 {
+        if rules_changed && cancelled != 0 {
             let purge = Arc::clone(&*self.purge.lock().unwrap());
             purge.purge(reason);
         }

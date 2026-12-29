@@ -37,8 +37,13 @@ mtu = 1380
 [[outbounds]]
 name = "direct"
 type = "direct"
-# 系统接管时绑定物理接口，避免出站流量回灌代理 TUN。
-bind_interface = "en0"
+# 自动直连跟随主物理出口。旧 bind_interface 仅兼容读取，不表示严格绑定。
+# 需要按网卡分流时，在本机线路页选择网卡，再让场景引用该线路名。
+# 下列 interface_id 需替换为本机实际值。网卡不可用时连接失败，不回落到默认出口。
+# [[outbounds]]
+# name = "office"
+# type = "direct-interface"
+# interface_id = "替换为本机稳定标识"
 
 [[outbounds]]
 name = "atrust"
@@ -100,7 +105,7 @@ rules = [
   # aTrust 客户端进程整体走公司内网。
   "PROCESS-NAME,aTrust",
 ]
-fake_ip_filter = ["*.corp.example.com", "*.atrust.example.com"]
+# 保留 Fake-IP，让代理在匹配场景后接收域名。
 
 [[scenes]]
 id = "ai-direct"
