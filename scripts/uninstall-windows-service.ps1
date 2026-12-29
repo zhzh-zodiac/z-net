@@ -14,8 +14,8 @@ if ($service) {
       & sc.exe stop ZNetDaemon | Out-Null
       if ($LASTEXITCODE -ne 0) { throw 'Failed to request service stop' }
     }
-    $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
-    if ($oldProcess -and -not $oldProcess.WaitForExit(30000)) {
+    $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(45))
+    if ($oldProcess -and -not $oldProcess.WaitForExit(45000)) {
       throw "ZNetDaemon PID $oldPid did not exit"
     }
   }
@@ -23,7 +23,7 @@ if ($service) {
 }
 # Refuse to overlap an orphan in our protected installation. Do not
 # terminate a portable copy or an independent EasyTier by image name.
-$remaining = Get-Process -Name znetd, easytier-core -ErrorAction SilentlyContinue |
+$remaining = Get-Process -Name @('znetd','easytier-core') -ErrorAction SilentlyContinue |
   Where-Object { $_.Path -and $_.Path.StartsWith(($installRoot + '\'), [StringComparison]::OrdinalIgnoreCase) }
 if ($remaining) { throw "z-net managed process still running: $($remaining.Id -join ',')" }
 if (-not $service) { exit 0 }

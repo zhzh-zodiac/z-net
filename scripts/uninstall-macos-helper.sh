@@ -21,7 +21,7 @@ old_pids=$(managed_pids znetd)
 if helper_loaded; then
   launchctl bootout system/com.znet.daemon
 fi
-for ((i=0; i<60; i++)); do
+for ((i=0; i<90; i++)); do
   if ! helper_loaded; then break; fi
   sleep 0.5
 done
@@ -36,7 +36,7 @@ for pid in $old_pids; do
     kill -TERM "$pid" 2>/dev/null || true
   fi
 done
-for ((i=0; i<60; i++)); do
+for ((i=0; i<90; i++)); do
   live=$(managed_pids znetd)
   core=$(managed_pids easytier-core)
   if [[ -z "$live$core" ]]; then break; fi

@@ -48,6 +48,9 @@ pub fn render(command: &Command, response: &Response) -> String {
         Command::Json(_) => serde_json::to_string_pretty(response).unwrap_or_default(),
         Command::Update { .. } => crate::update::render(&data),
         Command::Status => render_status(&data),
+        Command::UpgradeStatus | Command::UpgradePrepare { .. } | Command::UpgradeFinish { .. } => {
+            data.to_string()
+        }
         Command::RemoteControlInit { .. } | Command::RemoteControlStatus => {
             render_remote_control(&data, matches!(command, Command::RemoteControlInit { .. }))
         }
@@ -495,6 +498,14 @@ fn render_diagnostics(data: &serde_json::Value) -> String {
                     number(counts, "timeouts"),
                     number(counts, "other_errors")
                 ));
+                if counts.get("dns_success").is_some() {
+                    out.push_str(&format!(
+                        "         DNS {} resolved, {} negative, {} timed out, {} errors, {} ms total\n",
+                        number(counts,"dns_success"),number(counts,"dns_negative"),
+                        number(counts,"dns_timeouts"),number(counts,"dns_errors"),
+                        number(counts,"dns_elapsed_ms")
+                    ));
+                }
             }
         }
     }

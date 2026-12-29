@@ -127,6 +127,24 @@ fn main() {
         );
         return;
     }
+    if std::env::args().len() == 2
+        && std::env::args().nth(1).as_deref() == Some("--print-service-installer")
+    {
+        #[cfg(target_os = "macos")]
+        print!(
+            "{}",
+            include_str!("../../../scripts/install-macos-helper.sh")
+        );
+        #[cfg(windows)]
+        print!(
+            "{}",
+            include_str!("../../../scripts/install-windows-service.ps1")
+        );
+        #[cfg(not(any(windows, target_os = "macos")))]
+        std::process::exit(2);
+        #[cfg(any(windows, target_os = "macos"))]
+        return;
+    }
     if std::env::args().len() == 3 && std::env::args().nth(1).as_deref() == Some("--check-config") {
         let path = PathBuf::from(std::env::args_os().nth(2).unwrap());
         match znet_daemon::handoff::check_file(&path) {

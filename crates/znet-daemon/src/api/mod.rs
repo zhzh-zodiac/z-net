@@ -118,6 +118,10 @@ pub enum Request {
     UpdateApply,
     UpdateCheck,
     UpdateStatus,
+    ClientUpdateDownload {
+        version: String,
+        platform: Option<String>,
+    },
     UpdateDownload {
         #[serde(default)]
         platform: Option<String>,
@@ -321,6 +325,19 @@ pub enum Request {
     Shutdown,
     /// 仅暂停当前进程的接管，保留下一次启动偏好。
     PauseTakeover,
+    ListInterfaces,
+    RetryRestore,
+    UpgradeStatus,
+    UpgradePrepare {
+        id: String,
+        mode: String,
+        version: String,
+    },
+    UpgradeFinish {
+        id: String,
+        #[serde(default)]
+        cancel: bool,
+    },
     /// 暂停 / 恢复单 TUN 接管；暂停时还原系统路由与 NRPT DNS，daemon 与 UI 保持存活。
     SetTakeover {
         enabled: bool,

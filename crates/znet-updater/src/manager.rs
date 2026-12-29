@@ -240,11 +240,25 @@ impl Manager {
         Ok(())
     }
     pub fn start_download(&self, platform: Option<String>) -> Result<()> {
+        self.start_component_download(platform, VERSION.to_owned())
+    }
+
+    /// A desktop UI may be older than the independently installed daemon.
+    /// This affects only eligibility to download a signed local desktop asset.
+    pub fn start_client_download(&self, platform: Option<String>, current: String) -> Result<()> {
+        if !cfg!(any(windows, target_os = "macos")) {
+            return Err("desktop updates unavailable".into());
+        }
+        current.parse::<crate::Version>()?;
+        self.start_component_download(platform, current)
+    }
+
+    fn start_component_download(&self, platform: Option<String>, current: String) -> Result<()> {
         verify::require_key(&self.public_key)?;
         let busy = self.begin("downloading")?;
         let manager = self.clone();
         tokio::spawn(async move {
-            let result = manager.download_inner(platform.as_deref()).await;
+            let result = manager.download_inner(platform.as_deref(), &current).await;
             let _ = manager.failure(result);
             drop(busy);
         });
@@ -365,10 +379,10 @@ impl Manager {
     }
     pub async fn download(&self, requested: Option<&str>) -> Result<Snapshot> {
         let _busy = self.begin("downloading")?;
-        let result = self.download_inner(requested).await;
+        let result = self.download_inner(requested, VERSION).await;
         self.failure(result)
     }
-    async fn download_inner(&self, requested: Option<&str>) -> Result<Snapshot> {
+    async fn download_inner(&self, requested: Option<&str>, current: &str) -> Result<Snapshot> {
         verify::require_key(&self.public_key)?;
         let VerifiedManifest { manifest, feed } = self
             .verified
@@ -376,7 +390,7 @@ impl Manager {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .ok_or("check for updates first")?;
-        if !verify::newer(&manifest.version, VERSION)? {
+        if !verify::newer(&manifest.version, current)? {
             return Err("refusing same version or downgrade".into());
         }
         let key = requested.unwrap_or(platform(

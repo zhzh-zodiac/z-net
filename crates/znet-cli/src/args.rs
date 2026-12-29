@@ -52,6 +52,16 @@ pub enum Command {
     Json(Box<Command>),
     /// 状态总览。
     Status,
+    UpgradeStatus,
+    UpgradePrepare {
+        id: String,
+        mode: String,
+        version: String,
+    },
+    UpgradeFinish {
+        id: String,
+        cancel: bool,
+    },
     Diagnostics {
         limit: Option<usize>,
         alert_id: Option<String>,
@@ -386,6 +396,18 @@ fn parse_command(positional: &[String]) -> Result<Command, UsageError> {
     match head.as_str() {
         "update" => parse_update(&positional[1..]),
         "sub" => parse_sub(&positional[1..]),
+        "upgrade-status" if positional.len() == 1 => Ok(Command::UpgradeStatus),
+        "upgrade-prepare" if positional.len() == 4 => Ok(Command::UpgradePrepare {
+            id: positional[1].clone(),
+            mode: positional[2].clone(),
+            version: positional[3].clone(),
+        }),
+        "upgrade-finish" | "upgrade-cancel" if positional.len() == 2 => {
+            Ok(Command::UpgradeFinish {
+                id: positional[1].clone(),
+                cancel: head == "upgrade-cancel",
+            })
+        }
         "status" => {
             ensure_only(positional, 1, "status takes no arguments")?;
             Ok(Command::Status)

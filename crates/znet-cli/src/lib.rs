@@ -106,6 +106,16 @@ pub fn request_for(command: &Command) -> Option<Request> {
             port: *port,
             rotate: *rotate,
         }),
+        Command::UpgradeStatus => Some(Request::UpgradeStatus),
+        Command::UpgradePrepare { id, mode, version } => Some(Request::UpgradePrepare {
+            id: id.clone(),
+            mode: mode.clone(),
+            version: version.clone(),
+        }),
+        Command::UpgradeFinish { id, cancel } => Some(Request::UpgradeFinish {
+            id: id.clone(),
+            cancel: *cancel,
+        }),
         Command::Status | Command::RemoteControlStatus | Command::ShareList => {
             Some(Request::Status)
         }

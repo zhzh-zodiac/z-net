@@ -37,6 +37,19 @@ fn handle_scoped(state: &DaemonState, request: &Request, scope: ControlScope) ->
         }
         Request::Status => {
             let mut value = serde_json::to_value(state.status()).unwrap_or_default();
+            value["instance_id"] = json!(state.instance_id);
+            value["pid"] = json!(std::process::id());
+            value["launch_mode"] = json!(state.launch_mode);
+            value["capabilities"] = json!(["retry-restore", "underlay-v1"]);
+            if cfg!(any(target_os = "macos", windows)) {
+                value["capabilities"].as_array_mut().unwrap().extend([
+                    json!("direct-interface"),
+                    json!("client-update"),
+                    json!("upgrade-handoff"),
+                ]);
+            };
+            value["network_verified"] = json!(state.network_verified());
+            value["waiting_network"] = json!(state.waiting_network());
             value["version"] = json!(znet_updater::VERSION);
             value["git_sha"] = json!(znet_updater::GIT_SHA);
             value["build_target"] = json!(znet_updater::BUILD_TARGET);
@@ -74,7 +87,9 @@ fn handle_scoped(state: &DaemonState, request: &Request, scope: ControlScope) ->
                 Err(e) => Response::err(e),
             }
         }
-        Request::UpdateCheck | Request::UpdateDownload { .. } => {
+        Request::UpdateCheck
+        | Request::ClientUpdateDownload { .. }
+        | Request::UpdateDownload { .. } => {
             Response::err("update operation requires async dispatch")
         }
         Request::Diagnostics { limit, alert_id } => to_response(serde_json::to_value(
@@ -118,7 +133,24 @@ fn handle_scoped(state: &DaemonState, request: &Request, scope: ControlScope) ->
         ),
         Request::UpsertSceneGroup { group } => routing::upsert_scene_group(state, group),
         Request::DeleteSceneGroup { id } => routing::delete_scene_group(state, id),
-        Request::OutboundList => routing::list_outbounds(state),
+        Request::OutboundList => {
+            let mut result = routing::list_outbounds(state);
+            if scope == ControlScope::Remote {
+                if let Some(rows) = result.data.as_mut().and_then(|v| v.as_array_mut()) {
+                    for row in rows.iter_mut().filter_map(|v| v.as_object_mut()) {
+                        for field in [
+                            "interface",
+                            "interface_id",
+                            "legacy_interface",
+                            "binding_error",
+                        ] {
+                            row.remove(field);
+                        }
+                    }
+                }
+            }
+            result
+        }
         Request::SharingAclSet { acl, keep_password } => {
             routing::set_sharing_acl(state, acl, *keep_password, scope)
         }
@@ -129,7 +161,15 @@ fn handle_scoped(state: &DaemonState, request: &Request, scope: ControlScope) ->
         Request::DeleteOutbound { name } => routing::delete_outbound(state, name),
         Request::UpsertScene { scene } => routing::upsert_scene(state, scene),
         Request::DeleteScene { id } => routing::delete_scene(state, id),
-        Request::Conns => to_response(serde_json::to_value(state.connections_snapshot())),
+        Request::Conns => {
+            let mut rows = state.connections_snapshot();
+            if scope == ControlScope::Remote {
+                for row in &mut rows {
+                    row.interface = None;
+                }
+            }
+            to_response(serde_json::to_value(rows))
+        }
         Request::ExitSet { outbound } => match state.set_exit_persisted(outbound) {
             Ok(()) => Response::ok(json!({
                 "exit": outbound,
@@ -226,6 +266,19 @@ fn handle_scoped(state: &DaemonState, request: &Request, scope: ControlScope) ->
             }
         }
         Request::Ping => Response::ok(json!({ "pong": true })),
+        Request::ListInterfaces => match crate::desktop_links::discover() {
+            Ok(rows) => Response::ok(json!(rows)),
+            Err(e) => Response::err(e.to_string()),
+        },
+        Request::UpgradeStatus => sync_response(state.upgrade_status()),
+        Request::UpgradePrepare { id, mode, version } => {
+            sync_response(state.prepare_upgrade(id, mode, version))
+        }
+        Request::UpgradeFinish { id, cancel } => sync_response(state.finish_upgrade(id, *cancel)),
+        Request::RetryRestore => match state.request_restore_retry() {
+            Ok(()) => Response::ok(json!({"pending": true})),
+            Err(err) => Response::err(err.to_string()),
+        },
         Request::PauseTakeover => {
             state.pause_takeover();
             Response::ok(json!({ "enabled": false, "phase": state.phase().as_str() }))
@@ -584,7 +637,9 @@ async fn dispatch_shared(
 ) -> Response {
     if matches!(
         request,
-        Request::UpdateCheck | Request::UpdateDownload { .. }
+        Request::UpdateCheck
+            | Request::ClientUpdateDownload { .. }
+            | Request::UpdateDownload { .. }
     ) {
         let config = update_config(&state);
         if !config.enabled {
@@ -592,6 +647,10 @@ async fn dispatch_shared(
         }
         if let Request::UpdateDownload {
             platform: Some(ref key),
+        }
+        | Request::ClientUpdateDownload {
+            platform: Some(ref key),
+            ..
         } = request
         {
             if znet_updater::manifest::platform(
@@ -608,6 +667,10 @@ async fn dispatch_shared(
         let result = match request {
             Request::UpdateCheck => state.updater.start_check(config),
             Request::UpdateDownload { platform } => state.updater.start_download(platform),
+            Request::ClientUpdateDownload { version, platform } if scope == ControlScope::Local => {
+                state.updater.start_client_download(platform, version)
+            }
+            Request::ClientUpdateDownload { .. } => return Response::err("remote_denied"),
             _ => unreachable!(),
         };
         return match result {
@@ -639,6 +702,13 @@ async fn dispatch_shared(
         .unwrap_or_else(|err| Response::err(format!("control command task failed: {err}")))
 }
 
+fn sync_response(value: znet_core::NetResult<serde_json::Value>) -> Response {
+    match value {
+        Ok(value) => Response::ok(value),
+        Err(e) => Response::err(e.to_string()),
+    }
+}
+
 type AuditParameter = (&'static str, bool);
 
 fn audit_request(request: &Request) -> Option<(&'static str, Option<AuditParameter>)> {
@@ -648,7 +718,9 @@ fn audit_request(request: &Request) -> Option<(&'static str, Option<AuditParamet
         Request::RemoteControlExchange { .. } => Some(("remote-control-exchange", None)),
         Request::UpdateApply => Some(("update-apply", None)),
         Request::UpdateCheck | Request::UpdateStatus => None,
-        Request::UpdateDownload { .. } => Some(("update-download", None)),
+        Request::ClientUpdateDownload { .. } | Request::UpdateDownload { .. } => {
+            Some(("update-download", None))
+        }
         Request::UpdateCancel => Some(("update-cancel", None)),
         Request::UpdateIgnore { .. } => Some(("update-ignore", None)),
         Request::UpdateConfigSet { .. } => Some(("update-config-set", None)),
@@ -677,6 +749,11 @@ fn audit_request(request: &Request) -> Option<(&'static str, Option<AuditParamet
         }
         Request::ResetNetwork => Some(("reset-network", None)),
         Request::Shutdown => Some(("shutdown", None)),
+        Request::ListInterfaces => None,
+        Request::UpgradeStatus => None,
+        Request::UpgradePrepare { .. } => Some(("upgrade-prepare", None)),
+        Request::UpgradeFinish { .. } => Some(("upgrade-finish", None)),
+        Request::RetryRestore => Some(("retry-restore", None)),
         Request::PauseTakeover => Some(("pause-takeover", None)),
         Request::MetricsReset { .. } => Some(("metrics-reset", None)),
         Request::SubscriptionUpsert { refresh, .. } => {

@@ -5,6 +5,7 @@
 param(
   [string]$DistDir = (Join-Path (Split-Path -Parent $PSScriptRoot) 'dist\z-net-windows-x64'),
   [string]$ConfigPath = 'C:\ProgramData\z-net\znet.toml',
+  [ValidateSet('Automatic','Manual','Preserve')][string]$AutoStart='Preserve',
   [string]$ControlUserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 )
 $ErrorActionPreference = 'Stop'
@@ -65,28 +66,49 @@ Open-ProtectedDirectory $binDir $installAcl
 foreach ($name in @('znetd.exe', 'znet-cli.exe', 'wintun.dll', 'easytier-core.exe', 'easytier-cli.exe', 'Packet.dll')) {
   $inputFile = Join-Path $DistDir $name
   if (Test-Path -LiteralPath $inputFile -PathType Leaf) {
+    if ((Get-Item -LiteralPath $inputFile -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected package link' }
     # Copy bytes into a newly created file so the destination inherits its ACL.
     [IO.File]::WriteAllBytes((Join-Path $binDir $name), [IO.File]::ReadAllBytes($inputFile))
-  } elseif ($name -in @('znetd.exe', 'znet-cli.exe', 'wintun.dll')) {
+    if ((Get-FileHash -LiteralPath $inputFile).Hash -ne (Get-FileHash -LiteralPath (Join-Path $binDir $name)).Hash) { throw "Copy failed for $name" }
+  } else {
     throw "Missing $inputFile"
   }
 }
 $daemon = Join-Path $binDir 'znetd.exe'
 $cli = Join-Path $binDir 'znet-cli.exe'
-$registered = Get-CimInstance Win32_Service -Filter "Name='ZNetDaemon'" -ErrorAction Stop
+
+$op = [Guid]::NewGuid().ToString('N')
+$stage = Join-Path $installRoot ("restore-" + $op)
+Open-ProtectedDirectory $stage $privateAcl
+function Save-Stage($phase) {
+  [IO.File]::WriteAllText((Join-Path $stage 'phase'),$phase)
+}
+# SCM names survive a reinstall. Check the registration again at each
+# handoff, including rollback, before touching a possibly different owner.
+function Read-Registration($expectedPath,$expectedPid=$null) {
+  $live = Get-CimInstance Win32_Service -Filter "Name='ZNetDaemon'" -ErrorAction Stop
+  if (!$live -and !$expectedPath) { return }
+  if (!$live -or !$expectedPath -or $live.PathName -cne $expectedPath -or
+      $live.StartName -notin @('LocalSystem','NT AUTHORITY\SYSTEM') -or
+      ($null -ne $expectedPid -and $live.ProcessId -ne $expectedPid)) {
+    throw 'Service registration or process changed. Verify ownership before repair.'
+  }
+  return $live
+}
+function Stop-Owned($registered) {
 $service = if ($registered) { Get-Service -Name ZNetDaemon -ErrorAction Stop }
 if ($service) {
   $service.Refresh()
   if ($service.Status -ne 'Stopped') {
-    $oldPid = (Get-CimInstance Win32_Service -Filter "Name='ZNetDaemon'" -ErrorAction Stop).ProcessId
+    $oldPid = (Read-Registration $registered.PathName $registered.ProcessId).ProcessId
     $oldProcess = if ($oldPid) { Get-Process -Id $oldPid -ErrorAction SilentlyContinue }
     if ($oldProcess) { $null = $oldProcess.Handle } # Pin this process before SCM stop.
     if ($service.Status -ne 'StopPending') {
       & sc.exe stop ZNetDaemon | Out-Null
       if ($LASTEXITCODE -ne 0) { throw 'Failed to request service stop' }
     }
-    $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
-    if ($oldProcess -and -not $oldProcess.WaitForExit(30000)) {
+    $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(45))
+    if ($oldProcess -and -not $oldProcess.WaitForExit(45000)) {
       throw "ZNetDaemon PID $oldPid did not exit"
     }
   }
@@ -94,71 +116,226 @@ if ($service) {
 }
 # Refuse to overlap an orphan in our protected installation. Do not
 # terminate a portable copy or an independent EasyTier by image name.
-$remaining = Get-Process -Name znetd, easytier-core -ErrorAction SilentlyContinue |
+$remaining = Get-Process -Name @('znetd','easytier-core') -ErrorAction SilentlyContinue |
   Where-Object { $_.Path -and $_.Path.StartsWith(($installRoot + '\'), [StringComparison]::OrdinalIgnoreCase) }
 if ($remaining) { throw "z-net managed process still running: $($remaining.Id -join ',')" }
-if (-not (Test-Path -LiteralPath $target)) {
+}
+function Read-Status {
+  $reply = & $cli --socket tcp://127.0.0.1:17777 upgrade-status
+  if ($LASTEXITCODE -ne 0) { throw 'Cannot confirm previous network owner. Stop normally and verify restoration before manual installation.' }
+  return $reply | ConvertFrom-Json
+}
+function Test-Config($exe,$path) {
+  $reply = & $exe --check-config $path
+  if ($LASTEXITCODE -ne 0) { throw 'Configuration or binding capability check failed' }
+  return $reply | ConvertFrom-Json
+}
+function Set-Program($path,$previousPath) {
+  $registered = Read-Registration $previousPath 0
+  $result = Invoke-CimMethod -InputObject $registered -MethodName Change -Arguments @{PathName=$path}
+  if ($result.ReturnValue -ne 0) { throw 'Cannot update service executable' }
+  $actual = Read-Registration $path 0
+  if ($actual.StartMode -ne $registered.StartMode) { throw 'Service registration changed unexpectedly' }
+}
+function Start-Verified($expected,$finish) {
+  $path = if ($finish -eq 'upgrade-finish') { $binPath } else { $registered.PathName }
+  $null = Read-Registration $path 0
+  Start-Service ZNetDaemon -ErrorAction Stop
+  (Get-Service ZNetDaemon).WaitForStatus('Running', [TimeSpan]::FromSeconds(45))
+  $servicePid = (Read-Registration $path).ProcessId
+  for ($i=0;$i -lt 55;$i++) {
+    $listener = Get-NetTCPConnection -State Listen -LocalAddress 127.0.0.1 -LocalPort 17777 -ErrorAction SilentlyContinue
+    if ($listener) {
+      if (-not $servicePid -or $listener.OwningProcess -ne $servicePid) { throw 'Wrong z-net control listener owner' }
+      $live = Read-Status
+      if ($live.pid -ne $servicePid -or $live.launch_mode -ne 'service' -or $live.version -ne $expected -or $live.state -eq 'restore-failed') {
+        throw 'Wrong owner, version or failed restoration'
+      }
+      if ($live.config -ne $candidate.config) { throw 'Running profile changed' }
+      if ($live.state -in @('paused','running','offline')) {
+        if ($live.state -eq 'offline') { $script:receiptState='pending' }
+        if (!$prepared -and $null -ne $live.handoff) { throw 'Unexpected active handoff' }
+        if ($prepared) {
+          if ($live.handoff -cne $op) { throw 'Lost handoff before service verification' }
+          $receipt = & $cli --socket tcp://127.0.0.1:17777 $finish $op
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to verify handoff' }
+          $data = $receipt | ConvertFrom-Json
+          $expectedState = if ($finish -eq 'upgrade-finish') { 'verified' } else { 'cancelled' }
+          if ($data.id -cne $op -or $data.state -cnotin @($expectedState,'pending')) { throw 'Mismatched handoff receipt' }
+          if ($data.state -eq 'pending') { $script:receiptState='pending' }
+        }
+        return
+      }
+    }
+    Start-Sleep -Seconds 1
+  }
+  throw 'Version and network handshake timed out'
+}
+function Copy-ProfileFile($source,$destination) {
+  $item = Get-Item -LiteralPath $source -Force
+  if ($item.PSIsContainer -or $item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unsafe profile file' }
+  [IO.File]::WriteAllBytes($destination, [IO.File]::ReadAllBytes($source))
+  if ((Get-FileHash -LiteralPath $source).Hash -ne (Get-FileHash -LiteralPath $destination).Hash) { throw 'Profile copy mismatch' }
+}
+function Import-FirstProfile {
+  if (Test-Path -LiteralPath $target) { return }
   $source = $ConfigPath
-  if (-not (Test-Path -LiteralPath $source)) {
-    $source = Join-Path $env:APPDATA 'z-net\znet.toml'
+  if (-not (Test-Path -LiteralPath $source)) { $source = Join-Path $env:APPDATA 'z-net\znet.toml' }
+  $new = Join-Path $stage 'znet.toml'
+  Copy-ProfileFile $source $new
+  $sourceSubs = Join-Path (Split-Path -Parent $source) 'subscriptions'
+  $dest = Join-Path $configDir 'subscriptions'
+  $cache = Join-Path $stage 'subscriptions'
+  if (Test-Path -LiteralPath $sourceSubs) {
+    if ((Test-Path -LiteralPath $dest) -or ((Get-Item -LiteralPath $sourceSubs -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Existing or linked subscription cache' }
+    Open-ProtectedDirectory $cache $privateAcl
+    Get-ChildItem -LiteralPath $sourceSubs -Filter '*.json' -Force -ErrorAction Stop | ForEach-Object {
+      Copy-ProfileFile $_.FullName (Join-Path $cache $_.Name)
+    }
   }
-  if (-not (Test-Path -LiteralPath $source)) { throw "No config at $ConfigPath or $source" }
-  [IO.File]::WriteAllBytes($target, [IO.File]::ReadAllBytes($source))
-  $oldSubs = Join-Path (Split-Path -Parent $source) 'subscriptions'
-  if (Test-Path -LiteralPath $oldSubs) {
-    $targetSubs = Join-Path $configDir 'subscriptions'
-    New-Item -ItemType Directory -Path $targetSubs -Force | Out-Null
-    Copy-Item -Path (Join-Path $oldSubs '*') -Destination $targetSubs -Recurse -Force -ErrorAction SilentlyContinue
+  $null = Test-Config $daemon $new
+  if (Test-Path -LiteralPath $cache) { [IO.Directory]::Move($cache,$dest) }
+  try { [IO.File]::Move($new,$target) } catch {
+    if ((Test-Path -LiteralPath $dest) -and (Test-Path -LiteralPath $sourceSubs)) { [IO.Directory]::Move($dest,$cache) }
+    throw
   }
 }
-if ($service) {
-  & sc.exe delete ZNetDaemon | Out-Null
-  if ($LASTEXITCODE -ne 0) { throw 'Failed to delete existing service' }
-  for ($i = 0; $i -lt 30 -and (Get-Service ZNetDaemon -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Seconds 1 }
-  if (Get-Service ZNetDaemon -ErrorAction SilentlyContinue) { throw 'Service is still pending deletion' }
-}
-$secret = New-Object byte[] 32
-$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
-try { $rng.GetBytes($secret) } finally { $rng.Dispose() }
+Save-Stage 'preflight'
+& (Join-Path $binDir 'easytier-core.exe') --znet-underlay-index 1 --znet-owner-stdin --version
+if ($LASTEXITCODE -ne 0) { throw 'Incompatible EasyTier' }
+Import-FirstProfile
+$candidate = Test-Config $daemon $target
+$cliVersion = & $cli --version
+if ($LASTEXITCODE -ne 0 -or ($cliVersion -split ' ')[1] -ne $candidate.version) { throw 'Mismatched znet-cli' }
+$registered = Get-CimInstance Win32_Service -Filter "Name='ZNetDaemon'" -ErrorAction Stop
+$script:receiptState='verified'
+$wasRunning = $registered -and $registered.State -ne 'Stopped'
+$prepared=$false
+$changed=$false
+$stopped=$false
+$checkedForSwitch=$false
+$created=$false
+$started=$false
+$firewall=@()
 $tokenPath = Join-Path $installRoot 'control.token'
-$tokenStage = Join-Path $installRoot ('token-' + [Guid]::NewGuid().ToString('N'))
-[IO.File]::WriteAllText($tokenStage, [BitConverter]::ToString($secret).Replace('-', '').ToLowerInvariant())
-if (Test-Path -LiteralPath $tokenPath) {
-  Set-ItemProperty -LiteralPath $tokenPath -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue
-  Remove-Item -LiteralPath $tokenPath -Force -ErrorAction SilentlyContinue
-}
-[IO.File]::Move($tokenStage, $tokenPath)
-$command = '"{0}" --service --config "{1}" --socket tcp://127.0.0.1:17777' -f $daemon, $target
-# The default SCM account for New-Service is LocalSystem.
-New-Service -Name ZNetDaemon -BinaryPathName $command -DisplayName 'z-net daemon' -StartupType Automatic | Out-Null
-& sc.exe failure ZNetDaemon reset= 86400 actions= restart/5000/restart/10000/restart/30000 | Out-Null
-if ($LASTEXITCODE -ne 0) { throw 'Failed to configure service recovery' }
-
-# Allow inbound connections for znetd (shared exits on EasyTier VIP) and easytier-core (P2P/listeners).
-foreach ($rule in @(
-  @{ Name = 'z-net daemon (znetd)'; Program = $daemon },
-  @{ Name = 'z-net EasyTier (easytier-core)'; Program = (Join-Path $binDir 'easytier-core.exe') }
-)) {
-  if (Test-Path -LiteralPath $rule.Program) {
-    Remove-NetFirewallRule -DisplayName $rule.Name -ErrorAction SilentlyContinue
-    New-NetFirewallRule -DisplayName $rule.Name -Direction Inbound -Action Allow -Program $rule.Program -Profile Any | Out-Null
+$binPath = '"{0}" --service --config "{1}" --socket tcp://127.0.0.1:17777' -f $daemon, $target
+if ($registered) {
+  if ($registered.StartName -notin @('LocalSystem','NT AUTHORITY\SYSTEM') -or $registered.StartMode -eq 'Disabled' -or
+      $registered.PathName -notmatch '^"([^"]+\\znetd\.exe)" --service --config "([^"]+)" --socket tcp://127\.0\.0\.1:17777$') { throw 'Unexpected service registration' }
+  $previousDaemon = [IO.Path]::GetFullPath($Matches[1])
+  if ($Matches[2] -ne $target -or -not $previousDaemon.StartsWith(($installRoot+'\bin-'),[StringComparison]::OrdinalIgnoreCase)) { throw 'Unrecognized service owner' }
+  $oldBin = Split-Path -Parent $previousDaemon
+  $registered | Select-Object -Property @('PathName','StartMode','StartName') | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $stage 'service.json') -Encoding UTF8
+  if (!(Test-Path -LiteralPath $tokenPath -PathType Leaf) -or [IO.File]::ReadAllText($tokenPath).Trim() -notmatch '^[0-9a-fA-F]{64}$') { throw 'Missing service credential, repair required' }
+  if ($wasRunning) {
+    $old = Read-Status
+    if ($old.pid -ne $registered.ProcessId -or $old.launch_mode -ne 'service') { throw 'Old service PID mismatch' }
+    $previous = Test-Config $previousDaemon $target
+    if ($previous.version -ne $old.version -or $previous.strict -ne $candidate.strict) { throw 'Unsafe rollback version' }
   }
 }
-& sc.exe start ZNetDaemon | Out-Null
-if ($LASTEXITCODE -ne 0) { throw 'Failed to start service' }
-(Get-Service ZNetDaemon).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
-$servicePid = (Get-CimInstance Win32_Service -Filter "Name='ZNetDaemon'" -ErrorAction Stop).ProcessId
-$listener = Get-NetTCPConnection -State Listen -LocalAddress 127.0.0.1 -LocalPort 17777 -ErrorAction Stop
-if (-not $servicePid -or $listener.OwningProcess -ne $servicePid) { throw 'Wrong z-net control listener owner' }
-$ready = $false
-for ($i = 0; $i -lt 30; $i++) {
-  & $cli --socket tcp://127.0.0.1:17777 status | Out-Null
-  if ($LASTEXITCODE -eq 0) { $ready = $true; break }
-  Start-Sleep -Seconds 1
+try {
+  if ($wasRunning) {
+    $prepared=$true
+    $accepted = & $cli --socket tcp://127.0.0.1:17777 upgrade-prepare $op service $candidate.version
+    if ($LASTEXITCODE -ne 0 -or ($accepted | ConvertFrom-Json).config -ne $candidate.config) { throw 'Cannot prepare upgrade' }
+    for ($i=0;$i -lt 45;$i++) {
+      $prior=Read-Status
+      if ($prior.pid -ne $registered.ProcessId -or $prior.launch_mode -ne 'service' -or
+          $prior.handoff -cne $op -or $prior.config -ne $candidate.config) { throw 'Previous service handoff changed' }
+      if ($prior.state -eq 'paused') { break }
+      if ($prior.state -eq 'restore-failed') { throw 'Network recovery failed' }
+      Start-Sleep -Seconds 1
+    }
+    if ($prior.state -ne 'paused') { throw 'Network restore timeout' }
+  }
+  Save-Stage 'stopping'
+  Stop-Owned (Read-Registration $registered.PathName $registered.ProcessId)
+  $stopped=$true
+  & $daemon --recover-network
+  if ($LASTEXITCODE -ne 0) { throw 'Outstanding network recovery' }
+  $checked=Test-Config $daemon $target
+  if ($checked.config -ne $candidate.config) { throw 'Configuration changed' }
+  $checkedForSwitch=$true
+  Save-Stage 'registering'
+  if ($registered) {
+    $changed=$true
+    Set-Program $binPath $registered.PathName
+  } else {
+    if ($AutoStart -eq 'Preserve') { $AutoStart='Automatic' }
+    if (!(Test-Path -LiteralPath $tokenPath)) {
+      $secret = New-Object byte[] 32
+      $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+      try { $rng.GetBytes($secret) } finally { $rng.Dispose() }
+      $tokenStage = Join-Path $installRoot ('token-' + $op)
+      [IO.File]::WriteAllText($tokenStage, [BitConverter]::ToString($secret).Replace('-', '').ToLowerInvariant())
+      [IO.File]::Move($tokenStage, $tokenPath)
+    }
+    New-Service -Name ZNetDaemon -BinaryPathName $binPath -DisplayName 'z-net daemon' -StartupType $AutoStart | Out-Null
+    $created=$true
+    & sc.exe failure ZNetDaemon reset= 86400 actions= restart/5000/restart/10000/restart/30000 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to configure service recovery' }
+  }
+  foreach ($rule in @(
+    @{ Name = 'z-net daemon (znetd)'; File = 'znetd.exe' },
+    @{ Name = 'z-net EasyTier (easytier-core)'; File = 'easytier-core.exe' }
+  )) {
+    $program = Join-Path $binDir $rule.File
+    $priorRules = @(Get-NetFirewallRule -DisplayName $rule.Name -ErrorAction SilentlyContinue)
+    $updated=$false
+    foreach ($existing in $priorRules) {
+      $filter = $existing | Get-NetFirewallApplicationFilter
+      if ($registered -and $filter.Program -eq (Join-Path $oldBin $rule.File)) {
+        $firewall+=@{Name=$existing.Name;Previous=$filter.Program}
+        $filter | Set-NetFirewallApplicationFilter -Program $program | Out-Null
+        $updated=$true
+      }
+    }
+    if (!$updated) {
+      $unique = "z-net-$op-$($rule.File)"
+      New-NetFirewallRule -Name $unique -DisplayName $rule.Name -Direction Inbound -Action Allow -Program $program -Profile Any | Out-Null
+      $firewall+=@{Name=$unique;Previous=$null}
+    }
+  }
+  Save-Stage 'starting'
+  $started=$true
+  Start-Verified $candidate.version 'upgrade-finish'
+} catch {
+  # A failed stage write must not prevent rollback of a stopped service.
+  try { Save-Stage 'repair-required' } catch { Write-Warning "Could not record failure in $stage" }
+  if (!$stopped -and $prepared) { & $cli --socket tcp://127.0.0.1:17777 upgrade-cancel $op | Out-Null }
+  if ($started) {
+    Stop-Owned (Read-Registration $binPath)
+    & $daemon --recover-network
+    if ($LASTEXITCODE -ne 0) { throw 'Network recovery failed. Keep backups and repair before switching.' }
+  }
+  foreach ($item in $firewall) {
+    if ($item.Previous) { Get-NetFirewallRule -Name $item.Name | Get-NetFirewallApplicationFilter | Set-NetFirewallApplicationFilter -Program $item.Previous | Out-Null }
+    else { Remove-NetFirewallRule -Name $item.Name }
+  }
+  if ($changed -or ($checkedForSwitch -and $wasRunning)) {
+    $rollback = Test-Config $previousDaemon $target
+    if ($rollback.config -ne $candidate.config) { throw 'Profile changed, repair required' }
+    if ($changed) {
+      # CIM may reject Change without updating the original registration.
+      $current = Get-CimInstance Win32_Service -Filter "Name='ZNetDaemon'" -ErrorAction Stop
+      if ($current.PathName -cne $registered.PathName) {
+        Set-Program $registered.PathName $binPath
+      } else {
+        $null = Read-Registration $registered.PathName 0
+      }
+    }
+    if ($wasRunning) { Start-Verified $previous.version 'upgrade-cancel' }
+    Save-Stage 'rolled-back'
+  }
+  if ($created) {
+    $null = Read-Registration $binPath 0
+    & sc.exe delete ZNetDaemon | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'New service cleanup failed' }
+  }
+  throw
 }
-if (-not $ready) { throw 'Service started but status request failed' }
-$cutoff = (Get-Date).ToUniversalTime().AddMinutes(-5)
-Get-ChildItem -LiteralPath $installRoot -Directory -Filter 'bin-*' -ErrorAction SilentlyContinue |
-  Where-Object { $_.FullName -ne $binDir -and $_.LastWriteTimeUtc -lt $cutoff } |
-  Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-Write-Host 'ZNetDaemon installed and ready.'
+# Acknowledgement closes the handoff. A logging failure after this point
+# cannot safely be treated as a failed service replacement.
+Save-Stage $script:receiptState
+Write-Host "ZNetDaemon $($candidate.version) $script:receiptState. Retained backup: $stage"
