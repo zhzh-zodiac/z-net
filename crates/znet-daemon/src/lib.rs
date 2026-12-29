@@ -27,6 +27,7 @@ pub mod sharing;
 pub mod snapshot;
 pub mod speedtest;
 pub mod state;
+pub mod sync;
 pub mod web_metrics;
 
 use std::path::PathBuf;

@@ -251,6 +251,7 @@ impl DaemonState {
         };
         private_state::save(&file(path), &t)?;
         *self.handoff.active.lock().unwrap() = Some(t);
+        self.invalidate_sync_transport();
         self.pause_for_upgrade();
         Ok(old)
     }
@@ -401,6 +402,7 @@ name="direct"
             .is_err());
         old.prepare_upgrade(OP, "service", znet_updater::VERSION)
             .unwrap();
+        assert!(old.sync_apply(OP).is_err());
         assert!(old.set_takeover_persisted(true).is_err());
         assert!(old.finish_upgrade(OP, false).is_err());
         assert!(!std::fs::read_to_string(file(&profile.0))

@@ -497,6 +497,7 @@ pub struct DaemonState {
     pub(crate) control_socket: PathBuf,
     pub(crate) config_path: Option<PathBuf>,
     pub(crate) mutation: Mutex<()>,
+    pub(crate) sync: crate::sync::Control,
     network_reset_hook: Mutex<Option<NetworkResetHook>>,
     /// Held from the start of takeover until all healing and rollback have finished.
     pub takeover_lifecycle: Arc<tokio::sync::Mutex<()>>,
@@ -582,6 +583,7 @@ impl DaemonState {
             control_socket: crate::default_socket_path(),
             config_path: None,
             mutation: Mutex::new(()),
+            sync: Default::default(),
             network_reset_hook: Mutex::new(None),
             takeover_lifecycle: Arc::default(),
             pending_restore: Arc::default(),
@@ -690,6 +692,7 @@ impl DaemonState {
         upstreams: Vec<std::net::SocketAddr>,
     ) {
         let _guard = self.mutation.lock().unwrap();
+        self.invalidate_sync_transport();
         let runtime = self.runtime();
         runtime
             .as_deref()
@@ -932,6 +935,16 @@ impl DaemonState {
         changed
     }
 
+    pub(crate) fn preview_scene_changes(
+        &self,
+        old: &crate::runtime::Runtime,
+        new: &crate::runtime::Runtime,
+    ) -> usize {
+        let changed = Self::scene_changes(old.config(), new.config());
+        self.registry
+            .count_affected(Self::affected_scenes(&changed, Some(new)))
+    }
+
     /// 场景/规则变更后的连接收敛：
     /// 1. 保留 `shared-exit:*` 共享出口连接（由共享出口策略独立管理）；
     /// 2. 断开旧连接归属在 `changed` 场景里的连接（处理禁用场景 / 删规则 / 换线路）；
@@ -1081,6 +1094,7 @@ impl DaemonState {
         }
         let mut inner = self.inner.lock().unwrap();
         inner.auto_takeover_override = Some(enabled);
+        self.invalidate_sync_transport();
         Self::set_takeover_intent(&mut inner, enabled);
         inner.takeover_error = None;
         inner.restore_retry_pending = inner.restore_error.is_some();
@@ -1547,6 +1561,21 @@ impl DaemonState {
         let mut inner = self.inner.lock().unwrap();
         let table = OverlayRoutes::from_peers(&peers, virtual_ipv4);
         inner.routes = table.sorted();
+        // Ignore latency changes and reorderings. A departure, duplicate VIP,
+        // change of owner or relay transition invalidates old consent.
+        fn identities(
+            peers: &[PeerInfo],
+        ) -> Vec<(u64, Option<std::net::IpAddr>, &str, Option<u64>)> {
+            let mut ids = peers
+                .iter()
+                .map(|p| (p.peer_id, p.vip, p.cost.as_str(), p.next_hop_peer_id))
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            ids
+        }
+        if Self::expired(&inner) || identities(&inner.peers) != identities(&peers) {
+            self.invalidate_sync_transport();
+        }
         inner.peers_at = Some(std::time::Instant::now());
         inner.peers = peers;
         inner.virtual_ipv4 = virtual_ipv4;
@@ -1632,6 +1661,7 @@ impl DaemonState {
 
     pub fn physical_event(&self, wake: bool) {
         self.set_network_verified(false);
+        self.invalidate_sync_transport();
         self.link_revision.fetch_add(1, Ordering::AcqRel);
         if wake {
             // An unchanged address after sleep is not proof of the same network.
@@ -1741,6 +1771,7 @@ impl DaemonState {
     pub fn set_overlay_status(&self, running: bool, error: Option<String>) {
         let mut inner = self.inner.lock().unwrap();
         if !running {
+            self.invalidate_sync_transport();
             inner.peers.clear();
             inner.routes.clear();
             inner.peers_at = None;
@@ -1760,6 +1791,18 @@ impl DaemonState {
             table.insert(route);
         }
         inner.routes = table.sorted();
+        if Self::expired(&inner)
+            || inner.peers.iter().any(|old| {
+                !peers.iter().any(|p| {
+                    old.peer_id == p.peer_id
+                        && old.vip == p.vip
+                        && old.cost == p.cost
+                        && old.next_hop_peer_id == p.next_hop_peer_id
+                })
+            })
+        {
+            self.invalidate_sync_transport();
+        }
         inner.peers_at = Some(std::time::Instant::now());
         inner.peers = peers;
     }
@@ -2069,6 +2112,9 @@ impl DaemonState {
 
     pub fn set_remote_control_status(&self, running: bool, error: Option<String>) {
         let mut inner = self.inner.lock().unwrap();
+        if !running && inner.remote_control_running {
+            self.invalidate_sync_transport();
+        }
         inner.remote_control_running = running;
         // 外部错误可能带有连接参数，避免将密钥带入本地状态。
         inner.remote_control_error = error.map(|message| {

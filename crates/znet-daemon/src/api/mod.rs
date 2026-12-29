@@ -325,6 +325,37 @@ pub enum Request {
     Shutdown,
     /// 仅暂停当前进程的接管，保留下一次启动偏好。
     PauseTakeover,
+    SyncGrant {
+        peer: std::net::IpAddr,
+        peer_id: u64,
+        session: (String, (u64, u64)),
+        selection: std::collections::HashSet<String>,
+        confirmed: serde_json::Value,
+    },
+    SyncRevoke {
+        id: String,
+    },
+    SyncPull {
+        version: u8,
+    },
+    SyncCatalog,
+    SyncExport {
+        selection: std::collections::HashSet<String>,
+    },
+    SyncPreview {
+        bundle: serde_json::Value,
+        #[serde(default)]
+        choices: Box<crate::sync::Choices>,
+    },
+    SyncApply {
+        id: String,
+    },
+    SyncResult {
+        id: String,
+    },
+    SyncUndo {
+        id: String,
+    },
     ListInterfaces,
     RetryRestore,
     UpgradeStatus,

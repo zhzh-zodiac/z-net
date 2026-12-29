@@ -358,6 +358,18 @@ impl LineRouter {
         token == 0 || self.lines.values().any(|line|
             matches!(line,Line::Interface{links,id} if links.get(id).is_ok_and(|p|p.token==token)))
     }
+    pub(crate) fn members_support_udp(&self, name: &str) -> bool {
+        let nodes = self
+            .select
+            .get(name)
+            .map(|g| &g.nodes)
+            .or_else(|| self.urltest.get(name).map(|g| &g.nodes));
+        nodes.map_or_else(
+            || self.supports_udp(Some(name)),
+            |nodes| !nodes.is_empty() && nodes.iter().all(|n| self.supports_udp(Some(n))),
+        )
+    }
+
     pub fn path_description(&self, name: &str, default: Option<&str>) -> Option<String> {
         match self.lines.get(name)? {
             Line::Interface { links, id } => links.get(id).ok().map(|p| p.interface.label),

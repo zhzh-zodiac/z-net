@@ -563,6 +563,10 @@ async fn serve_tcp_with_options(
             &COMMANDS,
         )
     };
+    let sync_peer = admission
+        .as_ref()
+        .filter(|a| remote && a.mobile.is_none())
+        .and_then(|a| state.sync_ticket(a.ip).map(|id| (a.ip, id)));
     let (reader, mut writer) = stream.into_split();
     let mut nonce = [0; 32];
     getrandom::fill(&mut nonce).map_err(|e| std::io::Error::other(e.to_string()))?;
@@ -621,11 +625,42 @@ async fn serve_tcp_with_options(
             return Ok(());
         }
     }
+    let mut response_challenge = challenge.clone();
     let response = if let Some(request) = verified {
-        let Some(response) = dispatch(&state, request, &mut reader, commands, scope).await else {
-            return Ok(());
+        let pull = if remote && request.len() < 256 {
+            match api::decode_request(request) {
+                Ok(api::Request::SyncPull { version }) => Some(version),
+                _ => None,
+            }
+        } else {
+            None
         };
-        response
+        if let Some(version) = pull {
+            if version != 2 {
+                Response::err("sync_version_unsupported")
+            } else if let Some((ip, ticket)) = sync_peer {
+                let Ok(_permit) = commands.try_acquire() else {
+                    return Ok(());
+                };
+                let Some(confirm) = sync_confirm(&token, &mut reader, &mut writer).await? else {
+                    return Ok(());
+                };
+                response_challenge = confirm;
+                let state = state.clone();
+                match tokio::task::spawn_blocking(move || state.consume_sync(ip, &ticket)).await {
+                    Ok(Ok(bundle)) => Response::ok(bundle),
+                    _ => Response::err("sync_expired_or_changed"),
+                }
+            } else {
+                Response::err("sync_not_granted")
+            }
+        } else {
+            let Some(response) = dispatch(&state, request, &mut reader, commands, scope).await
+            else {
+                return Ok(());
+            };
+            response
+        }
     } else {
         Response::err("control authentication failed")
     };
@@ -635,10 +670,37 @@ async fn serve_tcp_with_options(
         api::encode_response(&response).map_err(std::io::Error::other)?
     };
     if verified.is_some() {
-        encoded = api::sign_control_line(&token, "response:", &challenge, &encoded)
+        encoded = api::sign_control_line(&token, "response:", &response_challenge, &encoded)
     }
     tokio::time::timeout(write, writer.write_all(encoded.as_bytes())).await?
 }
+// The existing mobile relay carries precisely one challenge/request/response.
+// A fresh second challenge on this very same stream cannot cross that relay.
+// No data is sent in either challenge. Never fall back to a single exchange.
+async fn sync_confirm(
+    token: &str,
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    writer: &mut (impl AsyncWrite + Unpin),
+) -> std::io::Result<Option<String>> {
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
+    let challenge = hex::encode(bytes);
+    let frame = api::sign_control_line(token, "challenge:", &challenge, &challenge);
+    tokio::time::timeout(WRITE_TIMEOUT, writer.write_all(frame.as_bytes())).await??;
+    let Some(proof) =
+        tokio::time::timeout(Duration::from_secs(5), read_request(reader, 256, None)).await??
+    else {
+        return Ok(None);
+    };
+    Ok((api::verify_control_line(
+        token,
+        "request:",
+        &challenge,
+        proof.trim_end_matches(['\r', '\n']),
+    ) == Some(crate::sync::CONFIRM))
+    .then_some(challenge))
+}
+
 fn encode_remote(response: &Response) -> std::io::Result<String> {
     // Reserve 64 hex digits, one space and the line terminator.
     struct Limited(Vec<u8>);
@@ -663,10 +725,7 @@ fn encode_remote(response: &Response) -> std::io::Result<String> {
     String::from_utf8(out.0).map_err(std::io::Error::other)
 }
 fn decode_scoped(scope: ControlScope, line: &str) -> znet_core::NetResult<api::Request> {
-    let mut request = match api::decode_request(line) {
-        Ok(request) => request,
-        Err(err) => return Err(err),
-    };
+    let mut request = api::decode_request(line)?;
     // The local subscription model defaults to importing rules. Only omission
     // defaults to false on the wire for remote callers. Explicit true is denied.
     if scope == ControlScope::Remote {
@@ -1398,12 +1457,67 @@ mod remote_tests {
     use super::*;
 
     #[tokio::test]
+    async fn sync_requires_a_second_challenge_and_consumes_one_grant() {
+        use znet_transport::{OsTransport, Transport};
+        let (fixture, ip, grant) = crate::sync::tests::trusted();
+        let state = fixture.state.clone();
+        let key = "42".repeat(32);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let table = Table::default();
+        let payload = r#"{"cmd":"sync-pull","version":2}"#;
+        for mode in 0..3 {
+            let mut stream = OsTransport::new()
+                .dial(znet_core::Endpoint::direct(address))
+                .await
+                .unwrap();
+            let (socket, _) = listener.accept().await.unwrap();
+            let admission = Admission::enter(&table, ip, Instant::now()).unwrap();
+            let task = tokio::spawn(serve_tcp_with_options(
+                socket,
+                state.clone(),
+                key.clone().into(),
+                ControlScope::Remote,
+                Some(admission),
+            ));
+            if mode == 0 {
+                // A single-response gateway must see only the next challenge.
+                let hello = api::remote::frame(&mut stream, 256).await.unwrap();
+                let first = api::decode_control_challenge(&key, &hello).unwrap();
+                stream
+                    .write_all(api::authenticate_control_request(&key, first, payload).as_bytes())
+                    .await
+                    .unwrap();
+                let next = api::remote::frame(&mut stream, 256).await.unwrap();
+                assert_ne!(first, api::decode_control_challenge(&key, &next).unwrap());
+                drop(stream);
+                assert_eq!(state.sync_ticket(ip).as_deref(), grant["id"].as_str());
+            } else {
+                let response = api::remote::transact(stream, &key, payload).await.unwrap();
+                if mode == 1 {
+                    assert!(response.ok);
+                    let body = api::encode_response(&response).unwrap();
+                    assert!(body.contains("direct"));
+                    assert!(!body.contains("network-passphrase"));
+                } else {
+                    assert_eq!(response.error.as_deref(), Some("sync_not_granted"));
+                }
+            }
+            task.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn denied_before_speedtest_or_semaphore() {
         let state = Arc::new(DaemonState::new());
         let mut reader = BufReader::new(tokio::io::empty());
         for request in [
             r#"{"cmd":"net-speedtest","target":"remote"}"#,
             r#"{"cmd":"shutdown","scope":"local"}"#,
+            r#"{"cmd":"sync-catalog"}"#,
+            r#"{"cmd":"sync-export","selection":["line:direct"]}"#,
+            r#"{"cmd":"sync-apply","id":"forged"}"#,
+            r#"{"cmd":"sync-undo","id":"forged"}"#,
             r#"{"cmd":"logs","clear":true}"#,
         ] {
             let result = tokio::time::timeout(

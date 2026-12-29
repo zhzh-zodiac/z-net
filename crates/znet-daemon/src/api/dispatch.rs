@@ -40,7 +40,7 @@ fn handle_scoped(state: &DaemonState, request: &Request, scope: ControlScope) ->
             value["instance_id"] = json!(state.instance_id);
             value["pid"] = json!(std::process::id());
             value["launch_mode"] = json!(state.launch_mode);
-            value["capabilities"] = json!(["retry-restore", "underlay-v1"]);
+            value["capabilities"] = json!(["retry-restore", "underlay-v1", "sync-v2"]);
             if cfg!(any(target_os = "macos", windows)) {
                 value["capabilities"].as_array_mut().unwrap().extend([
                     json!("direct-interface"),
@@ -266,6 +266,25 @@ fn handle_scoped(state: &DaemonState, request: &Request, scope: ControlScope) ->
             }
         }
         Request::Ping => Response::ok(json!({ "pong": true })),
+        Request::SyncGrant {
+            peer,
+            peer_id,
+            session,
+            selection,
+            confirmed,
+        } => sync_response(state.sync_grant(*peer, *peer_id, session, selection, confirmed)),
+        Request::SyncRevoke { id } => sync_response(state.sync_revoke(id)),
+        Request::SyncPull { .. } => Response::err("sync_direct_connection_required"),
+        Request::SyncCatalog => sync_response(state.sync_catalog()),
+        Request::SyncExport { selection } => sync_response(state.sync_export(selection)),
+        Request::SyncPreview { bundle, choices } => {
+            sync_response(state.sync_preview(Some(bundle), choices, None))
+        }
+        Request::SyncApply { id } => sync_response(state.sync_apply(id)),
+        Request::SyncUndo { id } => {
+            sync_response(state.sync_preview(None, &Default::default(), Some(id)))
+        }
+        Request::SyncResult { id } => sync_response(state.sync_result(id)),
         Request::ListInterfaces => match crate::desktop_links::discover() {
             Ok(rows) => Response::ok(json!(rows)),
             Err(e) => Response::err(e.to_string()),
@@ -515,6 +534,10 @@ async fn handle_async_scoped(
         let Some(transport) = state.overlay_transport() else {
             return Response::err("overlay transport unavailable");
         };
+        let session = state.sync_session();
+        let owner = (scope == ControlScope::Local)
+            .then(|| state.unique_sync_peer(*peer))
+            .flatten();
         let catalog = match crate::exit_server::discover_peer_exits(
             transport.as_ref(),
             *peer,
@@ -525,6 +548,9 @@ async fn handle_async_scoped(
             Ok(c) => c,
             Err(e) => return Response::err(format!("peer discovery failed: {e}")),
         };
+        if let Some(owner) = owner {
+            state.remember_sync_exits(*peer, owner, session, &catalog.exits);
+        }
         let mut data = json!({"peer":peer,"exits":catalog.exits});
         if let Some(port) = catalog.remote_control_port {
             data["remote_control_port"] = json!(port)
@@ -749,6 +775,15 @@ fn audit_request(request: &Request) -> Option<(&'static str, Option<AuditParamet
         }
         Request::ResetNetwork => Some(("reset-network", None)),
         Request::Shutdown => Some(("shutdown", None)),
+        Request::SyncGrant { .. } => Some(("sync-grant", None)),
+        Request::SyncRevoke { .. } => Some(("sync-revoke", None)),
+        Request::SyncPull { .. } => None,
+        Request::SyncApply { .. } => Some(("sync-apply", None)),
+        Request::SyncUndo { .. } => Some(("sync-undo", None)),
+        Request::SyncCatalog
+        | Request::SyncExport { .. }
+        | Request::SyncPreview { .. }
+        | Request::SyncResult { .. } => None,
         Request::ListInterfaces => None,
         Request::UpgradeStatus => None,
         Request::UpgradePrepare { .. } => Some(("upgrade-prepare", None)),

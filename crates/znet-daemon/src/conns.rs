@@ -828,6 +828,21 @@ impl ConnectionRegistry {
         self.close_matching(reason, false, predicate)
     }
 
+    pub(crate) fn count_affected(&self, predicate: impl Fn(&ConnectionRecord) -> bool) -> usize {
+        let records: Vec<_> = self
+            .inner
+            .lock()
+            .unwrap()
+            .entries
+            .values()
+            .map(|entry| (!entry.routing_pending).then(|| entry.record.clone()))
+            .collect();
+        records
+            .iter()
+            .filter(|record| record.as_ref().is_none_or(&predicate))
+            .count()
+    }
+
     fn close_matching(
         &self,
         reason: &str,

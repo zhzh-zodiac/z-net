@@ -318,6 +318,10 @@ async fn run(args: Args) -> Result<(), String> {
     let log_path = default_log_path(&args.config, args.service);
     znet_daemon::logging::init(config.daemon.debug_logging, Some(log_path.clone()));
 
+    #[cfg(any(windows, target_os = "macos"))]
+    if let Err(err) = znet_daemon::sync::reconcile(&args.config) {
+        znet_daemon::logging::warn("sync", format!("无法核对上次同步记录，保留当前文件：{err}"));
+    }
     if converted_from_gbk {
         let msg = format!(
             "detected GBK/GB18030 encoding in {}, converted and saved as UTF-8",
@@ -1367,6 +1371,7 @@ fn refresh_overlay_transport(
         state.set_overlay_transport(Some(Arc::clone(overlay_os) as Arc<dyn Transport>));
     } else if state.overlay_transport().is_some() {
         state.set_overlay_transport(None);
+        state.invalidate_sync_transport();
     }
     ready
 }

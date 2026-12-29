@@ -143,7 +143,7 @@ pub(crate) async fn frame(
     }
 }
 
-async fn transact(
+pub(crate) async fn transact(
     mut conn: znet_transport::BoxStreamConn,
     token: &str,
     payload: &str,
@@ -157,10 +157,32 @@ async fn transact(
     conn.write_all(signed.as_bytes())
         .await
         .map_err(|_| "peer_offline")?;
-    let line = frame(&mut conn, crate::server::REMOTE_RESPONSE).await?;
-    let raw =
-        super::authenticate_control_response(token, nonce, &line).map_err(|_| "auth_failed")?;
+    let mut line = frame(&mut conn, crate::server::REMOTE_RESPONSE).await?;
+    let pull = payload.len() < 256
+        && matches!(
+            super::decode_request(payload),
+            Ok(Request::SyncPull { version: 2 })
+        );
+    let mut response_nonce = nonce.to_owned();
+    if pull {
+        if let Ok(second) = super::decode_control_challenge(token, &line) {
+            if second == nonce {
+                return Err("auth_failed");
+            }
+            response_nonce = second.to_owned();
+            let proof = super::authenticate_control_request(token, second, crate::sync::CONFIRM);
+            conn.write_all(proof.as_bytes())
+                .await
+                .map_err(|_| "peer_offline")?;
+            line = frame(&mut conn, crate::server::REMOTE_RESPONSE).await?;
+        }
+    }
+    let raw = super::authenticate_control_response(token, &response_nonce, &line)
+        .map_err(|_| "auth_failed")?;
     let response = super::decode_response(raw).map_err(|_| "remote_denied")?;
+    if pull && response.ok && response_nonce == nonce {
+        return Err("sync_direct_connection_required");
+    }
     if !response.ok && response.error.as_deref() == Some("remote_denied") {
         return Err("remote_denied");
     }
@@ -201,6 +223,18 @@ pub(super) async fn exchange(state: &DaemonState, r: &Request) -> Response {
         },
         None => request.to_string(),
     };
+    let pull = if payload.len() < 256
+        && matches!(
+            super::decode_request(&payload),
+            Ok(Request::SyncPull { .. })
+        ) {
+        let Some(id) = state.sync_direct_peer(*peer) else {
+            return failure("sync_direct_connection_required");
+        };
+        Some((state.sync_session(), id))
+    } else {
+        None
+    };
     if payload.len() + 66 > crate::server::REMOTE_REQUEST {
         return failure("frame_too_large");
     }
@@ -235,6 +269,13 @@ pub(super) async fn exchange(state: &DaemonState, r: &Request) -> Response {
     {
         Err(_) => failure("timeout"),
         Ok(Err(code)) => failure(code),
+        Ok(Ok(_))
+            if pull.is_some_and(|(session, id)| {
+                session != state.sync_session() || state.sync_direct_peer(*peer) != Some(id)
+            }) =>
+        {
+            failure("sync_expired_or_changed")
+        }
         Ok(Ok(response)) => response,
     }
 }
