@@ -175,7 +175,7 @@ impl ProcessEasyTierCli {
         if self.cancelled.load(Ordering::Acquire) {
             return Err(NetError::Closed);
         }
-        let mut child = spawn_retrying_busy(cmd.stdout(Stdio::piped()).stderr(Stdio::piped()))
+        let child = spawn_retrying_busy(cmd.stdout(Stdio::piped()).stderr(Stdio::piped()))
             .map_err(|err| {
                 NetError::Io(io::Error::new(
                     err.kind(),
@@ -186,7 +186,10 @@ impl ProcessEasyTierCli {
                     ),
                 ))
             })?;
+        self.wait_for_output(child, sub)
+    }
 
+    fn wait_for_output(&self, mut child: Child, sub: &str) -> NetResult<String> {
         let started = Instant::now();
         // Keep the deadline live even after the child exits: a descendant may hold a pipe.
         let result = (|| {
@@ -493,13 +496,24 @@ impl EasyTierProvider for SubprocessEasyTierProvider {
         // An unknown CLI option makes stock cores fail at startup. A TOML flag or
         // environment variable could be silently ignored by an older executable.
         if let Some(index) = config.underlay_index {
-            cmd.arg("--znet-underlay-index").arg(index.to_string());
+            cmd.arg("--znet-underlay-index")
+                .arg(index.to_string())
+                .arg("--znet-owner-stdin")
+                .env(
+                    "ZNET_UNDERLAY_DNS",
+                    config
+                        .underlay_dns
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(","),
+                );
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
         }
         remove_control_tokens(&mut cmd, &self.token_env);
-        cmd.args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
+        cmd.args(&args).stdout(Stdio::null()).stderr(Stdio::piped());
         if let Some(parent) = self.core_bin.parent().filter(|p| !p.as_os_str().is_empty()) {
             cmd.current_dir(parent);
         }
@@ -1027,26 +1041,33 @@ mod cli_tests {
     fn script(body: &str) -> (tempfile::TempDir, ProcessEasyTierCli) {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("cli");
-        std::fs::write(&bin, format!("#!/bin/sh\necho $$ > \"$0.pid\"\n{body}\n")).unwrap();
+        std::fs::write(&bin, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
         (dir, ProcessEasyTierCli::new(bin))
     }
 
     #[test]
     fn timeout_kills_and_reaps_cli() {
-        let (dir, cli) = script("while :; do :; done");
+        // Record the kernel-assigned PID on spawn. The timeout can legitimately
+        // expire before a script starts executing, especially on a busy host.
+        let child = Command::new("sleep")
+            .arg("30")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id().to_string();
         let started = Instant::now();
-        let result = cli
-            .with_timeout(Duration::from_secs(2))
-            .peer_json(&"127.0.0.1:1".parse().unwrap());
+        let result = ProcessEasyTierCli::new("sleep")
+            .with_timeout(Duration::from_millis(200))
+            .wait_for_output(child, "peer");
         assert!(
             matches!(result, Err(NetError::Timeout(_))),
             "expected Timeout, got {result:?}"
         );
         assert!(started.elapsed() < Duration::from_secs(6));
-        let pid = std::fs::read_to_string(dir.path().join("cli.pid")).unwrap();
         assert!(!Command::new("kill")
-            .args(["-0", pid.trim()])
+            .args(["-0", &pid])
             .output()
             .unwrap()
             .status

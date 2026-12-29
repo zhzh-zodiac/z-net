@@ -8,14 +8,24 @@ pub(super) enum Egress {
     #[default]
     Unmanaged,
     Offline,
-    Physical(PhysicalInterface),
+    Physical(PhysicalInterface, Vec<std::net::SocketAddr>),
 }
 
 impl Egress {
+    pub(super) fn resolvers(
+        &self,
+        configured: &[std::net::SocketAddr],
+    ) -> Vec<std::net::SocketAddr> {
+        let Self::Physical(_, dns) = self else {
+            return vec![];
+        };
+        znet_daemon::dns_resolver::build_direct_dns_upstreams(dns, configured)
+    }
+
     pub(super) fn index(&self) -> Result<Option<NonZeroU32>, &'static str> {
         match self {
             Self::Unmanaged => Ok(None),
-            Self::Physical(p) if p.index != 0 => Ok(NonZeroU32::new(p.index)),
+            Self::Physical(p, _) if p.index != 0 => Ok(NonZeroU32::new(p.index)),
             _ => Err("EasyTier waiting for a physical interface, default routing disabled"),
         }
     }
@@ -40,6 +50,25 @@ fn probe() -> Option<PhysicalInterface> {
     None
 }
 
+fn servers(nic: &PhysicalInterface) -> Vec<std::net::SocketAddr> {
+    #[cfg(target_os = "macos")]
+    {
+        use znet_platform::macos::{dns::interface_dns, route::run_network_command};
+        run_network_command("networksetup", &["-listnetworkserviceorder"])
+            .ok()
+            .and_then(|s| znet_platform::parse_network_service_for_device(&s, &nic.name))
+            .and_then(|s| interface_dns(&nic.name, &s).ok())
+            .unwrap_or_default()
+    }
+    #[cfg(windows)]
+    return super::windows_mode::physical_dns_upstreams(nic.index);
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = nic;
+        vec![]
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Monitor {
     latest: Egress,
@@ -50,12 +79,16 @@ pub(super) struct Monitor {
 impl Monitor {
     // A single failed OS query should not disrupt a healthy network. The child
     // validates the actual addresses and interface identity before each bind.
+    #[cfg(test)]
     fn observe(&mut self, result: Option<PhysicalInterface>) {
+        self.observe_path(result.map(|n| (n, vec![])));
+    }
+    fn observe_path(&mut self, result: Option<(PhysicalInterface, Vec<std::net::SocketAddr>)>) {
         self.sampled = Some(Instant::now());
-        if let Some(nic) = result.filter(|p| p.index != 0) {
-            self.latest = Egress::Physical(nic);
+        if let Some((nic, dns)) = result.filter(|(p, _)| p.index != 0) {
+            self.latest = Egress::Physical(nic, dns);
             self.missed = false;
-        } else if !self.missed && matches!(self.latest, Egress::Physical(_)) {
+        } else if !self.missed && matches!(self.latest, Egress::Physical(..)) {
             self.missed = true;
         } else {
             self.latest = Egress::Offline;
@@ -71,7 +104,17 @@ impl Monitor {
                 .sampled
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
         {
-            self.observe(tokio::task::spawn_blocking(probe).await.ok().flatten());
+            self.observe_path(
+                tokio::task::spawn_blocking(|| {
+                    probe().map(|n| {
+                        let dns = servers(&n);
+                        (n, dns)
+                    })
+                })
+                .await
+                .ok()
+                .flatten(),
+            );
         }
         self.latest.clone()
     }

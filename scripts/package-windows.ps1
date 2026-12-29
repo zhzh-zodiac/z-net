@@ -213,9 +213,10 @@ try {
         (Join-Path $RepoRoot $etBin)
       )
       $foundEt = $etCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+      if ($etBin -ne 'easytier-core.exe' -and !$foundEt) { throw "Missing $etBin" }
       if ($etBin -eq 'easytier-core.exe') {
         if (-not $foundEt) { throw 'Missing EasyTier core. Run scripts/build-easytier.sh in Git Bash.' }
-        & $foundEt --znet-underlay-index 1 --version
+        & $foundEt --znet-underlay-index 1 --znet-owner-stdin --version
         if ($LASTEXITCODE -ne 0) { throw 'EasyTier core lacks z-net underlay support.' }
       }
       if ($foundEt) {

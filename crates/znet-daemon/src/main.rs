@@ -912,6 +912,8 @@ async fn supervise_overlay(
                 Ok(mut easytier) => match egress.index() {
                     Ok(index) => {
                         easytier.underlay_index = index;
+                        easytier.underlay_dns = egress
+                            .resolvers(&runtime.config().dns.upstream_addrs().unwrap_or_default());
                         if let Some(index) = index {
                             znet_daemon::logging::info(
                                 "overlay",

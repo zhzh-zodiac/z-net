@@ -185,6 +185,9 @@ pub struct EasyTierConfig {
     /// Never accept an interface index from user or synchronized configuration.
     #[serde(skip)]
     pub underlay_index: Option<std::num::NonZeroU32>,
+    /// Real resolvers of the selected physical path for peer and STUN discovery.
+    #[serde(skip)]
+    pub underlay_dns: Vec<SocketAddr>,
     /// 允许其它节点经本机访问本机所在的物理子网（旁路由能力）。
     #[serde(default)]
     pub proxy_network: bool,
@@ -263,6 +266,7 @@ impl EasyTierConfig {
             dev_name: None,
             bind_device: true,
             underlay_index: None,
+            underlay_dns: Vec::new(),
             proxy_network: false,
             enable_exit_node: false,
             subnets: Vec::new(),

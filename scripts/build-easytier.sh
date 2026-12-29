@@ -41,7 +41,7 @@ cp "$root/patches/easytier/underlay.rs" "$work/easytier/src/"
     bin="$work/smoke/easytier-core.exe"
   fi
   echo "Checking easytier-core$suffix with --znet-underlay-index"
-  "$bin" --znet-underlay-index 1 --version || {
+  "$bin" --znet-underlay-index 1 --znet-owner-stdin --version || {
     status=$?
     echo "EasyTier startup check failed (exit $status)" >&2
     exit "$status"

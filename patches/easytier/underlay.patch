@@ -39,7 +39,22 @@
          for iface in ifaces {
 --- a/easytier/src/common/stun.rs
 +++ b/easytier/src/common/stun.rs
-@@ -616,7 +616,7 @@
+@@ -105,7 +105,13 @@
+ 
+             let use_ipv6 = self.use_ipv6;
+ 
+-            match lookup_host(&host).await {
++            let resolved = if crate::underlay::enabled() {
++                crate::common::dns::socket_addrs(&url::Url::parse(&format!("udp://{host}")).ok()?, || Some(3478))
++                    .await.map(|ips| ips.into_iter()).map_err(std::io::Error::other)
++            } else {
++                lookup_host(&host).await.map(|ips| ips.collect::<Vec<_>>().into_iter())
++            };
++            match resolved {
+                 Ok(ips) => {
+                     self.ips = ips
+                         .filter(|x| if use_ipv6 { x.is_ipv6() } else { x.is_ipv4() })
+@@ -616,7 +622,7 @@
          source_port: u16,
          stun_server: SocketAddr,
      ) -> Result<BindRequestResponse, Error> {
@@ -48,7 +63,7 @@
          let client_builder = StunClientBuilder::new(udp.clone());
          client_builder
              .new_stun_client(stun_server)
-@@ -628,7 +628,7 @@
+@@ -628,7 +634,7 @@
          &self,
          source_port: u16,
      ) -> Result<StunNatTypeDetectResult, Error> {
@@ -57,7 +72,7 @@
          self.detect_nat_type_with_socket(udp).await
      }
  
-@@ -793,6 +793,8 @@
+@@ -793,6 +799,8 @@
              let _ = socket2_socket.set_reuse_port(true);
          }
  
@@ -66,7 +81,7 @@
          socket2_socket.bind(&SockAddr::from(bind_addr))?;
  
          let socket = tokio::net::TcpSocket::from_std_stream(socket2_socket.into());
-@@ -978,7 +980,7 @@
+@@ -978,7 +986,7 @@
      }
  
      async fn get_udp_port_mapping(&self, local_port: u16) -> Result<SocketAddr, Error> {
@@ -75,7 +90,7 @@
          self.get_udp_port_mapping_with_socket(udp).await
      }
  
-@@ -1155,7 +1157,7 @@
+@@ -1155,7 +1163,7 @@
      async fn get_public_ipv6(servers: &[String]) -> Option<Ipv6Addr> {
          let mut ips = HostResolverIter::new(servers.to_vec(), 10, true);
          while let Some(ip) = ips.next().await {
@@ -194,22 +209,27 @@
              .await
 --- a/easytier/src/core.rs
 +++ b/easytier/src/core.rs
-@@ -86,6 +86,10 @@
+@@ -86,6 +86,12 @@
  #[derive(Parser, Debug)]
  #[command(name = "easytier-core", author, version = EASYTIER_VERSION , about, long_about = None)]
  struct Cli {
 +    /// Required physical egress for z-net managed instances.
 +    #[arg(long, hide = true)]
 +    znet_underlay_index: Option<std::num::NonZeroU32>,
++    #[arg(long, hide = true, requires = "znet_underlay_index")]
++    znet_owner_stdin: bool,
 +
      #[arg(
          short = 'w',
          long,
-@@ -1332,6 +1336,11 @@
+@@ -1332,6 +1338,14 @@
  }
  
  async fn run_main(cli: Cli) -> anyhow::Result<()> {
 +    if let Some(index) = cli.znet_underlay_index {
++        if cli.znet_owner_stdin {
++            crate::underlay::watch_owner()?;
++        }
 +        crate::underlay::init(index).inspect_err(|err| {
 +            eprintln!("z-net underlay index {index}: {err}");
 +        })?;
@@ -217,7 +237,7 @@
      defer!(dump_profile(0););
      log::init(&cli.logging_options, true)?;
  
-@@ -1480,6 +1489,9 @@
+@@ -1480,6 +1494,9 @@
      let sigterm = std::future::pending::<()>();
  
      tokio::select! {
@@ -534,3 +554,61 @@
                  Ok(socket) => futures.push(Self::connect_with_socket(
                      self.addr.clone(),
                      self.config.clone(),
+--- a/easytier/src/common/dns.rs
++++ b/easytier/src/common/dns.rs
+@@ -3,12 +3,12 @@
+ use std::sync::atomic::AtomicBool;
+ 
+ use anyhow::Context;
+-use hickory_proto::runtime::TokioRuntimeProvider;
++use crate::underlay::DnsRuntime;
+ use hickory_proto::xfer::Protocol;
+ use hickory_resolver::config::{LookupIpStrategy, NameServerConfig, ResolverConfig, ResolverOpts};
+-use hickory_resolver::name_server::{GenericConnector, TokioConnectionProvider};
++use hickory_resolver::name_server::GenericConnector;
+ use hickory_resolver::system_conf::read_system_conf;
+-use hickory_resolver::{Resolver, TokioResolver};
++use hickory_resolver::Resolver;
+ use once_cell::sync::Lazy;
+ use tokio::net::lookup_host;
+ 
+@@ -29,19 +29,26 @@
+ 
+ pub static ALLOW_USE_SYSTEM_DNS_RESOLVER: Lazy<AtomicBool> = Lazy::new(|| AtomicBool::new(true));
+ 
+-pub static RESOLVER: Lazy<Arc<Resolver<GenericConnector<TokioRuntimeProvider>>>> =
++pub static RESOLVER: Lazy<Arc<Resolver<GenericConnector<DnsRuntime>>>> =
+     Lazy::new(|| {
+-        let system_cfg = read_system_conf();
++
+         let mut cfg = get_default_resolver_config();
+         let mut opt = ResolverOpts::default();
+-        if let Ok(s) = system_cfg {
++        if crate::underlay::enabled() {
++            cfg = ResolverConfig::new();
++            let raw = std::env::var("ZNET_UNDERLAY_DNS").unwrap_or_default();
++            for addr in crate::underlay::dns_upstreams(&raw) {
++                cfg.add_name_server(NameServerConfig::new(addr, Protocol::Udp));
++                cfg.add_name_server(NameServerConfig::new(addr, Protocol::Tcp));
++            }
++        } else if let Ok(s) = read_system_conf() {
+             for ns in s.0.name_servers() {
+                 cfg.add_name_server(ns.clone());
+             }
+             opt = s.1;
+         }
+         opt.ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
+-        let builder = TokioResolver::builder_with_config(cfg, TokioConnectionProvider::default())
++        let builder = Resolver::builder_with_config(cfg, GenericConnector::<DnsRuntime>::default())
+             .with_options(opt);
+         Arc::new(builder.build())
+     });
+@@ -82,7 +89,7 @@
+     }
+     let host = host.to_string();
+ 
+-    if ALLOW_USE_SYSTEM_DNS_RESOLVER.load(std::sync::atomic::Ordering::Relaxed) {
++    if !crate::underlay::enabled() && ALLOW_USE_SYSTEM_DNS_RESOLVER.load(std::sync::atomic::Ordering::Relaxed) {
+         let socket_addr = format!("{}:{}", host, port);
+         match lookup_host(socket_addr).await {
+             Ok(a) => {

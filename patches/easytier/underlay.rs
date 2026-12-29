@@ -114,6 +114,18 @@ pub fn enabled() -> bool {
     POLICY.get().is_some()
 }
 
+static OWNER_CLOSED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+pub fn watch_owner() -> io::Result<()> {
+    std::thread::Builder::new()
+        .name("znet-owner".into())
+        .spawn(|| {
+            let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+            OWNER_CLOSED.notify_one();
+        })?;
+    Ok(())
+}
+
 pub async fn changed() {
     let Some(snapshot) = POLICY.get() else {
         return std::future::pending().await;
@@ -121,7 +133,10 @@ pub async fn changed() {
     loop {
         // Wall clock also advances during suspend, unlike some monotonic clocks.
         let before = std::time::SystemTime::now();
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        tokio::select! {
+            _ = OWNER_CLOSED.notified() => return,
+            _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+        }
         if before.elapsed().is_ok_and(|d| d > Duration::from_secs(15)) || !snapshot.current() {
             return;
         }
@@ -226,9 +241,93 @@ pub async fn udp(v6: bool, port: u16) -> io::Result<tokio::net::UdpSocket> {
     tokio::net::UdpSocket::from_std(s.into())
 }
 
+// The same physical policy covers peer, TXT and STUN lookups. The system resolver
+// may already point at the proxy TUN, including during a supervised restart.
+use hickory_proto::runtime::{RuntimeProvider, TokioRuntimeProvider};
+use std::{future::Future, pin::Pin};
+
+#[derive(Clone, Default)]
+pub struct DnsRuntime(TokioRuntimeProvider);
+
+impl RuntimeProvider for DnsRuntime {
+    type Handle = <TokioRuntimeProvider as RuntimeProvider>::Handle;
+    type Timer = <TokioRuntimeProvider as RuntimeProvider>::Timer;
+    type Udp = <TokioRuntimeProvider as RuntimeProvider>::Udp;
+    type Tcp = <TokioRuntimeProvider as RuntimeProvider>::Tcp;
+    fn create_handle(&self) -> Self::Handle {
+        self.0.create_handle()
+    }
+
+    fn bind_udp(
+        &self,
+        local: SocketAddr,
+        server: SocketAddr,
+    ) -> Pin<Box<dyn Send + Future<Output = io::Result<Self::Udp>>>> {
+        if !enabled() {
+            return self.0.bind_udp(local, server);
+        }
+        Box::pin(udp(server.is_ipv6(), local.port()))
+    }
+
+    fn connect_tcp(
+        &self,
+        server: SocketAddr,
+        local: Option<SocketAddr>,
+        timeout: Option<Duration>,
+    ) -> Pin<Box<dyn Send + Future<Output = io::Result<Self::Tcp>>>> {
+        if !enabled() {
+            return self.0.connect_tcp(server, local, timeout);
+        }
+        Box::pin(async move {
+            let addr = resolve(local.unwrap_or_else(|| {
+                SocketAddr::new(
+                    if server.is_ipv4() {
+                        IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+                    } else {
+                        IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+                    },
+                    0,
+                )
+            }))?;
+            let s = socket2::Socket::new(
+                socket2::Domain::for_address(addr),
+                socket2::Type::STREAM,
+                None,
+            )?;
+            s.set_nonblocking(true)?;
+            pin(&s, addr)?;
+            s.bind(&addr.into())?;
+            let socket = tokio::net::TcpSocket::from_std_stream(s.into());
+            let stream = tokio::time::timeout(
+                timeout.unwrap_or(Duration::from_secs(3)),
+                socket.connect(server),
+            )
+            .await??;
+            Ok(hickory_proto::runtime::iocompat::AsyncIoTokioAsStd(stream))
+        })
+    }
+}
+
+pub fn dns_upstreams(raw: &str) -> Vec<SocketAddr> {
+    raw.split(',').filter_map(|s|s.parse::<SocketAddr>().ok()).filter(|server| {
+        usable(&server.ip()) && server.port()!=0 &&
+        !matches!(server.ip(), IpAddr::V4(v4) if v4.octets()[0]==198 && v4.octets()[1]&0xfe==18)
+    }).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_dns_never_reenters_the_local_proxy_or_loopback() {
+        let servers = dns_upstreams("127.0.0.1:53,[::1]:53,198.18.0.1:53,198.19.8.2:53,0.0.0.0:53,224.0.0.1:53,192.0.2.53:0,192.0.2.10:53,bad");
+        assert_eq!(
+            servers,
+            vec!["192.0.2.10:53".parse::<SocketAddr>().unwrap()]
+        );
+        assert!(dns_upstreams("").is_empty());
+    }
 
     #[test]
     fn empty_or_other_family_never_means_unbound() {

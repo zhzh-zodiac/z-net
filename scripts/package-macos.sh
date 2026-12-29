@@ -90,10 +90,11 @@ for et_bin in easytier-core easytier-cli; do
       break
     fi
   done
-  if [[ "$et_bin" == easytier-core ]] && { [[ -z "$et_src" ]] || ! "$et_src" --znet-underlay-index 1 --version; }; then
+  if [[ "$et_bin" == easytier-core ]] && { [[ -z "$et_src" ]] || ! "$et_src" --znet-underlay-index 1 --znet-owner-stdin --version; }; then
     echo 'Missing compatible EasyTier core. Run scripts/build-easytier.sh first.' >&2
     exit 1
   fi
+  [[ -n "$et_src" && -x "$et_src" ]] || { echo "Missing $et_bin" >&2; exit 1; }
   if [[ -n "$et_src" ]]; then
     install -m 755 "$et_src" "$out/z-net.app/Contents/MacOS/$et_bin"
     install -m 755 "$et_src" "$out/$et_bin"

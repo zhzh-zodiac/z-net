@@ -353,7 +353,8 @@ fn native_tun_mode_spawns_config_file_and_waits_for_rpc_portal() {
         lines.get(..2),
         Some(["--znet-underlay-index", "19"].as_slice())
     );
-    let lines = &lines[2..];
+    assert_eq!(lines[2], "--znet-owner-stdin");
+    let lines = &lines[3..];
     assert_eq!(lines.first().copied(), Some("-c"));
     let toml_path = PathBuf::from(lines[1]);
     assert_eq!(lines.get(2).copied(), Some("--rpc-portal"));
