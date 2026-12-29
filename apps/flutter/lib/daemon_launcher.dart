@@ -4,6 +4,7 @@ import 'dart:math';
 import 'dart:io';
 
 import 'daemon_client.dart';
+import 'update_widgets.dart' show isVersionNewer;
 
 typedef DaemonCommandRunner =
     Future<ProcessResult> Function(String executable, List<String> arguments);
@@ -205,7 +206,7 @@ try {
 
   Future<bool> waitForServiceReadyIfExpected(
     DaemonClient client, {
-    Duration timeout = const Duration(seconds: 5),
+    Duration timeout = const Duration(seconds: 45),
     Duration pollInterval = const Duration(milliseconds: 250),
   }) async {
     if (isCustomEndpoint) return false;
@@ -213,12 +214,18 @@ try {
       if (isMacOS) {
         if (client is! UdsDaemonClient) return false;
         final installed = await File(macosDaemonPlistPath).exists();
-        final loaded = installed &&
-            (await _commandRunner('/bin/launchctl', [
-              'print',
-              'system/com.znet.daemon',
-            ])).exitCode == 0;
-        if (!loaded) {
+        final code = installed
+            ? (await _commandRunner('/bin/launchctl', [
+                'print',
+                'system/com.znet.daemon',
+              ])).exitCode
+            : 113;
+        // launchctl returns 113 only for a missing service. A failed query
+        // must not give another daemon ownership of this machine.
+        if (code != 0 && code != 113) {
+          throw DaemonException('无法确认后台服务状态（launchctl $code），已停止启动自管后台');
+        }
+        if (code == 113) {
           // A stopped helper may leave its socket. The user-mode preview
           // cannot claim /var/run and must never unlink the helper socket.
           if (endpoint == macosHelperSocket) {
@@ -233,18 +240,35 @@ try {
           'query',
           'ZNetDaemon',
         ]);
-        if (result.exitCode != 0 ||
-            !RegExp(
-              r'^\s*STATE\s*:\s*[24]\b',
-              multiLine: true,
-            ).hasMatch(result.stdout.toString())) {
-          return false;
+        if (result.exitCode == 1060) return false;
+        if (result.exitCode != 0) {
+          throw DaemonException('无法确认后台服务状态（sc ${result.exitCode}），已停止启动自管后台');
         }
+        var status = RegExp(
+          r'^\s*STATE\s*:\s*([1-7])\b',
+          multiLine: true,
+        ).firstMatch(result.stdout.toString())?[1];
+        if (status == null) {
+          // sc.exe can localize the field names. Ask SCM for the numeric
+          // ServiceControllerStatus instead of guessing from translated text.
+          final query = await _commandRunner(systemCommand('powershell.exe'), [
+            '-NoProfile',
+            '-NonInteractive',
+            '-Command',
+            '[int](Get-Service -Name ZNetDaemon -ErrorAction Stop).Status',
+          ]);
+          status = query.stdout.toString().trim();
+          if (query.exitCode != 0 || !RegExp(r'^[1-7]$').hasMatch(status)) {
+            throw const DaemonException('无法识别后台服务状态，已停止启动自管后台');
+          }
+        }
+        // StopPending, Paused and other transitions still reserve the endpoint.
+        if (status == '1') return false;
       } else {
         return false;
       }
     } on ProcessException {
-      return false;
+      throw const DaemonException('无法查询系统服务，已停止启动自管后台');
     }
     final timer = Stopwatch()..start();
     while (timer.elapsed < timeout) {
@@ -262,24 +286,45 @@ try {
     return true;
   }
 
-  static const _restoreAutoStart = r'''
-restore_disabled=0
-cleanup_autostart() {
-  local rc=$?
-  trap - EXIT
-  if [[ $restore_disabled -eq 1 ]]; then
-    if ! /bin/launchctl disable system/com.znet.daemon; then
-      echo 'Failed to restore disabled auto-start state' >&2
-      exit 1
-    fi
-  fi
-  exit "$rc"
-}
-trap cleanup_autostart EXIT
-restore_disabled=1
-''';
-
   Process? _ownedProcess;
+  Future<void>? _starting;
+  Timer? _restart;
+  bool _stopping = false;
+  bool updatingClient = false;
+  int _recentCrashes = 0;
+  String? _ownedInstance;
+
+  void _watchOwner(Process process, DaemonClient client) {
+    final lifetime = Stopwatch()..start();
+    unawaited(
+      process.exitCode.then((code) {
+        if (!identical(_ownedProcess, process)) return;
+        _ownedTcpClient?.runtimeToken = null;
+        _ownedTcpClient = null;
+        _ownedProcess = null;
+        _ownedInstance = null;
+        if (code == 0 || _stopping || updatingClient) return;
+        // Only a confirmed, previously ready child may trigger a restart.
+        if (lifetime.elapsed >= const Duration(minutes: 1)) _recentCrashes = 0;
+        if (++_recentCrashes > 3) return;
+        _restart = Timer(Duration(seconds: _recentCrashes), () async {
+          if (_ownedProcess != null || _stopping || updatingClient) return;
+          try {
+            await ensureRunning(client);
+          } catch (_) {
+            // The user can retry once configuration or permissions are repaired.
+          }
+        });
+      }),
+    );
+  }
+
+  bool ownsDaemon(Map<String, dynamic> status) =>
+      _ownedProcess != null &&
+      _ownedProcess!.pid == status['pid'] &&
+      _ownedInstance != null &&
+      _ownedInstance == status['instance_id'];
+  bool get ownsProcess => _ownedProcess != null;
   TcpDaemonClient? _ownedTcpClient;
 
   static const String macosHelperSocket = '/var/run/znetd.sock';
@@ -309,6 +354,12 @@ restore_disabled=1
   /// differs from the bundled `znetd` (prefers `status['daemon_fingerprint']`,
   /// falling back to the macOS helper file stat check for older daemons).
   bool isServiceOutdated(Map<String, dynamic> status) {
+    const clientVersion = String.fromEnvironment('ZNET_VERSION');
+    final version = status['version'];
+    if (version is String && version.isNotEmpty && clientVersion.isNotEmpty) {
+      if (isVersionNewer(version, clientVersion)) return false;
+      if (isVersionNewer(clientVersion, version)) return true;
+    }
     final runningFp = status['daemon_fingerprint']?.toString().trim() ?? '';
     final bundledFp = bundledDaemonFingerprint();
     if (runningFp.isNotEmpty && bundledFp != null) {
@@ -382,103 +433,73 @@ restore_disabled=1
 
   static String _psQuote(String value) => value.replaceAll("'", "''");
 
-  static String _shQuote(String value) =>
-      "'${value.replaceAll("'", "'\\''")}'";
+  static String _shQuote(String value) => "'${value.replaceAll("'", "'\\''")}'";
 
-  /// Script run by the single elevated shell child process on macOS.
+  /// The package contains one installer implementation. Keep the elevated
+  /// invocation small and avoid maintaining two versions of the recovery code.
   static String macosHelperInstallScript(
     String daemonPath,
     String configPath, {
     int? controlUid,
-    bool autoStart = true,
-    bool migrateNewerConfig = false,
-  }) {
-    final daemon = _shQuote(daemonPath);
-    final config = _shQuote(configPath);
-    return '''
+    bool? autoStart,
+  }) =>
+      '''
 #!/bin/bash
 set -euo pipefail
-source_bin=$daemon
-source_cfg=$config
-source_dir="\$(dirname "\$source_cfg")"
-helper=/usr/local/libexec/znet/znetd
-target_dir='/Library/Application Support/z-net'
-target_cfg="\$target_dir/znet.toml"
-log_dir='/Library/Logs/z-net'
-plist=/Library/LaunchDaemons/com.znet.daemon.plist
-
-[[ -x "\$(dirname "\$source_bin")/znet-cli" ]] || { echo 'Missing znet-cli' >&2; exit 1; }
-install -d -m 755 "\$(dirname "\$helper")" "\$target_dir" "\$log_dir"
-
-$_stopMacHelper
-# 先删除旧文件再安装，确保 Apple Silicon 使用全新 inode 避免 AMFI 缓存冲突
-rm -f "\$helper"
-install -m 755 "\$source_bin" "\$helper"
-
-# 一并同步同目录下的 EasyTier 兄弟二进制，供 launchd 下的 znetd 直接解析
-source_bin_dir="\$(dirname "\$source_bin")"
-helper_dir="\$(dirname "\$helper")"
-for companion in easytier-core easytier-cli; do
-  if [[ -f "\$source_bin_dir/\$companion" ]]; then
-    rm -f "\$helper_dir/\$companion"
-    install -m 755 "\$source_bin_dir/\$companion" "\$helper_dir/\$companion"
-  fi
-done
-
-if [[ ! -f "\$target_cfg" || ( $migrateNewerConfig == true && -f "\$source_cfg" && "\$source_cfg" -nt "\$target_cfg" ) ]]; then
-  install -m 600 "\$source_cfg" "\$target_cfg"
-  if [[ -d "\$source_dir/subscriptions" ]]; then
-    install -d -m 700 "\$target_dir/subscriptions"
-    cp -R "\$source_dir/subscriptions/." "\$target_dir/subscriptions/" 2>/dev/null || true
-  fi
-fi
-
-cat > "\$plist" <<'PLIST'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>Label</key><string>com.znet.daemon</string>
-  <key>ProgramArguments</key><array>
-    <string>/usr/local/libexec/znet/znetd</string><string>--service</string>
-    <string>--config</string><string>/Library/Application Support/z-net/znet.toml</string>
-    <string>--socket</string><string>/var/run/znetd.sock</string>
-  </array>
-  ${controlUid == null ? '' : '<key>EnvironmentVariables</key><dict><key>ZNET_CONTROL_UID</key><string>$controlUid</string></dict>'}
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
-  <key>SoftResourceLimits</key><dict>
-    <key>NumberOfFiles</key><integer>65536</integer>
-  </dict>
-  <key>HardResourceLimits</key><dict>
-    <key>NumberOfFiles</key><integer>65536</integer>
-  </dict>
-  <key>StandardOutPath</key><string>/Library/Logs/z-net/znetd.log</string>
-  <key>StandardErrorPath</key><string>/Library/Logs/z-net/znetd.log</string>
-</dict></plist>
-PLIST
-chown root:wheel "\$plist"
-chmod 644 "\$plist"
-
-${autoStart ? '' : _restoreAutoStart}/bin/launchctl enable system/com.znet.daemon
-bootstrapped=0
-for ((i=0; i<6; i++)); do
-  if launchctl bootstrap system "\$plist" 2>/dev/null; then
-    bootstrapped=1
-    break
-  fi
-  sleep 1
-done
-if [[ \$bootstrapped -eq 0 ]]; then
-  launchctl bootstrap system "\$plist"
-fi
-
-for ((i=0; i<30; i++)); do
-  if [[ -S /var/run/znetd.sock ]] && "\$source_bin_dir/znet-cli" --socket /var/run/znetd.sock status >/dev/null 2>&1; then exit 0; fi
-  sleep 0.5
-done
-echo 'Helper did not answer a status request on /var/run/znetd.sock' >&2
-exit 1
+daemon=${_shQuote(daemonPath)}
+installer="\$("\$daemon" --print-service-installer)"
+test -n "\$installer"
+exec /bin/bash -c "\$installer" znet-install "\$daemon" ${_shQuote(configPath)} ${controlUid ?? 0} ${autoStart == null
+          ? 'preserve'
+          : autoStart
+          ? 'automatic'
+          : 'manual'}
 ''';
+
+  Future<void> _prepareServiceInstall(
+    DaemonClient client,
+    String executable,
+    String profile,
+  ) async {
+    if (isCustomEndpoint) {
+      throw const DaemonException('自定义后台请使用独立安装脚本');
+    }
+    final owned = _ownedProcess != null;
+    final current = await client.status();
+    if (owned && !ownsDaemon(current) ||
+        !owned && current['launch_mode'] != 'service') {
+      throw const DaemonException('无法确认后台归属。旧版请先正常停止并核对网络还原，再使用独立安装脚本。');
+    }
+    if (!owned) {
+      return;
+    }
+    final suffix = Platform.isWindows ? '.exe' : '';
+    final folder = File(executable).parent;
+    for (final name in [
+      'znet-cli$suffix',
+      'easytier-core$suffix',
+      'easytier-cli$suffix',
+      if (Platform.isWindows) 'wintun.dll',
+      if (Platform.isWindows) 'Packet.dll',
+    ]) {
+      if (!await File('${folder.path}/$name').exists()) {
+        throw DaemonException('缺少配套文件 $name，请重新安装完整包');
+      }
+    }
+    final check = await _commandRunner(executable, ['--check-config', profile]);
+    if (check.exitCode != 0) {
+      throw const DaemonException('服务配置预检失败');
+    }
+    if ((await _commandRunner('${folder.path}/easytier-core$suffix', [
+          '--znet-underlay-index',
+          '1',
+          '--znet-owner-stdin',
+          '--version',
+        ])).exitCode !=
+        0) {
+      throw const DaemonException('EasyTier 版本不兼容');
+    }
+    await shutdownGracefully(forUpdate: true);
   }
 
   /// Installs or repairs the macOS root launchd helper after one admin prompt.
@@ -493,14 +514,13 @@ exit 1
     // _ensureConfigFile may create a newer file containing just defaults.
     final owned = _ownedProcess != null;
     final configPath = await _ensureConfigFile();
-    if (owned) await shutdownGracefully();
+    await _prepareServiceInstall(client, daemonPath, configPath);
 
     try {
       final script = macosHelperInstallScript(
         daemonPath,
         configPath,
-        migrateNewerConfig: owned,
-        autoStart: autoStart ?? !await probeDaemonDisabledForReinstall(),
+        autoStart: autoStart,
         controlUid: int.parse(
           (await _commandRunner('/usr/bin/id', [
             '-u',
@@ -513,9 +533,9 @@ exit 1
         if (client is UdsDaemonClient) {
           client.path = macosHelperSocket;
         }
-        final deadline = DateTime.now().add(const Duration(seconds: 15));
+        final deadline = DateTime.now().add(const Duration(seconds: 45));
         while (DateTime.now().isBefore(deadline)) {
-          if (await _isAlive(client)) return true;
+          if (await _installedServiceReady(client)) return true;
           await Future<void>.delayed(const Duration(milliseconds: 250));
         }
         endpoint = previousEndpoint;
@@ -523,165 +543,38 @@ exit 1
           client.path = previousEndpoint;
         }
       }
-    } catch (_) {
-      // Prompt cancellation or osascript errors fall back to the unprivileged daemon.
+    } catch (error) {
+      if (owned) {
+        try {
+          await ensureRunning(client);
+        } catch (_) {}
+      }
+      throw DaemonException('后台安装未确认，请保留备份并核对网络。$error');
     }
-    try {
-      await ensureRunning(client);
-    } catch (_) {}
+    if (owned) {
+      try {
+        await ensureRunning(client);
+      } catch (_) {}
+    }
     return false;
   }
 
-  /// Script run by the single elevated PowerShell child process.
+  /// The UAC command line stays below the Windows command-line length limit.
   static String windowsServiceInstallScript(
     String daemonPath,
     String configPath, {
     bool autoStart = true,
-    bool migrateNewerConfig = false,
   }) {
-    final daemon = _psQuote(daemonPath);
-    final config = _psQuote(configPath);
+    final daemon = _psQuote(daemonPath), config = _psQuote(configPath);
     return '''
-param(
-  [string]\$ControlUserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value,
-  [string]\$ErrorLogPath = ''
-)
-\$ErrorActionPreference = 'Stop'
+param([string]\$ControlUserSid,[string]\$ErrorLogPath)
+\$ErrorActionPreference='Stop'
 try {
-\$sourceDaemon = '$daemon'
-\$DistDir = Split-Path -Parent \$sourceDaemon
-\$source = '$config'
-$_windowsInstallRoot\$systemSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
-\$adminsSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
-\$userSid = [Security.Principal.SecurityIdentifier]::new(\$ControlUserSid)
-\$privateAcl = [Security.AccessControl.DirectorySecurity]::new()
-\$privateAcl.SetOwner(\$adminsSid)
-\$privateAcl.SetAccessRuleProtection(\$true, \$false)
-foreach (\$sid in @(\$systemSid, \$adminsSid)) {
-  \$privateAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
-    \$sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
-}
-# Prevent a split-token administrator from receiving implicit WRITE_DAC as a file owner.
-\$ownerRights = [Security.Principal.SecurityIdentifier]::new('S-1-3-4')
-\$privateAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
-  \$ownerRights, 'ReadPermissions', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
-\$installAcl = [Security.AccessControl.DirectorySecurity]::new()
-\$installAcl.SetSecurityDescriptorSddlForm(\$privateAcl.GetSecurityDescriptorSddlForm('All'))
-\$installAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
-  \$userSid, 'ReadAndExecute', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
-
-function Open-ProtectedDirectory(\$path, \$security) {
-  if (-not (Test-Path -LiteralPath \$path)) {
-    [IO.Directory]::CreateDirectory(\$path, \$security) | Out-Null
-  }
-  \$item = Get-Item -LiteralPath \$path -Force
-  if (-not \$item.PSIsContainer -or (\$item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-    throw "Unexpected owner, ACL or reparse point at \$path"
-  }
-  \$actual = Get-Acl -LiteralPath \$path
-  \$properties = @('IdentityReference', 'FileSystemRights', 'AccessControlType',
-    'InheritanceFlags', 'PropagationFlags', 'IsInherited')
-  \$expectedRules = \$security.GetAccessRules(\$true, \$true, [Security.Principal.SecurityIdentifier])
-  \$actualRules = \$actual.GetAccessRules(\$true, \$true, [Security.Principal.SecurityIdentifier])
-  if (\$actual.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin @(\$adminsSid.Value, \$systemSid.Value) -or
-      -not \$actual.AreAccessRulesProtected -or -not \$actualRules.Count -or
-      (Compare-Object \$expectedRules \$actualRules -Property \$properties)) {
-    Set-Acl -LiteralPath \$path -AclObject \$security
-    \$actual = Get-Acl -LiteralPath \$path
-    \$actualRules = \$actual.GetAccessRules(\$true, \$true, [Security.Principal.SecurityIdentifier])
-    if (\$actual.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin @(\$adminsSid.Value, \$systemSid.Value) -or
-        -not \$actual.AreAccessRulesProtected -or -not \$actualRules.Count -or
-        (Compare-Object \$expectedRules \$actualRules -Property \$properties)) {
-      throw "Unexpected owner, ACL or reparse point at \$path"
-    }
-  }
-}
-Open-ProtectedDirectory \$installRoot \$installAcl
-\$configDir = Join-Path \$installRoot 'config'
-Open-ProtectedDirectory \$configDir \$installAcl
-\$target = Join-Path \$configDir 'znet.toml'
-\$binDir = Join-Path \$installRoot ('bin-' + [Guid]::NewGuid().ToString('N'))
-Open-ProtectedDirectory \$binDir \$installAcl
-foreach (\$name in @('znetd.exe', 'znet-cli.exe', 'wintun.dll', 'easytier-core.exe', 'easytier-cli.exe', 'Packet.dll')) {
-  \$inputFile = if (\$name -eq 'znetd.exe') { \$sourceDaemon } else { Join-Path \$DistDir \$name }
-  if (Test-Path -LiteralPath \$inputFile -PathType Leaf) {
-    # Copy bytes into a newly created file so the destination inherits its ACL.
-    [IO.File]::WriteAllBytes((Join-Path \$binDir \$name), [IO.File]::ReadAllBytes(\$inputFile))
-  } elseif (\$name -in @('znetd.exe', 'znet-cli.exe', 'wintun.dll')) {
-    throw "Missing \$inputFile"
-  }
-}
-\$daemon = Join-Path \$binDir 'znetd.exe'
-\$cli = Join-Path \$binDir 'znet-cli.exe'
-$_windowsInvokeSc$_stopWindowsService
-\$legacy = 'C:\\ProgramData\\z-net\\znet.toml'
-if (-not (Test-Path -LiteralPath \$target) -and (Test-Path -LiteralPath \$legacy) -and
-    (-not (Test-Path -LiteralPath \$source) -or ((Get-Item -LiteralPath \$legacy).LastWriteTimeUtc -gt (Get-Item -LiteralPath \$source).LastWriteTimeUtc))) {
-  \$source = \$legacy
-}
-if (-not (Test-Path -LiteralPath \$target) -or (\$$migrateNewerConfig -and (Test-Path -LiteralPath \$source) -and ((Get-Item -LiteralPath \$source).LastWriteTimeUtc -gt (Get-Item -LiteralPath \$target).LastWriteTimeUtc))) {
-  if (Test-Path -LiteralPath \$target) {
-    Set-ItemProperty -LiteralPath \$target -Name IsReadOnly -Value \$false -ErrorAction SilentlyContinue
-  }
-  [IO.File]::WriteAllBytes(\$target, [IO.File]::ReadAllBytes(\$source))
-  \$sourceSubs = Join-Path (Split-Path -Parent \$source) 'subscriptions'
-  if (Test-Path -LiteralPath \$sourceSubs) {
-    \$targetSubs = Join-Path \$configDir 'subscriptions'
-    New-Item -ItemType Directory -Force -Path \$targetSubs | Out-Null
-    Get-ChildItem -LiteralPath \$sourceSubs -Force -ErrorAction SilentlyContinue | ForEach-Object {
-      Copy-Item -LiteralPath \$_.FullName -Destination \$targetSubs -Recurse -Force -ErrorAction SilentlyContinue
-    }
-  }
-}
-if (\$service) {
-  Invoke-Sc @('delete', 'ZNetDaemon')
-  for (\$i = 0; \$i -lt 30 -and (Get-Service ZNetDaemon -ErrorAction SilentlyContinue); \$i++) { Start-Sleep -Seconds 1 }
-  if (Get-Service ZNetDaemon -ErrorAction SilentlyContinue) { throw 'Service is still pending deletion' }
-}
-\$secret = New-Object byte[] 32
-\$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
-try { \$rng.GetBytes(\$secret) } finally { \$rng.Dispose() }
-\$tokenPath = Join-Path \$installRoot 'control.token'
-\$tokenStage = Join-Path \$installRoot ('token-' + [Guid]::NewGuid().ToString('N'))
-[IO.File]::WriteAllText(\$tokenStage, [BitConverter]::ToString(\$secret).Replace('-', '').ToLowerInvariant())
-if (Test-Path -LiteralPath \$tokenPath) {
-  Set-ItemProperty -LiteralPath \$tokenPath -Name IsReadOnly -Value \$false -ErrorAction SilentlyContinue
-  Remove-Item -LiteralPath \$tokenPath -Force
-}
-[IO.File]::Move(\$tokenStage, \$tokenPath)
-\$binPath = '"{0}" --service --config "{1}" --socket tcp://127.0.0.1:17777' -f \$daemon, \$target
-# The default SCM account for New-Service is LocalSystem.
-New-Service -Name ZNetDaemon -BinaryPathName \$binPath -DisplayName 'z-net daemon' -StartupType ${autoStart ? 'Automatic' : 'Manual'} | Out-Null
-Invoke-Sc @('failure', 'ZNetDaemon', 'reset=', '86400', 'actions=', 'restart/5000/restart/10000/restart/30000')
-foreach (\$rule in @(
-  @{ Name = 'z-net daemon (znetd)'; Program = \$daemon },
-  @{ Name = 'z-net EasyTier (easytier-core)'; Program = (Join-Path \$binDir 'easytier-core.exe') }
-)) {
-  if (Test-Path -LiteralPath \$rule.Program) {
-    \$existing = Get-NetFirewallRule -DisplayName \$rule.Name -ErrorAction SilentlyContinue
-    if (\$existing) {
-      \$existing | Set-NetFirewallRule -Program \$rule.Program -Action Allow -Direction Inbound -Profile Any -ErrorAction SilentlyContinue | Out-Null
-    } else {
-      New-NetFirewallRule -DisplayName \$rule.Name -Direction Inbound -Action Allow -Program \$rule.Program -Profile Any -ErrorAction SilentlyContinue | Out-Null
-    }
-  }
-}
-Invoke-Sc @('start', 'ZNetDaemon')
-(Get-Service ZNetDaemon).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
-\$servicePid = (Get-CimInstance Win32_Service -Filter "Name='ZNetDaemon'" -ErrorAction Stop).ProcessId
-\$listener = Get-NetTCPConnection -State Listen -LocalAddress 127.0.0.1 -LocalPort 17777 -ErrorAction Stop
-if (-not \$servicePid -or \$listener.OwningProcess -ne \$servicePid) { throw 'Wrong z-net control listener owner' }
-\$ready = \$false
-for (\$i = 0; \$i -lt 30; \$i++) {
-  & \$cli --socket tcp://127.0.0.1:17777 status | Out-Null
-  if (\$LASTEXITCODE -eq 0) { \$ready = \$true; break }
-  Start-Sleep -Seconds 1
-}
-if (-not \$ready) { throw 'Service started but status request failed' }
-\$cutoff = (Get-Date).ToUniversalTime().AddMinutes(-5)
-Get-ChildItem -LiteralPath \$installRoot -Directory -Filter 'bin-*' -ErrorAction SilentlyContinue |
-  Where-Object { \$_.FullName -ne \$binDir -and \$_.LastWriteTimeUtc -lt \$cutoff } |
-  Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+  \$sourceDaemon='$daemon'
+  \$body=& \$sourceDaemon --print-service-installer
+  if (\$LASTEXITCODE -ne 0 -or !\$body) { throw 'Missing packaged installer' }
+  \$install=[scriptblock]::Create((\$body -join [Environment]::NewLine))
+  & \$install -DistDir (Split-Path -Parent \$sourceDaemon) -ConfigPath '$config' -ControlUserSid \$ControlUserSid -AutoStart ${autoStart ? 'Automatic' : 'Manual'}
 $_windowsErrorHandler
 ''';
   }
@@ -696,7 +589,7 @@ $_windowsErrorHandler
     if (daemonPath == null) return false;
     final owned = _ownedProcess != null;
     final configPath = await _ensureConfigFile();
-    if (owned) await shutdownGracefully();
+    await _prepareServiceInstall(client, daemonPath, configPath);
 
     DaemonException? installError;
     try {
@@ -704,7 +597,6 @@ $_windowsErrorHandler
         windowsServiceInstallScript(
           daemonPath,
           configPath,
-          migrateNewerConfig: owned,
           autoStart: autoStart ?? !await probeDaemonDisabledForReinstall(),
         ),
         passControlUserSid: true,
@@ -712,9 +604,9 @@ $_windowsErrorHandler
         if (client is TcpDaemonClient) {
           client.runtimeToken = null;
         }
-        final deadline = DateTime.now().add(const Duration(seconds: 15));
+        final deadline = DateTime.now().add(const Duration(seconds: 45));
         while (DateTime.now().isBefore(deadline)) {
-          if (await _isAlive(client)) return true;
+          if (await _installedServiceReady(client)) return true;
           await Future<void>.delayed(const Duration(milliseconds: 250));
         }
       }
@@ -723,9 +615,11 @@ $_windowsErrorHandler
     } catch (_) {
       // Fall back to the unprivileged daemon.
     }
-    try {
-      await ensureRunning(client);
-    } catch (_) {}
+    if (owned) {
+      try {
+        await ensureRunning(client);
+      } catch (_) {}
+    }
     if (installError != null) {
       throw installError;
     }
@@ -770,8 +664,8 @@ if ($service) {
     if ($service.Status -ne 'StopPending') {
       Invoke-Sc @('stop', 'ZNetDaemon')
     }
-    $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
-    if ($oldProcess -and -not $oldProcess.WaitForExit(30000)) {
+    $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(45))
+    if ($oldProcess -and -not $oldProcess.WaitForExit(45000)) {
       throw "ZNetDaemon PID $oldPid did not exit"
     }
   }
@@ -779,7 +673,7 @@ if ($service) {
 }
 # Refuse to overlap an orphan in our protected installation. Do not
 # terminate a portable copy or an independent EasyTier by image name.
-$remaining = Get-Process -Name znetd, easytier-core -ErrorAction SilentlyContinue |
+$remaining = Get-Process -Name @('znetd','easytier-core') -ErrorAction SilentlyContinue |
   Where-Object { $_.Path -and $_.Path.StartsWith(($installRoot + '\'), [StringComparison]::OrdinalIgnoreCase) }
 if ($remaining) { throw "z-net managed process still running: $($remaining.Id -join ',')" }
 ''';
@@ -855,7 +749,7 @@ old_pids=$(managed_pids znetd)
 if helper_loaded; then
   launchctl bootout system/com.znet.daemon
 fi
-for ((i=0; i<60; i++)); do
+for ((i=0; i<90; i++)); do
   if ! helper_loaded; then break; fi
   sleep 0.5
 done
@@ -870,7 +764,7 @@ for pid in $old_pids; do
     kill -TERM "$pid" 2>/dev/null || true
   fi
 done
-for ((i=0; i<60; i++)); do
+for ((i=0; i<90; i++)); do
   live=$(managed_pids znetd)
   core=$(managed_pids easytier-core)
   if [[ -z "$live$core" ]]; then break; fi
@@ -882,7 +776,8 @@ if [[ -n "$live$core" ]] || helper_loaded; then
 fi
 ''';
 
-  static String macosHelperStopScript() => '''
+  static String macosHelperStopScript() =>
+      '''
 #!/bin/bash
 set -euo pipefail
 $_stopMacHelper
@@ -1015,46 +910,37 @@ end run
     }
   }
 
-  /// Elevated Windows PowerShell script used as an offline fallback when
-  /// `znetd` is unreachable or wedged. Stops the service/processes, removes
-  /// z-net NRPT rules and residual routes, and flushes the DNS cache.
-  static String windowsNetworkResetScript() => '''
-\$ErrorActionPreference = 'Continue'
-Stop-Service -Name ZNetDaemon -Force -ErrorAction SilentlyContinue
-Get-Process -Name znetd, easytier-core -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { \$_.Comment -eq 'z-net-managed' } | ForEach-Object { Remove-DnsClientNrptRule -Name \$_.Name -Force -ErrorAction SilentlyContinue }
-& route delete 0.0.0.0 mask 128.0.0.0 2>\$null | Out-Null
-& route delete 128.0.0.0 mask 128.0.0.0 2>\$null | Out-Null
-& route delete 198.18.0.0 mask 255.254.0.0 2>\$null | Out-Null
-& route delete 10.144.144.0 mask 255.255.255.0 2>\$null | Out-Null
+  // Offline recovery uses the same lease and structured record as normal shutdown.
+  static String windowsNetworkResetScript() => r'''
+$ErrorActionPreference = 'Stop'
+$service = Get-CimInstance Win32_Service -Filter "Name='ZNetDaemon'"
+if (!$service -or $service.PathName -notmatch '^"([^"]+\\znetd\.exe)"') { throw 'Cannot identify the installed z-net recovery helper' }
+$helper = $Matches[1]
+if (!(Test-Path -LiteralPath $helper -PathType Leaf)) { throw 'Missing recovery helper' }
+Stop-Service -Name ZNetDaemon -ErrorAction Stop
+(Get-Service ZNetDaemon).WaitForStatus('Stopped',[timespan]::FromSeconds(45))
+& $helper --recover-network
+if ($LASTEXITCODE -ne 0) { throw 'Unresolved network recovery' }
 & ipconfig /flushdns | Out-Null
-exit 0
 ''';
 
-  /// Elevated macOS shell script used as an offline fallback when `znetd` is
-  /// unreachable or wedged.
   static String macosNetworkResetScript() => r'''
 #!/bin/bash
-set +e
-launchctl bootout system/com.znet.daemon 2>/dev/null || true
-pkill -9 -x znetd 2>/dev/null || true
-pkill -9 -x easytier-core 2>/dev/null || true
-for attempt in 1 2 3 4 5; do
-  pgrep -x znetd >/dev/null || break
-  sleep 0.2
-done
-if pgrep -x znetd >/dev/null; then
-  echo "znetd is still running; network reset aborted." >&2
-  exit 1
+# The helper takes the machine lease before touching any recorded resources.
+set -eu
+if [[ $EUID -ne 0 ]]; then echo 'Administrator privileges required' >&2; exit 1; fi
+helper=/usr/local/libexec/znet/znetd
+[[ -x "$helper" ]] || { echo "Missing z-net recovery helper" >&2; exit 1; }
+if launchctl print system/com.znet.daemon >/dev/null 2>&1; then
+  launchctl bootout system/com.znet.daemon
 fi
-route -n delete -net 0.0.0.0/1 2>/dev/null || true
-route -n delete -net 128.0.0.0/1 2>/dev/null || true
-route -n delete -net 198.18.0.0/15 2>/dev/null || true
-route -n delete -net 10.144.144.0/24 2>/dev/null || true
-/usr/local/libexec/znet/znetd --restore-macos-dns || exit 1
-dscacheutil -flushcache 2>/dev/null || true
-killall -HUP mDNSResponder 2>/dev/null || true
-exit 0
+for attempt in {1..45}; do
+  if "$helper" --recover-network; then exit 0; fi
+  if ! pgrep -x znetd >/dev/null; then exit 1; fi
+  sleep 1
+done
+echo 'z-net network owner has not released its lease' >&2
+exit 1
 ''';
 
   /// Runs an elevated local cleanup script directly (without relying on
@@ -1146,7 +1032,18 @@ auto_takeover = false
 
   /// Ensures `znetd` is reachable on [endpoint]. If it is already running, does
   /// nothing; otherwise spawns the local `znetd` binary and waits for readiness.
-  Future<void> ensureRunning(DaemonClient client) async {
+  Future<void> ensureRunning(DaemonClient client) {
+    final current = _starting;
+    if (current != null) return current;
+    _restart?.cancel();
+    _stopping = false;
+    return _starting = _ensureRunning(
+      client,
+    ).whenComplete(() => _starting = null);
+  }
+
+  Future<void> _ensureRunning(DaemonClient client) async {
+    if (_ownedProcess != null) return;
     if (!Platform.isWindows && !Platform.isMacOS && !Platform.isLinux) return;
     if (await _isAlive(client)) return;
     if (!isCustomEndpoint && await waitForServiceReadyIfExpected(client)) {
@@ -1154,12 +1051,12 @@ auto_takeover = false
     }
 
     final executable = _findDaemonBinary();
-    if (executable == null) return;
+    if (executable == null || _stopping) return;
 
     final configPath = await _ensureConfigFile();
     final realMode =
         Platform.isWindows &&
-        Platform.environment['ZNET_DRY_RUN'] != '1' &&
+        environment['ZNET_DRY_RUN'] != '1' &&
         File(
           '${File(executable).parent.path}${Platform.pathSeparator}wintun.dll',
         ).existsSync();
@@ -1193,13 +1090,19 @@ auto_takeover = false
     final runtimeToken = tcpClient == null
         ? null
         : Platform.environment['ZNET_CONTROL_TOKEN'] ??
-            List.generate(32, (_) => random.nextInt(256)
-                .toRadixString(16).padLeft(2, '0')).join();
+              List.generate(
+                32,
+                (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
+              ).join();
+    if (_stopping || _ownedProcess != null) return false;
     final process = await Process.start(
       executable,
       args,
       runInShell: false,
-      environment: runtimeToken == null ? null : {'ZNET_CONTROL_TOKEN': runtimeToken},
+      environment: {
+        'ZNET_DESKTOP_OWNER_STDIN': '1',
+        'ZNET_CONTROL_TOKEN': ?runtimeToken,
+      },
       mode: ProcessStartMode.normal,
     );
     _ownedProcess = process;
@@ -1212,7 +1115,7 @@ auto_takeover = false
     final exited = process.exitCode.then((code) {
       exitCode = code;
     });
-    final deadline = DateTime.now().add(Duration(seconds: dryRun ? 4 : 12));
+    final deadline = DateTime.now().add(const Duration(seconds: 50));
     while (DateTime.now().isBefore(deadline)) {
       if (exitCode != null) {
         _ownedProcess = null;
@@ -1220,15 +1123,42 @@ auto_takeover = false
         tcpClient?.runtimeToken = null;
         return false;
       }
-      if (await _isAlive(client)) return true;
+      if (_stopping) break;
+      try {
+        final live = await client.status().timeout(
+          const Duration(milliseconds: 600),
+        );
+        final instance = live['instance_id'];
+        if (live['pid'] == process.pid &&
+            instance is String &&
+            instance.isNotEmpty &&
+            live['launch_mode'] == (dryRun ? 'dry-run' : 'standalone')) {
+          _ownedInstance = instance;
+          _watchOwner(process, client);
+          return true;
+        }
+        // A service claimed the address between probe and spawn.
+        await process.stdin.close();
+        await exited.timeout(const Duration(seconds: 45));
+        _ownedProcess = null;
+        _ownedTcpClient = null;
+        tcpClient?.runtimeToken = null;
+        return true;
+      } on TimeoutException {
+        if (exitCode != null) continue;
+      } catch (_) {
+        // The control socket is not ready yet.
+      }
       await Future.any<void>([
         Future<void>.delayed(const Duration(milliseconds: 120)),
         exited,
       ]);
     }
     if (exitCode == null) {
-      process.kill();
-      await exited;
+      // The owned daemon also observes EOF. Leave the full restoration budget
+      // and do not launch a second process if the first is still recovering.
+      await process.stdin.close();
+      await exited.timeout(const Duration(seconds: 45));
     }
     _ownedProcess = null;
     _ownedTcpClient = null;
@@ -1283,6 +1213,12 @@ auto_takeover = false
   }
 
   Future<void> shutdownGracefully({bool forUpdate = false}) async {
+    if (!forUpdate && updatingClient) return;
+    _restart?.cancel();
+    _stopping = true;
+    try {
+      await _starting;
+    } catch (_) {}
     final process = _ownedProcess;
     final tcpClient = _ownedTcpClient;
     if (process == null) {
@@ -1306,23 +1242,52 @@ auto_takeover = false
     }
     final request = tcpClient?.request ?? UdsDaemonClient(endpoint).request;
     try {
+      final live = DaemonProtocol.object(
+        await request('status', const {}, const Duration(seconds: 3)),
+      );
+      if (!ownsDaemon(live)) throw const DaemonException('后台实例已改变，停止交接');
       await stopOwnedDaemon(
         (command) => request(command, const {}, const Duration(seconds: 3)),
         forUpdate: forUpdate,
       );
     } catch (_) {
-      if (forUpdate) rethrow;
-      // Shutdown may close the socket before the response arrives.
+      if (forUpdate) {
+        _stopping = false;
+        rethrow;
+      }
+      // Signal only the process whose pipe we still own.
+      await process.stdin.close();
     }
     try {
       await process.exitCode.timeout(const Duration(seconds: 45));
     } on TimeoutException {
-      if (forUpdate) rethrow;
-      process.kill();
+      if (forUpdate) {
+        _stopping = false;
+        rethrow;
+      }
+      await process.stdin.close();
+      return;
     }
     tcpClient?.runtimeToken = null;
     _ownedProcess = null;
+    _ownedInstance = null;
     _ownedTcpClient = null;
+  }
+
+  Future<bool> _installedServiceReady(DaemonClient client) async {
+    try {
+      final s = DaemonProtocol.object(
+        await client.desktopRequest('upgrade-status'),
+      );
+      const version = String.fromEnvironment('ZNET_VERSION');
+      return s['launch_mode'] == 'service' &&
+          s['handoff'] == null &&
+          ['paused', 'running', 'offline'].contains(s['state']) &&
+          (version.isEmpty ||
+              s['version'] == version.replaceFirst(RegExp('^v'), ''));
+    } catch (_) {
+      return false;
+    }
   }
 
   Future<bool> _isAlive(DaemonClient client) async {
@@ -1335,7 +1300,7 @@ auto_takeover = false
   }
 
   String? _findDaemonBinary() {
-    final envBin = Platform.environment['ZNET_DAEMON_BIN'];
+    final envBin = environment['ZNET_DAEMON_BIN'];
     if (envBin != null && envBin.trim().isNotEmpty) {
       if (File(envBin.trim()).existsSync()) return envBin.trim();
     }
@@ -1365,7 +1330,7 @@ auto_takeover = false
   }
 
   Future<String> _ensureConfigFile() async {
-    final envConfig = Platform.environment['ZNET_CONFIG'];
+    final envConfig = environment['ZNET_CONFIG'];
     if (envConfig != null && envConfig.trim().isNotEmpty) {
       return envConfig.trim();
     }
@@ -1398,14 +1363,11 @@ auto_takeover = false
           : File(r'C:\ProgramData\z-net\znet.toml');
       final serviceDir = serviceConfig.parent;
       if (serviceConfig.existsSync()) {
-        final serviceNewer =
-            !configFile.existsSync() ||
-            serviceConfig.lastModifiedSync().isAfter(
-              configFile.lastModifiedSync(),
-            );
-        if (serviceNewer) {
+        if (!configFile.existsSync()) {
           await serviceConfig.copy(configFile.path);
-          final serviceSubs = Directory('${serviceDir.path}${sep}subscriptions');
+          final serviceSubs = Directory(
+            '${serviceDir.path}${sep}subscriptions',
+          );
           if (serviceSubs.existsSync()) {
             final userSubs = Directory('${dataDir.path}${sep}subscriptions');
             await userSubs.create(recursive: true);

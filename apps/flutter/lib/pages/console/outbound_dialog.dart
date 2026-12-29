@@ -11,15 +11,22 @@ const int _defaultPeerExitPort = 10801;
 Future<void> showOutboundDialog(
   BuildContext context, {
   Map<String, dynamic>? peer,
+  Map<String, dynamic>? editing,
+  Future<List<Map<String, dynamic>>> Function()? listInterfaces,
   required List<Map<String, dynamic>> peers,
   required Future<Map<String, dynamic>> Function(String vip) discoverPeerExits,
   required ValueChanged<String> onError,
   required Future<void> Function(Map<String, dynamic> outbound) onSave,
 }) async {
   final palette = ZnetColors.of(context);
-  var type = peer == null ? 'socks5' : 'peer-exit';
+  var type =
+      editing?['type'] as String? ?? (peer == null ? 'socks5' : 'peer-exit');
+  String? selectedId = editing?['interface_id'] as String?;
+  Future<List<Map<String, dynamic>>>? inventory;
+  if (type == 'direct-interface') inventory = listInterfaces?.call();
   final nameController = TextEditingController(
     text:
+        editing?['name'] ??
         peer?['suggested_name'] ??
         (peer == null ? '' : '${peer['hostname'] ?? ''}'.toLowerCase()),
   );
@@ -49,8 +56,8 @@ Future<void> showOutboundDialog(
       controllers: [nameController, hostController, portController],
       child: StatefulBuilder(
         builder: (dialogContext, update) => AlertDialog(
-          title: const Text(
-            '新增线路',
+          title: Text(
+            editing == null ? '新增线路' : '调整直连线路',
             style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
           ),
           content: SizedBox(
@@ -63,7 +70,17 @@ Future<void> showOutboundDialog(
                     key: const Key('outbound-type'),
                     initialValue: type,
                     decoration: const InputDecoration(labelText: '线路类型'),
-                    items: const [
+                    items: [
+                      if (listInterfaces != null) ...[
+                        const DropdownMenuItem(
+                          value: 'direct',
+                          child: Text('直连 · 自动选择'),
+                        ),
+                        const DropdownMenuItem(
+                          value: 'direct-interface',
+                          child: Text('直连 · 指定网卡'),
+                        ),
+                      ],
                       DropdownMenuItem(value: 'socks5', child: Text('SOCKS5')),
                       DropdownMenuItem(value: 'http', child: Text('HTTP')),
                       DropdownMenuItem(
@@ -72,7 +89,12 @@ Future<void> showOutboundDialog(
                       ),
                       DropdownMenuItem(value: 'anytls', child: Text('AnyTLS')),
                     ],
-                    onChanged: (value) => update(() => type = value ?? type),
+                    onChanged: (value) => update(() {
+                      type = value ?? type;
+                      if (type == 'direct-interface') {
+                        inventory = listInterfaces?.call();
+                      }
+                    }),
                   ),
                   if (type == 'peer-exit') ...[
                     const SizedBox(height: 12),
@@ -274,18 +296,79 @@ Future<void> showOutboundDialog(
                   TextField(
                     key: const Key('outbound-name'),
                     controller: nameController,
+                    readOnly: editing != null,
                     decoration: const InputDecoration(labelText: '名称'),
                   ),
                   const SizedBox(height: 10),
-                  TextField(
-                    key: const Key('outbound-host'),
-                    controller: hostController,
-                    decoration: InputDecoration(
-                      labelText: type == 'peer-exit' ? '对端 VIP' : '地址',
-                      hintText: type == 'peer-exit' ? '例如 10.144.144.11' : null,
+                  if (type == 'direct-interface') ...[
+                    FutureBuilder<List<Map<String, dynamic>>>(
+                      future: inventory,
+                      builder: (context, snapshot) {
+                        if (snapshot.connectionState != ConnectionState.done) {
+                          return const LinearProgressIndicator();
+                        }
+                        final rows = snapshot.data ?? [];
+                        final selected = rows
+                            .where((row) => row['id'] == selectedId)
+                            .firstOrNull;
+                        return Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            if (snapshot.hasError)
+                              Text('读取网卡失败 · ${snapshot.error}'),
+                            if (rows.isEmpty)
+                              const Text('未发现可用的 IPv4 物理网卡。请检查连接后刷新。'),
+                            DropdownButtonFormField<String>(
+                              key: ValueKey(inventory),
+                              initialValue: selected?['id'],
+                              isExpanded: true,
+                              decoration: const InputDecoration(
+                                labelText: '本机网卡',
+                              ),
+                              items: [
+                                for (final row in rows)
+                                  DropdownMenuItem(
+                                    value: row['id'],
+                                    child: Text(
+                                      '${row['label']} · ${row['address']}',
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                  ),
+                              ],
+                              onChanged: (id) => update(() => selectedId = id),
+                            ),
+                            if (selected != null)
+                              Text(
+                                (selected['dns'] as List).isEmpty
+                                    ? '未发现网卡 DNS，仅支持真实 IP'
+                                    : '网卡 DNS · ${(selected['dns'] as List).join('、')}',
+                              ),
+                            TextButton.icon(
+                              onPressed: () => update(() {
+                                selectedId = null;
+                                inventory = listInterfaces?.call();
+                              }),
+                              icon: const Icon(Icons.refresh, size: 15),
+                              label: const Text('刷新网卡'),
+                            ),
+                          ],
+                        );
+                      },
                     ),
-                    onChanged: (value) => update(() => host = value),
-                  ),
+                    const Text('仅处理进入代理 TUN 的 IPv4 流量。断开时停止此线路，不切换到其他网卡。'),
+                  ],
+                  if (type != 'direct' && type != 'direct-interface')
+                    TextField(
+                      key: const Key('outbound-host'),
+                      controller: hostController,
+                      decoration: InputDecoration(
+                        labelText: type == 'peer-exit' ? '对端 VIP' : '地址',
+                        hintText: type == 'peer-exit'
+                            ? '例如 10.144.144.11'
+                            : null,
+                      ),
+                      onChanged: (value) => update(() => host = value),
+                    ),
                   const SizedBox(height: 10),
                   if (type == 'peer-exit') ...[
                     Align(
@@ -311,7 +394,9 @@ Future<void> showOutboundDialog(
                       label: const Text('高级选项（自定义端口 / 第三方 SOCKS5 代理）'),
                     ),
                   ],
-                  if (type != 'peer-exit' || peerExitAdvanced)
+                  if (type != 'direct' &&
+                      type != 'direct-interface' &&
+                      (type != 'peer-exit' || peerExitAdvanced))
                     TextField(
                       key: const Key('outbound-port'),
                       keyboardType: TextInputType.number,
@@ -388,6 +473,35 @@ Future<void> showOutboundDialog(
               key: const Key('save-outbound'),
               onPressed: () async {
                 final name = nameController.text;
+                if (type == 'direct' || type == 'direct-interface') {
+                  final trimmed = name.trim();
+                  if (trimmed.isEmpty || trimmed.toLowerCase() == 'direct') {
+                    onError('请为新线路起一个独立名称，direct 保留为自动直连');
+                    return;
+                  }
+                  if (type == 'direct-interface') {
+                    try {
+                      final devices = await inventory;
+                      if (devices == null ||
+                          selectedId == null ||
+                          !devices.any((d) => d['id'] == selectedId)) {
+                        onError('请选择当前可用的网卡');
+                        return;
+                      }
+                    } catch (e) {
+                      onError('无法核对网卡 · $e');
+                      return;
+                    }
+                  }
+                  if (!dialogContext.mounted) return;
+                  Navigator.pop(dialogContext);
+                  await onSave({
+                    'type': type,
+                    'name': trimmed,
+                    if (type == 'direct-interface') 'interface_id': selectedId,
+                  });
+                  return;
+                }
                 host = hostController.text;
                 final port = portController.text.trim();
                 final parsedPort = type == 'peer-exit' && port.isEmpty

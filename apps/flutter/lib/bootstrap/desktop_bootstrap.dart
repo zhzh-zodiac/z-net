@@ -6,6 +6,7 @@ import '../app.dart';
 import '../auto_start.dart';
 import '../daemon_client.dart';
 import '../daemon_launcher.dart';
+import '../desktop_upgrade.dart';
 import '../mock_daemon_client.dart';
 
 Future<void> desktopBootstrap() async {
@@ -72,4 +73,12 @@ Future<void> desktopBootstrap() async {
       onDisposeDaemon: launcher?.dispose,
     ),
   );
+  if (launcher != null && supportsServices && !isCustomEndpoint) {
+    await WidgetsBinding.instance.endOfFrame;
+    await DesktopUpgrade.afterFirstFrame(
+      client,
+      launcher,
+      const String.fromEnvironment('ZNET_VERSION'),
+    );
+  }
 }

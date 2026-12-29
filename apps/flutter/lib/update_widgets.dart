@@ -3,35 +3,77 @@ import 'package:flutter/material.dart';
 import 'metrics_widgets.dart';
 import 'theme.dart';
 
-/// Returns true when [candidate] is strictly newer than [current].
+/// Only the client version determines whether a local app can upgrade.
+/// The daemon continues to use its own version for CLI and remote updates.
+Map<String, dynamic> clientUpdateStatus(
+  Map<String, dynamic> raw,
+  String clientVersion, {
+  required bool canDownload,
+}) {
+  final advertised = raw['manifest']?['version'];
+  if (advertised is! String ||
+      !['available', 'ready', 'up-to-date'].contains(raw['state'])) {
+    return raw;
+  }
+  if (_parseSemver(clientVersion) == null || _parseSemver(advertised) == null) {
+    return {
+      ...raw,
+      'state': 'service-required',
+      'error': '无法确认客户端或更新包版本，请使用带版本号的正式包',
+    };
+  }
+  if (!isVersionNewer(advertised, clientVersion)) {
+    return {...raw, 'state': 'up-to-date'};
+  }
+  if (!canDownload) {
+    return {
+      ...raw,
+      'state': 'service-required',
+      'error': '当前后台无法完成客户端升级交接，请使用正式安装包',
+    };
+  }
+  return raw['state'] == 'up-to-date' ? {...raw, 'state': 'available'} : raw;
+}
+
+// Match znet_updater::Version. Numeric identifiers are compared as decimal
+// strings to avoid platform-dependent integer overflow. Build tags are ignored.
+final _semver = RegExp(
+  r'^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)'
+  r'(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?'
+  r'(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$',
+);
+final _digits = RegExp(r'^\d+$');
+
+List<String>? _parseSemver(String raw) {
+  final match = _semver.firstMatch(raw);
+  if (match == null) return null;
+  final pre = match[4]?.split('.') ?? const <String>[];
+  if (pre.any(
+    (s) => s.length > 1 && s.startsWith('0') && _digits.hasMatch(s),
+  )) {
+    return null;
+  }
+  return [match[1]!, match[2]!, match[3]!, ...pre];
+}
+
+bool isUpdateVersion(Object? value) =>
+    value is String && _parseSemver(value) != null;
+
+/// Returns true only for a strictly newer, valid version.
 bool isVersionNewer(String candidate, String current) {
   final next = _parseSemver(candidate);
   final prev = _parseSemver(current);
-  if (next != null && prev != null) {
-    for (var i = 0; i < 3; i++) {
-      if (next[i] != prev[i]) return next[i] > prev[i];
-    }
-    return false;
+  if (next == null || prev == null) return false;
+  for (var i = 0; i < next.length && i < prev.length; i++) {
+    final a = next[i], b = prev[i];
+    if (a == b) continue;
+    final numeric = _digits.hasMatch(a);
+    if (numeric != _digits.hasMatch(b)) return !numeric;
+    if (numeric && a.length != b.length) return a.length > b.length;
+    return a.compareTo(b) > 0;
   }
-  final c = candidate.trim().replaceFirst(RegExp(r'^v'), '');
-  final cur = current.trim().replaceFirst(RegExp(r'^v'), '');
-  return c.isNotEmpty && cur.isNotEmpty && c != cur;
-}
-
-List<int>? _parseSemver(String raw) {
-  final cleaned = raw.trim().replaceFirst(RegExp(r'^v'), '').split('-').first;
-  final parts = cleaned.split('.');
-  if (parts.length < 2 || parts.length > 3) return null;
-  final nums = <int>[];
-  for (final part in parts) {
-    final parsed = int.tryParse(part);
-    if (parsed == null) return null;
-    nums.add(parsed);
-  }
-  while (nums.length < 3) {
-    nums.add(0);
-  }
-  return nums;
+  if (next.length == 3 || prev.length == 3) return next.length < prev.length;
+  return next.length > prev.length;
 }
 
 class UpdateBanner extends StatelessWidget {

@@ -37,7 +37,9 @@ extension _SettingsPageExt on _DashboardState {
                   minLines: 6,
                   maxLines: 12,
                   style: monoStyle(fontSize: 11.5),
-                  decoration: const InputDecoration(hintText: '粘贴脱敏 JSON 快照'),
+                  decoration: const InputDecoration(
+                    hintText: '粘贴脱敏 JSON 快照。旧版直接写入，建议先导出备份。',
+                  ),
                 ),
                 const SizedBox(height: 6),
                 Row(
@@ -686,6 +688,15 @@ extension _SettingsPageExt on _DashboardState {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         if (!_mobile) ...[
+          ValueListenableBuilder<String?>(
+            valueListenable: DesktopUpgrade.notice,
+            builder: (_, notice, _) => notice == null
+                ? const SizedBox.shrink()
+                : Padding(
+                    padding: const EdgeInsets.only(bottom: 10),
+                    child: SelectableText(notice),
+                  ),
+          ),
           _section('软件更新', _softwareUpdateCard()),
           if (widget.onLoadAutoStart != null)
             _section('开机启动', _autoStartCard(palette)),
@@ -819,18 +830,62 @@ extension _SettingsPageExt on _DashboardState {
                     spacing: 8,
                     runSpacing: 8,
                     children: [
-                      FilledButton.icon(
-                        key: const Key('export-snapshot'),
-                        onPressed: _export,
-                        icon: const Icon(Icons.ios_share_rounded, size: 16),
-                        label: const Text('导出配置快照'),
-                      ),
-                      OutlinedButton.icon(
-                        key: const Key('import-snapshot'),
-                        onPressed: _showImport,
-                        icon: const Icon(Icons.download_rounded, size: 16),
-                        label: const Text('导入快照'),
-                      ),
+                      if (_supportsDesktop('sync-v2'))
+                        FilledButton.icon(
+                          key: const Key('desktop-sync'),
+                          onPressed: _busy
+                              ? null
+                              : () async {
+                                  final client = _client;
+                                  await showDialog<bool>(
+                                    context: context,
+                                    barrierDismissible: false,
+                                    builder: (_) => DesktopSyncDialog(
+                                      local: client.desktopRequest,
+                                      pull: (catalog, peer) =>
+                                          pullDesktopBundle(
+                                            client,
+                                            catalog,
+                                            peer,
+                                          ),
+                                    ),
+                                  );
+                                  if (mounted) await _refresh(silent: true);
+                                },
+                          icon: const Icon(Icons.sync, size: 16),
+                          label: const Text('跨设备配置同步'),
+                        )
+                      else ...[
+                        FilledButton.icon(
+                          key: const Key('export-snapshot'),
+                          onPressed: _export,
+                          icon: const Icon(Icons.ios_share_rounded, size: 16),
+                          label: const Text('导出配置快照'),
+                        ),
+                        OutlinedButton.icon(
+                          key: const Key('import-snapshot'),
+                          onPressed: _showImport,
+                          icon: const Icon(Icons.download_rounded, size: 16),
+                          label: const Text('导入快照'),
+                        ),
+                      ],
+                      if (_supportsDesktop('retry-restore') &&
+                          _status['phase'] == 'restore-failed')
+                        FilledButton.icon(
+                          key: const Key('retry-restore'),
+                          onPressed: _busy
+                              ? null
+                              : () => _action(
+                                  () async => DaemonProtocol.object(
+                                    await _client.desktopRequest(
+                                      'retry-restore',
+                                    ),
+                                  ),
+                                  (_) => '已请求重试还原，等待后台复核',
+                                ),
+                          icon: const Icon(Icons.refresh, size: 16),
+                          label: const Text('重试还原本机网络'),
+                        ),
                       if (widget.onInstallService != null)
                         OutlinedButton.icon(
                           key: const Key('install-windows-service'),

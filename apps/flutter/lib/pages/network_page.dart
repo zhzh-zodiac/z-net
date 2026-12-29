@@ -404,6 +404,7 @@ extension _NetworkPageExt on _DashboardState {
         .toList();
     if (status['overlay_enabled'] == false ||
         status['overlay_running'] == false ||
+        status['overlay_snapshot_fresh'] == false ||
         status['vip_conflict'] == true) {
       _probes.clear();
       return;
@@ -713,10 +714,13 @@ extension _NetworkPageExt on _DashboardState {
     final networkName = '${_status['network_name'] ?? ''}'.trim();
     final overlayError = '${_status['overlay_error'] ?? ''}'.trim();
     final overlayEnabled = _status['overlay_enabled'] != false;
+    final stale =
+        _status['overlay_running'] == true &&
+        _status['overlay_snapshot_fresh'] == false;
     final overlayRunning =
         overlayEnabled &&
-        (_status['overlay_running'] == true ||
-            _status['overlay_wired'] == true);
+        !stale &&
+        (_status['overlay_running'] ?? _status['overlay_wired']) == true;
     final peersConfig = _stringList(_status['peers_config']);
     final localNat = _meshReportedLabel(_status['nat_type']);
     final supportsProtection = _status['disable_sym_hole_punching'] is bool;
@@ -728,6 +732,8 @@ extension _NetworkPageExt on _DashboardState {
     final kcpProxyEnabled = parsedStatus.enableKcpProxy;
     final overlayLabel = !overlayEnabled
         ? '组网已关闭'
+        : stale
+        ? '等待 EasyTier 刷新节点和路由'
         : overlayRunning
         ? 'EasyTier 已联通'
         : overlayError.isNotEmpty

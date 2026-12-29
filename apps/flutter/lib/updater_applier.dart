@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'desktop_upgrade.dart';
 import 'package:crypto/crypto.dart';
 
 /// Applies only a package already verified and staged by znetd.
@@ -8,7 +9,7 @@ class UpdaterApplier {
     '/SUPPRESSMSGBOXES',
     '/NORESTART',
     '/CLOSEAPPLICATIONS',
-    '/RESTARTAPPLICATIONS',
+    '/NORESTARTAPPLICATIONS',
   ];
   static String shellQuote(String value) =>
       "'${value.replaceAll("'", "'\\''")}'";
@@ -72,44 +73,152 @@ class UpdaterApplier {
     required String archive,
     required String directory,
     required int processId,
+    required String prefix,
+    required String operation,
+    required String targetVersion,
+    required String previousVersion,
+    required String sha256,
+    required bool installed,
+    required bool owned,
   }) {
     return '''
 \$ErrorActionPreference = 'Stop'
 \$archive = ${psQuote(archive)}
 \$target = ${psQuote(directory)}
-\$work = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString())
-New-Item -ItemType Directory -Path \$work | Out-Null
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-\$zip = [IO.Compression.ZipFile]::OpenRead(\$archive)
-try {
-  foreach (\$entry in \$zip.Entries) {
-    \$name = \$entry.FullName.Replace('\\', '/')
-    if (\$name.StartsWith('/') -or \$name -match '(^|/)[.][.](/|\$)' -or \$name.Contains(':') -or ((\$entry.ExternalAttributes -shr 16) -band 0xF000) -eq 0xA000) { throw 'Unsafe zip entry' }
+\$prefix = ${psQuote(prefix)}
+\$op = ${psQuote(operation)}
+\$version = ${psQuote(targetVersion)}
+\$previous = ${psQuote(previousVersion)}
+\$hash = ${psQuote(sha256)}
+\$installed = ${installed ? r'$true' : r'$false'}
+\$owned = ${owned ? r'$true' : r'$false'}
+\$oldPid = $processId
+'''
+        r'''
+function Note([string]$key,[string]$value) { [IO.File]::WriteAllText("$prefix.$key", $value) }
+function Stage([string]$value) { Note 'stage' $value }
+function Check-Archive { if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $hash) { throw 'Archive changed' } }
+function Check-Files($path) {
+  foreach ($name in @('z-net.exe','znetd.exe','znet-cli.exe','wintun.dll','easytier-core.exe','easytier-cli.exe','Packet.dll')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $path $name) -PathType Leaf)) { throw "Missing $name" }
   }
-} finally { \$zip.Dispose() }
-Expand-Archive -LiteralPath \$archive -DestinationPath \$work
-\$source = Join-Path \$work 'z-net-windows-x64'
-if (-not (Test-Path -LiteralPath \$source)) { \$source = \$work }
-foreach (\$name in @('z-net.exe', 'znetd.exe')) {
-  if (-not (Test-Path -LiteralPath (Join-Path \$source \$name))) { throw "Missing \$name" }
+  foreach ($name in @('znetd.exe','znet-cli.exe')) {
+    $actual = & (Join-Path $path $name) --version
+    if ($LASTEXITCODE -ne 0 -or ($actual -split ' ')[1] -ne $version) { throw "Version mismatch $name" }
+  }
+  & (Join-Path $path 'easytier-core.exe') --znet-underlay-index 1 --znet-owner-stdin --version
+  if ($LASTEXITCODE -ne 0) { throw 'Incompatible EasyTier' }
 }
-Wait-Process -Id $processId -ErrorAction SilentlyContinue
-\$backup = "\$target.update-backup"
-if (Test-Path -LiteralPath \$backup) { throw 'Backup already exists' }
-Copy-Item -LiteralPath \$target -Destination \$backup -Recurse
+$work = "$prefix.work"
+$backup = "$prefix.backup"
+$client = $null
+$copied = $false
+$handed = $false
 try {
-  Get-ChildItem -LiteralPath \$source | ForEach-Object { Copy-Item -LiteralPath \$_.FullName -Destination \$target -Recurse -Force }
-  \$client = Start-Process -FilePath (Join-Path \$target 'z-net.exe') -WorkingDirectory \$target -PassThru
-  if (\$client.WaitForExit(5000) -or \$client.HasExited) {
-    throw 'Updated client exited during startup'
+  Stage 'staging'
+  Check-Archive
+  if (-not $installed) {
+    New-Item -ItemType Directory -Path $work -ErrorAction Stop | Out-Null
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [IO.Compression.ZipFile]::OpenRead($archive)
+    try {
+      foreach ($entry in $zip.Entries) {
+        $name = $entry.FullName.Replace('\', '/')
+        if ($name.StartsWith('/') -or $name -match '(^|/)[.][.](/|$)' -or $name.Contains(':') -or (($entry.ExternalAttributes -shr 16) -band 0xF000) -eq 0xA000) { throw 'Unsafe zip entry' }
+      }
+    } finally { $zip.Dispose() }
+    Expand-Archive -LiteralPath $archive -DestinationPath $work
+    $source = Join-Path $work 'z-net-windows-x64'
+    if (-not (Test-Path -LiteralPath $source)) { $source = $work }
+    Check-Files $source
+    if (Get-ChildItem -LiteralPath $target -Recurse -Force -Attributes ReparsePoint | Select-Object -First 1) { throw 'Unexpected link in app directory' }
+    New-Item -ItemType Directory -Path $backup -ErrorAction Stop | Out-Null
+    $files = @(Get-ChildItem -LiteralPath $source -Recurse -File -Force | ForEach-Object { $_.FullName.Substring($source.Length+1) })
+    $bytes = 0L
+    foreach ($name in $files) {
+      $original = Join-Path $target $name
+      $bytes += (Get-Item -LiteralPath (Join-Path $source $name)).Length
+      if (Test-Path -LiteralPath $original) {
+        $saved = Join-Path $backup $name
+        [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($saved)) | Out-Null
+        [IO.File]::Copy($original,$saved)
+      }
+    }
+    if (([IO.DriveInfo]::new([IO.Path]::GetPathRoot($target))).AvailableFreeSpace -lt $bytes) { throw 'Insufficient free space' }
+    [IO.File]::WriteAllLines("$prefix.files",[string[]]$files)
   }
+  Note 'ready' $op
+  for ($n=0; $n -lt 180; $n++) {
+    if (Test-Path -LiteralPath "$prefix.stop") { exit 1 }
+    if ((Test-Path -LiteralPath "$prefix.go") -and ([IO.File]::ReadAllText("$prefix.go") -eq $op)) { $handed = $true; break }
+    Start-Sleep -Seconds 1
+  }
+  if (-not $handed) { throw 'Handoff not confirmed' }
+  Wait-Process -Id $oldPid -Timeout 55 -ErrorAction SilentlyContinue
+  if (Get-Process -Id $oldPid -ErrorAction SilentlyContinue) { Stage 'repair-required'; exit 1 }
+  Check-Archive
+  Stage 'replacing'
+  if ($installed) {
+    $setup = Start-Process -FilePath $archive -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /NORESTARTAPPLICATIONS' -Wait -PassThru
+    if ($setup.ExitCode -ne 0) { throw "Installer failed: $($setup.ExitCode)" }
+  } else {
+    $copied = $true
+    foreach ($name in $files) {
+      $dest = Join-Path $target $name
+      [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest)) | Out-Null
+      [IO.File]::Copy((Join-Path $source $name),$dest,$true)
+    }
+  }
+  Check-Files $target
+  Stage 'launched'
+  $client = Start-Process -FilePath (Join-Path $target 'z-net.exe') -WorkingDirectory $target -PassThru
+  for ($n=0;$n -lt 155;$n++) {
+    if (Test-Path -LiteralPath "$prefix.ack") {
+      $ack = [IO.File]::ReadAllText("$prefix.ack")
+      if ($ack -eq "$op stopped") { $null=$client.WaitForExit(5000); throw 'New app requested rollback' }
+      if ($ack -eq "$op $version pending") { Stage 'pending'; exit 0 }
+      if ($ack -eq "$op $version verified") {
+        Stage 'verified'
+        if (-not $installed) {
+          Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        exit 0
+      }
+    }
+    if ($client.WaitForExit(1000)) { throw 'Updated client exited during startup' }
+  }
+  throw 'Startup confirmation timed out'
 } catch {
-  Get-ChildItem -LiteralPath \$backup | ForEach-Object { Copy-Item -LiteralPath \$_.FullName -Destination \$target -Recurse -Force }
-  Start-Process -FilePath (Join-Path \$target 'z-net.exe') -WorkingDirectory \$target
+  if (-not $handed) { Stage 'failed'; throw }
+  Stage 'repair-required'
+  if ($installed -or ($client -and -not $client.HasExited)) { throw }
+  if ($owned -and $client -and (!(Test-Path -LiteralPath "$prefix.ack") -or ([IO.File]::ReadAllText("$prefix.ack") -ne "$op stopped"))) {
+    # A child may still own the machine. Only an exclusive, successful restore permits rollback.
+    & (Join-Path $target 'znetd.exe') --recover-network
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot verify restoration' }
+  }
+  if ($copied) {
+    foreach ($name in $files) {
+      $saved = Join-Path $backup $name
+      $dest = Join-Path $target $name
+      if (Test-Path -LiteralPath $saved) { [IO.File]::Copy($saved,$dest,$true) }
+      elseif (Test-Path -LiteralPath $dest -PathType Leaf) { [IO.File]::Delete($dest) }
+    }
+  }
+  Stage 'rollback'
+  $old = Start-Process -FilePath (Join-Path $target 'z-net.exe') -WorkingDirectory $target -PassThru
+  for ($n=0;$n -lt 120;$n++) {
+    if (Test-Path -LiteralPath "$prefix.ack") {
+      $ack = [IO.File]::ReadAllText("$prefix.ack")
+      if ($ack -ceq "$op $previous verified") { Stage 'rolled-back'; exit 1 }
+      if ($ack -ceq "$op $previous pending") { Stage 'rollback-pending'; exit 1 }
+    }
+    if ($old.WaitForExit(1000)) { break }
+  }
+  Stage 'repair-required'
   throw
 }
-Remove-Item -LiteralPath \$backup -Recurse -Force
-Remove-Item -LiteralPath \$work -Recurse -Force
 ''';
   }
 
@@ -151,8 +260,13 @@ Remove-Item -LiteralPath \$work -Recurse -Force
     required String targetApp,
     required int processId,
     required String launchCommand,
+    required String prefix,
+    required String operation,
+    required String targetVersion,
+    required String previousVersion,
     String? cleanupDir,
     String? expectedTeamId,
+    String writer = '',
   }) {
     final verify = macVerifyArguments(
       expectedTeamId: expectedTeamId,
@@ -163,50 +277,180 @@ set -euo pipefail
 source_app=${shellQuote(stagedApp)}
 target=${shellQuote(targetApp)}
 cleanup_dir=${shellQuote(cleanupDir ?? '')}
-backup="\$target.bak"
-incoming="\$target.update-new"
-while kill -0 $processId 2>/dev/null; do sleep 1; done
-[[ ! -e "\$backup" && ! -L "\$backup" && ! -e "\$incoming" && ! -L "\$incoming" ]] || exit 1
+op=${shellQuote(operation)}
+prefix=${shellQuote(prefix)}
+version=${shellQuote(targetVersion)}
+previous=${shellQuote(previousVersion)}
+note() { printf '%s\\n' "\$2" | $writer /usr/bin/tee "\$prefix.\$1" >/dev/null; }
+verify_app() { /usr/bin/codesign $verify "\$1"; }
+launch_app() { $launchCommand; }
+run_probe() { $writer "\$@"; }
+'''
+        r'''
+backup="$target.bak.$op"
+incoming="$target.update-new.$op"
+failed="$target.failed.$op"
 moved=0
-rollback() {
-  if [[ \$moved == 1 ]]; then
-    /bin/rm -rf "\$target"
-    /bin/mv "\$backup" "\$target"
-  fi
-  $launchCommand || true
-}
-trap rollback ERR
-/usr/bin/ditto "\$source_app" "\$incoming"
-/usr/bin/xattr -dr com.apple.quarantine "\$incoming" 2>/dev/null || true
-/usr/bin/codesign $verify "\$incoming"
-/bin/mv "\$target" "\$backup"
-moved=1
-/bin/mv "\$incoming" "\$target"
-$launchCommand
 started=0
-for _ in \$(seq 1 15); do
-  if /usr/bin/pgrep -f "\$target/Contents/MacOS/z-net" >/dev/null 2>&1; then
-    started=1
-    break
+recover() {
+  trap - ERR
+  if [[ $started == 1 ]]; then
+    # A timeout alone cannot establish that a live owner is safe to replace.
+    note stage repair-required
+    exit 1
+  fi
+  if [[ $moved == 1 ]]; then
+    [[ ! -e "$target" ]] || /bin/mv "$target" "$failed"
+    /bin/mv "$backup" "$target"
+  fi
+  if [[ -f "$prefix.go" ]]; then
+    note stage rollback
+    launch_app
+    for ((n=0;n<120;n++)); do
+      if [[ -f "$prefix.ack" ]]; then
+        ack=$(cat "$prefix.ack")
+        if [[ "$ack" == "$op $previous verified" ]]; then note stage rolled-back; exit 1; fi
+        if [[ "$ack" == "$op $previous pending" ]]; then note stage rollback-pending; exit 1; fi
+      fi
+      sleep 1
+    done
+    note stage repair-required
+  else
+    note stage failed
+  fi
+  exit 1
+}
+trap recover ERR
+for path in "$backup" "$incoming" "$failed"; do [[ ! -e "$path" && ! -L "$path" ]]; done
+note stage staging
+/bin/test -d "$target"
+/usr/bin/ditto "$source_app" "$incoming"
+/usr/bin/xattr -dr com.apple.quarantine "$incoming" 2>/dev/null || true
+verify_app "$incoming"
+for name in z-net znetd znet-cli easytier-core easytier-cli; do
+  test -x "$incoming/Contents/MacOS/$name"
+done
+for name in znetd znet-cli; do
+  actual=$(run_probe "$incoming/Contents/MacOS/$name" --version | /usr/bin/awk '{print $2}')
+  [[ "$actual" == "$version" ]]
+done
+run_probe "$incoming/Contents/MacOS/easytier-core" --znet-underlay-index 1 --znet-owner-stdin --version
+note ready "$op"
+for ((n=0;n<180;n++)); do
+  if [[ -f "$prefix.stop" ]]; then /bin/rm -rf "$incoming";exit 1;fi
+  if [[ -f "$prefix.go" && "$(cat "$prefix.go")" == "$op" ]]; then break;fi
+  sleep 1
+done
+[[ -f "$prefix.go" && "$(cat "$prefix.go")" == "$op" ]]
+'''
+        '''
+for ((n=0;n<55;n++)); do
+  if ! kill -0 $processId 2>/dev/null; then break; fi
+  sleep 1
+done
+if kill -0 $processId 2>/dev/null; then note stage repair-required; exit 1; fi
+'''
+        r'''
+verify_app "$incoming"
+note stage moving-old
+/bin/mv "$target" "$backup"
+moved=1
+note stage moving-new
+/bin/mv "$incoming" "$target"
+note stage launched
+launch_app
+started=1
+for ((n=0;n<155;n++)); do
+  if [[ -f "$prefix.ack" ]]; then
+    ack=$(cat "$prefix.ack")
+    if [[ "$ack" == "$op stopped" ]]; then
+      sleep 2
+      started=0
+      recover
+    elif [[ "$ack" == "$op $version pending" ]]; then
+      note stage pending
+      exit 0
+    elif [[ "$ack" == "$op $version verified" ]]; then
+      note stage verified
+      trap - ERR
+      /bin/rm -rf "$backup"
+      if [[ -n "$cleanup_dir" ]]; then /bin/rm -rf "$cleanup_dir"; fi
+      exit 0
+    fi
   fi
   sleep 1
 done
-[[ \$started == 1 ]]
-moved=0
-trap - ERR
-/bin/rm -rf "\$backup"
-if [[ -n "\$cleanup_dir" ]]; then
-  /bin/rm -rf "\$cleanup_dir"
-fi
+recover
 ''';
   }
 
-  static Future<void> startAfterRestore(
-    Future<void> Function()? beforeExit,
-    Future<void> Function() launch,
-  ) async {
-    await beforeExit?.call();
-    await launch();
+  /// The backup and repair entry point must both survive a missing target.
+  /// Recovery is an explicit action by the installer user, never a retry loop.
+  static String repairMac(
+    String target,
+    String prefix,
+    String op,
+    String verify,
+  ) =>
+      '''
+#!/bin/bash
+set -euo pipefail
+target=${shellQuote(target)}
+prefix=${shellQuote(prefix)}
+op=${shellQuote(op)}
+'''
+      r'''
+[[ "$EUID" != 0 ]] || { echo "Run as the original desktop user"; exit 1; }
+backup="$target.bak.$op"
+[[ -d "$backup" && ! -L "$backup" && ! -L "$target" && ! -e "$target.manual.$op" ]]
+if /bin/ps -axww -o comm= | /usr/bin/grep -F "$target/Contents/MacOS/" >/dev/null; then
+  echo "Close z-net and verify the original daemon stopped first."
+  exit 1
+fi
+'''
+      '''
+/usr/bin/codesign $verify "\$backup"
+'''
+      r'''
+move_app() {
+  if [[ -w "$(dirname "$target")" ]]; then /bin/mv "$1" "$2"; else /usr/bin/sudo /bin/mv "$1" "$2"; fi
+}
+if [[ -e "$target" ]]; then move_app "$target" "$target.manual.$op"; fi
+move_app "$backup" "$target"
+echo rollback > "$prefix.stage"
+/usr/bin/open -n "$target"
+''';
+
+  static String repairWindows(String directory, String prefix, bool installed) {
+    if (installed) {
+      return "Keep the profile and service. Run the signed setup package again and verify both versions. Do not replace individual files.";
+    }
+    return '''
+\$ErrorActionPreference='Stop'
+\$target=${psQuote(directory)}
+\$prefix=${psQuote(prefix)}
+'''
+        r'''
+$backup="$prefix.backup"
+if (!(Test-Path -LiteralPath $backup -PathType Container)) { throw 'Missing application backup' }
+if (Get-Process -Name @('z-net','znetd') -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith(($target+'\'),[StringComparison]::OrdinalIgnoreCase) }) {
+  throw 'Close the portable app and wait for network restoration first.'
+}
+if (Get-ChildItem -LiteralPath @($backup,$target) -Recurse -Force -Attributes ReparsePoint | Select-Object -First 1) { throw 'Unexpected directory link' }
+foreach ($name in [IO.File]::ReadAllLines("$prefix.files")) {
+  if ([IO.Path]::IsPathRooted($name) -or $name.Contains(':') -or ($name -split '[\\/]' -contains '..')) { throw 'Invalid file list' }
+  $path=Join-Path $target $name
+  $saved=Join-Path $backup $name
+  if (Test-Path -LiteralPath $saved) { [IO.File]::Copy($saved,$path,$true) }
+  elseif (Test-Path -LiteralPath $path -PathType Leaf) {
+    $dest=Join-Path "$prefix.partial" $name
+    [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest)) | Out-Null
+    [IO.File]::Move($path,$dest)
+  }
+}
+[IO.File]::WriteAllText("$prefix.stage",'rollback')
+Start-Process -FilePath (Join-Path $target 'z-net.exe') -WorkingDirectory $target
+''';
   }
 
   static Future<void> apply(
@@ -215,7 +459,7 @@ fi
     String? expectedTeamId,
     required String sha256,
     required int size,
-    Future<void> Function()? beforeExit,
+    required DesktopUpgrade upgrade,
   }) async {
     final archive = File(path);
     if (!archive.isAbsolute) {
@@ -233,39 +477,44 @@ fi
     if (Platform.isWindows) {
       final directory = executable.parent.path;
       final installed = await File('$directory\\unins000.exe').exists();
-      if (installed) {
-        if (expectedPlatform != 'windows-x64-installer' ||
-            !path.endsWith('.exe')) {
-          throw const FormatException('需要 Windows 安装版更新包');
-        }
-        launchUpdate = () async {
-          await Process.start(
-            path,
-            installerArguments,
-            mode: ProcessStartMode.detached,
-          );
-        };
-      } else {
-        if (expectedPlatform != 'windows-x64-portable' ||
-            !path.endsWith('.zip')) {
-          throw const FormatException('需要 Windows 便携版更新包');
-        }
-        final temp = await Directory.systemTemp.createTemp('znet-apply-');
-        final script = File('${temp.path}\\update.ps1');
-        await script.writeAsString(
-          windowsScript(archive: path, directory: directory, processId: pid),
-          flush: true,
-        );
-        launchUpdate = () async {
-          await Process.start('powershell.exe', [
-            '-NoProfile',
-            '-ExecutionPolicy',
-            'Bypass',
-            '-File',
-            script.path,
-          ], mode: ProcessStartMode.detached);
-        };
+      if ((installed &&
+              (expectedPlatform != 'windows-x64-installer' ||
+                  !path.endsWith('.exe'))) ||
+          (!installed &&
+              (expectedPlatform != 'windows-x64-portable' ||
+                  !path.endsWith('.zip')))) {
+        throw const FormatException('更新包与当前安装方式不匹配');
       }
+      await File(
+        '${upgrade.prefix}.repair.${installed ? 'txt' : 'ps1'}',
+      ).writeAsString(
+        '\ufeff${repairWindows(directory, upgrade.prefix, installed)}',
+        flush: true,
+      );
+      final script = File('${upgrade.prefix}.ps1');
+      // Windows PowerShell 5.1 uses the system codepage for BOM-less files.
+      final body = windowsScript(
+        archive: path,
+        directory: directory,
+        processId: pid,
+        prefix: upgrade.prefix,
+        operation: upgrade.id,
+        targetVersion: upgrade.target,
+        previousVersion: upgrade.previous,
+        sha256: sha256,
+        installed: installed,
+        owned: upgrade.owned,
+      );
+      await script.writeAsString('\ufeff$body', flush: true);
+      launchUpdate = () async {
+        await Process.start('powershell.exe', [
+          '-NoProfile',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-File',
+          script.path,
+        ], mode: ProcessStartMode.detached);
+      };
     } else if (Platform.isMacOS) {
       if (expectedPlatform != 'macos-arm64' || !path.endsWith('.tar.gz')) {
         throw const FormatException('需要 macOS 更新包');
@@ -337,15 +586,30 @@ fi
         needsAdmin = true;
       }
       String launch = '/usr/bin/open -n ${shellQuote(target)}';
+      var writer = '';
       if (needsAdmin) {
         final uid = '${(await Process.run('/usr/bin/id', ['-u'])).stdout}'
             .trim();
         final user = '${(await Process.run('/usr/bin/id', ['-un'])).stdout}'
             .trim();
+        writer = '/usr/bin/sudo -u ${shellQuote(user)}';
         launch =
             '/bin/launchctl asuser $uid /usr/bin/sudo -u ${shellQuote(user)} $launch';
       }
+      final repair = File('${upgrade.prefix}.repair.sh');
+      final verifyArgs = macVerifyArguments(
+        expectedTeamId: team,
+      ).map(shellQuote).join(' ');
+      await repair.writeAsString(
+        repairMac(target, upgrade.prefix, upgrade.id, verifyArgs),
+        flush: true,
+      );
       final scriptContent = macScript(
+        prefix: upgrade.prefix,
+        operation: upgrade.id,
+        targetVersion: upgrade.target,
+        previousVersion: upgrade.previous,
+        writer: writer,
         stagedApp: app.path,
         targetApp: target,
         processId: pid,
@@ -377,7 +641,7 @@ fi
     } else {
       throw UnsupportedError('请使用 znet-cli update apply');
     }
-    await startAfterRestore(beforeExit, launchUpdate);
+    await upgrade.run(launchUpdate);
     exit(0);
   }
 

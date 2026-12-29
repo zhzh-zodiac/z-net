@@ -1,0 +1,431 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+import 'package:flutter/foundation.dart';
+
+import 'daemon_client.dart';
+import 'daemon_launcher.dart';
+import 'update_widgets.dart' show isUpdateVersion, isVersionNewer;
+
+typedef UpgradeSnapshot = Map<String, dynamic>;
+
+/// A new app acknowledges the current installation only after its first frame
+/// and an authenticated local handshake. No token or install command is saved.
+class DesktopUpgrade {
+  DesktopUpgrade._(this.client, this.launcher, this.dir, this.record);
+  final DaemonClient client;
+  final DaemonLauncher launcher;
+  final Directory dir;
+  final UpgradeSnapshot record;
+  String get id => record['id'];
+  String get target => record['target'];
+  String get previous => record['client'];
+  bool get owned => record['owned'];
+  String get prefix => '${dir.path}/$id';
+  static final notice = ValueNotifier<String?>(null);
+  static DesktopUpgrade? _pending;
+  static bool _checking = false;
+  static final _sinceCheck = Stopwatch();
+
+  // Resume on the existing local status refresh. No separate background loop
+  // and no network probes when there is no pending installation.
+  static Future<void> retryPending(
+    DaemonClient client,
+    String app, {
+    bool force = false,
+  }) async {
+    final op = _pending;
+    if (op == null ||
+        !identical(op.client, client) ||
+        _checking ||
+        (!force &&
+            _sinceCheck.isRunning &&
+            _sinceCheck.elapsed.inSeconds < 5)) {
+      return;
+    }
+    _checking = true;
+    _sinceCheck
+      ..reset()
+      ..start();
+    try {
+      if ((await File('${op.dir.path}/current').readAsString()).trim() !=
+          op.id) {
+        _pending = null;
+        return;
+      }
+      final stage = await op.readMarker('stage');
+      final rollback = stage == 'rollback-pending';
+      if (!rollback && stage != 'pending') return;
+      final live = await _status(client);
+      if (op.owned != op.launcher.ownsDaemon(live) ||
+          assess(op.record, app, live, rollback: rollback, afterFinish: true) !=
+              'verified') {
+        return;
+      }
+      await _write('${op.prefix}.stage', rollback ? 'rolled-back' : 'verified');
+      notice.value = rollback
+          ? '已恢复原版本 $app，网络已重新核对。'
+          : '客户端 $app 已安装，网络已重新核对。';
+      _pending = null;
+    } catch (_) {
+      // A transient control outage must not turn a pending update into success.
+    } finally {
+      _checking = false;
+    }
+  }
+
+  static Directory _root() {
+    final env = Platform.environment;
+    final home = env[Platform.isWindows ? 'APPDATA' : 'HOME'];
+    if (home == null || home.isEmpty) {
+      throw StateError('无法确定用户数据目录');
+    }
+    return Directory(
+      Platform.isWindows
+          ? '$home/z-net/app-updates'
+          : '$home/Library/Application Support/z-net/app-updates',
+    );
+  }
+
+  static Future<void> _write(String path, String value) async {
+    final file = await File('$path.new').create(exclusive: true);
+    try {
+      if (!Platform.isWindows &&
+          (await Process.run('/bin/chmod', ['600', file.path])).exitCode != 0) {
+        throw StateError('无法保护升级记录');
+      }
+      await file.writeAsString(value, flush: true);
+      await file.rename(path);
+    } finally {
+      if (await file.exists()) {
+        await file.delete();
+      }
+    }
+  }
+
+  static Future<UpgradeSnapshot> _status(DaemonClient client) async =>
+      DaemonProtocol.object(await client.desktopRequest('upgrade-status'));
+  static String version(String value) => value.replaceFirst(RegExp('^v'), '');
+  static bool _stable(UpgradeSnapshot data) =>
+      const ['running', 'paused', 'dry-run', 'offline'].contains(data['state']);
+
+  static Future<DesktopUpgrade> create(
+    DaemonClient client,
+    DaemonLauncher launcher,
+    String current,
+    String next,
+    String platform, {
+    Directory? root,
+  }) async {
+    if (launcher.isCustomEndpoint || !isVersionNewer(next, current)) {
+      throw StateError('无法确认本机版本与后台归属，禁止自动替换');
+    }
+    final status = await _status(client);
+    final owned = launcher.ownsDaemon(status);
+    if (!_stable(status) ||
+        !isUpdateVersion(status['version']) ||
+        status['handoff'] != null ||
+        (!owned && status['launch_mode'] != 'service') ||
+        (owned && status['launch_mode'] == 'service')) {
+      throw StateError('请先确认后台归属和网络还原状态');
+    }
+    if (owned && isVersionNewer(status['version'], next)) {
+      throw StateError('目标包会降级当前后台');
+    }
+    final dir = root ?? _root();
+    await dir.create(recursive: true);
+    if (await FileSystemEntity.isLink(dir.path)) {
+      throw StateError('更新记录目录不能是链接');
+    }
+    if (!Platform.isWindows &&
+        (await Process.run('/bin/chmod', ['700', dir.path])).exitCode != 0) {
+      throw StateError('无法保护升级目录');
+    }
+    final rng = Random.secure();
+    final id = List.generate(
+      16,
+      (_) => rng.nextInt(256).toRadixString(16).padLeft(2, '0'),
+    ).join();
+    final record = <String, dynamic>{
+      'id': id,
+      'time': DateTime.now().millisecondsSinceEpoch,
+      'client': version(current),
+      'target': version(next),
+      'platform': platform,
+      'owned': owned,
+      'before': status,
+    };
+    return DesktopUpgrade._(client, launcher, dir, record);
+  }
+
+  Future<String?> readMarker(String name) async {
+    final path = '$prefix.$name';
+    if (await FileSystemEntity.type(path, followLinks: false) !=
+        FileSystemEntityType.file) {
+      return null;
+    }
+    return (await File(path).readAsString()).trim();
+  }
+
+  Future<void> run(Future<void> Function() launch) async {
+    final marker = File('${dir.path}/current');
+    if (await marker.exists()) {
+      final old = (await marker.readAsString()).trim();
+      if (!RegExp(r'^[a-f0-9]{32}$').hasMatch(old)) {
+        throw StateError('上次升级记录需要核对');
+      }
+      final step = File('${dir.path}/$old.stage');
+      if (!await step.exists() ||
+          ![
+            'verified',
+            'pending',
+            'rollback-pending',
+            'rolled-back',
+            'cancelled',
+          ].contains((await step.readAsString()).trim())) {
+        throw StateError('上次升级尚未确认，请先检查 ${dir.path} 中的修复说明');
+      }
+      await marker.delete();
+    }
+    await _write('$prefix.json', jsonEncode(record));
+    await marker.create(exclusive: true);
+    await marker.writeAsString(id, flush: true);
+    bool prepared = false;
+    launcher.updatingClient = true;
+    try {
+      await launch();
+      final clock = Stopwatch()..start();
+      while (await readMarker('ready') != id) {
+        if (await readMarker('stage') == 'failed' ||
+            clock.elapsed > const Duration(seconds: 90)) {
+          throw StateError('安装执行器未通过预检，后台保持原状');
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+      }
+      final before = record['before'] as UpgradeSnapshot;
+      final current = await _status(client);
+      if (!_stable(current) ||
+          owned != launcher.ownsDaemon(current) ||
+          current['instance_id'] != before['instance_id'] ||
+          current['version'] != before['version'] ||
+          current['launch_mode'] != before['launch_mode'] ||
+          current['strict'] != before['strict'] ||
+          current['config'] != before['config'] ||
+          current['handoff'] != null ||
+          current['requested'] != before['requested'] ||
+          current['auto_takeover'] != before['auto_takeover']) {
+        throw StateError('后台或偏好已变化，请重新确认');
+      }
+      if (owned) {
+        prepared = true;
+        await client.desktopRequest('upgrade-prepare', {
+          'id': id,
+          'mode': current['launch_mode'],
+          'version': target,
+        });
+        final paused = await _status(client);
+        if (!launcher.ownsDaemon(paused) ||
+            paused['handoff'] != id ||
+            paused['instance_id'] != current['instance_id'] ||
+            paused['config'] != current['config']) {
+          throw StateError('后台升级交接已变化，停止替换');
+        }
+        await launcher.shutdownGracefully(forUpdate: true);
+      }
+      await _write('$prefix.go', id);
+    } catch (_) {
+      launcher.updatingClient = false;
+      try {
+        await _write('$prefix.stop', id);
+      } finally {
+        // If the go marker failed (for example the disk filled up), a failed
+        // stop marker must not prevent recovery of the old daemon.
+        if (prepared || (owned && !launcher.ownsProcess)) {
+          await launcher.ensureRunning(client);
+          final status = await _status(client);
+          if (!launcher.ownsDaemon(status)) {
+            throw StateError('无法确认原后台归属，请保留升级记录');
+          }
+          if (status['handoff'] == id) {
+            await client.desktopRequest('upgrade-finish', {
+              'id': id,
+              'cancel': true,
+            });
+          }
+        }
+        await _write('$prefix.stage', 'cancelled');
+      }
+      rethrow;
+    }
+  }
+
+  static String assess(
+    UpgradeSnapshot record,
+    String app,
+    UpgradeSnapshot live, {
+    bool rollback = false,
+    bool afterFinish = false,
+  }) {
+    final old = record['before'] as UpgradeSnapshot;
+    final owned = record['owned'] == true;
+    final expected = rollback ? record['client'] : record['target'];
+    if (version(app) != expected ||
+        old['launch_mode'] != live['launch_mode'] ||
+        live['version'] != (owned && !rollback ? expected : old['version']) ||
+        live['handoff'] != (owned && !afterFinish ? record['id'] : null) ||
+        (!owned && live['instance_id'] != old['instance_id']) ||
+        old['strict'] != live['strict'] ||
+        old['config'] != live['config'] ||
+        live['state'] == 'restore-failed') {
+      return 'mismatch';
+    }
+    if (!_stable(live)) {
+      return 'waiting';
+    }
+    if (live['auto_takeover'] == true && old['auto_takeover'] != true) {
+      return 'mismatch';
+    }
+    // A new owner starts only if the saved preference still allows it.
+    // An independent service keeps its current (possibly temporary) intent.
+    final requested =
+        old['requested'] == true &&
+        (live['auto_takeover'] == true ||
+            (!owned && old['auto_takeover'] == false));
+    if (live['requested'] != requested) {
+      return 'mismatch';
+    }
+    if (live['state'] == 'offline') {
+      return requested ? 'pending' : 'mismatch';
+    }
+    if (requested &&
+        live['state'] != 'running' &&
+        !(old['state'] == 'dry-run' && live['state'] == 'dry-run')) {
+      return 'mismatch';
+    }
+    if (!requested && live['state'] == 'running') {
+      return 'mismatch';
+    }
+    if (old['overlay'] == true && live['overlay'] != true) {
+      return 'pending';
+    }
+    return 'verified';
+  }
+
+  static Future<void> afterFirstFrame(
+    DaemonClient client,
+    DaemonLauncher launcher,
+    String app, {
+    Directory? root,
+  }) async {
+    try {
+      final dir = root ?? _root();
+      final marker = File('${dir.path}/current');
+      if (!await marker.exists()) {
+        return;
+      }
+      final id = (await marker.readAsString()).trim();
+      if (!RegExp(r'^[a-f0-9]{32}$').hasMatch(id)) {
+        throw const FormatException();
+      }
+      final op = DesktopUpgrade._(
+        client,
+        launcher,
+        dir,
+        DaemonProtocol.object(
+          jsonDecode(await File('${dir.path}/$id.json').readAsString()),
+        ),
+      );
+      if (op.id != id) {
+        throw const FormatException();
+      }
+      final stage = await op.readMarker('stage');
+      if (stage == 'verified' ||
+          stage == 'cancelled' ||
+          stage == 'rolled-back') {
+        return;
+      }
+      final rollback = stage == 'rollback' || stage == 'rollback-pending';
+      final pending = stage == 'pending' || stage == 'rollback-pending';
+      final elapsed =
+          DateTime.now().millisecondsSinceEpoch - (op.record['time'] as int);
+      if ((!pending && stage != 'launched' && stage != 'rollback') ||
+          await op.readMarker('go') != id ||
+          (!pending && (elapsed < 0 || elapsed > 600000))) {
+        notice.value = '升级中断。请检查 ${dir.path} 中的修复说明，保留原备份。';
+        return;
+      }
+      if (pending) {
+        _pending = op;
+        notice.value = rollback ? '已恢复原版本，联网待验证。' : '已安装，联网待验证。保留上次应用备份。';
+        await retryPending(client, app, force: true);
+        return;
+      }
+      final watch = Stopwatch()..start();
+      while (watch.elapsed < const Duration(seconds: 60)) {
+        UpgradeSnapshot live;
+        try {
+          live = await _status(client);
+        } catch (_) {
+          await Future<void>.delayed(const Duration(seconds: 1));
+          continue;
+        }
+        final result = assess(op.record, app, live, rollback: rollback);
+        if (result == 'waiting' ||
+            (result == 'pending' &&
+                live['state'] != 'offline' &&
+                watch.elapsed.inSeconds < 15)) {
+          await Future<void>.delayed(const Duration(milliseconds: 500));
+          continue;
+        }
+        if (result == 'mismatch' || op.owned != launcher.ownsDaemon(live)) {
+          break;
+        }
+        var ack = result;
+        if (op.owned) {
+          final accepted = DaemonProtocol.object(
+            await client.desktopRequest('upgrade-finish', {
+              'id': id,
+              'cancel': rollback,
+            }),
+          );
+          if (accepted['id'] != id ||
+              ![
+                'pending',
+                rollback ? 'cancelled' : 'verified',
+              ].contains(accepted['state'])) {
+            throw StateError('升级回执不匹配');
+          }
+          if (accepted['state'] == 'pending') ack = 'pending';
+        }
+        if (ack == 'pending') _pending = op;
+        await _write('${op.prefix}.ack', '$id ${version(app)} $ack');
+        notice.value = rollback
+            ? (ack == 'pending' ? '已恢复原版本，联网待验证。' : '更新未完成，已恢复原版本')
+            : ack == 'pending'
+            ? '已安装，联网待验证。已保留备份。'
+            : '客户端 $app 已安装，后台 ${live['version']} 已核对。';
+        return;
+      }
+      // No further automatic replacement is possible during rollback.
+      // Preserve the restored owner if its status cannot be confirmed.
+      if (rollback) {
+        throw StateError('无法核对回退版本');
+      }
+      // Never authorize replacing a live, unverified network owner.
+      if (op.owned) {
+        final live = await _status(client);
+        if (!launcher.ownsDaemon(live) ||
+            live['handoff'] != id ||
+            live['state'] == 'restore-failed') {
+          throw StateError('无法确认接管归属');
+        }
+        await launcher.shutdownGracefully(forUpdate: true);
+      }
+      await _write('${op.prefix}.ack', '$id stopped');
+      exit(1);
+    } catch (_) {
+      notice.value = '升级尚未确认。请先检查后台和网络还原状态，并保留应用备份。';
+    }
+  }
+}

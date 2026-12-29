@@ -278,11 +278,18 @@ Widget _diagnosticEvidence(DiagnosticsDetail detail) => ExpansionTile(
         ('近 2 分钟', 'last_two_minutes'),
         ('近 10 分钟', 'last_ten_minutes'),
       ])
-        if (exit[field] case final Map counts)
+        if (exit[field] case final Map counts) ...[
           Text(
             '$label · 已连接 ${counts['connected']} · '
             '超时 ${counts['timeouts']} · 其他错误 ${counts['other_errors']}',
           ),
+          if (counts.containsKey('dns_success'))
+            Text(
+              'DNS 成功 ${counts['dns_success']} · 否定 ${counts['dns_negative']} · '
+              '超时 ${counts['dns_timeouts']} · 错误 ${counts['dns_errors']} · '
+              '累计 ${counts['dns_elapsed_ms']} ms',
+            ),
+        ],
     ],
   ],
 );

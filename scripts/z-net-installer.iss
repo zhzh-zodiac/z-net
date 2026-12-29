@@ -52,7 +52,7 @@ Name: "{group}\Uninstall z-net"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\z-net"; Filename: "{app}\z-net.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\z-net.exe"; Description: "Launch z-net"; Flags: nowait postinstall
+Filename: "{app}\z-net.exe"; Description: "Launch z-net"; Flags: nowait postinstall skipifsilent
 
 [Code]
 const

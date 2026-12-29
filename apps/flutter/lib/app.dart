@@ -12,6 +12,7 @@ import 'auto_start.dart';
 import 'browser_tabs.dart';
 import 'daemon_client.dart';
 import 'daemon_launcher.dart';
+import 'desktop_upgrade.dart';
 import 'latency.dart';
 import 'mesh_topology.dart';
 import 'metrics_widgets.dart';
@@ -24,6 +25,7 @@ import 'pages/console/scene_cards.dart';
 import 'pages/console/scene_drafts.dart';
 import 'pages/console/scene_editor.dart';
 import 'pages/console/scene_group_drawer.dart';
+import 'pages/desktop_sync.dart';
 import 'remote_credentials.dart';
 import 'services/platform_capabilities.dart';
 import 'services/tunnel_service.dart';
@@ -94,6 +96,7 @@ class _ZnetAppState extends State<ZnetApp> {
     if (launcher != null) {
       _lifecycle = AppLifecycleListener(
         onExitRequested: () async {
+          if (launcher.updatingClient) return AppExitResponse.cancel;
           await launcher.shutdownGracefully();
           return AppExitResponse.exit;
         },
@@ -177,6 +180,10 @@ class Dashboard extends StatefulWidget {
 
 class _DashboardState extends State<Dashboard> with _PanelStyle {
   bool get _mobile => widget.capabilities.isMobile;
+  bool _supportsDesktop(String capability) =>
+      !_mobile &&
+      _client is! RemoteDaemonClient &&
+      (_status['capabilities'] as List?)?.contains(capability) == true;
   MobileTunnelService? get _tunnel => _client is MobileDaemonAdapter
       ? (_client as MobileDaemonAdapter).tunnel
       : null;
@@ -259,7 +266,8 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
   int _lastAutoCheckAttemptSec = 0;
   String get _appVersion {
     const version = String.fromEnvironment('ZNET_VERSION');
-    return version.isNotEmpty ? version : '${_status['version'] ?? '未知'}';
+    if (version.isNotEmpty) return version;
+    return widget.launcher == null ? '${_status['version'] ?? '未知'}' : '开发版';
   }
 
   // The installed service can change while a banner or install dialog is open.
@@ -268,7 +276,15 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
     final supported = usesStableUpdateFeed(data);
     setState(() {
       _update = supported
-          ? data
+          ? clientUpdateStatus(
+              data,
+              _appVersion,
+              canDownload:
+                  widget.launcher == null ||
+                  (!widget.launcher!.isCustomEndpoint &&
+                      _supportsDesktop('client-update') &&
+                      _supportsDesktop('upgrade-handoff')),
+            )
           : {
               'config': data['config'],
               'state': 'service-required',
@@ -332,8 +348,16 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
     }
     await _updateAction(() async {
       final latest = await client.updateStatus();
-      if (_acceptUpdateStatus(client, latest) &&
-          latest['state'] == 'available') {
+      if (!_acceptUpdateStatus(client, latest) ||
+          _update['state'] != 'available') {
+        return;
+      }
+      if (_supportsDesktop('client-update')) {
+        await client.desktopRequest('client-update-download', {
+          'platform': platform,
+          'version': _appVersion,
+        });
+      } else {
         await client.updateDownload(platform: platform);
       }
     });
@@ -346,7 +370,11 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
       context: context,
       builder: (c) => AlertDialog(
         title: const Text('重启并安装更新'),
-        content: const Text('应用将退出并安装已下载的更新。'),
+        content: Text(
+          widget.launcher?.ownsProcess == true
+              ? '将同时更新客户端和自管后台。先暂停接管并还原网络，连接会中断。'
+              : '仅更新客户端，独立后台服务继续运行。',
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(c, false),
@@ -370,14 +398,26 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
         }
         final asset =
             latest['manifest']['platforms'][latest['platform']] as Map;
+        final launcher = widget.launcher;
+        if (launcher == null ||
+            latest['signature_verified'] != true ||
+            _update['state'] != 'ready' ||
+            !_supportsDesktop('upgrade-handoff')) {
+          throw StateError('无法确认签名、版本或交接能力，请使用正式安装包并先核对后台');
+        }
+        final operation = await DesktopUpgrade.create(
+          client,
+          launcher,
+          _appVersion,
+          latest['manifest']['version'] as String,
+          latest['platform'] as String,
+        );
         await UpdaterApplier.apply(
           latest['path'] as String,
           expectedPlatform: latest['platform'] as String?,
           sha256: asset['sha256'] as String,
           size: asset['size'] as int,
-          beforeExit: () async {
-            await widget.launcher?.shutdownGracefully(forUpdate: true);
-          },
+          upgrade: operation,
         );
       });
     } finally {
@@ -629,6 +669,11 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
         _status = status;
         notice = _updateDiagnostics(diagnostics);
       });
+      if (widget.launcher != null &&
+          !_demo &&
+          identical(client, widget.client)) {
+        unawaited(DesktopUpgrade.retryPending(client, _appVersion));
+      }
       _probePeers(status);
       statusReceived = true;
       if (notice != null) _toast(notice!);
@@ -673,7 +718,8 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
         _latency.syncSubscriptions(_subscriptions);
         if (_takeoverPendingTarget != null) {
           final expected = _takeoverPendingTarget! ? 'running' : 'paused';
-          if (_status['phase'] == expected) {
+          if (_status['phase'] == expected ||
+              (_takeoverPendingTarget == true && _waitingForNetwork)) {
             _takeoverPendingTarget = null;
           }
         }
@@ -1072,8 +1118,12 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
         context: context,
         builder: (dialogContext) => AlertDialog(
           key: const Key('takeover-disable-dialog'),
-          title: const Text('暂停系统接管？'),
-          content: const Text('关闭后将断开当前代理连接，并还原系统路由与 DNS。'),
+          title: Text(_waitingForNetwork ? '取消联网后自动接管？' : '暂停系统接管？'),
+          content: Text(
+            _waitingForNetwork
+                ? '关闭后，网络恢复时将继续使用系统直连。'
+                : '关闭后将断开当前代理连接，并还原系统路由与 DNS。',
+          ),
           actions: [
             TextButton(
               key: const Key('takeover-disable-cancel'),
@@ -1120,7 +1170,9 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
             needsInstall = true;
             break;
           }
-          if (_status['phase'] == expected || (_demo && !waiting)) {
+          if (_status['phase'] == expected ||
+              (enabled && _waitingForNetwork) ||
+              (_demo && !waiting)) {
             settled = true;
             break;
           }
@@ -1158,7 +1210,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
             takeoverError = err;
             break;
           }
-          if (_status['phase'] == 'running') {
+          if (_status['phase'] == 'running' || _waitingForNetwork) {
             settled = true;
             break;
           }
@@ -1168,7 +1220,11 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
         }
         if (settled) {
           _toast(
-            Platform.isMacOS
+            _waitingForNetwork
+                ? '后台已安装，联网后将自动接管'
+                : _verifyingNetwork
+                ? '后台已安装，正在核对接管状态'
+                : Platform.isMacOS
                 ? '已自动安装系统服务并开启单 TUN 接管（后续免密码授权）'
                 : '已自动安装系统服务并开启单 TUN 接管（后续免 UAC 弹窗）',
           );
@@ -1188,7 +1244,15 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
             : '开启接管失败：$takeoverError';
         _toast(hint);
       } else if (settled) {
-        _toast(enabled ? '已恢复单 TUN 接管' : '已暂停接管，路由与 DNS 已还原');
+        _toast(
+          !enabled
+              ? '已暂停接管，路由与 DNS 已还原'
+              : _waitingForNetwork
+              ? '已保留接管设置，联网后自动恢复'
+              : _verifyingNetwork
+              ? '正在核对接管状态'
+              : '已恢复单 TUN 接管',
+        );
       } else {
         final stillTransitioning =
             _status['phase'] == 'starting' ||
@@ -1231,7 +1295,15 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
       setState(() {
         _helperOutdated = widget.launcher?.isServiceOutdated(_status) ?? false;
       });
-      _toast(installed ? '后台服务已安装并启动' : '后台服务安装未完成，请检查授权或重试');
+      _toast(
+        !installed
+            ? '后台服务安装未完成，请检查授权或重试'
+            : _waitingForNetwork
+            ? '后台服务已安装，联网待验证'
+            : _verifyingNetwork
+            ? '后台服务已启动，网络待核对'
+            : '后台服务已安装并启动',
+      );
     } catch (error) {
       _toast('后台服务安装失败：$error');
     } finally {
@@ -1297,8 +1369,23 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
 
   // -------------------------------------------------------------- 派生状态
 
+  // A saved request can wait for a physical network indefinitely. Keep
+  // the switch actionable even while the next interface probe is running.
+  bool get _waitingForNetwork =>
+      !_mobile &&
+      _status['waiting_network'] == true &&
+      _status['takeover_requested'] == true &&
+      _status['takeover'] != true &&
+      (_status['phase'] == 'paused' || _status['phase'] == 'starting');
+
+  bool get _verifyingNetwork =>
+      !_mobile &&
+      _status['phase'] == 'running' &&
+      _status['network_verified'] == false;
+
   bool? get _effectiveTakeoverPending {
     if (_takeoverPendingTarget != null) return _takeoverPendingTarget;
+    if (_waitingForNetwork) return null;
     if (_status['phase'] == 'starting') return true;
     if (_status['phase'] == 'stopping' || _status['phase'] == 'restoring') {
       return false;
@@ -1308,6 +1395,10 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
 
   String get _phase => _effectiveTakeoverPending != null
       ? (_effectiveTakeoverPending! ? '正在开启单 TUN 接管...' : '正在暂停并还原系统网络...')
+      : _waitingForNetwork
+      ? '等待网络恢复后接管'
+      : _verifyingNetwork
+      ? '接管已启动，正在核对网络'
       : switch (_status['phase']) {
           'running' =>
             '${_status['platform']}' == 'windows-wintun'
@@ -1322,6 +1413,10 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
   /// 侧栏底部状态胶囊使用的短标签。
   String get _phaseShort => _effectiveTakeoverPending != null
       ? (_effectiveTakeoverPending! ? '开启中' : '还原中')
+      : _waitingForNetwork
+      ? '等待网络'
+      : _verifyingNetwork
+      ? '核对中'
       : switch (_status['phase']) {
           'running' => '单 TUN 已接管',
           'paused' => '已暂停接管',
@@ -1332,7 +1427,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
 
   /// 当前接管开关状态；优先与 `phase == 'running'` 保持一致，避免老版 helper 漏设 `takeover` 导致状态错位。
   bool get _takeoverOn {
-    if (_status['phase'] == 'running') return true;
+    if (_waitingForNetwork || _status['phase'] == 'running') return true;
     final takeover = _status['takeover'];
     if (takeover is bool) return takeover;
     if (_mobile) return false;
@@ -1497,6 +1592,8 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
 
   Color _phaseColor(ZnetPalette palette) => _effectiveTakeoverPending != null
       ? (_effectiveTakeoverPending! ? palette.accent : palette.amber)
+      : _waitingForNetwork || _verifyingNetwork
+      ? palette.amber
       : switch (_status['phase']) {
           'running' => palette.accent,
           'paused' => palette.textMuted,
@@ -1709,7 +1806,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
   }
 
   Widget _daemonCard(ZnetPalette palette) {
-    final running = _status['phase'] == 'running';
+    final running = _status['phase'] == 'running' && !_verifyingNetwork;
     final exit = _status['exit'] ?? '未设置';
     return Container(
       margin: const EdgeInsets.symmetric(horizontal: 10),

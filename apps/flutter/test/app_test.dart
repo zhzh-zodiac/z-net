@@ -8,6 +8,30 @@ import 'package:znet_flutter/daemon_client.dart';
 import 'package:znet_flutter/mock_daemon_client.dart';
 import 'package:znet_flutter/theme.dart';
 
+class WaitingTakeoverClient extends MockDaemonClient {
+  bool online = false;
+  bool verified = false;
+  bool requested = false;
+  final toggles = <bool>[];
+
+  @override
+  Future<Map<String, dynamic>> status() async => {
+    ...await super.status(),
+    'tun_available': true,
+    'phase': requested && online ? 'running' : 'paused',
+    'takeover': requested && online,
+    'takeover_requested': requested,
+    'waiting_network': requested && !online,
+    'network_verified': verified,
+  };
+  @override
+  Future<Map<String, dynamic>> setTakeover(bool enabled) async {
+    toggles.add(enabled);
+    requested = enabled;
+    return {'enabled': enabled};
+  }
+}
+
 class AdministratorTakeoverClient extends MockDaemonClient {
   bool installed = false;
   int enableAttempts = 0;
@@ -717,6 +741,56 @@ void main() {
     expect(tester.widget<ZnetSwitch>(toggle).value, true);
     expect((await client.status())['peers'], isNotEmpty);
   });
+
+  testWidgets(
+    'offline takeover keeps the switch actionable and can cancel automatic recovery',
+    (tester) async {
+      size(tester);
+      final client = WaitingTakeoverClient();
+      await tester.pumpWidget(ZnetApp(client: client));
+      await tester.pumpAndSettle();
+      final toggle = find.byKey(const Key('takeover-switch'));
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      expect(client.toggles, [true]);
+      expect(tester.widget<ZnetSwitch>(toggle).value, true);
+      expect(tester.widget<ZnetSwitch>(toggle).loading, false);
+      expect(find.text('等待网络恢复后接管'), findsOneWidget);
+      expect(find.textContaining('开启接管超时'), findsNothing);
+      expect(find.textContaining('已恢复单 TUN 接管'), findsNothing);
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('takeover-disable-confirm')));
+      await tester.pumpAndSettle();
+      expect(client.toggles, [true, false]);
+      client.online = true;
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      expect(tester.widget<ZnetSwitch>(toggle).value, false);
+      expect(find.text('等待网络恢复后接管'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'takeover waits for network readback before displaying verified status',
+    (tester) async {
+      size(tester);
+      final client = WaitingTakeoverClient()..requested = true;
+      await tester.pumpWidget(ZnetApp(client: client));
+      await tester.pumpAndSettle();
+      expect(find.text('等待网络恢复后接管'), findsOneWidget);
+      client.online = true;
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      expect(find.text('接管已启动，正在核对网络'), findsOneWidget);
+      expect(find.text('单 TUN 接管运行中'), findsNothing);
+      client.verified = true;
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      expect(find.text('单 TUN 接管运行中'), findsOneWidget);
+      expect(client.toggles, isEmpty);
+    },
+  );
 
   testWidgets('pause reports restore failure without a success toast', (
     tester,

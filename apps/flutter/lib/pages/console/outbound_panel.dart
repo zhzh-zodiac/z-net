@@ -24,6 +24,7 @@ class OutboundPanel extends StatefulWidget {
     required this.targetTitle,
     required this.onSetDefault,
     required this.onDelete,
+    this.onEditDirect,
     required this.onImport,
     required this.onRefresh,
     required this.onPickNode,
@@ -41,6 +42,7 @@ class OutboundPanel extends StatefulWidget {
   final String Function(String) targetTitle;
   final ValueChanged<String> onSetDefault;
   final ValueChanged<String> onDelete;
+  final ValueChanged<Map<String, dynamic>>? onEditDirect;
   final VoidCallback onImport;
   final ValueChanged<String> onRefresh;
   final void Function(Map<String, dynamic>, String) onPickNode;
@@ -71,13 +73,20 @@ class _Route {
     _ => '本地与直连',
   };
   String get tag => switch (type) {
+    'direct-interface' => '指定网卡',
     'peer-exit' => 'PEER',
     'subscription' => 'SUB · ${sub?['node_count'] ?? 0} 节点',
     _ => type.toUpperCase(),
   };
   String get endpoint => switch (type) {
     'peer-exit' => '$peer:${data['port']}',
-    'direct' => '直连 · 不经过代理',
+    'direct' =>
+      data['legacy_interface'] != null
+          ? '自动直连 · 旧网卡设置未启用，请重新选择'
+          : '自动直连 · 不经过代理',
+    'direct-interface' =>
+      data['binding_error'] ??
+          '${data['interface']?['label'] ?? '指定网卡'} · DNS ${(data['interface']?['dns'] as List?)?.join('、') ?? '待检测'}',
     _ => '${data['server'] ?? ''}',
   };
 }
@@ -296,6 +305,14 @@ class _OutboundPanelState extends State<OutboundPanel> {
   }
 
   Widget delay(_Route r, double width, {bool dock = false}) {
+    if (r.type == 'direct-interface' || r.data['legacy_interface'] != null) {
+      final error =
+          r.data['binding_error'] != null || r.data['legacy_interface'] != null;
+      return Tooltip(
+        message: r.endpoint,
+        child: label(error ? '待检查' : '已绑定', color: error ? p.amber : p.accent),
+      );
+    }
     if (widget.readOnly) {
       final ms = latency(r);
       return label(
@@ -447,6 +464,8 @@ class _OutboundPanelState extends State<OutboundPanel> {
                       : r.endpoint,
                 ),
               );
+            case 'binding':
+              widget.onEditDirect?.call(r.data);
             case 'delete':
               widget.onDelete(r.name);
             case 'refresh':
@@ -470,7 +489,11 @@ class _OutboundPanelState extends State<OutboundPanel> {
                 r.type == 'direct' || r.type == 'urltest' ? '复制名称' : '复制端点',
               ),
             ),
-            if (r.type != 'direct' &&
+            if (widget.onEditDirect != null &&
+                r.name != 'direct' &&
+                (r.type == 'direct' || r.type == 'direct-interface'))
+              PopupMenuItem(value: 'binding', child: label('调整线路与网卡')),
+            if ((r.type != 'direct' || r.name != 'direct') &&
                 r.type != 'urltest' &&
                 r.data['builtin'] != true)
               PopupMenuItem(
@@ -729,7 +752,10 @@ class _OutboundPanelState extends State<OutboundPanel> {
               : LatencyButton(
                   key: Key('probe-peer-$ip'),
                   controller: widget.latency,
-                  target: LatencyTarget.nodes([for (final r in all) r.name]),
+                  target: LatencyTarget.nodes([
+                    for (final r in all)
+                      if (r.type != 'direct-interface') r.name,
+                  ]),
                   iconOnly: true,
                   label: '测试该设备的全部线路',
                   enabled: !disabled,

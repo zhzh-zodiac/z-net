@@ -217,6 +217,19 @@ class SceneGroupSummary {
   final List<String> skippedSamples;
 }
 
+extension LocalDesktopRequests on DaemonClient {
+  Future<Object?> desktopRequest(
+    String cmd, [
+    Map<String, Object?> fields = const {},
+  ]) {
+    final client = this;
+    if (client is! DaemonCommands || client is RemoteDaemonClient) {
+      throw const DaemonException('仅本机桌面后台支持此操作');
+    }
+    return client.request(cmd, fields);
+  }
+}
+
 abstract class DaemonClient {
   Future<Object?> remoteControlExchange({
     required String peer,

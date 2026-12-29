@@ -54,6 +54,8 @@ extension _ConsolePageExt on _DashboardState {
           targetTitle: _targetTitle,
           pending: _effectiveTakeoverPending,
           takeoverOn: _takeoverOn,
+          waitingNetwork: _waitingForNetwork,
+          verifyingNetwork: _verifyingNetwork,
           showTakeoverSwitch: _showTakeoverSwitch,
           onToggle: _busy ? null : _toggleTakeover,
           metricsOverview: _metricsOverview,
@@ -616,6 +618,9 @@ extension _ConsolePageExt on _DashboardState {
       busy: _busy,
       targetTitle: _targetTitle,
       onSetDefault: _setDefaultTarget,
+      onEditDirect: _supportsDesktop('direct-interface')
+          ? (row) => _openOutboundDialog(editing: row)
+          : null,
       onDelete: (name) =>
           _action(() => _client.deleteOutbound(name), (_) => '已删除线路「$name」'),
       onImport: () => showSubscriptionImport(context, _client, () {
@@ -698,19 +703,34 @@ extension _ConsolePageExt on _DashboardState {
     );
   }
 
-  Future<void> _openOutboundDialog({Map<String, dynamic>? peer}) =>
-      showOutboundDialog(
-        context,
-        peer: peer,
-        peers: DaemonProtocol.objects(_status['peers'] ?? const []),
-        discoverPeerExits: (vip) => _client.discoverPeerExits(vip),
-        onError: _toast,
-        onSave: (outbound) {
-          final name = outbound['name'];
-          return _action(
-            () => _client.upsertOutbound(outbound),
-            (_) => '已新增线路「$name」',
-          );
-        },
+  Future<void> _openOutboundDialog({
+    Map<String, dynamic>? peer,
+    Map<String, dynamic>? editing,
+  }) => showOutboundDialog(
+    context,
+    peer: peer,
+    editing: editing,
+    listInterfaces: _supportsDesktop('direct-interface') && peer == null
+        ? () async => DaemonProtocol.objects(
+            await _client.desktopRequest('list-interfaces'),
+          )
+        : null,
+    peers: DaemonProtocol.objects(_status['peers'] ?? const []),
+    discoverPeerExits: (vip) => _client.discoverPeerExits(vip),
+    onError: _toast,
+    onSave: (outbound) {
+      final name = outbound['name'];
+      if (editing == null &&
+          (_routeRows.any((r) => r['name'] == name)) &&
+          (outbound['type'] == 'direct' ||
+              outbound['type'] == 'direct-interface')) {
+        _toast('线路名称已存在，请从原线路的菜单调整绑定');
+        return Future<void>.value();
+      }
+      return _action(
+        () => _client.upsertOutbound(outbound),
+        (_) => '已新增线路「$name」',
       );
+    },
+  );
 }

@@ -764,6 +764,11 @@ extension _ConnectionsPageExt on _DashboardState {
     final protocol = '${conn['protocol'] ?? ''}'.trim().toUpperCase();
     final peer = '${conn['peer'] ?? ''}'.trim();
     final process = '${conn['process_name'] ?? ''}'.trim();
+    final path = [
+      if (conn['rule'] != null) conn['rule'],
+      if (conn['member'] != null) conn['member'],
+      if (conn['interface'] != null) conn['interface'],
+    ].join(' → ');
     final dialMs = conn['dial_latency_ms'];
     final closeReason = '${conn['close_reason'] ?? ''}'.trim();
 
@@ -793,7 +798,8 @@ extension _ConnectionsPageExt on _DashboardState {
             ),
           ],
         ),
-        if (peer.isNotEmpty ||
+        if (path.isNotEmpty ||
+            peer.isNotEmpty ||
             process.isNotEmpty ||
             dialMs is num ||
             closeReason.isNotEmpty)
@@ -803,6 +809,19 @@ extension _ConnectionsPageExt on _DashboardState {
               spacing: 8,
               runSpacing: 2,
               children: [
+                if (path.isNotEmpty)
+                  Tooltip(
+                    message: path,
+                    child: Text(
+                      path,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: monoStyle(
+                        fontSize: 10,
+                        color: palette.textSecondary,
+                      ),
+                    ),
+                  ),
                 if (peer.isNotEmpty)
                   Text(
                     '对端 $peer',

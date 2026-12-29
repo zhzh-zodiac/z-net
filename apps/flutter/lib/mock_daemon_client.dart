@@ -734,6 +734,7 @@ class MockDaemonClient implements DaemonClient {
 
   @override
   Future<Map<String, dynamic>> status() async => {
+    'version': version,
     'urltest_groups': ['AnyTLS-URLTest'],
     'phase': _takeover ? 'running' : 'paused',
     'takeover': _takeover,

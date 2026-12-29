@@ -137,37 +137,58 @@ void main() {
     },
   );
 
-  test('beforeExit failure prevents starting the updater', () async {
-    final calls = <String>[];
-    await expectLater(
-      UpdaterApplier.startAfterRestore(() async {
-        calls.add('restore');
-        throw StateError('network');
-      }, () async => calls.add('launch')),
-      throwsStateError,
-    );
-    expect(calls, ['restore']);
-  });
+  test(
+    'Windows update respects installer and daemon ownership independently',
+    () {
+      for (final installed in [false, true]) {
+        for (final owned in [false, true]) {
+          final script = UpdaterApplier.windowsScript(
+            prefix: 'up',
+            operation: 'a' * 32,
+            previousVersion: '1.0.0',
+            targetVersion: '2.0.0',
+            sha256: 'a' * 64,
+            installed: installed,
+            owned: owned,
+            archive: installed ? 'install.exe' : 'update.zip',
+            directory: r'C:\Users\测试用户\z-net',
+            processId: 12,
+          );
+          expect(script, contains('\$installed = \$$installed\n'));
+          expect(script, contains('\$owned = \$$owned\n'));
+          expect(script, contains('Packet.dll'));
+        }
+      }
+    },
+  );
 
   test('portable update rolls back early exit before deleting backup', () {
     final script = UpdaterApplier.windowsScript(
+      prefix: "up",
+      operation: "a" * 32,
+      previousVersion: '1.0.0',
+      targetVersion: "2.0.0",
+      sha256: "a" * 64,
+      installed: false,
+      owned: true,
       archive: r'C:\update.zip',
       directory: r'C:\app',
       processId: 12,
     );
-    final launch = script.indexOf('-PassThru');
-    final health = script.indexOf(r'$client.WaitForExit(5000)');
-    final failure = script.indexOf("throw 'Updated client exited");
-    final rollback = script.indexOf(r'Get-ChildItem -LiteralPath $backup');
-    final relaunch = script.lastIndexOf('Start-Process');
+    final backup = script.indexOf(r'[IO.File]::Copy($original,$saved)');
+    final ready = script.indexOf("Note 'ready'");
+    final replace = script.indexOf("Stage 'replacing'");
+    final health = script.indexOf(r'$op $version verified');
     final cleanup = script.indexOf(r'Remove-Item -LiteralPath $backup');
-    expect(launch, greaterThan(0));
-    expect(health, greaterThan(launch));
-    expect(failure, greaterThan(health));
-    expect(rollback, greaterThan(failure));
-    expect(relaunch, greaterThan(rollback));
-    expect(cleanup, greaterThan(relaunch));
-    expect(script.substring(relaunch, cleanup), contains('throw'));
+    expect(backup, greaterThan(0));
+    expect(ready, greaterThan(backup));
+    expect(replace, greaterThan(ready));
+    expect(health, greaterThan(replace));
+    expect(cleanup, greaterThan(health));
+    expect(script, contains(r'[IO.File]::Delete($dest)'));
+    expect(script, contains(r'[IO.File]::Copy($saved,$dest,$true)'));
+    expect(script, contains(r'$setup.ExitCode -ne 0'));
+    expect(script, contains('repair-required'));
   });
 
   test('macOS pins the installed signing team at both verification steps', () {
@@ -187,6 +208,10 @@ void main() {
       '=anchor apple generic and certificate leaf[subject.OU] = "$id"',
     );
     final mac = UpdaterApplier.macScript(
+      prefix: "/tmp/up",
+      operation: "a" * 32,
+      previousVersion: '1.0.0',
+      targetVersion: "2.0.0",
       stagedApp: '/tmp/update.app',
       targetApp: '/Applications/z-net.app',
       processId: 123,
@@ -258,6 +283,10 @@ void main() {
     'generated helpers quote paths and preserve rollback and wait operations',
     () {
       final mac = UpdaterApplier.macScript(
+        prefix: "/tmp/up",
+        operation: "a" * 32,
+        previousVersion: '1.0.0',
+        targetVersion: "2.0.0",
         stagedApp: "/tmp/it's new.app",
         targetApp: '/Applications/z-net.app',
         processId: 123,
@@ -265,18 +294,25 @@ void main() {
       );
       expect(mac, contains("'\\''"));
       expect(mac, contains('kill -0 123'));
-      expect(mac, contains('trap rollback ERR'));
+      expect(mac, contains('trap recover ERR'));
       expect(mac, contains('codesign --verify'));
-      expect(mac, contains('/Contents/MacOS/z-net'));
+      expect(mac, contains('z-net znetd znet-cli'));
       final win = UpdaterApplier.windowsScript(
+        prefix: "up",
+        operation: "a" * 32,
+        previousVersion: '1.0.0',
+        targetVersion: "2.0.0",
+        sha256: "a" * 64,
+        installed: false,
+        owned: true,
         archive: "C:\\it's new.zip",
         directory: 'C:\\z-net',
         processId: 456,
       );
       expect(win, contains("it''s new.zip"));
-      expect(win, contains('Wait-Process -Id 456'));
+      expect(win, contains(r'$oldPid = 456'));
       expect(win, contains('Unsafe zip entry'));
-      expect(win, contains('update-backup'));
+      expect(win, contains(r'$prefix.backup'));
       expect(win, contains('(^|/)[.][.](/|\$)'));
     },
   );
@@ -300,6 +336,10 @@ void main() {
           final script = File('${temp.path}/apply.sh');
           await script.writeAsString(
             UpdaterApplier.macScript(
+              prefix: "/tmp/up",
+              operation: "a" * 32,
+              previousVersion: '1.0.0',
+              targetVersion: "2.0.0",
               stagedApp: "/tmp/it's a new.app",
               targetApp: '/Applications/z-net.app',
               processId: 123,
@@ -311,7 +351,7 @@ void main() {
         }
         expect(
           UpdaterApplier.installerArguments,
-          contains('/RESTARTAPPLICATIONS'),
+          contains('/NORESTARTAPPLICATIONS'),
         );
         expect(UpdaterApplier.installerArguments, contains('/NORESTART'));
       } finally {

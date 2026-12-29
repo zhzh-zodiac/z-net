@@ -13,6 +13,8 @@ class ConsoleHeroCard extends StatelessWidget {
     required this.targetTitle,
     required this.pending,
     required this.takeoverOn,
+    this.waitingNetwork = false,
+    this.verifyingNetwork = false,
     required this.showTakeoverSwitch,
     required this.onToggle,
     required this.metricsOverview,
@@ -25,6 +27,8 @@ class ConsoleHeroCard extends StatelessWidget {
   final String Function(String) targetTitle;
   final bool? pending;
   final bool takeoverOn;
+  final bool waitingNetwork;
+  final bool verifyingNetwork;
   final bool showTakeoverSwitch;
   final ValueChanged<bool>? onToggle;
   final Map<String, dynamic>? metricsOverview;
@@ -38,6 +42,8 @@ class ConsoleHeroCard extends StatelessWidget {
     final paused = phase == 'paused';
     final accent = pending != null
         ? (pending ? palette.accent : palette.amber)
+        : waitingNetwork || verifyingNetwork
+        ? palette.amber
         : running
         ? palette.accent
         : paused
@@ -45,6 +51,10 @@ class ConsoleHeroCard extends StatelessWidget {
         : palette.amber;
     final title = pending != null
         ? (pending ? '正在开启单 TUN 接管...' : '正在暂停并还原系统网络...')
+        : waitingNetwork
+        ? '等待网络恢复后接管'
+        : verifyingNetwork
+        ? '接管已启动，正在核对网络'
         : running
         ? '单 TUN 接管运行中'
         : paused
@@ -120,6 +130,10 @@ class ConsoleHeroCard extends StatelessWidget {
                   statusPill(
                     pending != null
                         ? (pending ? '开启中' : '还原中')
+                        : waitingNetwork
+                        ? '等待网络'
+                        : verifyingNetwork
+                        ? '核对中'
                         : paused
                         ? '系统直连'
                         : running
@@ -244,7 +258,7 @@ class ConsoleHeroCard extends StatelessWidget {
           const SizedBox(height: 2),
           Text(
             pending == null
-                ? '关闭将还原路由与 DNS'
+                ? (waitingNetwork ? '关闭可取消自动恢复' : '关闭将还原路由与 DNS')
                 : pending!
                 ? '正在创建 znet0 与下发路由...'
                 : '正在撤销路由与 NRPT DNS...',
