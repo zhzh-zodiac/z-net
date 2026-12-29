@@ -12,6 +12,10 @@ esac
 out="${1:-$root/easytier}"
 mkdir -p "$out" "$root/target"
 out="$(cd "$out" && pwd)"
+if [[ "$suffix" == ".exe" && ! -f "$out/Packet.dll" ]]; then
+  echo "Place Packet.dll from the EasyTier Windows x64 release in $out before building" >&2
+  exit 1
+fi
 work="$(mktemp -d "$root/target/et-src.XXXXXXXX")"
 trap 'rm -rf -- "$work"' EXIT
 git init -q "$work"
@@ -30,6 +34,17 @@ cp "$root/patches/easytier/underlay.rs" "$work/easytier/src/"
   export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
   cargo build --locked --release --target-dir ../et-target -p easytier --bin easytier-core
   bin="../et-target/release/easytier-core$suffix"
-  "$bin" --znet-underlay-index 1 --version
+  if [[ "$suffix" == ".exe" ]]; then
+    # Windows loads Packet.dll even for --version. Keep it next to the test exe.
+    mkdir "$work/smoke"
+    cp "$bin" "$out/Packet.dll" "$work/smoke/"
+    bin="$work/smoke/easytier-core.exe"
+  fi
+  echo "Checking easytier-core$suffix with --znet-underlay-index"
+  "$bin" --znet-underlay-index 1 --version || {
+    status=$?
+    echo "EasyTier startup check failed (exit $status)" >&2
+    exit "$status"
+  }
   install -m 755 "$bin" "$out/easytier-core$suffix"
 )

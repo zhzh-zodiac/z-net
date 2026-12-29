@@ -4,7 +4,7 @@
 
 ## 构建
 
-在 macOS 或 Windows 的 Git Bash 中运行 `bash scripts/build-easytier.sh`。构建机需要 Git、Rust 1.95 以上版本、原生 C/C++ 工具链、protoc 和 libclang。Windows 使用 x64 MSVC、Windows SDK 和 LLVM。libclang 未加入搜索路径时设置 LIBCLANG_PATH。可用 EASYTIER_SOURCE 指定包含上述提交的本地 Git 仓库。构建脚本在 target 下临时检出固定提交，应用补丁，复制新增模块并以 --locked 编译。默认输出到仓库的 easytier 目录，不会安装或重启服务。
+在 macOS 或 Windows 的 Git Bash 中运行 `bash scripts/build-easytier.sh`。构建机需要 Git、Rust 1.95 以上版本、原生 C/C++ 工具链、protoc 和 libclang。Windows 使用 x64 MSVC、Windows SDK 和 LLVM。编译前请将官方 EasyTier v2.6.4 Windows x64 压缩包中的 Packet.dll 放入输出目录（默认是仓库下的 easytier/），启动自检也需要加载它。libclang 未加入搜索路径时设置 LIBCLANG_PATH。可用 EASYTIER_SOURCE 指定包含上述提交的本地 Git 仓库。构建脚本在 target 下临时检出固定提交，应用补丁，复制新增模块并以 --locked 编译。默认输出到仓库的 easytier 目录，不会安装或重启服务。
 
 手动复核时，可在上游该提交的独立检出中执行以下命令，ZNET 指向本仓库根目录。
 
