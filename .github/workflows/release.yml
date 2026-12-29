@@ -82,12 +82,18 @@ jobs:
           curl -fsSL --retry 3 --retry-delay 2 -o "${zip_path}" "${url}"
           unzip -q "${zip_path}" -d "${tmp_dir}/extract"
           mkdir -p easytier
-          for bin in easytier-core easytier-cli; do
+          for bin in easytier-cli; do
             found="$(find "${tmp_dir}/extract" -type f -name "${bin}" | head -n 1)"
             [[ -n "${found}" ]] || { echo "Missing ${bin} in EasyTier archive" >&2; exit 1; }
             install -m 755 "${found}" "easytier/${bin}"
           done
           ls -la easytier/
+
+      - name: Build pinned EasyTier core with physical egress support
+        shell: bash
+        run: |
+          command -v protoc >/dev/null || brew install protobuf
+          bash scripts/build-easytier.sh
 
       - name: Run Rust & Flutter tests
         if: ${{ !inputs.skip_tests }}
@@ -191,7 +197,7 @@ jobs:
           $etDir = Join-Path $deps 'easytier'
           Expand-Archive -Path $etZip -DestinationPath $etDir -Force
           New-Item -ItemType Directory -Path 'easytier' -Force | Out-Null
-          foreach ($name in @('easytier-core.exe', 'easytier-cli.exe', 'Packet.dll')) {
+          foreach ($name in @('easytier-cli.exe', 'Packet.dll')) {
             $found = Get-ChildItem -Path $etDir -Recurse -File -Filter $name | Select-Object -First 1
             if (-not $found) {
               throw "Missing $name in EasyTier archive"
@@ -199,6 +205,10 @@ jobs:
             Copy-Item -LiteralPath $found.FullName -Destination (Join-Path 'easytier' $name) -Force
           }
           Get-ChildItem easytier
+
+      - name: Build pinned EasyTier core with physical egress support
+        shell: bash
+        run: bash scripts/build-easytier.sh
 
       - name: Run Rust & Flutter tests
         if: ${{ !inputs.skip_tests }}

@@ -181,6 +181,10 @@ pub struct EasyTierConfig {
     /// 是否将 EasyTier 底层隧道绑定到物理网卡（默认 `true`，与 z-net 代理接管共存防环路）。
     #[serde(default = "default_true")]
     pub bind_device: bool,
+    /// Runtime-only physical egress selected by the desktop supervisor.
+    /// Never accept an interface index from user or synchronized configuration.
+    #[serde(skip)]
+    pub underlay_index: Option<std::num::NonZeroU32>,
     /// 允许其它节点经本机访问本机所在的物理子网（旁路由能力）。
     #[serde(default)]
     pub proxy_network: bool,
@@ -258,6 +262,7 @@ impl EasyTierConfig {
             no_tun: false,
             dev_name: None,
             bind_device: true,
+            underlay_index: None,
             proxy_network: false,
             enable_exit_node: false,
             subnets: Vec::new(),

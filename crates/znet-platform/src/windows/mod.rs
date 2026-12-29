@@ -37,7 +37,7 @@ pub use network::{
     SystemInterfaceSource,
 };
 #[cfg(target_os = "windows")]
-pub use process::SystemIpHelper;
+pub use process::{owns_tcp_listener, SystemIpHelper};
 #[cfg(target_os = "windows")]
 pub use service::{daemon_instance, report_daemon_ready, run_windows_service};
 #[cfg(target_os = "windows")]

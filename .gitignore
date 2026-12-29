@@ -1,6 +1,7 @@
 # Rust
 /target
 /dist
+/easytier/
 **/*.rs.bk
 *.pdb
 

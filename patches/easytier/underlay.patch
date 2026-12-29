@@ -1,0 +1,536 @@
+--- a/easytier/src/arch/windows.rs
++++ b/easytier/src/arch/windows.rs
+@@ -89,8 +89,15 @@
+ }
+ 
+ pub fn set_ip_unicast_if(socket: SOCKET, addr: &SocketAddr, iface: &str) -> io::Result<()> {
+-    let if_index = find_interface_index(iface)?;
+-
++    set_ip_unicast_index(socket, addr, iface, find_interface_index(iface)?)
++}
++
++pub fn set_ip_unicast_index(
++    socket: SOCKET,
++    addr: &SocketAddr,
++    iface: &str,
++    if_index: u32,
++) -> io::Result<()> {
+     unsafe {
+         // https://docs.microsoft.com/en-us/windows/win32/winsock/ipproto-ip-socket-options
+         let ret = match addr {
+--- a/easytier/src/common/network.rs
++++ b/easytier/src/common/network.rs
+@@ -374,6 +374,16 @@
+     async fn do_collect_local_ip_addrs(net_ns: NetNS) -> GetIpListResponse {
+         let mut ret = GetIpListResponse::default();
+ 
++        if let Some(ips) = crate::underlay::addresses() {
++            for ip in ips {
++                match ip {
++                    IpAddr::V4(v4) => ret.interface_ipv4s.push(v4.into()),
++                    IpAddr::V6(v6) => ret.interface_ipv6s.push(v6.into()),
++                }
++            }
++            return ret;
++        }
++
+         let ifaces = Self::collect_interfaces(net_ns.clone(), true).await;
+         let _g = net_ns.guard();
+         for iface in ifaces {
+--- a/easytier/src/common/stun.rs
++++ b/easytier/src/common/stun.rs
+@@ -616,7 +616,7 @@
+         source_port: u16,
+         stun_server: SocketAddr,
+     ) -> Result<BindRequestResponse, Error> {
+-        let udp = Arc::new(UdpSocket::bind(format!("0.0.0.0:{}", source_port)).await?);
++        let udp = Arc::new(crate::underlay::udp(false, source_port).await?);
+         let client_builder = StunClientBuilder::new(udp.clone());
+         client_builder
+             .new_stun_client(stun_server)
+@@ -628,7 +628,7 @@
+         &self,
+         source_port: u16,
+     ) -> Result<StunNatTypeDetectResult, Error> {
+-        let udp = Arc::new(UdpSocket::bind(format!("0.0.0.0:{}", source_port)).await?);
++        let udp = Arc::new(crate::underlay::udp(false, source_port).await?);
+         self.detect_nat_type_with_socket(udp).await
+     }
+ 
+@@ -793,6 +793,8 @@
+             let _ = socket2_socket.set_reuse_port(true);
+         }
+ 
++        let bind_addr = crate::underlay::resolve(bind_addr)?;
++        crate::underlay::pin(&socket2_socket, bind_addr)?;
+         socket2_socket.bind(&SockAddr::from(bind_addr))?;
+ 
+         let socket = tokio::net::TcpSocket::from_std_stream(socket2_socket.into());
+@@ -978,7 +980,7 @@
+     }
+ 
+     async fn get_udp_port_mapping(&self, local_port: u16) -> Result<SocketAddr, Error> {
+-        let udp = Arc::new(UdpSocket::bind(format!("0.0.0.0:{}", local_port)).await?);
++        let udp = Arc::new(crate::underlay::udp(false, local_port).await?);
+         self.get_udp_port_mapping_with_socket(udp).await
+     }
+ 
+@@ -1155,7 +1157,7 @@
+     async fn get_public_ipv6(servers: &[String]) -> Option<Ipv6Addr> {
+         let mut ips = HostResolverIter::new(servers.to_vec(), 10, true);
+         while let Some(ip) = ips.next().await {
+-            let Ok(udp_socket) = UdpSocket::bind("[::]:0".to_string()).await else {
++            let Ok(udp_socket) = crate::underlay::udp(true, 0).await else {
+                 break;
+             };
+             let udp = Arc::new(udp_socket);
+--- a/easytier/src/connector/direct.rs
++++ b/easytier/src/connector/direct.rs
+@@ -43,7 +43,7 @@
+ use anyhow::Context;
+ use rand::Rng;
+ use socket2::Protocol;
+-use tokio::{net::UdpSocket, task::JoinSet, time::timeout};
++use tokio::{task::JoinSet, time::timeout};
+ use url::Host;
+ 
+ pub const DIRECT_CONNECTOR_SERVICE_ID: u32 = 1;
+@@ -203,7 +203,7 @@
+         remote_url: &url::Url,
+     ) -> Result<(PeerId, PeerConnId), Error> {
+         let local_socket = Arc::new(
+-            UdpSocket::bind("[::]:0")
++            crate::underlay::udp(true, 0)
+                 .await
+                 .with_context(|| format!("failed to bind local socket for {}", remote_url))?,
+         );
+@@ -251,7 +251,7 @@
+         let local_socket = {
+             let _g = self.global_ctx.net_ns.guard();
+             Arc::new(
+-                UdpSocket::bind("0.0.0.0:0")
++                crate::underlay::udp(false, 0)
+                     .await
+                     .with_context(|| format!("failed to bind local socket for {}", remote_url))?,
+             )
+--- a/easytier/src/connector/mod.rs
++++ b/easytier/src/connector/mod.rs
+@@ -124,7 +124,7 @@
+ ) -> Result<Option<Ipv6Addr>, Error> {
+     let socket = {
+         let _g = global_ctx.net_ns.guard();
+-        tokio::net::UdpSocket::bind("[::]:0").await?
++        crate::underlay::udp(true, 0).await?
+     };
+     socket.connect(SocketAddr::V6(dst_addr)).await?;
+ 
+--- a/easytier/src/connector/udp_hole_punch/common.rs
++++ b/easytier/src/connector/udp_hole_punch/common.rs
+@@ -290,7 +290,7 @@
+         while self.sockets.len() < self.max_socket_count {
+             let socket = {
+                 let _g = self.net_ns.guard();
+-                Arc::new(UdpSocket::bind("0.0.0.0:0").await?)
++                Arc::new(crate::underlay::udp(false, 0).await?)
+             };
+ 
+             self.add_new_socket(socket).await?;
+@@ -375,7 +375,7 @@
+     ) -> Result<Self, Error> {
+         let socket = {
+             let _g = peer_mgr.get_global_ctx().net_ns.guard();
+-            Arc::new(UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port.unwrap_or(0))).await?)
++            Arc::new(crate::underlay::udp(false, port.unwrap_or(0)).await?)
+         };
+         let local_port = socket.local_addr()?.port();
+         let listen_url: url::Url = format!("udp://0.0.0.0:{local_port}").parse().unwrap();
+@@ -717,7 +717,7 @@
+     global_ctx: ArcGlobalCtx,
+     remote_mapped_addr: SocketAddr,
+ ) -> Result<(), Error> {
+-    let socket = UdpSocket::bind("0.0.0.0:0").await?;
++    let socket = crate::underlay::udp(false, 0).await?;
+     socket.connect(remote_mapped_addr).await?;
+     if let Ok(local_addr) = socket.local_addr()
+         && let Some(err) = easytier_managed_local_addr_error(&global_ctx, local_addr)
+--- a/easytier/src/connector/udp_hole_punch/cone.rs
++++ b/easytier/src/connector/udp_hole_punch/cone.rs
+@@ -4,7 +4,6 @@
+ };
+ 
+ use anyhow::Context;
+-use tokio::net::UdpSocket;
+ use tokio_util::task::AbortOnDropHandle;
+ 
+ use crate::{
+@@ -143,7 +142,7 @@
+ 
+         let local_socket = {
+             let _g = self.peer_mgr.get_global_ctx().net_ns.guard();
+-            Arc::new(UdpSocket::bind("0.0.0.0:0").await?)
++            Arc::new(crate::underlay::udp(false, 0).await?)
+         };
+         let local_addr = local_socket
+             .local_addr()
+--- a/easytier/src/connector/udp_hole_punch/sym_to_cone.rs
++++ b/easytier/src/connector/udp_hole_punch/sym_to_cone.rs
+@@ -11,7 +11,7 @@
+ use anyhow::Context;
+ use guarden::defer;
+ use rand::{Rng, seq::SliceRandom};
+-use tokio::{net::UdpSocket, sync::RwLock};
++use tokio::sync::RwLock;
+ use tokio_util::task::AbortOnDropHandle;
+ use tracing::Level;
+ 
+@@ -450,7 +450,7 @@
+         if self.try_direct_connect.load(Ordering::Relaxed)
+             && let Ok(tunnel) = try_connect_with_socket(
+                 global_ctx.clone(),
+-                Arc::new(UdpSocket::bind("0.0.0.0:0").await?),
++                Arc::new(crate::underlay::udp(false, 0).await?),
+                 remote_mapped_addr.into(),
+             )
+             .await
+--- a/easytier/src/core.rs
++++ b/easytier/src/core.rs
+@@ -86,6 +86,10 @@
+ #[derive(Parser, Debug)]
+ #[command(name = "easytier-core", author, version = EASYTIER_VERSION , about, long_about = None)]
+ struct Cli {
++    /// Required physical egress for z-net managed instances.
++    #[arg(long, hide = true)]
++    znet_underlay_index: Option<std::num::NonZeroU32>,
++
+     #[arg(
+         short = 'w',
+         long,
+@@ -1332,6 +1336,11 @@
+ }
+ 
+ async fn run_main(cli: Cli) -> anyhow::Result<()> {
++    if let Some(index) = cli.znet_underlay_index {
++        crate::underlay::init(index).inspect_err(|err| {
++            eprintln!("z-net underlay index {index}: {err}");
++        })?;
++    }
+     defer!(dump_profile(0););
+     log::init(&cli.logging_options, true)?;
+ 
+@@ -1480,6 +1489,9 @@
+     let sigterm = std::future::pending::<()>();
+ 
+     tokio::select! {
++        _ = crate::underlay::changed() => {
++            anyhow::bail!("z-net physical egress changed, request supervised restart");
++        }
+         _ = manager.wait() => {
+             let infos = manager.collect_network_infos().await?;
+             if infos
+--- a/easytier/src/lib.rs
++++ b/easytier/src/lib.rs
+@@ -9,6 +9,7 @@
+ mod gateway;
+ pub mod instance;
+ mod peer_center;
++mod underlay;
+ mod vpn_portal;
+ 
+ pub mod common;
+--- a/easytier/src/tunnel/common.rs
++++ b/easytier/src/tunnel/common.rs
+@@ -431,7 +431,7 @@
+     socket2_socket.set_nonblocking(true)?;
+     socket2_socket.set_reuse_address(!cfg!(target_os = "windows"))?;
+     if let Err(e) = socket2_socket.bind(&socket2::SockAddr::from(*bind_addr)) {
+-        if bind_addr.is_ipv4() {
++        if bind_addr.is_ipv4() || crate::underlay::enabled() {
+             return Err(e.into());
+         } else {
+             tracing::warn!(?e, "bind failed, do not return error for ipv6");
+@@ -450,8 +450,14 @@
+     #[cfg(any(target_os = "ios", target_os = "macos"))]
+     if let Some(dev_name) = bind_dev {
+         // use IP_BOUND_IF to bind device
+-        unsafe {
+-            let dev_idx = nix::libc::if_nametoindex(dev_name.as_str().as_ptr() as *const i8);
++        {
++            let c_name = std::ffi::CString::new(dev_name.as_str())
++                .map_err(|_| TunnelError::InvalidAddr(dev_name.clone()))?;
++            // SAFETY: c_name owns a NUL-terminated interface name for this call.
++            let dev_idx = unsafe { nix::libc::if_nametoindex(c_name.as_ptr()) };
++            if dev_idx == 0 {
++                return Err(TunnelError::InvalidAddr(dev_name));
++            }
+             tracing::warn!(?dev_idx, ?dev_name, "bind device");
+             if bind_addr.is_ipv4() {
+                 socket2_socket.bind_device_by_index_v4(std::num::NonZeroU32::new(dev_idx))?;
+@@ -529,9 +535,20 @@
+     #[builder(default, into)] dev: BindDev,
+     net_ns: Option<NetNS>,
+     #[builder(default)] only_v6: bool,
++    #[builder(default)] physical: bool,
+ ) -> Result<B, TunnelError> {
+     let _g = net_ns.map(|n| n.guard());
++    if physical && crate::underlay::enabled() && !addr.ip().is_loopback() {
++        let addr = crate::underlay::resolve(addr)?;
++        let socket =
++            socket2::Socket::new(socket2::Domain::for_address(addr), B::TYPE, B::PROTOCOL)?;
++        crate::underlay::pin(&socket, addr)?;
++        setup_socket2_ext(&socket, &addr, None, only_v6)?;
++        return B::finalize(socket);
++    }
+     let dev = match dev {
++        // Do not scope a loopback listener to lo0. Darwin can drop ::1 UDP replies.
++        BindDev::Auto if addr.ip().is_loopback() => None,
+         BindDev::Auto => get_interface_name_by_ip(&addr.ip()),
+         BindDev::Disabled => None,
+         BindDev::Custom(s) => Some(s),
+--- a/easytier/src/tunnel/fake_tcp/mod.rs
++++ b/easytier/src/tunnel/fake_tcp/mod.rs
+@@ -303,6 +303,12 @@
+         IpAddr::V6(std::net::Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0))
+     };
+ 
++    if crate::underlay::enabled() {
++        return crate::underlay::resolve(SocketAddr::new(bind_addr, 0))
++            .ok()
++            .map(|a| a.ip());
++    }
++
+     // 绑定到一个临时端口 (0)
+     let socket = UdpSocket::bind((bind_addr, 0)).ok()?;
+ 
+--- a/easytier/src/tunnel/quic.rs
++++ b/easytier/src/tunnel/quic.rs
+@@ -232,6 +232,7 @@
+ impl QuicEndpointManager {
+     fn try_create(addr: SocketAddr, dual_stack: bool) -> Result<Endpoint, TunnelError> {
+         let socket = bind::<UdpSocket>()
++            .physical(true)
+             .addr(addr)
+             .only_v6(addr.is_ipv6() && !dual_stack)
+             .call()?;
+@@ -282,7 +283,12 @@
+         let ipv4 = RwPool::new(capacity.div_ceil(2));
+         let ipv6 = RwPool::new(capacity.div_ceil(2));
+         let both = RwPool::new(capacity);
+-        both.enable();
++        if crate::underlay::enabled() {
++            ipv4.enable();
++            ipv6.enable();
++        } else {
++            both.enable();
++        }
+         Self { ipv4, ipv6, both }
+     }
+ 
+--- a/easytier/src/tunnel/tcp.rs
++++ b/easytier/src/tunnel/tcp.rs
+@@ -160,7 +160,12 @@
+ 
+         for bind_addr in self.bind_addrs.iter() {
+             tracing::info!(?bind_addr, ?addr, "bind addr");
+-            match bind::<TcpSocket>().addr(*bind_addr).only_v6(true).call() {
++            match bind::<TcpSocket>()
++                .addr(*bind_addr)
++                .physical(true)
++                .only_v6(true)
++                .call()
++            {
+                 Ok(socket) => futures.push(socket.connect(addr)),
+                 Err(error) => {
+                     tracing::error!(?bind_addr, ?addr, ?error, "bind addr fail");
+@@ -181,6 +186,7 @@
+             Some(addr) => addr,
+             None => SocketAddr::from_url(self.addr.clone(), self.ip_version).await?,
+         };
++        crate::underlay::connector(addr, &mut self.bind_addrs)?;
+         if self.bind_addrs.is_empty() {
+             self.connect_with_default_bind(addr).await
+         } else {
+--- a/easytier/src/tunnel/udp.rs
++++ b/easytier/src/tunnel/udp.rs
+@@ -149,10 +149,34 @@
+     b[4..8] == [0x21, 0x12, 0xA4, 0x42] && b[0] & 0xC0 == 0
+ }
+ 
++// A listener bound to the physical IP cannot receive the loopback control
++// datagram used by stock cores. Dispatch in process on the original socket,
++// retaining the NAT mapping. Never accept control packets from LAN senders.
++type PunchSockets = DashMap<(bool, u16), Weak<UdpSocket>>;
++static PHYSICAL_LISTENERS: std::sync::LazyLock<PunchSockets> =
++    std::sync::LazyLock::new(DashMap::new);
++
++async fn physical_punch(port: u16, dst: SocketAddr) -> Result<(), TunnelError> {
++    let socket = PHYSICAL_LISTENERS
++        .get(&(dst.is_ipv6(), port))
++        .and_then(|entry| entry.upgrade())
++        .ok_or(TunnelError::InternalError(
++            "no physical UDP listener".into(),
++        ))?;
++    crate::underlay::resolve(socket.local_addr()?)?;
++    socket
++        .send_to(&new_hole_punch_packet(1, 32).into_bytes(), dst)
++        .await?;
++    Ok(())
++}
++
+ pub async fn send_v6_hole_punch_packet(
+     listener_port: u16,
+     dst_addr: SocketAddrV6,
+ ) -> Result<(), TunnelError> {
++    if crate::underlay::enabled() {
++        return physical_punch(listener_port, SocketAddr::V6(dst_addr)).await;
++    }
+     let local_socket = UdpSocket::bind("[::1]:0").await?;
+     let udp_packet = new_v6_hole_punch_packet(&dst_addr);
+     let remote_addr = format!("[::1]:{}", listener_port)
+@@ -168,6 +192,9 @@
+     listener_port: u16,
+     dst_addr: SocketAddrV4,
+ ) -> Result<(), TunnelError> {
++    if crate::underlay::enabled() {
++        return physical_punch(listener_port, SocketAddr::V4(dst_addr)).await;
++    }
+     let local_socket = UdpSocket::bind("127.0.0.1:0").await?;
+     let udp_packet = new_v4_hole_punch_packet(&dst_addr);
+     let remote_addr = format!("127.0.0.1:{}", listener_port)
+@@ -229,9 +256,9 @@
+     } else {
+         // send from a new udp socket
+         let socket = if addr.is_ipv4() {
+-            UdpSocket::bind("0.0.0.0:0").await?
++            crate::underlay::udp(false, 0).await?
+         } else {
+-            UdpSocket::bind("[::]:0").await?
++            crate::underlay::udp(true, 0).await?
+         };
+         socket.send_to(&rsp_buf, addr).await?;
+     }
+@@ -604,11 +631,21 @@
+                 bind()
+                     .addr(addr)
+                     .only_v6(true)
++                    .physical(true)
+                     .maybe_dev(tunnel_url.bind_dev())
+                     .call()?,
+             ));
+         }
+         self.data.socket = self.socket.clone();
++        if crate::underlay::enabled() {
++            let socket = self.socket.as_ref().unwrap();
++            let local = socket.local_addr()?;
++            if !local.ip().is_loopback() {
++                crate::underlay::resolve(local)?;
++                PHYSICAL_LISTENERS.retain(|_, weak| weak.strong_count() > 0);
++                PHYSICAL_LISTENERS.insert((local.is_ipv6(), local.port()), Arc::downgrade(socket));
++            }
++        }
+ 
+         self.addr
+             .set_port(Some(self.socket.as_ref().unwrap().local_addr()?.port()))
+@@ -893,7 +930,7 @@
+ 
+         for bind_addr in self.bind_addrs.iter() {
+             tracing::info!(?bind_addr, ?addr, "bind addr");
+-            match bind().addr(*bind_addr).only_v6(true).call() {
++            match bind().addr(*bind_addr).physical(true).only_v6(true).call() {
+                 Ok(socket) => futures.push(self.try_connect_with_socket(Arc::new(socket), addr)),
+                 Err(error) => {
+                     tracing::error!(?error, ?bind_addr, ?addr, "bind addr fail");
+@@ -912,7 +949,8 @@
+             Some(addr) => addr,
+             None => SocketAddr::from_url(self.addr.clone(), self.ip_version).await?,
+         };
+-        if self.bind_addrs.is_empty() || addr.is_ipv6() {
++        crate::underlay::connector(addr, &mut self.bind_addrs)?;
++        if self.bind_addrs.is_empty() || (addr.is_ipv6() && !crate::underlay::enabled()) {
+             self.connect_with_default_bind(addr).await
+         } else {
+             self.connect_with_custom_bind(addr).await
+@@ -1186,12 +1224,33 @@
+     }
+ 
+     #[tokio::test]
++    async fn physical_punch_uses_listener_port_and_rejects_stale_listener() {
++        let listener = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
++        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
++        let src = listener.local_addr().unwrap();
++        let dst = peer.local_addr().unwrap();
++        PHYSICAL_LISTENERS.insert((false, src.port()), Arc::downgrade(&listener));
++        physical_punch(src.port(), dst).await.unwrap();
++        let mut buf = [0; 128];
++        let (_, from) =
++            tokio::time::timeout(std::time::Duration::from_secs(2), peer.recv_from(&mut buf))
++                .await
++                .unwrap()
++                .unwrap();
++        assert_eq!(from, src);
++        drop(listener);
++        assert!(physical_punch(src.port(), dst).await.is_err());
++        PHYSICAL_LISTENERS.remove(&(false, src.port()));
++    }
++
++    #[tokio::test]
+     async fn test_v6_hole_punch_packet() {
+         let mut lis = UdpTunnelListener::new("udp://[::]:0".parse().unwrap());
+         lis.listen().await.unwrap();
+ 
+         // a socket to receive forwarded hole punch packets
+-        let socket = Arc::new(UdpSocket::bind("[::]:0").await.unwrap());
++        // A wildcard bind is not a routable packet destination on Darwin.
++        let socket = Arc::new(UdpSocket::bind("[::1]:0").await.unwrap());
+         let socket_clone = socket.clone();
+         let t = tokio::spawn(async move {
+             let mut buf = BytesMut::new();
+--- a/easytier/src/tunnel/websocket.rs
++++ b/easytier/src/tunnel/websocket.rs
+@@ -285,7 +285,7 @@
+ 
+         for bind_addr in self.bind_addrs.iter() {
+             tracing::info!(?bind_addr, ?addr, "bind addr");
+-            match bind().addr(*bind_addr).only_v6(true).call() {
++            match bind().addr(*bind_addr).physical(true).only_v6(true).call() {
+                 Ok(socket) => futures.push(Self::connect_with(self.addr.clone(), addr, socket)),
+                 Err(error) => {
+                     tracing::error!(?bind_addr, ?addr, ?error, "bind addr fail");
+@@ -305,7 +305,8 @@
+             Some(addr) => addr,
+             None => SocketAddr::from_url(self.addr.clone(), self.ip_version).await?,
+         };
+-        if self.bind_addrs.is_empty() || addr.is_ipv6() {
++        crate::underlay::connector(addr, &mut self.bind_addrs)?;
++        if self.bind_addrs.is_empty() || (addr.is_ipv6() && !crate::underlay::enabled()) {
+             self.connect_with_default_bind(addr).await
+         } else {
+             self.connect_with_custom_bind(addr).await
+--- a/easytier/src/tunnel/wireguard.rs
++++ b/easytier/src/tunnel/wireguard.rs
+@@ -560,6 +560,7 @@
+             bind()
+                 .addr(addr)
+                 .only_v6(true)
++                .physical(true)
+                 .maybe_dev(tunnel_url.bind_dev())
+                 .call()?,
+         ));
+@@ -709,7 +710,8 @@
+             None => SocketAddr::from_url(self.addr.clone(), self.ip_version).await?,
+         };
+ 
+-        if addr.is_ipv6() {
++        crate::underlay::connector(addr, &mut self.bind_addrs)?;
++        if addr.is_ipv6() && !crate::underlay::enabled() {
+             return self.connect_with_ipv6(addr).await;
+         }
+ 
+@@ -721,7 +723,7 @@
+         let futures = FuturesUnordered::new();
+         for bind_addr in bind_addrs.into_iter() {
+             tracing::info!(?bind_addr, ?addr, "bind addr");
+-            match bind().addr(bind_addr).only_v6(true).call() {
++            match bind().addr(bind_addr).physical(true).only_v6(true).call() {
+                 Ok(socket) => futures.push(Self::connect_with_socket(
+                     self.addr.clone(),
+                     self.config.clone(),

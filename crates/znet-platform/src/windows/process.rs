@@ -291,6 +291,30 @@ mod system {
             })
             .collect())
     }
+    pub fn owns_tcp_listener(
+        pid: u32,
+        addr: SocketAddr,
+        allow_wildcard: bool,
+    ) -> Result<bool, PlatformError> {
+        let matches = |local: SocketAddr| {
+            local == addr
+                || (allow_wildcard && local.ip().is_unspecified() && local.port() == addr.port())
+        };
+        const LISTEN: u32 = 2;
+        if addr.is_ipv4() {
+            Ok(rows::<Tcp4>(&table(SocketProto::Tcp, 2)?)?
+                .iter()
+                .any(|r| r.state == LISTEN && r.pid == pid && matches(v4(r.local, r.local_port))))
+        } else {
+            Ok(rows::<Tcp6>(&table(SocketProto::Tcp, 23)?)?
+                .iter()
+                .any(|r| {
+                    r.state == LISTEN
+                        && r.pid == pid
+                        && matches(v6(r.local, r.local_scope, r.local_port))
+                }))
+        }
+    }
     /// Production source backed by IP Helper owner-PID tables.
     #[derive(Debug, Default)]
     pub struct SystemIpHelper;
@@ -371,4 +395,4 @@ mod system {
     }
 }
 #[cfg(target_os = "windows")]
-pub use system::SystemIpHelper;
+pub use system::{owns_tcp_listener, SystemIpHelper};

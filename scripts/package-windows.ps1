@@ -209,16 +209,22 @@ try {
     }
     foreach ($etBin in @('easytier-core.exe', 'easytier-cli.exe', 'Packet.dll')) {
       $etCandidates = @(
-        (Join-Path $RepoRoot $etBin),
-        (Join-Path $RepoRoot (Join-Path 'easytier' $etBin))
+        (Join-Path $RepoRoot (Join-Path 'easytier' $etBin)),
+        (Join-Path $RepoRoot $etBin)
       )
       $foundEt = $etCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+      if ($etBin -eq 'easytier-core.exe') {
+        if (-not $foundEt) { throw 'Missing EasyTier core. Run scripts/build-easytier.sh in Git Bash.' }
+        & $foundEt --znet-underlay-index 1 --version
+        if ($LASTEXITCODE -ne 0) { throw 'EasyTier core lacks z-net underlay support.' }
+      }
       if ($foundEt) {
         Copy-Item -LiteralPath $foundEt -Destination (Join-Path $staging $etBin) -Force
         Write-Host "==> $etBin <- $foundEt"
       }
     }
 
+    Copy-Item -LiteralPath (Join-Path $RepoRoot 'patches/easytier') -Destination (Join-Path $staging 'easytier-source') -Recurse
     Copy-Item -LiteralPath $WintunDll -Destination (Join-Path $staging 'wintun.dll') -Force
     Write-Host "==> wintun.dll <- $WintunDll"
     foreach ($file in @('znetd.exe', 'znet-cli.exe', 'z-net.exe', 'wintun.dll')) {

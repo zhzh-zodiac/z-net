@@ -202,6 +202,11 @@ pub trait OverlayDataPlane: Send + Sync {
 /// 实现方负责**进程内**（`easytier-core`）或**子进程**（`easytier-core --no-tun`）的
 /// 生命周期，上层（`znet-daemon`）只认这个接口。
 pub trait EasyTierProvider: Send + Sync {
+    /// Managed desktop cores require an independently verified physical interface.
+    fn requires_physical_underlay(&self) -> bool {
+        false
+    }
+
     /// 提供方名（日志与 CLI 展示）。
     fn name(&self) -> &str {
         "easytier"

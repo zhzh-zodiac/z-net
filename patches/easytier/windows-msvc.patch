@@ -1,0 +1,18 @@
+--- a/easytier/build.rs
++++ b/easytier/build.rs
+@@ -143,13 +143,8 @@
+         }
+     }
+ 
+-    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+-    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+-    // enable thunk-rs when target os is windows and arch is x86_64 or i686
+-    if target_os == "windows" && (target_arch == "x86" || target_arch == "x86_64") {
+-        thunk::thunk();
+-    }
+-
++    // Match znetd's native MSVC target. Avoid fetching and linking standalone
++    // Windows 7 compatibility archives during the build.
+     #[cfg(target_os = "windows")]
+     WindowsBuild::check_for_win();
+ 

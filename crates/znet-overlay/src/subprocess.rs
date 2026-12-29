@@ -293,6 +293,9 @@ pub struct SubprocessEasyTierProvider {
     core_bin: PathBuf,
     cli: Arc<dyn EasyTierCli>,
     socks5: SocketAddr,
+    // Tests with an in-process SOCKS server inject its real owner explicitly.
+    #[cfg(test)]
+    fixture_owner: Option<u32>,
     readiness_timeout: Duration,
     connect_timeout: Duration,
     shutdown_timeout: Duration,
@@ -332,6 +335,8 @@ impl SubprocessEasyTierProvider {
             core_bin,
             cli,
             socks5: SocketAddr::new(IpAddr::from([127, 0, 0, 1]), DEFAULT_SOCKS5_PORT),
+            #[cfg(test)]
+            fixture_owner: None,
             readiness_timeout: DEFAULT_READINESS_TIMEOUT,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
@@ -427,6 +432,10 @@ impl Drop for SubprocessEasyTierProvider {
 }
 
 impl EasyTierProvider for SubprocessEasyTierProvider {
+    fn requires_physical_underlay(&self) -> bool {
+        cfg!(any(target_os = "macos", windows))
+    }
+
     fn name(&self) -> &str {
         "easytier-subprocess"
     }
@@ -448,6 +457,11 @@ impl EasyTierProvider for SubprocessEasyTierProvider {
 
         let (args, readiness_addr, plane, config_file) = if config.no_tun {
             let socks5 = self.socks5_for(config)?;
+            if socks5 == rpc_portal {
+                return Err(NetError::Other(
+                    "EasyTier RPC and SOCKS must use distinct ports".into(),
+                ));
+            }
             let args = core_args(config, socks5.port());
             let plane = Arc::new(SubprocessDataPlane::new(socks5, self.connect_timeout));
             (args, socks5, Some(plane), None)
@@ -464,7 +478,23 @@ impl EasyTierProvider for SubprocessEasyTierProvider {
             (args, rpc_portal, None, Some(cfg_path))
         };
 
+        #[cfg(test)]
+        let fixture = self.fixture_owner.is_some();
+        #[cfg(not(test))]
+        let fixture = false;
+        if !fixture {
+            check_free(rpc_portal)?;
+            if readiness_addr != rpc_portal {
+                check_free(readiness_addr)?;
+            }
+        }
+
         let mut cmd = Command::new(&self.core_bin);
+        // An unknown CLI option makes stock cores fail at startup. A TOML flag or
+        // environment variable could be silently ignored by an older executable.
+        if let Some(index) = config.underlay_index {
+            cmd.arg("--znet-underlay-index").arg(index.to_string());
+        }
         remove_control_tokens(&mut cmd, &self.token_env);
         cmd.args(&args)
             .stdin(Stdio::null())
@@ -490,7 +520,22 @@ impl EasyTierProvider for SubprocessEasyTierProvider {
             ))
         })?;
 
-        wait_until_port_open(readiness_addr, self.readiness_timeout, &mut child)?;
+        let owner = child.id();
+        #[cfg(test)]
+        let owner = self.fixture_owner.unwrap_or(owner);
+        let deadline = Instant::now() + self.readiness_timeout;
+        let ready = (|| -> NetResult<()> {
+            // In SOCKS mode both the RPC and SOCKS listeners must belong to our child.
+            if readiness_addr != rpc_portal && !fixture {
+                wait_until_port_open(rpc_portal, deadline, owner, &mut child, false)?;
+            }
+            wait_until_port_open(readiness_addr, deadline, owner, &mut child, config.no_tun)
+        })();
+        if let Err(err) = ready {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
 
         if let Some(config_file) = &config_file {
             let config_path = config_file.path();
@@ -753,12 +798,76 @@ pub fn core_args(config: &EasyTierConfig, socks5_port: u16) -> Vec<String> {
     args
 }
 
-/// 轮询直到 SOCKS5 端口可连；进程提前退出则带着 stderr 报错。
-fn wait_until_port_open(addr: SocketAddr, timeout: Duration, child: &mut Child) -> NetResult<()> {
-    let probe = SocketAddr::new(addr.ip(), addr.port());
-    let deadline = Instant::now() + timeout;
+// Windows retries even a refused loopback SYN for ~2s. A short connect
+// timeout would misclassify free ports. Probe with a temporary bind instead.
+#[cfg(windows)]
+fn check_free(addr: SocketAddr) -> NetResult<()> {
+    match std::net::TcpListener::bind(addr) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AddrInUse => Err(NetError::Other(format!(
+            "EasyTier port {addr} already in use"
+        ))),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(not(windows))]
+fn check_free(addr: SocketAddr) -> NetResult<()> {
+    match TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
+        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => Ok(()),
+        Err(e) => Err(e.into()),
+        Ok(_) => Err(NetError::Other(format!(
+            "EasyTier port {addr} already in use"
+        ))),
+    }
+}
+
+#[cfg(windows)]
+fn owns_listener(pid: u32, addr: SocketAddr, allow_wildcard: bool) -> NetResult<bool> {
+    znet_platform::windows::owns_tcp_listener(pid, addr, allow_wildcard)
+        .map_err(|e| NetError::Other(format!("cannot check EasyTier listener: {e}")))
+}
+
+#[cfg(target_os = "macos")]
+fn owns_listener(pid: u32, addr: SocketAddr, allow_wildcard: bool) -> NetResult<bool> {
+    // Select the address family explicitly: lsof prints both wildcards as "*".
+    let filter = format!(
+        "-i{}TCP:{}",
+        if addr.is_ipv4() { 4 } else { 6 },
+        addr.port()
+    );
+    let result = Command::new("/usr/sbin/lsof")
+        .args([
+            "-nP",
+            "-a",
+            "-p",
+            &pid.to_string(),
+            &filter,
+            "-S2",
+            "-sTCP:LISTEN",
+            "-Fn",
+        ])
+        .output()?;
+    let expected = format!("n{addr}");
+    let wildcard = format!("n*:{}", addr.port());
+    Ok(result.status.success()
+        && String::from_utf8_lossy(&result.stdout)
+            .lines()
+            .any(|line| line == expected || (allow_wildcard && line == wildcard)))
+}
+
+fn wait_until_port_open(
+    addr: SocketAddr,
+    deadline: Instant,
+    owner: u32,
+    child: &mut Child,
+    allow_wildcard: bool,
+) -> NetResult<()> {
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let _ = (owner, allow_wildcard);
+    let probe = addr;
     loop {
-        if let Ok(Some(status)) = child.try_wait() {
+        if let Some(status) = child.try_wait()? {
             let stderr = read_child_stderr(child);
             return Err(NetError::Other(format!(
                 "easytier-core exited with {status} during startup: {}",
@@ -772,6 +881,17 @@ fn wait_until_port_open(addr: SocketAddr, timeout: Duration, child: &mut Child) 
         match TcpStream::connect_timeout(&probe, Duration::from_millis(200)) {
             Ok(stream) => {
                 drop(stream);
+                #[cfg(any(target_os = "macos", windows))]
+                if !owns_listener(owner, addr, allow_wildcard)? {
+                    return Err(NetError::Other(format!(
+                        "EasyTier listener {addr} is not owned by PID {owner}"
+                    )));
+                }
+                if let Some(status) = child.try_wait()? {
+                    return Err(NetError::Other(format!(
+                        "easytier-core exited during readiness: {status}"
+                    )));
+                }
                 return Ok(());
             }
             Err(_) if Instant::now() >= deadline => {
@@ -781,7 +901,7 @@ fn wait_until_port_open(addr: SocketAddr, timeout: Duration, child: &mut Child) 
                 let _ = child.wait();
                 let stderr = read_child_stderr(child);
                 return Err(NetError::Timeout(format!(
-                    "easytier-core readiness port {addr} was not ready within {timeout:?}{}",
+                    "easytier-core readiness port {addr} was not ready before deadline{}",
                     if stderr.is_empty() {
                         String::new()
                     } else {

@@ -4,7 +4,7 @@ z-net 将 **虚拟组网（EasyTier）** 与 **多线路分流代理（全 Rust 
 
 ## 核心能力
 
-- **双 TUN 解耦架构**：托管官方 `easytier-core` 原生虚拟网卡承载 P2P 互访与子网路由；独立的 `z-net` 代理 TUN（`100.127.255.1/30`）承载 Fake-IP DNS 与多线路分流，两者生命周期完全独立，零双层 `smoltcp` 损耗。
+- **双 TUN 解耦架构**：桌面端托管带物理出口约束的 `easytier-core` 原生虚拟网卡承载 P2P 互访与子网路由；独立的 `z-net` 代理 TUN（`100.127.255.1/30`）承载 Fake-IP DNS 与多线路分流，两者生命周期完全独立，零双层 `smoltcp` 损耗。
 - **多线路并行分流与场景开关**：支持同时挂载 `Direct`、本机服务（如 `docker-atrust`）、组网对端/旁路由代理及外部代理订阅（SOCKS5 / HTTP / AnyTLS / Shadowsocks / Trojan / VMess / Hysteria2 / VLESS + `URLTest`），按域名 / IP / 进程路径分流，并支持一键场景热切换与存量连接收敛。
 - **共享出口与组网测速**：支持将本机线路共享给组网内其他设备（带 `ExitAcl` 白名单与 RFC 1929 凭据校验），并内置虚拟内网节点间测速（`VIP:10799`）。
 - **可观测、自愈与在线更新**：内置 SQLite WAL 流量指标、CLI `top` 与只读 Web 监控面板、分层健康自诊断预警、切网/休眠自动恢复、开机自启管控及 Ed25519 签名校验的跨平台在线更新。
@@ -24,6 +24,10 @@ z-net 将 **虚拟组网（EasyTier）** 与 **多线路分流代理（全 Rust 
 
 - Rust `1.85+`（Edition 2021）
 - Flutter `3.44+`（桌面端和移动端 UI 开发需要）
+
+### 构建桌面端 EasyTier 核心
+
+macOS 和 Windows 需要 [带出口约束的 EasyTier 2.6.4](patches/easytier/README.md)。在 macOS 终端或 Windows Git Bash 中运行 `bash scripts/build-easytier.sh`，另备同版本官方 `easytier-cli` 及平台运行库。构建核心需要 Rust 1.95+、protoc 和 libclang。桌面端打包会检查核心兼容性。Linux 仍使用原版核心。
 
 ### 常用命令
 

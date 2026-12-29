@@ -142,6 +142,10 @@ impl EasyTierProvider for MockEasyTierProvider {
         Ok(())
     }
 
+    fn is_alive(&self) -> bool {
+        self.state.lock().unwrap().running
+    }
+
     fn status(&self) -> NetResult<OverlayStatus> {
         let state = self.state.lock().unwrap();
         let virtual_ipv4 = state.config.as_ref().map(|c| c.ipv4.trunc());

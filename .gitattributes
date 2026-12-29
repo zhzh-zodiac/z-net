@@ -1,0 +1,2 @@
+scripts/build-easytier.sh text eol=lf
+patches/easytier/*.patch text eol=lf -whitespace

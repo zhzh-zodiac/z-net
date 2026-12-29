@@ -299,11 +299,9 @@ fn stop_waits_for_child_created_during_startup() {
         ),
     );
     let port = free_port();
-    let provider = Arc::new(
-        SubprocessEasyTierProvider::new(script).with_socks5(([127, 0, 0, 1], port).into()),
-    );
+    let provider = Arc::new(fixture_provider(script).with_socks5(([127, 0, 0, 1], port).into()));
     let starter = provider.clone();
-    let start = std::thread::spawn(move || starter.start(&config(port)));
+    let start = std::thread::spawn(move || starter.start(&config(15888)));
     let pid = wait_for(&pid_file, Duration::from_secs(5))
         .trim()
         .parse()
@@ -339,9 +337,10 @@ fn native_tun_mode_spawns_config_file_and_waits_for_rpc_portal() {
 
     let mut cfg = EasyTierConfig::new("mac-a", "zodiac_net", "10.144.144.10/24".parse().unwrap());
     cfg.rpc_portal = format!("127.0.0.1:{rpc_port}");
+    cfg.underlay_index = std::num::NonZeroU32::new(19);
     assert!(!cfg.no_tun, "default must be full native TUN mode");
 
-    let provider = SubprocessEasyTierProvider::new(&script)
+    let provider = fixture_provider(&script)
         .with_cli(MockCli::healthy())
         .with_readiness_timeout(Duration::from_secs(5));
     provider.start(&cfg).unwrap();
@@ -350,6 +349,11 @@ fn native_tun_mode_spawns_config_file_and_waits_for_rpc_portal() {
 
     let argv = wait_for(&argv_file, Duration::from_secs(5));
     let lines: Vec<&str> = argv.lines().collect();
+    assert_eq!(
+        lines.get(..2),
+        Some(["--znet-underlay-index", "19"].as_slice())
+    );
+    let lines = &lines[2..];
     assert_eq!(lines.first().copied(), Some("-c"));
     let toml_path = PathBuf::from(lines[1]);
     assert_eq!(lines.get(2).copied(), Some("--rpc-portal"));
@@ -369,6 +373,7 @@ fn native_tun_mode_spawns_config_file_and_waits_for_rpc_portal() {
         0o600
     );
     let toml = std::fs::read_to_string(&toml_path).unwrap();
+    assert!(!toml.contains("underlay"));
     assert!(toml.contains("no_tun = false"), "{toml}");
     assert!(toml.contains("bind_device = true"), "{toml}");
     assert!(toml.contains("accept_dns = false"), "{toml}");
@@ -393,7 +398,7 @@ fn config_directory_is_removed_when_core_exits_without_stop() {
     );
     let mut cfg = config(port);
     cfg.no_tun = false;
-    let provider = SubprocessEasyTierProvider::new(core);
+    let provider = fixture_provider(core);
     provider.start(&cfg).unwrap();
     let path = provider
         .lock()
@@ -430,7 +435,7 @@ fn start_spawns_child_with_expected_argv_and_stops_cleanly() {
         ),
     );
 
-    let provider = SubprocessEasyTierProvider::new(&core)
+    let provider = fixture_provider(&core)
         .with_socks5(SocketAddr::new(IpAddr::from([127, 0, 0, 1]), port))
         .with_cli(MockCli::healthy())
         .with_readiness_timeout(Duration::from_secs(5));
@@ -520,8 +525,8 @@ fn start_twice_is_rejected_instead_of_leaking_a_process() {
         "easytier-core",
         "#!/bin/sh\ntrap 'exit 0' TERM\nwhile true; do sleep 0.1; done\n",
     );
-    let provider = SubprocessEasyTierProvider::new(&core)
-        .with_socks5(SocketAddr::new(IpAddr::from([127, 0, 0, 1]), port));
+    let provider =
+        fixture_provider(&core).with_socks5(SocketAddr::new(IpAddr::from([127, 0, 0, 1]), port));
     let cfg = config(free_port());
     provider.start(&cfg).unwrap();
     let err = provider.start(&cfg).unwrap_err();
@@ -540,7 +545,7 @@ fn drop_kills_the_child_process() {
         "#!/bin/sh\ntrap 'exit 0' TERM\nwhile true; do sleep 0.1; done\n",
     );
     let pid = {
-        let provider = SubprocessEasyTierProvider::new(&core)
+        let provider = fixture_provider(&core)
             .with_socks5(SocketAddr::new(IpAddr::from([127, 0, 0, 1]), port));
         provider.start(&config(free_port())).unwrap();
         provider.pid().unwrap()
@@ -566,7 +571,7 @@ fn started_provider(tag: &str) -> (TempDir, SubprocessEasyTierProvider) {
         "easytier-core",
         "#!/bin/sh\ntrap 'exit 0' TERM\nwhile true; do sleep 0.1; done\n",
     );
-    let provider = SubprocessEasyTierProvider::new(&core)
+    let provider = fixture_provider(&core)
         .with_socks5(SocketAddr::new(IpAddr::from([127, 0, 0, 1]), port))
         .with_cli(MockCli::healthy());
     // 让就绪探测成功：脚本本身不监听，这里补一个 holder。
@@ -834,7 +839,7 @@ fn provider_over_mock_portal(
         "easytier-core",
         "#!/bin/sh\ntrap 'exit 0' TERM\nwhile true; do sleep 0.1; done\n",
     );
-    let provider = SubprocessEasyTierProvider::new(&core)
+    let provider = fixture_provider(&core)
         .with_socks5(portal)
         .with_cli(MockCli::healthy());
     (dir, provider)
@@ -963,4 +968,121 @@ async fn connect_tcp_reports_unreachable_portal() {
         "unexpected kind {:?}: {err}",
         err.kind()
     );
+}
+
+#[cfg(unix)]
+fn fixture_provider(core: impl Into<PathBuf>) -> SubprocessEasyTierProvider {
+    let mut provider = SubprocessEasyTierProvider::new(core);
+    provider.fixture_owner = Some(std::process::id());
+    provider
+}
+
+#[test]
+fn occupied_rpc_rejected_before_spawn() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cfg = config(listener.local_addr().unwrap().port());
+    let provider = SubprocessEasyTierProvider::new("not-a-real-binary");
+    let err = provider.start(&cfg).unwrap_err().to_string();
+    assert!(err.contains("already in use"), "{err}");
+    assert!(!provider.is_running());
+}
+
+#[cfg(any(target_os = "macos", windows))]
+#[test]
+fn listener_identity_is_checked_by_pid_and_address() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    assert!(owns_listener(std::process::id(), addr, false).unwrap());
+    assert!(!owns_listener(1, addr, false).unwrap());
+    assert!(!owns_listener(
+        std::process::id(),
+        SocketAddr::from(([127, 0, 0, 2], addr.port())),
+        false
+    )
+    .unwrap());
+}
+
+#[test]
+fn listener_child() {
+    if let Ok(addr) = std::env::var("ZNET_TEST_LISTENER_ADDR") {
+        let _socket = TcpListener::bind(addr).unwrap();
+        std::thread::sleep(Duration::from_secs(15));
+    }
+}
+
+#[test]
+fn readiness_checks_a_real_child() {
+    let addr = SocketAddr::from(([127, 0, 0, 1], free_port()));
+    check_free(addr).unwrap();
+    // Optional native smoke test: private RPC only, no TUN, peers, STUN or public listeners.
+    let mut cmd = if let Some(bin) = std::env::var_os("ZNET_TEST_EASYTIER_CORE") {
+        let mut cmd = std::process::Command::new(bin);
+        cmd.args([
+            "--no-tun",
+            "--no-listener",
+            "--stun-servers",
+            "--stun-servers-v6",
+            "--disable-p2p",
+            "--disable-ipv6",
+            "--network-name",
+            "znet-isolated-test",
+            "--rpc-portal",
+            &addr.to_string(),
+        ]);
+        cmd
+    } else {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "subprocess::tests::listener_child"])
+            .env("ZNET_TEST_LISTENER_ADDR", addr.to_string());
+        cmd
+    };
+    let mut child = cmd
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let ready = wait_until_port_open(
+        addr,
+        Instant::now() + Duration::from_secs(6),
+        child.id(),
+        &mut child,
+        false,
+    );
+    let _ = child.kill();
+    child.wait().unwrap();
+    ready.unwrap();
+}
+
+#[cfg(any(target_os = "macos", windows))]
+#[test]
+fn wildcard_is_permitted_only_for_socks() {
+    let listener = TcpListener::bind("0.0.0.0:0").unwrap();
+    let addr = SocketAddr::from(([127, 0, 0, 1], listener.local_addr().unwrap().port()));
+    assert!(!owns_listener(std::process::id(), addr, false).unwrap());
+    assert!(owns_listener(std::process::id(), addr, true).unwrap());
+    assert!(!owns_listener(1, addr, true).unwrap());
+}
+
+#[cfg(any(target_os = "macos", windows))]
+#[test]
+fn listener_taken_after_preflight_is_rejected() {
+    let addr = SocketAddr::from(([127, 0, 0, 1], free_port()));
+    check_free(addr).unwrap();
+    let _imposter = TcpListener::bind(addr).unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "subprocess::tests::listener_child"])
+        .env("ZNET_TEST_LISTENER_ADDR", "127.0.0.1:0")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let result = wait_until_port_open(
+        addr,
+        Instant::now() + Duration::from_secs(6),
+        child.id(),
+        &mut child,
+        false,
+    );
+    let _ = child.kill();
+    child.wait().unwrap();
+    assert!(result.unwrap_err().to_string().contains("not owned"));
 }
