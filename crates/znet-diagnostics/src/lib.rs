@@ -150,6 +150,11 @@ pub struct DirectCounts {
     pub connected: u32,
     pub timeouts: u32,
     pub other_errors: u32,
+    pub dns_success: u32,
+    pub dns_negative: u32,
+    pub dns_timeouts: u32,
+    pub dns_errors: u32,
+    pub dns_elapsed_ms: u64,
 }
 
 impl DirectCounts {
@@ -157,6 +162,11 @@ impl DirectCounts {
         self.connected = self.connected.saturating_add(other.connected);
         self.timeouts = self.timeouts.saturating_add(other.timeouts);
         self.other_errors = self.other_errors.saturating_add(other.other_errors);
+        self.dns_success = self.dns_success.saturating_add(other.dns_success);
+        self.dns_negative = self.dns_negative.saturating_add(other.dns_negative);
+        self.dns_timeouts = self.dns_timeouts.saturating_add(other.dns_timeouts);
+        self.dns_errors = self.dns_errors.saturating_add(other.dns_errors);
+        self.dns_elapsed_ms = self.dns_elapsed_ms.saturating_add(other.dns_elapsed_ms);
     }
 
     fn valid(self) -> u32 {
@@ -176,6 +186,13 @@ pub struct DirectExitEvidence {
 #[derive(Clone, Copy)]
 pub enum DirectResult {
     Connected,
+    TimedOut,
+    OtherError,
+}
+
+pub enum DnsResult {
+    Resolved,
+    Negative,
     TimedOut,
     OtherError,
 }
@@ -207,6 +224,12 @@ pub enum Observation {
     Health {
         scope: Arc<str>,
         probe: Probe,
+    },
+    DirectDns {
+        scope: Arc<str>,
+        line: Arc<str>,
+        elapsed_ms: u64,
+        result: DnsResult,
     },
     DirectDial {
         scope: Arc<str>,
@@ -902,6 +925,25 @@ impl Store {
                     }
                 }
             }
+            Observation::DirectDns {
+                scope,
+                line,
+                elapsed_ms,
+                result,
+            } => {
+                if let Some(rule) = self.rule(DirectOutage, scope.to_string(), at) {
+                    rule.last_line = Some(line);
+                    let counts = &mut rule.window.direct;
+                    counts.dns_elapsed_ms = counts.dns_elapsed_ms.saturating_add(elapsed_ms);
+                    let count = match result {
+                        DnsResult::Resolved => &mut counts.dns_success,
+                        DnsResult::Negative => &mut counts.dns_negative,
+                        DnsResult::TimedOut => &mut counts.dns_timeouts,
+                        DnsResult::OtherError => &mut counts.dns_errors,
+                    };
+                    *count = count.saturating_add(1);
+                }
+            }
             Observation::DirectDial {
                 scope,
                 line,
@@ -1131,7 +1173,13 @@ impl Store {
             let bad = if direct {
                 rule.direct_history
                     .retain(|(index, _)| now / WINDOW - *index <= 20);
-                if valid > 0 || window.direct.other_errors > 0 {
+                if valid > 0
+                    || window.direct.other_errors > 0
+                    || window.direct.dns_success > 0
+                    || window.direct.dns_timeouts > 0
+                    || window.direct.dns_errors > 0
+                    || window.direct.dns_negative > 0
+                {
                     rule.direct_history
                         .push_back((rule.window_index, window.direct));
                 }

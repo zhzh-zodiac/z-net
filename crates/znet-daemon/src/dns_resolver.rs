@@ -94,11 +94,11 @@ impl HostResolver for SplitDnsResolver {
 }
 
 struct CachedEntry {
-    ip: IpAddr,
+    ips: Vec<IpAddr>,
     expires_at: Instant,
 }
 
-type QueryResult = Result<IpAddr, Arc<NetError>>;
+type QueryResult = Result<Vec<IpAddr>, Arc<NetError>>;
 type PendingQuery = watch::Receiver<Option<QueryResult>>;
 
 #[derive(Default)]
@@ -107,10 +107,15 @@ struct ResolverState {
     fallback_upstreams: Vec<SocketAddr>,
     cache: HashMap<String, CachedEntry>,
     pending: HashMap<String, PendingQuery>,
+    cancellation: Option<watch::Sender<()>>,
 }
 
 impl ResolverState {
-    fn cache_answer(&mut self, name: String, ip: Ipv4Addr, ttl: u32) {
+    fn cache_answer(&mut self, name: String, ips: Vec<IpAddr>, ttl: u32) {
+        if ttl == 0 {
+            self.cache.remove(&name);
+            return;
+        }
         let now = Instant::now();
         if self.cache.len() >= CACHE_CAPACITY && !self.cache.contains_key(&name) {
             self.cache.retain(|_, entry| entry.expires_at > now);
@@ -128,8 +133,8 @@ impl ResolverState {
         self.cache.insert(
             name,
             CachedEntry {
-                ip: IpAddr::V4(ip),
-                expires_at: now + Duration::from_secs(u64::from(ttl.clamp(30, 600))),
+                ips,
+                expires_at: now + Duration::from_secs(u64::from(ttl.min(600))),
             },
         );
     }
@@ -193,12 +198,17 @@ impl DirectDnsResolver {
     }
 
     fn invalidate(&self, state: &mut ResolverState) {
-        self.generation.fetch_add(1, Ordering::Relaxed);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        state.cancellation.take();
         state.cache.clear();
         state.pending.clear();
     }
 
     fn start_query(&self, name: String, state: &mut ResolverState) -> NetResult<PendingQuery> {
+        let mut cancellation = state
+            .cancellation
+            .get_or_insert_with(|| watch::channel(()).0)
+            .subscribe();
         let permit = DNS_LOOKUPS
             .try_acquire()
             .map_err(|_| NetError::Dns("too many pending DNS lookups".into()))?;
@@ -218,33 +228,43 @@ impl DirectDnsResolver {
             let _permit = permit;
             let query = async {
                 if fallback.is_empty() {
-                    return hedged_query(transport, &name, primary).await;
+                    return hedged_query(transport, &name, primary, deadline, None).await;
                 }
-                if !primary.is_empty() {
-                    let primary_query = hedged_query(Arc::clone(&transport), &name, primary);
-                    if let Ok(Ok(answer)) =
-                        tokio::time::timeout_at(primary_deadline, primary_query).await
+                let negative = if primary.is_empty() {
+                    None
+                } else {
+                    match hedged_query(
+                        Arc::clone(&transport),
+                        &name,
+                        primary,
+                        primary_deadline,
+                        None,
+                    )
+                    .await
                     {
-                        return Ok(answer);
+                        Ok(answer) => return Ok(answer),
+                        Err(e) if is_negative(&e) => Some(e),
+                        Err(_) => None,
                     }
-                }
-                hedged_query(transport, &name, fallback).await
+                };
+                hedged_query(transport, &name, fallback, deadline, negative).await
             };
-            let answer = tokio::time::timeout_at(deadline, query)
-                .await
-                .unwrap_or_else(|_| {
-                    Err(NetError::Timeout(format!(
-                        "DNS lookup timed out for {name}"
-                    )))
-                });
+            let stale = || NetError::Dns("DNS network changed during lookup".into());
+            let answer = tokio::select! {
+                biased;
+                _ = cancellation.changed() => Err(stale()),
+                result = query => result,
+            };
             let mut state = resolver_state.lock().unwrap();
-            if generation.load(Ordering::Relaxed) == started_in {
-                if let Ok((ip, ttl)) = &answer {
-                    state.cache_answer(name.clone(), *ip, *ttl);
-                }
-                state.pending.remove(&name);
+            if generation.load(Ordering::Acquire) != started_in {
+                tx.send_replace(Some(Err(Arc::new(stale()))));
+                return;
             }
-            tx.send_replace(Some(answer.map(|(ip, _)| IpAddr::V4(ip)).map_err(Arc::new)));
+            state.pending.remove(&name);
+            if let Ok((ips, ttl)) = &answer {
+                state.cache_answer(name, ips.clone(), *ttl);
+            }
+            tx.send_replace(Some(answer.map(|(ips, _)| ips).map_err(Arc::new)));
         });
         Ok(rx)
     }
@@ -253,8 +273,23 @@ impl DirectDnsResolver {
 impl HostResolver for DirectDnsResolver {
     fn resolve<'a>(&'a self, host: &'a str) -> BoxFuture<'a, NetResult<IpAddr>> {
         Box::pin(async move {
+            self.resolve_all(host)
+                .await?
+                .into_iter()
+                .next()
+                .ok_or_else(|| NetError::Dns(NO_A.into()))
+        })
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    fn resolve_all<'a>(&'a self, host: &'a str) -> BoxFuture<'a, NetResult<Vec<IpAddr>>> {
+        let generation = self.generation();
+        Box::pin(async move {
             if let Ok(ip) = host.parse::<IpAddr>() {
-                return Ok(ip);
+                return Ok(vec![ip]);
             }
             if !ServerAddr::valid_domain(host) {
                 return Err(NetError::Dns(format!("invalid DNS name: {host}")));
@@ -264,7 +299,7 @@ impl HostResolver for DirectDnsResolver {
                 let mut state = self.state.lock().unwrap();
                 if let Some(entry) = state.cache.get(&name) {
                     if entry.expires_at > Instant::now() {
-                        return Ok(entry.ip);
+                        return Ok(entry.ips.clone());
                     }
                 }
                 match state.pending.get(&name) {
@@ -277,7 +312,10 @@ impl HostResolver for DirectDnsResolver {
                 .await
                 .map_err(|_| NetError::Dns(format!("DNS lookup ended for {host}")))?;
             match result.as_ref().unwrap() {
-                Ok(ip) => Ok(*ip),
+                Ok(_) if self.generation() != generation => {
+                    Err(NetError::Dns("stale DNS response".into()))
+                }
+                Ok(ips) => Ok(ips.clone()),
                 Err(err) => Err(match err.as_ref() {
                     NetError::Timeout(message) => NetError::Timeout(message.clone()),
                     NetError::Dns(message) => NetError::Dns(message.clone()),
@@ -288,43 +326,75 @@ impl HostResolver for DirectDnsResolver {
     }
 }
 
+const NXDOMAIN: &str = "DNS NXDOMAIN";
+const NO_A: &str = "DNS response has no IPv4 A answer";
+pub(crate) fn is_negative(error: &NetError) -> bool {
+    matches!(error, NetError::Dns(reason) if reason == NXDOMAIN || reason == NO_A)
+}
+
+type AddressSet = (Vec<IpAddr>, u32);
+
 async fn hedged_query(
     transport: Arc<dyn Transport>,
     host: &str,
     upstreams: Vec<SocketAddr>,
-) -> NetResult<(Ipv4Addr, u32)> {
+    deadline: Instant,
+    prior_negative: Option<NetError>,
+) -> NetResult<AddressSet> {
     let mut last_error = NetError::Dns(format!("no DNS upstream resolved {host}"));
-    let mut upstreams = upstreams.into_iter().peekable();
+    let mut upstreams = upstreams.into_iter();
     let mut queries = JoinSet::new();
-    while let Some(upstream) = upstreams.next() {
-        let query = dns_a_query(host)?;
-        queries.spawn(query_upstream(Arc::clone(&transport), upstream, query));
-        if upstreams.peek().is_none() {
+    // Keep a valid answer when the per-tier or total deadline arrives. An
+    // outer timeout would discard it while waiting for a silent sibling.
+    let mut negative = prior_negative.map(|e| (Instant::now() + HEDGE_DELAY, e));
+    loop {
+        if Instant::now() >= deadline {
+            last_error = NetError::Timeout(format!("DNS lookup timed out for {host}"));
             break;
         }
-        if let Ok(Some(result)) = tokio::time::timeout(HEDGE_DELAY, queries.join_next()).await {
-            match result {
-                Ok(Ok(answer)) => return Ok(answer),
-                Ok(Err(err)) => last_error = err,
-                Err(err) => last_error = NetError::Dns(err.to_string()),
+        // First valid negative answer starts a single short grace period.
+        // Give remaining servers in this policy a chance to return an A record.
+        if let Some(upstream) = upstreams.next() {
+            queries.spawn(query_upstream(
+                Arc::clone(&transport),
+                upstream,
+                dns_a_query(host)?,
+            ));
+            if negative.is_some() {
+                continue;
             }
         }
-    }
-    while let Some(result) = queries.join_next().await {
+        if queries.is_empty() {
+            break;
+        }
+        let until = match &negative {
+            Some((grace, _)) => deadline.min(*grace),
+            None if upstreams.len() != 0 => deadline.min(Instant::now() + HEDGE_DELAY),
+            None => deadline,
+        };
+        let result = match tokio::time::timeout_at(until, queries.join_next()).await {
+            Ok(value) => value,
+            Err(_) if negative.is_some() => break,
+            Err(_) => continue,
+        };
         match result {
-            Ok(Ok(answer)) => return Ok(answer),
-            Ok(Err(err)) => last_error = err,
-            Err(err) => last_error = NetError::Dns(err.to_string()),
+            Some(Ok(Ok(answer))) => return Ok(answer),
+            Some(Ok(Err(e))) if is_negative(&e) => {
+                negative.get_or_insert((Instant::now() + HEDGE_DELAY, e));
+            }
+            Some(Ok(Err(e))) => last_error = e,
+            Some(Err(e)) => last_error = NetError::Dns(e.to_string()),
+            None => break,
         }
     }
-    Err(last_error)
+    Err(negative.map_or(last_error, |(_, error)| error))
 }
 
 async fn query_upstream(
     transport: Arc<dyn Transport>,
     upstream: SocketAddr,
     query: Vec<u8>,
-) -> NetResult<(Ipv4Addr, u32)> {
+) -> NetResult<AddressSet> {
     let _socket = DNS_SOCKETS.acquire().await.map_err(|_| NetError::Closed)?;
     let local = SocketAddr::new(
         if upstream.is_ipv4() {
@@ -350,7 +420,7 @@ async fn query_upstream(
         {
             continue;
         }
-        return dns_a_answer(packet);
+        return dns_addresses(packet);
     }
 }
 
@@ -374,66 +444,119 @@ pub(crate) fn dns_a_query(host: &str) -> NetResult<Vec<u8>> {
     Ok(query)
 }
 
-fn skip_dns_name(packet: &[u8], mut offset: usize) -> Option<usize> {
-    loop {
+// Compare label sequences, not textual suffixes. Bound both pointer traversal
+// and expanded name length. Only follow references into earlier packet data.
+fn dns_name(packet: &[u8], cursor: &mut usize) -> Option<Vec<u8>> {
+    let mut offset = *cursor;
+    let mut jumped = false;
+    let mut name = Vec::new();
+    for _ in 0..128 {
         let len = *packet.get(offset)?;
-        offset += 1;
-        match len & 0xc0 {
-            0xc0 => {
-                let next = *packet.get(offset)? as usize;
-                let pointer = (((len & 0x3f) as usize) << 8) | next;
-                if pointer >= packet.len() {
-                    return None;
-                }
-                return Some(offset + 1);
+        if len & 0xc0 == 0xc0 {
+            let target = (((len & 0x3f) as usize) << 8) | *packet.get(offset + 1)? as usize;
+            if target >= offset || target < 12 {
+                return None;
             }
-            0 => {
-                if len == 0 {
-                    return Some(offset);
-                }
-                offset = offset.checked_add(len as usize)?;
-                if offset > packet.len() {
-                    return None;
-                }
+            if !jumped {
+                *cursor = offset + 2;
             }
-            _ => return None,
+            jumped = true;
+            offset = target;
+            continue;
         }
+        if len > 63 || name.len() + usize::from(len) + 1 > 255 {
+            return None;
+        }
+        offset += 1;
+        if len == 0 {
+            if !jumped {
+                *cursor = offset;
+            }
+            return Some(name);
+        }
+        name.push(len);
+        name.extend(
+            packet
+                .get(offset..offset + len as usize)?
+                .iter()
+                .map(u8::to_ascii_lowercase),
+        );
+        offset += len as usize;
+    }
+    None
+}
+
+#[cfg(test)]
+pub(crate) fn dns_a_answer(packet: &[u8]) -> NetResult<(Ipv4Addr, u32)> {
+    let (ips, ttl) = dns_addresses(packet)?;
+    match ips.first() {
+        Some(IpAddr::V4(ip)) => Ok((*ip, ttl)),
+        _ => Err(NetError::Dns(NO_A.into())),
     }
 }
 
-pub(crate) fn dns_a_answer(packet: &[u8]) -> NetResult<(Ipv4Addr, u32)> {
+fn dns_addresses(packet: &[u8]) -> NetResult<AddressSet> {
     let malformed = || NetError::Dns("malformed DNS response".into());
-    if packet.len() < 12 || packet[2] & 0x80 == 0 || packet[2] & 0x7a != 0 || packet[3] & 0x0f != 0
-    {
+    if packet.len() < 12 || packet[2] & 0xfa != 0x80 || packet[4..6] != [0, 1] {
         return Err(malformed());
     }
-    let questions = u16::from_be_bytes([packet[4], packet[5]]);
-    let answers = u16::from_be_bytes([packet[6], packet[7]]);
-    let mut offset = 12;
-    for _ in 0..questions {
-        offset = skip_dns_name(packet, offset).ok_or_else(malformed)?;
-        offset = offset
-            .checked_add(4)
-            .filter(|&n| n <= packet.len())
-            .ok_or_else(malformed)?;
+    let mut cursor = 12;
+    let mut owner = dns_name(packet, &mut cursor).ok_or_else(malformed)?;
+    if packet.get(cursor..cursor + 4) != Some(&[0, 1, 0, 1]) {
+        return Err(malformed());
     }
-    for _ in 0..answers {
-        offset = skip_dns_name(packet, offset).ok_or_else(malformed)?;
-        let header = packet.get(offset..offset + 10).ok_or_else(malformed)?;
+    cursor += 4;
+    match packet[3] & 0xf {
+        0 => {}
+        3 => return Err(NetError::Dns(NXDOMAIN.into())),
+        code => return Err(NetError::Dns(format!("DNS error RCODE {code}"))),
+    }
+    let mut aliases = HashMap::new();
+    let mut addresses = Vec::new();
+    for _ in 0..u16::from_be_bytes([packet[6], packet[7]]) {
+        let name = dns_name(packet, &mut cursor).ok_or_else(malformed)?;
+        let header = packet.get(cursor..cursor + 10).ok_or_else(malformed)?;
         let kind = u16::from_be_bytes([header[0], header[1]]);
         let class = u16::from_be_bytes([header[2], header[3]]);
+        let ttl = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
         let len = u16::from_be_bytes([header[8], header[9]]) as usize;
-        offset += 10;
-        let data = packet.get(offset..offset + len).ok_or_else(malformed)?;
-        if kind == 1 && class == 1 && len == 4 {
-            return Ok((
-                Ipv4Addr::new(data[0], data[1], data[2], data[3]),
-                u32::from_be_bytes([header[4], header[5], header[6], header[7]]),
-            ));
+        cursor += 10;
+        let end = cursor + len;
+        let data = packet.get(cursor..end).ok_or_else(malformed)?;
+        if kind == 1 && class == 1 {
+            let octets: [u8; 4] = data.try_into().map_err(|_| malformed())?;
+            addresses.push((name, IpAddr::from(octets), ttl));
+        } else if kind == 5 && class == 1 {
+            let alias = dns_name(packet, &mut cursor).ok_or_else(malformed)?;
+            if cursor != end || aliases.insert(name, (alias, ttl)).is_some() {
+                return Err(malformed());
+            }
         }
-        offset += len;
+        cursor = end;
     }
-    Err(NetError::Dns("DNS response has no IPv4 A answer".into()))
+    let mut min_ttl = u32::MAX;
+    let mut ips = Vec::new();
+    for _ in 0..=aliases.len() {
+        if let Some((next, ttl)) = aliases.get(&owner) {
+            owner = next.clone();
+            min_ttl = min_ttl.min(*ttl);
+        } else {
+            for (name, ip, ttl) in addresses {
+                if name == owner {
+                    min_ttl = min_ttl.min(ttl);
+                    if !ips.contains(&ip) && ips.len() < 8 {
+                        ips.push(ip);
+                    }
+                }
+            }
+            return if ips.is_empty() {
+                Err(NetError::Dns(NO_A.into()))
+            } else {
+                Ok((ips, min_ttl))
+            };
+        }
+    }
+    Err(malformed())
 }
 
 #[cfg(test)]
@@ -466,9 +589,13 @@ mod tests {
     #[test]
     fn cache_evicts_earliest_expiry_at_capacity() {
         let mut state = ResolverState::default();
-        state.cache_answer("first".into(), Ipv4Addr::LOCALHOST, 30);
+        state.cache_answer("first".into(), vec![IpAddr::V4(Ipv4Addr::LOCALHOST)], 30);
         for i in 0..CACHE_CAPACITY {
-            state.cache_answer(format!("{i}.test"), Ipv4Addr::LOCALHOST, 600);
+            state.cache_answer(
+                format!("{i}.test"),
+                vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                600,
+            );
         }
         assert_eq!(state.cache.len(), CACHE_CAPACITY);
         assert!(!state.cache.contains_key("first"));
@@ -716,7 +843,7 @@ mod tests {
                 "invalidate.example"
             };
             let old = Arc::clone(&resolver);
-            let old = tokio::spawn(async move { old.resolve(host).await.unwrap() });
+            let old = tokio::spawn(async move { old.resolve(host).await });
             let (old_query, old_from) = receive(&mut server).await;
 
             if replace_upstreams {
@@ -734,11 +861,12 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(new.await.unwrap(), IpAddr::from([192, 0, 2, 6]));
-            server
+            // The resolver can already have closed the old socket. Either way
+            // the old caller must fail and cannot publish a stale answer.
+            let _ = server
                 .send_to(&answer(&old_query, 60, [192, 0, 2, 5]), old_from)
-                .await
-                .unwrap();
-            assert_eq!(old.await.unwrap(), IpAddr::from([192, 0, 2, 5]));
+                .await;
+            assert!(matches!(old.await.unwrap(), Err(NetError::Dns(_))));
             assert_eq!(
                 resolver.resolve(host).await.unwrap(),
                 IpAddr::from([192, 0, 2, 6])
@@ -790,7 +918,7 @@ mod tests {
 
     #[tokio::test]
     async fn falls_back_after_unreachable_upstream_and_clamps_ttl() {
-        for (ttl, expected) in [(0, 30), (3600, 600)] {
+        for (ttl, expected) in [(0, 0), (6, 6), (3600, 600)] {
             let transport: Arc<dyn Transport> = Arc::new(MockTransport::new());
             let calls = upstream(&transport, "192.0.2.53:53", ttl).await;
             let resolver = DirectDnsResolver::new(
@@ -804,6 +932,10 @@ mod tests {
             resolver.resolve("proxy.example").await.unwrap();
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             let state = resolver.state.lock().unwrap();
+            if ttl == 0 {
+                assert!(state.cache.is_empty());
+                continue;
+            }
             let expires = state.cache.get("proxy.example").unwrap().expires_at;
             assert!(expires > Instant::now() + Duration::from_secs(expected - 1));
             assert!(expires <= Instant::now() + Duration::from_secs(expected));
@@ -834,6 +966,131 @@ mod tests {
                 matches!(resolver.resolve(host).await, Err(NetError::Dns(_))),
                 "{host}"
             );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn negative_answers_do_not_wait_for_a_silent_server() {
+        for code in [0, 3] {
+            let transport: Arc<dyn Transport> = Arc::new(MockTransport::new());
+            let servers: Vec<SocketAddr> = vec![
+                "192.0.2.55:53".parse().unwrap(),
+                "192.0.2.56:53".parse().unwrap(),
+            ];
+            let mut negative = transport
+                .bind_udp(Endpoint::direct(servers[0]))
+                .await
+                .unwrap();
+            let _silent = transport
+                .bind_udp(Endpoint::direct(servers[1]))
+                .await
+                .unwrap();
+            let resolver = DirectDnsResolver::new(transport, servers, DEFAULT_TIMEOUT);
+            let start = Instant::now();
+            let (result, ()) = tokio::join!(resolver.resolve("gone.example"), async {
+                let (mut query, from) = receive(&mut negative).await;
+                query[2] = 0x81;
+                query[3] = 0x80 | code;
+                if code == 0 {
+                    query[7] = 1;
+                    // CNAME to example, no A
+                    query.extend_from_slice(&[0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 30, 0, 2, 0xc0, 17]);
+                }
+                negative.send_to(&query, from).await.unwrap();
+            });
+            let Err(NetError::Dns(reason)) = result else {
+                panic!("expected negative answer")
+            };
+            assert_eq!(reason, if code == 3 { NXDOMAIN } else { NO_A });
+            assert!(start.elapsed() <= Duration::from_millis(260));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_valid_negative_survives_short_or_expiring_dns_budgets() {
+        for (total, delay, fallback) in [(100, 10, false), (3000, 2900, false), (3000, 1950, true)]
+        {
+            let transport: Arc<dyn Transport> = Arc::new(MockTransport::new());
+            let servers: Vec<SocketAddr> = ["192.0.2.55:53", "192.0.2.56:53", "192.0.2.57:53"]
+                .into_iter()
+                .map(|s| s.parse().unwrap())
+                .collect();
+            let mut first = transport
+                .bind_udp(Endpoint::direct(servers[0]))
+                .await
+                .unwrap();
+            let _silent = transport
+                .bind_udp(Endpoint::direct(servers[1]))
+                .await
+                .unwrap();
+            let _silent_fallback = transport
+                .bind_udp(Endpoint::direct(servers[2]))
+                .await
+                .unwrap();
+            let budget = Duration::from_millis(total);
+            let mut resolver = DirectDnsResolver::new(transport, servers[..2].to_vec(), budget);
+            if fallback {
+                resolver = resolver.with_fallback_upstreams(vec![servers[2]]);
+            }
+            let start = Instant::now();
+            let (result, ()) = tokio::join!(resolver.resolve("absent.example"), async {
+                let (mut query, from) = receive(&mut first).await;
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                query[2] = 0x81;
+                query[3] = 0x83;
+                first.send_to(&query, from).await.unwrap();
+            });
+            assert!(
+                matches!(&result,Err(e) if is_negative(e)),
+                "{total}/{delay}: {result:?}"
+            );
+            assert!(start.elapsed() <= budget + Duration::from_millis(1));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn multiple_answers_share_shortest_ttl_and_expire() {
+        let transport: Arc<dyn Transport> = Arc::new(MockTransport::new());
+        let server: SocketAddr = "192.0.2.55:53".parse().unwrap();
+        let mut socket = transport.bind_udp(Endpoint::direct(server)).await.unwrap();
+        let resolver = DirectDnsResolver::new(transport, vec![server], DEFAULT_TIMEOUT);
+        for x in [1, 10] {
+            let (result, ()) = tokio::join!(resolver.resolve_all("cdn.example"), async {
+                let (q, from) = receive(&mut socket).await;
+                let mut response = answer(&q, 45, [192, 0, 2, x]);
+                response[7] = 2;
+                response.extend_from_slice(&[
+                    0xc0,
+                    12,
+                    0,
+                    1,
+                    0,
+                    1,
+                    0,
+                    0,
+                    0,
+                    6,
+                    0,
+                    4,
+                    192,
+                    0,
+                    2,
+                    x + 1,
+                ]);
+                socket.send_to(&response, from).await.unwrap();
+            });
+            assert_eq!(
+                result.unwrap(),
+                [
+                    IpAddr::from([192, 0, 2, x]),
+                    IpAddr::from([192, 0, 2, x + 1])
+                ]
+            );
+            assert_eq!(
+                resolver.resolve("cdn.example").await.unwrap(),
+                IpAddr::from([192, 0, 2, x])
+            );
+            tokio::time::advance(Duration::from_secs(6)).await;
         }
     }
 

@@ -8,6 +8,16 @@ use crate::BoxFuture;
 /// 代理服务端域名解析接缝；实现必须绕过 TUN 与 fake-ip。
 pub trait HostResolver: Send + Sync {
     fn resolve<'a>(&'a self, host: &'a str) -> BoxFuture<'a, NetResult<IpAddr>>;
+
+    /// Candidate addresses from the same lookup and policy. Single-address
+    /// resolvers retain their previous behaviour.
+    fn resolve_all<'a>(&'a self, host: &'a str) -> BoxFuture<'a, NetResult<Vec<IpAddr>>> {
+        Box::pin(async move { self.resolve(host).await.map(|ip| vec![ip]) })
+    }
+
+    fn generation(&self) -> u64 {
+        0
+    }
 }
 
 /// 不访问网络的固定解析表，供测试注入。
