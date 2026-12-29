@@ -175,6 +175,43 @@ pub fn parse_scutil_dns_ipv4(output: &str) -> Vec<SocketAddr> {
     servers
 }
 
+/// Look up only the DNS settings attributable to this interface. A global
+/// scutil dump also contains VPN resolvers and cannot establish that association.
+#[cfg(target_os = "macos")]
+pub fn interface_dns(device: &str, service: &str) -> Result<Vec<SocketAddr>, PlatformError> {
+    let mut values = snapshot_service_dns(service)?;
+    if values == [IpAddr::from([198, 18, 0, 1])] {
+        values = read_snapshot(std::path::Path::new(DNS_STATE), 0)?
+            .filter(|(name, _)| name == service)
+            .ok_or_else(|| PlatformError::Plan("cannot establish original DNS service".into()))?
+            .1;
+    }
+    if values.is_empty() {
+        if let Ok(dhcp) =
+            run_network_command("ipconfig", &["getoption", device, "domain_name_server"])
+        {
+            values = dhcp
+                .split(|c: char| c.is_whitespace() || c == ',')
+                .filter_map(|v| v.parse().ok())
+                .collect();
+        }
+    }
+    Ok(values
+        .into_iter()
+        .filter_map(|ip| match ip {
+            IpAddr::V4(v)
+                if !v.is_loopback()
+                    && !v.is_unspecified()
+                    && !v.is_multicast()
+                    && !(v.octets()[0] == 198 && v.octets()[1] & 0xfe == 18) =>
+            {
+                Some(SocketAddr::new(ip, 53))
+            }
+            _ => None,
+        })
+        .collect())
+}
+
 /// 读取当前 macOS 物理网卡的真实 IPv4 上游 DNS（自动过滤回环与 `198.18.0.0/15`）。
 pub fn physical_dns_upstreams() -> Vec<SocketAddr> {
     run_network_command("scutil", &["--dns"])
@@ -193,9 +230,10 @@ pub fn resolve_dns_service(
     }
     if let Some(dev) = physical_dev {
         let output = run_network_command("networksetup", &["-listnetworkserviceorder"])?;
-        if let Some(service) = crate::netmon::parse_network_service_for_device(&output, dev) {
-            return Ok(service);
-        }
+        // A newly selected wired adapter may not yet have a network service.
+        // Never install takeover DNS on the unrelated Wi-Fi service in that gap.
+        return crate::netmon::parse_network_service_for_device(&output, dev)
+            .ok_or_else(|| PlatformError::Plan(format!("no active DNS service for {dev}")));
     }
     Ok(DEFAULT_SERVICE.to_owned())
 }
@@ -300,10 +338,21 @@ fn read_snapshot(
 /// Other settings may have been changed independently since the crash.
 #[cfg(target_os = "macos")]
 pub fn cleanup_stale_fake_dns(fake_dns_ip: IpAddr) -> Result<Option<String>, PlatformError> {
+    cleanup_stale_fake_dns_for(fake_dns_ip, None)
+}
+
+/// A desktop takeover journal identifies the service that owns this snapshot.
+/// Only legacy standalone snapshots may be recovered without an expected owner.
+#[cfg(target_os = "macos")]
+pub fn cleanup_stale_fake_dns_for(
+    fake_dns_ip: IpAddr,
+    expected_service: Option<&str>,
+) -> Result<Option<String>, PlatformError> {
     recover_snapshot(
         std::path::Path::new(DNS_STATE),
         0,
         fake_dns_ip,
+        expected_service,
         snapshot_service_dns,
         &mut SystemRunner,
     )
@@ -314,12 +363,18 @@ fn recover_snapshot(
     path: &std::path::Path,
     owner: u32,
     fake_dns_ip: IpAddr,
+    expected_service: Option<&str>,
     mut snapshot: impl FnMut(&str) -> Result<Vec<IpAddr>, PlatformError>,
     runner: &mut dyn CommandRunner,
 ) -> Result<Option<String>, PlatformError> {
     let Some((service, previous)) = read_snapshot(path, owner)? else {
         return Ok(None);
     };
+    if expected_service.is_some_and(|name| name != service) {
+        return Err(PlatformError::Plan(
+            "DNS snapshot belongs to another service".into(),
+        ));
+    }
     let current = snapshot(&service)?;
     if current.contains(&fake_dns_ip) {
         if current != [fake_dns_ip] {
@@ -400,6 +455,18 @@ Wi-Fi
             &path,
             owner,
             fake,
+            Some("Wi-Fi"),
+            |_| panic!("another service must not be touched"),
+            &mut runner
+        )
+        .is_err());
+        assert!(path.exists());
+        assert!(runner.executed().is_empty());
+        assert!(recover_snapshot(
+            &path,
+            owner,
+            fake,
+            None,
             |_| Err(PlatformError::Plan("DNS query timed out".into())),
             &mut runner
         )
@@ -409,13 +476,16 @@ Wi-Fi
             assert_eq!(service, "USB LAN");
             Ok(vec![fake])
         };
-        assert!(recover_snapshot(&path, owner, fake, current, &mut runner).is_err());
+        assert!(
+            recover_snapshot(&path, owner, fake, Some("USB LAN"), current, &mut runner).is_err()
+        );
         assert_eq!(read_snapshot(&path, owner).unwrap().unwrap().1, original);
         assert_eq!(
             recover_snapshot(
                 &path,
                 owner,
                 fake,
+                None,
                 {
                     let mut reads = [vec![fake], original.to_vec()].into_iter();
                     move |_| Ok(reads.next().unwrap())
@@ -435,6 +505,7 @@ Wi-Fi
             &path,
             owner,
             fake,
+            None,
             |_| panic!("no saved service"),
             &mut runner
         )
@@ -456,6 +527,7 @@ Wi-Fi
             &path,
             owner,
             fake,
+            None,
             {
                 let mut reads = [vec![fake], Vec::new()].into_iter();
                 move |_| Ok(reads.next().unwrap())
@@ -470,6 +542,7 @@ Wi-Fi
             &path,
             owner,
             fake,
+            None,
             |_| Ok(vec![ip("192.0.2.53")]),
             &mut runner,
         )

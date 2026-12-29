@@ -740,9 +740,11 @@ pub fn find_interface_index_by_ipv4(target: std::net::Ipv4Addr) -> Option<std::n
     }
     #[cfg(target_os = "macos")]
     {
-        let text = crate::macos::route::run_network_command("ifconfig", &[]).ok()?;
-        let name = find_ifconfig_interface_by_ipv4(&text, target)?;
-        std::num::NonZeroU32::new(interface_index(&name))
+        let mut matches = active_ipv4_interfaces()
+            .into_iter()
+            .filter(|(_, _, ip)| *ip == target);
+        let (_, idx, _) = matches.next()?;
+        matches.next().is_none().then_some(idx)
     }
     #[cfg(target_os = "linux")]
     {
@@ -778,6 +780,52 @@ pub fn parse_ip_addr_ipv4(output: &str, target: std::net::Ipv4Addr) -> Option<St
         }
     }
     None
+}
+
+/// Active interfaces with an assigned IPv4 address. No subprocess or route
+/// lookup is needed to check whether a just-started tunnel owns its VIP.
+#[cfg(target_os = "macos")]
+pub fn active_ipv4_interfaces() -> Vec<(String, std::num::NonZeroU32, std::net::Ipv4Addr)> {
+    let mut out = Vec::new();
+    let mut head = std::ptr::null_mut();
+    // SAFETY: getifaddrs owns a list of valid records up to freeifaddrs.
+    // Only read complete AF_INET records and copy all data before freeing it.
+    unsafe {
+        if libc::getifaddrs(&mut head) != 0 {
+            return out;
+        }
+        let mut next = head;
+        while let Some(row) = next.as_ref() {
+            next = row.ifa_next;
+            if row.ifa_name.is_null()
+                || row.ifa_addr.is_null()
+                || row.ifa_flags & libc::IFF_UP as u32 == 0
+                || row.ifa_flags & libc::IFF_RUNNING as u32 == 0
+                || (*row.ifa_addr).sa_family as i32 != libc::AF_INET
+                || usize::from((*row.ifa_addr).sa_len) < std::mem::size_of::<libc::sockaddr_in>()
+            {
+                continue;
+            }
+            let ip = (*row.ifa_addr.cast::<libc::sockaddr_in>())
+                .sin_addr
+                .s_addr
+                .to_ne_bytes()
+                .into();
+            if let Some(idx) = std::num::NonZeroU32::new(libc::if_nametoindex(row.ifa_name)) {
+                out.push((
+                    std::ffi::CStr::from_ptr(row.ifa_name)
+                        .to_string_lossy()
+                        .into_owned(),
+                    idx,
+                    ip,
+                ));
+            }
+        }
+        if !head.is_null() {
+            libc::freeifaddrs(head);
+        }
+    }
+    out
 }
 
 /// 解析 Linux `/proc/net/route` 中的默认 IPv4 路由，返回 `(interface_name, gateway_ipv4)`。
@@ -851,25 +899,6 @@ pub fn probe_linux_dns_upstreams() -> Vec<std::net::SocketAddr> {
     std::fs::read_to_string("/etc/resolv.conf")
         .map(|content| parse_resolv_conf_nameservers(&content))
         .unwrap_or_default()
-}
-
-#[cfg(target_os = "macos")]
-fn find_ifconfig_interface_by_ipv4(output: &str, target: std::net::Ipv4Addr) -> Option<String> {
-    let target_str = target.to_string();
-    let mut current: Option<&str> = None;
-    for line in output.lines() {
-        if !line.starts_with(char::is_whitespace) {
-            current = line.split(':').next().map(str::trim);
-            continue;
-        }
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("inet ") {
-            if rest.split_whitespace().next() == Some(target_str.as_str()) {
-                return current.map(str::to_owned);
-            }
-        }
-    }
-    None
 }
 
 /// 接口名 → 接口索引。

@@ -46,6 +46,8 @@ pub use macos::{
     parse_scutil_dns_ipv4, utun_address_pair, DnsPlan, RouteKind, RoutePlan, RouteSpec,
     TakeoverPlan, TunDevice, CAPTURE_ROUTE_A, CAPTURE_ROUTE_B, DEFAULT_SERVICE,
 };
+#[cfg(target_os = "macos")]
+pub use netmon::active_ipv4_interfaces;
 pub use netmon::{
     find_interface_index_by_ipv4, kind_for_port_label, parse_default_route_interface,
     parse_hardware_ports, parse_ifconfig_inet, parse_network_service_for_device,

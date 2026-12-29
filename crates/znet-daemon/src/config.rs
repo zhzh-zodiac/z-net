@@ -175,13 +175,22 @@ impl ConfigFileLock {
     }
 
     pub fn save_atomic(&self, config: &ZnetConfig) -> NetResult<()> {
+        self.save_checked(config, None)
+    }
+
+    pub(crate) fn save_checked(
+        &self,
+        config: &ZnetConfig,
+        expected: Option<&[u8]>,
+    ) -> NetResult<()> {
         let text = toml::to_string_pretty(config)
             .map_err(|err| NetError::Config(format!("cannot serialize config: {err}")))?;
-        write_text_atomic_mode(
+        write_checked(
             &self.path,
             &text,
             !config.daemon.remote_control.is_default()
                 || !config.daemon.mobile_gateway.is_default(),
+            expected,
         )
     }
 }
@@ -199,7 +208,19 @@ impl Drop for ConfigFileLock {
 ///
 /// Windows 上自动添加 UTF-8 BOM，避免 PowerShell 5.1 或旧版记事本将无 BOM UTF-8
 /// 误判为系统默认 GBK（CP936）导致再次保存时中文乱码。
+pub fn write_private_state(path: &Path, text: &str) -> NetResult<()> {
+    write_text_atomic_mode(path, text, true)
+}
+
 fn write_text_atomic_mode(path: &Path, text: &str, force_private_mode: bool) -> NetResult<()> {
+    write_checked(path, text, force_private_mode, None)
+}
+fn write_checked(
+    path: &Path,
+    text: &str,
+    force_private_mode: bool,
+    expected: Option<&[u8]>,
+) -> NetResult<()> {
     use std::io::Write;
     let directory = path
         .parent()
@@ -220,10 +241,12 @@ fn write_text_atomic_mode(path: &Path, text: &str, force_private_mode: bool) -> 
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         #[cfg(windows)]
-        if force_private_mode {
-            // Block other handles until the private ACL is in place.
-            std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
-        }
+        let file = if force_private_mode {
+            znet_platform::windows::create_private_file(&temporary)
+        } else {
+            options.write(true).create_new(true).open(&temporary)
+        };
+        #[cfg(not(windows))]
         let file = options.write(true).create_new(true).open(&temporary);
         let mut file = match file {
             Ok(file) => file,
@@ -253,29 +276,15 @@ fn write_text_atomic_mode(path: &Path, text: &str, force_private_mode: bool) -> 
         }
         let result = (|| -> std::io::Result<()> {
             #[cfg(windows)]
-            if force_private_mode {
-                // Remove inherited access before writing any configuration bytes.
-                let status = std::process::Command::new("powershell.exe")
-                    .args(["-NoProfile", "-NonInteractive", "-Command",
-                        r#"$ErrorActionPreference='Stop'
-                        $acl = New-Object System.Security.AccessControl.FileSecurity
-                        $acl.SetAccessRuleProtection($true,$false)
-                        $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-                        $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','Allow'))
-                        [System.IO.File]::SetAccessControl($env:ZNET_TEMP_CONFIG,$acl)"#])
-                    .env_clear()
-                    .env("SystemRoot", std::env::var_os("SystemRoot").unwrap_or_default())
-                    .env("ZNET_TEMP_CONFIG", temporary.canonicalize()?)
-                    .status()?;
-                if !status.success() {
-                    return Err(std::io::Error::other("cannot restrict config ACL"));
-                }
-            }
-            #[cfg(windows)]
             file.write_all(b"\xEF\xBB\xBF")?;
             file.write_all(body.as_bytes())?;
             file.sync_all()?;
             drop(file);
+            if let Some(old) = expected {
+                if std::fs::read(path)? != old {
+                    return Err(std::io::Error::other("配置已变化，请重新比较"));
+                }
+            }
             std::fs::rename(&temporary, path)?;
             if let Ok(directory_file) = std::fs::File::open(directory) {
                 let _ = directory_file.sync_all();

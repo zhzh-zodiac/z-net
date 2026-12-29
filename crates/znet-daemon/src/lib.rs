@@ -18,6 +18,7 @@ pub mod logging;
 pub use server::mobile_gateway;
 pub use znet_metrics as metrics;
 pub mod pipeline;
+pub mod private_state;
 pub mod runtime;
 pub mod server;
 pub mod sharing;

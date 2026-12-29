@@ -33,8 +33,8 @@ pub use route::{parse_windows_route_prefixes, windows_gateway_bypass_pair, Windo
 pub use network::bind_unicast_if;
 #[cfg(target_os = "windows")]
 pub use network::{
-    find_interface_index_by_ipv4, probe_adapter_ipv4_dns, probe_adapter_snapshot,
-    SystemInterfaceSource,
+    find_interface_index_by_ipv4, is_active_tunnel, physical_adapters, probe_adapter_ipv4_dns,
+    probe_adapter_snapshot, PhysicalAdapter, SystemInterfaceSource,
 };
 #[cfg(target_os = "windows")]
 pub use process::{owns_tcp_listener, SystemIpHelper};
@@ -42,6 +42,11 @@ pub use process::{owns_tcp_listener, SystemIpHelper};
 pub use service::{daemon_instance, report_daemon_ready, run_windows_service};
 #[cfg(target_os = "windows")]
 pub use wintun::{WintunAdapter, WintunSession};
+
+#[cfg(windows)]
+mod private_file;
+#[cfg(windows)]
+pub use private_file::{create_private_file, open_private_file};
 
 #[cfg(windows)]
 mod private_dir;

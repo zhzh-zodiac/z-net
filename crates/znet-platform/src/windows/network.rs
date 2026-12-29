@@ -95,16 +95,48 @@ pub struct AdapterInfo {
     pub up: bool,
 }
 
-pub fn select_best_physical_interface(routes: &[InterfaceRoute], adapters: &[AdapterInfo]) -> Option<u32> {
-    const VIRTUAL: &[&str] = &["wintun","tap","wireguard","clash","mihomo","tailscale","zerotier","easytier","et0","hyper-v","vethernet","vmware","virtualbox","wsl","sangfor","atrust"];
+pub fn select_best_physical_interface(
+    routes: &[InterfaceRoute],
+    adapters: &[AdapterInfo],
+) -> Option<u32> {
+    const VIRTUAL: &[&str] = &[
+        "wintun",
+        "tap",
+        "wireguard",
+        "clash",
+        "mihomo",
+        "tailscale",
+        "zerotier",
+        "easytier",
+        "hyper-v",
+        "vethernet",
+        "vmware",
+        "virtualbox",
+        "wsl",
+        "sangfor",
+        "atrust",
+    ];
     let mut candidates = adapters.iter().filter_map(|a| {
-        let name = format!("{} {}",a.alias,a.description).to_lowercase();
-        if !a.up || a.index == 0 || a.if_type == 24 || name.contains("loopback") || name.contains("znet0") { return None; }
-        let metric = routes.iter().filter(|r| r.default && r.index == a.index).map(|r| r.metric).min()?;
-        let virtual_nic = a.if_type == 131 || VIRTUAL.iter().any(|kind| name.contains(kind));
-        Some((virtual_nic,metric,a.index))
+        let name = format!("{} {}", a.alias, a.description).to_lowercase();
+        if !a.up
+            || a.index == 0
+            || a.if_type == 24
+            || name.contains("loopback")
+            || name.contains("znet0")
+        {
+            return None;
+        }
+        let metric = routes
+            .iter()
+            .filter(|r| r.default && r.index == a.index)
+            .map(|r| r.metric)
+            .min()?;
+        let virtual_nic = a.if_type == 131
+            || a.alias.eq_ignore_ascii_case("et0")
+            || VIRTUAL.iter().any(|kind| name.contains(kind));
+        (!virtual_nic).then_some((metric, a.index))
     });
-    candidates.by_ref().min().map(|(_,_,index)| index)
+    candidates.by_ref().min().map(|(_, index)| index)
 }
 
 fn decode_routes(bytes: &[u8]) -> Result<Vec<InterfaceRoute>, PlatformError> {
@@ -248,16 +280,32 @@ mod tests {
 
     #[test]
     fn physical_default_beats_virtual_and_excludes_self_even_in_fallback() {
-        let mut adapters:Vec<_> = ["znet0","Loopback","Clash","Ethernet","Wi-Fi"].iter().enumerate().map(|(i,name)|
-            AdapterInfo { index:i as u32+1,alias:name.to_string(),description:String::new(),if_type:6,up:true }).collect();
-        let routes:Vec<_> = adapters.iter().map(|a| InterfaceRoute {index:a.index, metric:a.index, default:true}).collect();
-        assert_eq!(select_best_physical_interface(&routes,&adapters),Some(4));
-        adapters[3].up=false;
-        assert_eq!(select_best_physical_interface(&routes,&adapters),Some(5));
-        adapters[4].up=false;
-        assert_eq!(select_best_physical_interface(&routes,&adapters),Some(3));
-        adapters[2].up=false;
-        assert_eq!(select_best_physical_interface(&routes,&adapters),None);
+        let mut adapters: Vec<_> = ["znet0", "Loopback", "Clash", "Ethernet", "Wi-Fi"]
+            .iter()
+            .enumerate()
+            .map(|(i, name)| AdapterInfo {
+                index: i as u32 + 1,
+                alias: name.to_string(),
+                description: String::new(),
+                if_type: 6,
+                up: true,
+            })
+            .collect();
+        let routes: Vec<_> = adapters
+            .iter()
+            .map(|a| InterfaceRoute {
+                index: a.index,
+                metric: a.index,
+                default: true,
+            })
+            .collect();
+        assert_eq!(select_best_physical_interface(&routes, &adapters), Some(4));
+        adapters[3].up = false;
+        assert_eq!(select_best_physical_interface(&routes, &adapters), Some(5));
+        adapters[4].up = false;
+        assert_eq!(select_best_physical_interface(&routes, &adapters), None);
+        adapters[2].up = false;
+        assert_eq!(select_best_physical_interface(&routes, &adapters), None);
     }
     #[test]
     fn default_route_ignores_capture_halves() {
@@ -364,7 +412,53 @@ pub fn ipv4_mask_from_prefix(prefix: u8) -> std::net::Ipv4Addr {
 }
 
 #[cfg(target_os = "windows")]
+#[derive(Debug)]
+pub struct PhysicalAdapter {
+    pub id: String,
+    pub label: String,
+    pub index: u32,
+    pub address: std::net::Ipv4Addr,
+    pub gateway: Option<std::net::Ipv4Addr>,
+    pub dns: Vec<std::net::IpAddr>,
+}
+
+#[cfg(windows)]
+pub fn physical_adapters() -> Result<Vec<PhysicalAdapter>, PlatformError> {
+    let mut all = Vec::new();
+    adapter_inventory(None, &mut all)?;
+    Ok(all)
+}
+
+#[cfg(windows)]
 pub fn probe_adapter_snapshot(index: u32) -> Result<WindowsAdapterSnapshot, PlatformError> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GetIfEntry2, MIB_IF_ROW2};
+    if let Some(snapshot) = adapter_inventory(Some(index), &mut Vec::new())? {
+        return Ok(snapshot);
+    }
+    // 新建 Wintun 适配器刚打开时可能尚未出现在 GetAdaptersAddresses 中，
+    // 退回 GetIfEntry2 读 MTU，若仍未就绪则使用安全默认值（1500 / 无旧 IP / 无旧 DNS）。
+    let mut row = MIB_IF_ROW2 {
+        InterfaceIndex: index,
+        ..Default::default()
+    };
+    // SAFETY: `row` is a properly zero-initialized Win32 MIB_IF_ROW2 struct.
+    let mtu = if unsafe { GetIfEntry2(&mut row) } == 0 && row.Mtu > 0 && row.Mtu != u32::MAX {
+        row.Mtu
+    } else {
+        1500
+    };
+    Ok(WindowsAdapterSnapshot {
+        address: None,
+        mtu,
+        dns_servers: Vec::new(),
+    })
+}
+
+#[cfg(windows)]
+fn adapter_inventory(
+    target: Option<u32>,
+    all: &mut Vec<PhysicalAdapter>,
+) -> Result<Option<WindowsAdapterSnapshot>, PlatformError> {
     use std::net::{IpAddr, Ipv4Addr};
     use windows_sys::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
     use windows_sys::Win32::NetworkManagement::IpHelper::{
@@ -388,7 +482,10 @@ pub fn probe_adapter_snapshot(index: u32) -> Result<WindowsAdapterSnapshot, Plat
             unsafe { sin.sin_addr.S_un.S_addr }.to_ne_bytes(),
         ))
     };
-    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_FRIENDLY_NAME;
+    let flags = windows_sys::Win32::NetworkManagement::IpHelper::GAA_FLAG_INCLUDE_GATEWAYS
+        | GAA_FLAG_SKIP_ANYCAST
+        | GAA_FLAG_SKIP_MULTICAST
+        | GAA_FLAG_SKIP_FRIENDLY_NAME;
     let mut size: u32 = 16 * 1024;
     const {
         assert!(std::mem::align_of::<IP_ADAPTER_ADDRESSES_LH>() <= std::mem::align_of::<u64>());
@@ -423,7 +520,7 @@ pub fn probe_adapter_snapshot(index: u32) -> Result<WindowsAdapterSnapshot, Plat
             let adapter = unsafe { &*ptr };
             // SAFETY: `Anonymous1.Anonymous` is the standard `Length` + `IfIndex` view.
             let if_index = unsafe { adapter.Anonymous1.Anonymous.IfIndex };
-            if if_index == index {
+            if target.is_none_or(|index| if_index == index) {
                 let mut address = None;
                 let mut unicast_ptr = adapter.FirstUnicastAddress;
                 while !unicast_ptr.is_null() {
@@ -452,33 +549,41 @@ pub fn probe_adapter_snapshot(index: u32) -> Result<WindowsAdapterSnapshot, Plat
                 } else {
                     adapter.Mtu
                 };
-                return Ok(WindowsAdapterSnapshot {
-                    address,
-                    mtu,
-                    dns_servers,
-                });
+                if target.is_some() {
+                    return Ok(Some(WindowsAdapterSnapshot {
+                        address,
+                        mtu,
+                        dns_servers,
+                    }));
+                }
+                let mut row = MIB_IF_ROW2 {
+                    InterfaceIndex: if_index,
+                    ..Default::default()
+                };
+                // SAFETY: IP Helper fills an initialized MIB_IF_ROW2 for the supplied index.
+                if let Some((address,_)) = address.filter(|_| unsafe {GetIfEntry2(&mut row)} == 0
+                    && row.OperStatus==1 && matches!(row.Type,6|71|243|244)
+                    && row.InterfaceAndOperStatusFlags._bitfield & 1 != 0) {
+                    let guid = row.InterfaceGuid;
+                    let id = format!("win:{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                        guid.data1,guid.data2,guid.data3,guid.data4[0],guid.data4[1],guid.data4[2],
+                        guid.data4[3],guid.data4[4],guid.data4[5],guid.data4[6],guid.data4[7]);
+                    let label = String::from_utf16_lossy(&row.Alias[..row.Alias.iter().position(|&x|x==0).unwrap_or(row.Alias.len())]);
+                    // SAFETY: FirstGatewayAddress points into the live GAA result buffer.
+                    let gateway = unsafe {adapter.FirstGatewayAddress.as_ref()}.and_then(|gw| ipv4(&gw.Address));
+                    if id != "win:00000000-0000-0000-0000-000000000000" {
+                        all.push(PhysicalAdapter{id,label,index:if_index,address,gateway,dns:dns_servers});
+                    }
+                }
             }
             ptr = adapter.Next;
         }
     }
 
-    // 新建 Wintun 适配器刚打开时可能尚未出现在 GetAdaptersAddresses 中，
-    // 退回 GetIfEntry2 读 MTU，若仍未就绪则使用安全默认值（1500 / 无旧 IP / 无旧 DNS）。
-    let mut row = MIB_IF_ROW2 {
-        InterfaceIndex: index,
-        ..Default::default()
-    };
-    // SAFETY: `row` is a properly zero-initialized Win32 MIB_IF_ROW2 struct.
-    let mtu = if unsafe { GetIfEntry2(&mut row) } == 0 && row.Mtu > 0 && row.Mtu != u32::MAX {
-        row.Mtu
-    } else {
-        1500
-    };
-    Ok(WindowsAdapterSnapshot {
-        address: None,
-        mtu,
-        dns_servers: Vec::new(),
-    })
+    if !succeeded && target.is_none() {
+        return Err(PlatformError::Plan("GetAdaptersAddresses failed".into()));
+    }
+    Ok(None)
 }
 
 #[cfg(target_os = "windows")]
@@ -497,6 +602,27 @@ pub fn probe_adapter_ipv4_dns(index: u32) -> Vec<std::net::Ipv4Addr> {
 }
 
 #[cfg(target_os = "windows")]
+pub fn is_active_tunnel(index: u32) -> bool {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GetIfEntry2, MIB_IF_ROW2};
+    let mut row = MIB_IF_ROW2 {
+        InterfaceIndex: index,
+        ..Default::default()
+    };
+    // SAFETY: The index identifies the interface. IP Helper fills the remaining fields.
+    if unsafe { GetIfEntry2(&mut row) } != 0 || row.OperStatus != 1 {
+        return false;
+    }
+    let description = String::from_utf16_lossy(&row.Description).to_ascii_lowercase();
+    // Wintun reports IF_TYPE_PROP_VIRTUAL (53). Exclude the proxy adapter.
+    let alias = String::from_utf16_lossy(&row.Alias).to_ascii_lowercase();
+    row.Type == 53
+        && (description.contains("wintun")
+            || description.contains("easytier")
+            || alias.contains("easytier"))
+        && !alias.starts_with("znet")
+}
+
+#[cfg(windows)]
 pub fn find_interface_index_by_ipv4(target: std::net::Ipv4Addr) -> Option<std::num::NonZeroU32> {
     use windows_sys::Win32::NetworkManagement::IpHelper::{GetIpAddrTable, MIB_IPADDRROW_XP};
     let buf = read_ip_table(|ptr, size| {
@@ -569,16 +695,37 @@ mod system {
             let mut indices:Vec<_> = routes.iter().filter(|r| r.default).map(|r|r.index).collect();
             indices.sort_unstable();
             indices.dedup();
-            let adapters: Vec<_> = indices.into_iter().filter_map(|index| {
-                let mut row = MIB_IF_ROW2 {InterfaceIndex:index,..Default::default()};
-                // SAFETY: row is a correctly sized, initialized IP Helper in/out structure.
-                if unsafe {GetIfEntry2(&mut row)} != 0 { return None; }
-                let decode = |s:&[u16]| String::from_utf16_lossy(&s[..s.iter().position(|&c|c==0).unwrap_or(s.len())]);
-                Some(AdapterInfo{index, alias:decode(&row.Alias), description:decode(&row.Description), if_type:row.Type, up:row.OperStatus==1})
-            }).collect();
-            Ok(select_best_physical_interface(&routes,&adapters).and_then(|index|
-                adapters.into_iter().find(|a|a.index==index)
-            ).map(|a|PhysicalInterface::new(a.alias,a.index,InterfaceKind::Other,None)))
+            let adapters: Vec<_> = indices
+                .into_iter()
+                .filter_map(|index| {
+                    let mut row = MIB_IF_ROW2 {
+                        InterfaceIndex: index,
+                        ..Default::default()
+                    };
+                    // SAFETY: row is a correctly sized, initialized IP Helper in/out structure.
+                    if unsafe { GetIfEntry2(&mut row) } != 0 {
+                        return None;
+                    }
+                    let decode = |s: &[u16]| {
+                        String::from_utf16_lossy(
+                            &s[..s.iter().position(|&c| c == 0).unwrap_or(s.len())],
+                        )
+                    };
+                    if row.InterfaceAndOperStatusFlags._bitfield & 1 == 0 {
+                        return None;
+                    }
+                    Some(AdapterInfo {
+                        index,
+                        alias: decode(&row.Alias),
+                        description: decode(&row.Description),
+                        if_type: row.Type,
+                        up: row.OperStatus == 1,
+                    })
+                })
+                .collect();
+            Ok(select_best_physical_interface(&routes, &adapters)
+                .and_then(|index| adapters.into_iter().find(|a| a.index == index))
+                .map(|a| PhysicalInterface::new(a.alias, a.index, InterfaceKind::Other, None)))
         }
     }
     const INTERFACE: u8 = 1;

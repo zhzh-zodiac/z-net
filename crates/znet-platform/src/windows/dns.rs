@@ -12,7 +12,7 @@ fn ps(script: String) -> SystemCommand {
     )
 }
 pub fn cleanup_managed_nrpt() -> SystemCommand {
-    ps("Get-DnsClientNrptRule | Where-Object { $_.Comment -eq 'z-net-managed' } | ForEach-Object { Remove-DnsClientNrptRule -Name $_.Name -Force }".into())
+    ps("$legacy = @(Get-DnsClientNrptRule | Where-Object { $_.Comment -eq 'z-net-managed' }); foreach ($rule in $legacy) { if (($rule.Namespace -join ',') -ne '.' -or ($rule.NameServers -join ',') -ne '198.18.0.1') { throw 'Conflicting legacy NRPT rule' }; Remove-DnsClientNrptRule -Name $rule.Name -Force; if (Get-DnsClientNrptRule | Where-Object { $_.Name -eq $rule.Name }) { throw 'Legacy NRPT removal failed' } }".into())
 }
 
 fn servers(values: &[IpAddr]) -> String {
@@ -37,6 +37,7 @@ pub struct AdapterDnsSnapshot {
 /// shared `Takeover` journal, including a previously existing NRPT rule.
 #[derive(Debug, Clone)]
 pub struct WindowsDnsPlan {
+    comment: String,
     namespace: String,
     wanted: Vec<IpAddr>,
     previous_rule: Option<Vec<IpAddr>>,
@@ -61,22 +62,31 @@ impl WindowsDnsPlan {
             ));
         }
         Ok(Self {
+            comment: "z-net-managed".into(),
             namespace,
             wanted,
             previous_rule,
             adapter,
         })
     }
+    pub fn for_session(mut self, session: &str) -> Self {
+        self.comment = format!("z-net-managed-{session}");
+        self
+    }
+    pub fn comment(&self) -> &str {
+        &self.comment
+    }
     pub fn pairs(&self) -> Vec<CommandPair> {
         let ns = quote(&self.namespace);
+        let marker = quote(&self.comment);
         let add = |values: &[IpAddr]| {
             ps(format!(
-                "Add-DnsClientNrptRule -Comment 'z-net-managed' -Namespace {ns} -NameServers {}",
+                "Add-DnsClientNrptRule -Comment {marker} -Namespace {ns} -NameServers {}",
                 servers(values)
             ))
         };
         let remove = || {
-            ps(format!("Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq 'z-net-managed' -and $_.Namespace -contains {ns} }} | ForEach-Object {{ Remove-DnsClientNrptRule -Name $_.Name -Force }}"))
+            ps(format!("Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq {marker} -and $_.Namespace -contains {ns} }} | ForEach-Object {{ Remove-DnsClientNrptRule -Name $_.Name -Force }}"))
         };
         let mut pairs = Vec::new();
         if let Some(previous) = &self.previous_rule {
@@ -86,14 +96,14 @@ impl WindowsDnsPlan {
         let index = self.adapter.interface_index;
         let set = |values: &[IpAddr]| {
             ps(format!(
-                "Set-DnsClientServerAddress -InterfaceIndex {index} -ServerAddresses {}",
+                "Get-DnsClientServerAddress -AddressFamily IPv4 -InterfaceIndex {index} | Set-DnsClientServerAddress -ServerAddresses {}",
                 servers(values)
             ))
         };
         let restore = match &self.adapter.servers {
             Some(values) => set(values),
             None => ps(format!(
-                "Set-DnsClientServerAddress -InterfaceIndex {index} -ResetServerAddresses"
+                "Get-DnsClientServerAddress -AddressFamily IPv4 -InterfaceIndex {index} | Set-DnsClientServerAddress -ResetServerAddresses"
             )),
         };
         pairs.push(CommandPair::new(set(&self.wanted), restore));
