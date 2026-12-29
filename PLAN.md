@@ -1,89 +1,165 @@
-# z-net 整体实施规划
+# z-net 整体实施计划
 
-> **状态更新（2026-12-21）**：M0–M3（macOS / Windows 桌面端、多协议订阅分流、Flutter UI）及规划外新增的 **Linux Headless 出口节点**、**跨平台在线更新（`znet-updater`）**、**组网节点测速**与**开机自启管控**均已落地，并演进为**双 TUN 解耦 + 托管官方 `easytier-core` 子进程 + 12 个 Rust crate**（现行架构以 [ARCHITECTURE.md](./ARCHITECTURE.md) 为准）。**M4（iOS 端）已暂停原“三端同构静态嵌入”路线，后续将独立重新规划 iOS 架构方案。**
+> 2026-12-29 对照 `v0.0.38`（`26f73a3`）之后的本地桌面候选代码。运行路径与职责见[系统架构](./ARCHITECTURE.md)。第 2 节的测试数字只对应所列版本。
 
-配套架构见 [ARCHITECTURE.md](./ARCHITECTURE.md)。整体原则：**先跑通最小闭环 → 先在 macOS 上替代你当前的 Clash + `docker-atrust` 日常工作流 → 再扩桌面 GUI / Windows → 独立规划并落地 iOS**。
+桌面端已实现双 TUN、场景分流和共享出口。Linux 已有无头节点和可选移动网关。iOS / iPadOS 已有单隧道工程和无签名构建流程，手机经 Linux 访问家庭 NAS、组网对端和内网 DNS 的路径仍待联调。
 
----
+**当前优先推进桌面端。** [专项设计](./docs/DESKTOP-SYNC-AND-RECOVERY-DESIGN.md)按“规则选线路，线路负责解析与连接”组织。配置同步、异常恢复、指定网卡直连与升级交接已接入候选代码。当前重点是第 4.1 节的跨平台实机验收。移动端工作暂缓，原有验收项保留。
 
-## 1. 工程结构（Cargo Workspace）
+**状态口径**
 
-在 `z-net/` 下建独立 Rust Workspace，参考并按需复用 `surge/surge-rs/crates/` 中的协议与规则能力，不耦合原仓库的 `rea-engine` / `rea-app`。核心模块收拢为 8 个 crate：
+“已实现”表示代码已接入对应运行路径。“已验证”只覆盖列出的测试、平台和版本。“待验收”表示当前缺少对应环境下的通过记录。缺少代码的部分单列为“待开发”，不计入待验收成果。
 
-| Crate | 职责 |
-| --- | --- |
-| `znet-core` | 核心数据结构（`Outbound`、`SceneRuleGroup`、`Endpoint`）、配置模型、场景热更新 |
-| `znet-platform` | 平台抽象：TUN（macOS `utun` / WinTun / iOS `packetFlow`）、路由与 DNS 下发/还原、进程路径查询、切网/休眠监听 |
-| `znet-overlay` | EasyTier 适配层（`no-tun`、对端与子网路由读取、虚拟 Socket / 独立进程封装、网内出口广播） |
-| `znet-transport` | 唯一传输接缝 `Transport` trait：`OsTransport`（绑定物理接口/回环）+ `OverlayTransport` |
-| `znet-stack` | 重写后的四元组 `smoltcp` TCP 终结 + UDP NAT + 内置 `fake-ip` DNS 与 `fake-ip-filter` |
-| `znet-proxy` | 规则分流引擎（域名 / IP / 进程 + 场景 `enabled` 开关）、出站拨号（SOCKS5 / HTTP / 复用 `rea-proto-*`）、出口服务端（多端口共享 + 准入白名单） |
-| `znet-daemon` | 常驻后台服务（管理 TUN/EasyTier 生命周期、连接注册表、切换时断开存量长连接、本地 UDS/NamedPipe 控制 API、配置快照同步） |
-| `znet-cli` | 命令行控制与压测工具（M1~M2 阶段的主操作界面） |
+## 1. 已实现的范围
 
-UI 层采用 **Flutter 单套代码（`apps/flutter`）覆盖 macOS / Windows / iOS**，通过本地控制 API（桌面 UDS/NamedPipe）或 `MethodChannel` + App Group（iOS）与内核交互；iOS 的 `NEPacketTunnelProvider` 扩展保留约 200~300 行极薄 Swift 胶水直接调 Rust `XCFramework`（不嵌入 Flutter Engine）。
+沿用整体计划 M0–M4 编号。移动专项中的 M0–M4 是整体 M4 的内部阶段，下面用 WP 工作包和 S 编号标明对应关系。
 
----
+| 阶段 | 运行路径已实现的部分 | 验收边界 |
+| --- | --- | --- |
+| M0 核心底座 | 独立 Rust 工作区、统一传输抽象、四元组 TCP、UDP、规则引擎、分平台资源配额 | 已通过本地自动化，平台行为随各端验收 |
+| M1 macOS 组网与出口 | 托管 EasyTier 原生 TUN，独立代理 `utun`，路由与 DNS 接管、共享出口、设备发现 | 双机出网、旁路由与 NAS、退出还原待验收 |
+| M2 多线路与场景 | Fake-IP 保留域名、进程规则、单一逻辑出口选择、直连按需解析、代理域名透传、MagicDNS、容器 VPN 旁路、订阅、互斥场景组、URLTest 与连接收敛 | 自动直连跟随主出口，指定网卡直连有独立物理绑定和解析器。双网卡并行、合盖唤醒和真实协议互通待验收 |
+| M3 桌面界面与 Windows | Flutter 控制台、拓扑、规则和连接管理、节点与地区测速、Wintun、SYSTEM 服务、v2 文件和获准设备同步、旧快照兼容、单次撤销 | 跨系统双向出口、服务重启、配置迁移待验收 |
+| M4 iOS / iPadOS | 单 PacketTunnel、WireGuard、基础代理、配置事务、响应式 UI、无签名打包 | 部分实现。待开发项见第 3 节，真机验收见第 4 节 |
+| 扩展 · Linux 节点 | 无头组网、共享线路、CLI 与只读 Web 监控、远程管理、可选 MobileGateway | Linux 实机转发、权限撤销和卸载恢复待验收 |
+| 扩展 · 运维 | 指标与告警、组网带宽测速、开机自启、跨平台更新、远程触发 Linux 升级 | 真实安装、跨版本升级、重启和失败回滚待验收 |
 
-## 2. 已敲定的技术选型与原则
+### M4 工作包对照
 
-| 决策项 | 最终方案 |
-| --- | --- |
-| **实现原则** | **全 Rust 内核**：参考已有开源项目（`sing-box`、`anytls-go`、Clash/Mihomo、`surge/surge-rs`）的协议与逻辑自行用 Rust 实现，不直接引入 GPL Go 内核 |
-| **EasyTier 接入与分发** | 三端统一进程内嵌入 `easytier-core`；iOS 打 `EasyTier.framework` 并附 LGPL-3.0 声明，走 **TestFlight + 非中国区 App Store**（定位为私有虚拟组网/网络工具） |
-| **3 端 UI 技术栈** | **Flutter（macOS / Windows / iOS 一套 UI）** + Rust 内核 + iOS 极薄 Swift `NEPacketTunnelProvider` 胶水 |
-| **代理协议优先级** | 首期直接复用本地 **`rea-proto-anytls`（TCP）**，补齐 **AnyTLS UDP（参考 UoT 协议自研 Rust 实现）** 与 **`URLTest`** 自动测速选优；其余特殊协议由旁路由兜底 |
+| [移动工作包](./docs/IOS-TASKS.md) | 已实现 | 尚需确认 |
+| --- | --- | --- |
+| WP1–WP3 内核与构建 | 资源配额、协议依赖隔离、单隧道分类、配置编译、主应用与扩展两套 FFI | 真机背压、批次释放、内存预算、网络切换 |
+| WP4 Linux 网关 | 内核 WireGuard 部署脚本、设备授权、内网 DNS、管理请求转发 | 默认 DNS 端口对齐、真实 LAN 和 EasyTier 回程、撤销和换钥 |
+| WP5 Flutter | 启动与服务分层、三档布局、移动控制适配器、网关管理传输 | 真机通道、iPad 分屏、键鼠与远程操作 |
+| WP6 Apple 工程 | Runner、PacketTunnel、App Group、Keychain、App Intents、配置切换 | 已有无签名产物。当前版本的签名、安装、真机隧道和发布仍需分别验收 |
 
----
+## 2. 已验证的结果
 
-## 3. 分阶段里程碑
+### 2.1 桌面候选代码
 
-### M0：底座搭建与前置改造（1~2 天）
-**目标**：初始化 Workspace，补齐从 `surge/surge-rs` 迁移必须先改的底层抽象。
-- 初始化 `z-net` Cargo Workspace（8 个核心 crate）。
-- 完成 3 处底层改造：
-  1. 定义 `Transport` trait 与 `OsTransport`；
-  2. 将 `rea-proto-socks5` 客户端与服务端解除 `TokioTcp` / `TcpListener` 硬编码；
-  3. 设计四元组 `smoltcp` TCP 监听表与 UDP NAT（解决原 `rea-tcpip` 并发同目标丢 SYN 问题）。
+**提交前复审。** 在 macOS arm64 上重跑桌面端及共享依赖，Rust 1103 项通过、0 项失败、3 项默认忽略。Hysteria2 UDP 和 VLESS Vision 两项另用本机回环服务补跑通过。创建真实 `utun` 被系统拒绝，需管理员权限，仍待验收。Flutter 静态分析和 271 项测试通过。Windows GNU 与 Linux GNU x64 均完成目标检查和后台、CLI 交叉编译链接。未运行移动端测试。
 
-### M1：桌面最短闭环 — macOS ↔ macOS（约 1~2 周）
-**目标**：纯 CLI + daemon，打通核心数据面并验证性能与旁路由兼容性。
-- **核心任务**：
-  - `znet-platform`（macOS `utun` + 特权 helper + 路由/DNS 接管与完整退出还原）。
-  - `znet-overlay` 接入锁定 commit 的 EasyTier 2.7（`no-tun` + 虚拟 socket）。
-  - `znet-stack` + `znet-proxy` 打通单 TUN → 覆盖网 SOCKS5/HTTP → 出口机出网。
-- **阶段验收**：
-  - macOS A 选 macOS B 为出口，`curl` 看到 B 的公网 IP，TCP 单流吞吐与 UDP/QUIC 稳定。
-  - 接入现有 EasyTier 旁路由，可同时访问家庭 NAS 网段与旁路由原生出口。
-  - 停止 daemon 后，系统路由表与 DNS 与启动前逐项一致。
+- 修复跨进程配置摘要不稳定，同一份多地区订阅配置连续 10 次独立预检结果一致。同步撤销会识别已被替换的同名线路和订阅成员。
+- 补测切网或唤醒与重载同时发生、macOS 无法读回路由、Windows 静态地址还原中断。另在临时目录用真实后台连续 3 轮验证同步提交后丢失回执、强杀重启、撤销、旧版迁移和本机网卡只读识别。
+- 安装器在本次未发起交接时拒绝认领其他操作。Windows 服务事务 14 种、macOS 服务归属及回执 16 种模拟场景通过。系统服务替换和双机网络恢复仍按第 4.1 节验收。
 
-### M2：多线路分流与场景开关 — 替代本机 Clash 脚本（约 2 周）
-**目标**：让你自己在 macOS 上日常切换过来，彻底告别现在的 `Script.js` 和手动注释规则。
-- **核心任务**：
-  - 客户端内置 `fake-ip` DNS（1~5 s 短 TTL）+ `fake-ip-filter` 白名单（参考开源清单自研实现）。
-  - 多 Outbound 并行：同时挂载本机 `docker-atrust`（`127.0.0.1:1080`）、旁路由 `OpenClash-ET`（HTTP）、**AnyTLS（TCP + 补齐 UoT UDP）+ `URLTest` 自动测速** 与直连。
-  - 场景规则组一键开关（如 `company-vpn`、`ai-direct`、`global-proxy`），切换时主动关闭受影响的存量长连接并清 DNS 缓存。
-  - macOS 进程路径匹配（支持 `ChatGPT.app` / `Gemini.app` 定向分流）。
-  - Docker `vpnkit` / aTrust 网关 IP 默认 `DIRECT + no-resolve` 旁路。
-  - 休眠唤醒与切网监听（`NWPathMonitor` / `SCDynamicStore` 自动刷新 `IP_BOUND_IF` 与重探）。
-  - 单机多端口共享（出口机同时暴露默认出站与本机 `docker-atrust` 端口）+ 对端白名单/凭据准入控制。
-- **阶段验收**：
-  - 关闭 Clash Verge，仅靠 `z-net` 在 macOS 上稳定日常办公（公司内网 + AI 专线 + AnyTLS 出海 + 家庭 NAS 四路并行，合盖唤醒不断网）。
-  - 另一台 Mac 经 EasyTier 直接借用本机的 `docker-atrust` 访问公司内网。
+**复审前的候选包记录。** 下表保留此前同日验证的结果，计数与本次复审分开。本地验收包的应用内版本、后台和 CLI 均为 `0.0.38+desktop.review`，Finder 沿用 Flutter 工程的 `1.0.0 (1)`。该包仅供本地验证，尚未发布。未安装或重启宿主机服务，未更改真实接管、路由和 DNS。
 
-### M3：Flutter 桌面 UI + Windows 端落地（约 2~3 周）
-**目标**：做到对用户“简单易用、减少复杂配置”，补齐 Windows 端与跨设备同步。
-- **核心任务**：
-  - **Flutter 极简 UI**：一套代码覆盖 macOS / Windows（并为 M4 iOS 复用），仅保留 4 块主视图——网络/设备状态、场景开关卡片（一键开关公司内网/AI 专线/家庭网段）、默认出口与 `URLTest` 节点状态、实时连接查看。
-  - **Windows 平台层**：Wintun + SYSTEM 服务、IP Helper API 路由、`IP_UNICAST_IF` 旁路、NRPT/适配器 DNS 接管与还原、进程路径查询、`NotifyIpInterfaceChange` 切网恢复。
-  - **无中心协同**：EasyTier 网内共享线路自动发现 + 规则/场景配置快照一键同步（网内拉取 / 二维码）。
-- **阶段验收**：
-  - Windows 与 macOS 双向互通、均可作为应用型出口，新设备加入网络后无需手写规则即可同步场景配置。
+| 检查 | 结果 | 证据与边界 |
+| --- | --- | --- |
+| Rust 桌面与共享依赖 | 1099 通过，0 失败，3 默认忽略 | 含 daemon、CLI、代理、平台、诊断和升级测试，排除两个移动 FFI 和移动引擎。另将 EasyTier CLI 超时回收用例连续重跑 10 次通过。忽略项中 Hysteria2 UDP 已用独立回环服务补跑通过。特权 utun、VLESS Vision 外部节点未测 |
+| Flutter | 静态分析通过，271 项测试通过 | 含离线等待与取消、接管状态核对、真实自管后台强杀与重启、6 项 PowerShell 和 4 项 macOS 应用升级脚本测试。临时目录和压缩包实际读写，系统服务、提权和安装器用替身 |
+| 配套 EasyTier | 复用上一候选包的核心与 CLI，核对 2.6.4 版本和配套补丁 | 上一轮固定源码补丁检查、5 项专项测试、Release 构建及禁用 TUN 和对端时的所有者管道退出验证通过。未接入真实组网 |
+| macOS 本地包 | Release 构建、打包、解包与临时签名校验通过 | 包内后台与 CLI 启动、两份示例配置只读校验、嵌入脚本与安装脚本比对通过。未做正式签名、公证和安装 |
+| 双进程与旧版迁移 | [隔离测试](./scripts/test-desktop-handoff.py)通过 | `--dry-run` 进程间转交选定的 v2 包，提交、重复请求、重启、撤销、升级确认与取消。另从 `26f73a3` 构建原版，验证旧配置及 v1 导入、新严格类型被旧版拒绝。未使用真实网内拉取或替换运行中服务 |
+| 进程中断 | 使用解压后的后台连续专项复验 3 轮通过 | 在配置写入后丢弃客户端响应、升级交接准备后分别强杀自管 `--dry-run` 进程。重启核对操作号、重复提交、交接确认和撤销。未覆盖真实接管期间的断电或网络还原 |
+| macOS 网卡只读检查 | 通过 | 由该候选包内后台识别本机活动 IPv4 物理接口和 DNS。验证缺失接口报告不可用、v2 导出不携带本机接口标识。未修改网络或验证双网卡发包 |
+| Windows 与 Linux x64 | Rust 目标检查和后台、CLI 交叉编译链接通过 | `x86_64-pc-windows-gnu` 和 `x86_64-unknown-linux-gnu`。Windows 发布用的 MSVC、Flutter、SCM、Wintun 运行与 Linux 部署仍待验收 |
+| Windows 还原逻辑 | [PowerShell 模拟测试](./scripts/test-windows-restore.ps1)通过 | 在模拟网卡、路由和 DNS 上执行实际还原脚本，覆盖 DHCP、静态配置、MTU、中断后仅重试未恢复项、索引复用和第三方改动。未调用 Windows 真实系统接口 |
+| 服务升级 | [Windows 事务测试](./scripts/test-windows-service.ps1) 13 种、[macOS 归属及回执测试](./scripts/test-desktop-handoff.py) 14 种情况通过 | 运行安装脚本中的实际分支。模拟服务、文件写入故障及控制面回复，检查停机与回退时归属变化、注册被拒、离线、还原失败、完成和撤销。未调用真实 SCM 或 launchd 替换服务 |
+| 静态核对 | Bash 语法通过，PowerShell 7.5.4 解析 15 份脚本通过 | 含仓库内 7 份和 Flutter 生成的 8 份 PowerShell 脚本。Clippy 完成，保留 `znet-overlay/src/transport.rs` 测试已有的两处 `clone_on_copy` 提示。5 个 Rust 文件和 1 个 Dart 测试文件有基线已有的格式差异，本次未新增 |
 
-### M4：iOS 端 Spike 与落地（Spike 与 M2/M3 并行）
-**目标**：先验证 Apple 50 MB 内存硬限，再复用 Flutter UI + 极薄 Swift NE 扩展发 TestFlight / 外区 App Store。
-- **Step 1（真机 Spike，2~3 天）**：
-  - 不接完整 UI，仅将 `easytier-core` + 最小 Rust 协议栈编为 `XCFramework` 接入极薄 Swift `NEPacketTunnelProvider`，在真机跑 30 分钟高吞吐视频与后台切回，实测峰值内存与电量。
-- **Step 2（按 Spike 结果落地 Flutter + Swift NE）**：
-  - **内存达标**：复用 M3 的 Flutter UI，交付完整客户端（加入网络 + 家庭网段 + 场景开关 + 在外面直接借用家里 Mac 的 `docker-atrust` 和旁路由出网），先发 TestFlight 给朋友测试，再提审非中国区 App Store。
-  - **内存超限**：务实收敛为「仅组网 + 家庭网段 + 旁路由 L3 出口」（省去客户端第二份 smoltcp）。
+[现场问题 D1–D5](./docs/DESKTOP-POST-ARCHITECTURE-RECHECK.md) 已有针对性实现和受控测试。Windows 上两次 DNS 等待、真实共享出口启动时序与 Mac 上的连接超时原因仍需单独复验。自动化结果不计入第 4 节。
+
+在已有依赖缓存、PowerShell 7 和活动 IPv4 物理网卡的 macOS 工作区，可用以下命令复跑核心回归。末行在 `target/debug` 后可追加独立构建的 `v0.0.38` 二进制目录，覆盖版本过渡。无物理接口访问权限时去掉 `--interfaces`，将跳过网卡只读检查。
+
+```bash
+cargo build --locked --offline -p znet-daemon -p znet-cli
+cargo test --workspace --exclude znet-mobile-ffi --exclude znet-host-ffi --exclude znet-engine --locked --offline --no-fail-fast -- --test-threads=1
+(cd apps/flutter && flutter analyze --no-pub && flutter test --no-pub --dart-define=ZNET_TEST_DAEMON="$PWD/../../target/debug/znetd" --dart-define=ZNET_TEST_PWSH="$(command -v pwsh)")
+pwsh -NoProfile -NonInteractive -File scripts/test-windows-restore.ps1
+pwsh -NoProfile -NonInteractive -File scripts/test-windows-service.ps1
+python3 scripts/test-desktop-handoff.py target/debug --interfaces
+```
+
+### 2.2 历史基线的本地回归
+
+2026-12-29 在 macOS arm64 上执行，源码版本为 `aa8d5e0`。移动专项显式开启网关和轻代理，部分用例与工作区测试重叠，结果分开报告。
+
+| 检查 | 结果 | 覆盖范围 |
+| --- | --- | --- |
+| Rust 工作区 | 1049 通过、0 失败、3 忽略 | 当前主机可运行的单元、集成与文档测试，包含回环和模拟传输 |
+| Flutter | 235 通过、0 失败 | Dart 逻辑、组件交互、响应式布局与模拟通道 |
+| 移动 Rust 专项 | 20 通过、0 失败 | 分类与断网处理、WireGuard 回环和握手首包、DNS、FFI 批次、配置校验 |
+| 移动依赖审计 | 通过 | 分别检查主应用、扩展及相关库的依赖树，覆盖 iOS arm64 与 arm64 模拟器目标 |
+
+工作区忽略的三项为真实 macOS `utun`、依赖专用测试服务的 Hysteria2 UDP，以及 VLESS Vision 实网测试。上述结果不覆盖 Windows 或 Linux 本机执行、iOS 真机安装、真实跨设备转发和在线升级。
+
+从仓库根目录复跑，离线命令需要已有依赖缓存。
+
+```bash
+cargo test --workspace --locked --offline -- --test-threads=1
+(cd apps/flutter && flutter test --no-pub --reporter expanded)
+cargo test --locked --offline -p znet-engine -p znet-profile -p znet-host-ffi -p znet-mobile-ffi \
+  --features znet-mobile-ffi/gateway,znet-mobile-ffi/proxy-lite
+CARGO_NET_OFFLINE=true bash scripts/check-mobile-deps.sh
+```
+
+### 2.3 构建与分发证据
+
+- [桌面和 Linux 工作流](./.github/workflows/release.yml) 支持版本标签触发和手动构建，包含 macOS arm64、Windows x64、Linux x86_64 打包任务。当前工作流固定 EasyTier `v2.6.4` 和 Wintun `0.14.1`。本次未重新执行三平台发布或安装。
+- [iOS 工作流](./.github/workflows/ios-build.yml) 独立手动触发，生成 iPhone 与 iPad 共用的无签名 arm64 IPA。已在本机核对 **`2f2202d`** 的历史产物，ZIP 完整性通过，包内包含 Runner 和 PacketTunnel 两个可执行文件。该轮 `aa8d5e0` 未重打 IPA，签名安装与真机转发均待验证。
+
+## 3. 待开发与桌面交付状态
+
+原计划第 1–4 项继续暂缓。第 5–8 项的候选实现和待验收范围列在第 3.1 节。
+
+| 顺序 | 工作 | 完成条件 |
+| --- | --- | --- |
+| 1 | 对齐手机与 Linux 网关的 DNS 端口 | 解决手机保留 UDP `53`、网关默认监听 `5353` 的差异。同步客户端、服务端、部署规则和示例，补默认配置及自定义端口的请求与回包测试。当前为静态发现，尚未实机复现 |
+| 2 | 补齐首次网关配置流程 | 明确设备地址、端点、公钥、密钥引用、受保护网段和管理目标的配置入口。新设备能完成配置、校验及更新，不能仅靠导入代理订阅 |
+| 3 | 补齐移动分流 | 现有轻代理只支持 SOCKS5、HTTP CONNECT 的 TCP 和 UDP DNS 处理。接入订阅规则实际匹配、通用 UDP 及首版支持的其他协议，明确不支持节点的提示与处理 |
+| 4 | 补齐移动运维和原生入口 | 接通完整遥测与历史统计，清理旧配置和失效凭据，接通按需连接设置，补齐 Widget 与控制中心入口 |
+
+Android 完整客户端、Linux 本机代理接管、Docker 镜像和移动端原生 EasyTier 嵌入均未纳入当前首版验收。移动端原生嵌入对应专项 S9，可独立评估。
+
+### 3.1 桌面实施批次
+
+下表各项已接入候选代码。用例编号对应[专项设计](./docs/DESKTOP-SYNC-AND-RECOVERY-DESIGN.md)第 6 节。升级批次 D1、D2 和[现场复验编号](./docs/DESKTOP-POST-ARCHITECTURE-RECHECK.md)分开记录。
+
+| 原工作项与批次 | 当前实现 | 尚需验收 |
+| --- | --- | --- |
+| 6 · A1 后台与还原 | 进程归属、所有者管道、后台重启、接管前记录、逆序核对、冲突保留。支持 `retry-restore` 与独占的 `--recover-network` | R1–R4，特别是强杀后重启、第三方 DNS、Windows NRPT 与权限 |
+| 7 · A2.1–2 线路 | 分开选择主出口和枚举物理网卡。命名直连按稳定标识绑定，保留内置自动直连。规则只匹配场景 | N1、N8、N12、C8，无网关内网卡与同规则换出口 |
+| 7 · A2.3 解析与 UDP | 普通域名分流后解析或交给代理。严格线路单独约束提前解析。多 A、TTL、否定答复和诊断已接通。严格线路的提前解析及 UDP 回包在写回前再核对有效性 | N4–N7、C9，两张卡同名异答及同源端口的真实出口 |
+| 7 · A2.4–5 切网与界面 | 局部断开失效连接，主出口切换和接管整体重建分开。离线等待可取消，重连重新读回网络状态。线路页提供网卡选择，连接详情展示实际成员与接口。旧 `bind_interface` 仍按自动处理 | N2–N3、N8–N11、U7，唤醒、拔线、主次互换和旧版过渡 |
+| 5 · B1 文件同步 | 白名单导出、v1 兼容输入、本机映射、原子提交、结果核对和最近一次撤销。预览核对重新启用组时的依赖、保留规则和接管重建影响 | C1–C3、C5–C9，跨系统私有字段、缓存和冲突 |
+| 5 · B2 网内拉取 | 复用远控认证。限定 P2P、一次许可、当前会话和确切内容，二次挑战后只读拉取。未满足条件时用文件 | C4，真实授权、断线重连、同 VIP 换设备和撤销 |
+| 8 · D1 客户端升级 | 分组件判断版本。独立服务仅查询，自管后台按操作号交接，首屏与后台核验。升级和回退均核实对应版本，离线保留待验证 | U1–U3、U6、U8，旧版、安装中断与不同安装方式 |
+| 8 · D2 服务升级 | UI 调用随后台打包的安装脚本。首次迁移与现有服务配置分开，验证版本、模式、配置、权限和恢复状态后交接 | U4、U5、U7、U8，真实 launchd、SCM、授权取消、失败回退和修复 |
+
+**版本过渡。** `v0.0.38` 缺少新的交接协议。首次替换旧后台前，需正常停旧服务并确认系统还原、进程退出。不能确认时阻止自动替换。Windows 安装版提供修复路径，未承诺安装器自动回滚。
+
+**一期边界。** 新增组合限于进入桌面代理 TUN 的 IPv4 直连。按物理出口复用资源，沿用当前规则语法与代理、组网路径。暂缓代理上游绑卡、主备切回、负载均衡、多来源历史和删除传播。
+
+## 4. 待验收清单
+
+以下事项未计入第 2 节的通过结果。真实桌面环境按原工作项分别记录，保留脱敏日志和核对前后的系统状态。
+
+### 4.1 桌面与 Linux
+
+- [ ] **现场问题复验**　按[五项清单](./docs/DESKTOP-POST-ARCHITECTURE-RECHECK.md)在两端复测 DNS 返回分类、诊断、快照过期、VIP 延迟和多 A 回退。
+- [ ] **M1 双机出口与家庭网络**　Mac A 选择 Mac B 的共享出口，核对公网出口 IP、TCP 吞吐与 UDP/QUIC。再单独验证旁路由发布的 NAS 网段和旁路由代理端口。关闭代理接管后，组网访问仍可用。
+- [ ] **M1 接管与恢复**　记录接管前的路由、手动 DNS 和默认接口。分别验证正常停止、异常中止后重启、恢复失败后重试。对比 macOS 路由与 DNS、Windows 路由与 NRPT，确认没有残留接管规则。
+- [ ] **异常与独立修复（A1）**　强杀 UI 或 daemon、保留受管和独立 EasyTier、损坏配置、模拟其他 VPN 改 DNS。核对无误杀、无重复实例、无迟到写入。
+- [ ] **M2 日常并行分流**　同时使用授权的本机 aTrust、指定应用代理、普通直连和家庭 NAS。核对连接的实际出口，切换场景后检查受影响连接与 DNS 缓存，再验证休眠唤醒和 Wi-Fi 切换。
+- [ ] **选路与解析（A2）**　保持“办公”规则不变，先连本机代理，再替换为指定网卡的直连。核对普通 A 查询阶段没有访问上游，分流后才解析或交给代理。分开测试直接 IP、提前真实解析、MagicDNS 和同名异答。
+- [ ] **双网卡与切网（A2）**　有线内网无默认网关与 Wi-Fi 并行。同一 UDP 源端口分发到两个真实目标，实测各自出口。互换主出口、拔插非主网卡、同网卡换网络、休眠与全断重连。核对 DNS、TCP、UDP 实际路径和无关长连接，系统直接选路单列。
+- [ ] **M3 跨系统互通与旧版迁移**　Windows 和 macOS 互作出口，核对发现、白名单、错误凭据拒绝、订阅测速与组网测速。用隔离配置验证 v1 过滤及合并、替换的实际覆盖范围。
+- [ ] **跨设备同步（B1、B2）**　两端互换来源，分别验文件和设备拉取。缺出口可映射，混合进程规则及共享出口无意外改道，重复同步不断流，过期提交被拒绝，撤销保留后续编辑。
+- [ ] **Linux 共享与远控**　桌面经实际 EasyTier 直连和中继管理 Linux 节点。核对授权范围、监听失败时的发现目录、VIP 变化后的重绑、断连与撤权。确认 Linux 无头节点未接管宿主机默认路由或 DNS。
+- [ ] **安装、更新与回滚**　覆盖 macOS helper 授权、Windows 安装器与便携版、Linux systemd。检查自启设置、升级前后的系统接管开关、配置与服务恢复，验证验签失败时拒绝安装以及 Linux 新版本健康检查失败后的回滚。
+- [ ] **桌面升级与联合回归（D1、D2）**　上一稳定版到候选版，分别测独立服务、自管和新旧界面与服务交叉组合。覆盖取消授权、空跑、缓存复制失败、断电修复、服务回退与旧版拒绝新严格线路类型。同步后拔线、强杀后台、恢复再升级，核对真实接管及最终还原。未验证自动回退的安装器仅按已验证修复范围记录。
+
+### 4.2 iOS / iPadOS 与 MobileGateway
+
+按 [移动专项里程碑和量化目标](./docs/IOS-ARCHITECTURE-PLAN.md) 分阶段验收。以下数字为目标值，尚无本轮实测数据。
+
+- [ ] **S0–S2 签名与启动**　用同一提交重建主应用和扩展，核对 Network Extension、App Group、共享钥匙串和描述文件。完成签名安装、真机启停、密钥隔离、配置失败回退、批次背压与停止排空，单独记录 Archive 和上传结果。
+- [ ] **S3–S5 网关与管理**　按 [WP4 部署说明](./docs/IOS-TASKS.md) 验证重复安装、WireGuard 握手与重握手、内网域名、NAS、EasyTier VIP 和回程 SNAT。手机须能管理网关及至少一个授权对端。再验证未授权设备被拒绝、撤销、换钥与重复卸载，核对宿主机路由和 DNS。
+- [ ] **S6 轻代理**　覆盖已支持协议、64 并发 TCP/UDP、Fake-IP、订阅规则与出口选择。对不支持的协议核对错误提示和实际流量去向。
+- [ ] **S7 混合模式**　同时访问家庭 NAS 和外部代理。断开网关后验证受保护网段和内部域名不会回落到公网，恢复后重新验证两路业务。
+- [ ] **S8 与移动 M2 稳定性**　覆盖 IPv6-only/NAT64、Wi-Fi 与蜂窝网络切换、锁屏与终止主应用。连续运行 24 小时，切网和启停各 100 次。扩展稳态目标 ≤ 32 MiB，混合模式峰值目标 ≤ 40 MiB。当前 IPv4、IPv6 排除路由各限 128 条，先测边界与超限拒绝，扩容试验单独记录。
+- [ ] **移动 M3–M4 交付**　真机检查 iPhone、iPad 分屏和外接键盘、App Intents 与按需连接。补齐原生入口后执行 72 小时长稳、老机型内存和锁屏耗电测试，再分别记录 TestFlight 测试与海外 App Store 发布结果。
+
+验收时记录提交、平台与设备、网络拓扑、脱敏配置、实际结果及日志位置。只勾选已有对应证据的场景，保留失败项和未测项。
