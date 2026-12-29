@@ -206,6 +206,29 @@ jobs:
           }
           Get-ChildItem easytier
 
+      # prost-wkt-types runs before EasyTier's own Windows protoc bootstrap.
+      - name: Prepare Windows EasyTier build dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $env:RUNNER_TEMP 'protoc-32.1-win64.zip'
+          $dest = Join-Path $env:RUNNER_TEMP 'protoc-32.1'
+          Invoke-WebRequest -Uri 'https://github.com/protocolbuffers/protobuf/releases/download/v32.1/protoc-32.1-win64.zip' -OutFile $zip -MaximumRetryCount 3
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash -ne '69569cbc178cd5785ecb7d93569913110677eafeb4b8f82970c361fad4c7cd66') {
+            throw 'Unexpected protoc archive checksum'
+          }
+          Expand-Archive -LiteralPath $zip -DestinationPath $dest -Force
+          $protoc = Join-Path $dest 'bin\protoc.exe'
+          & $protoc --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "PROTOC=$protoc" >> $env:GITHUB_ENV
+          "PROTOC_INCLUDE=$dest\include" >> $env:GITHUB_ENV
+          "$dest\bin" >> $env:GITHUB_PATH
+          $llvm = Join-Path $env:ProgramFiles 'LLVM\bin'
+          if (Test-Path (Join-Path $llvm 'libclang.dll')) {
+            "LIBCLANG_PATH=$llvm" >> $env:GITHUB_ENV
+          }
+
       - name: Build pinned EasyTier core with physical egress support
         shell: bash
         run: bash scripts/build-easytier.sh
