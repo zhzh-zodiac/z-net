@@ -38,6 +38,18 @@ if ($WintunDll) {
   $WintunDll = (Resolve-Path -LiteralPath $WintunDll).Path
 }
 
+function Stop-ZNetAndWait($service) {
+  $oldPid = (Get-CimInstance Win32_Service -Filter "Name='ZNetDaemon'" -ErrorAction Stop).ProcessId
+  $oldProcess = if ($oldPid) { Get-Process -Id $oldPid -ErrorAction SilentlyContinue }
+  if ($oldProcess) { $null = $oldProcess.Handle }
+  $service.Refresh()
+  if ($service.Status -notin @('Stopped', 'StopPending')) { Stop-Service -InputObject $service }
+  $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
+  if ($oldProcess -and -not $oldProcess.WaitForExit(30000)) {
+    throw "ZNetDaemon PID $oldPid did not exit"
+  }
+}
+
 function Start-ZNetAndWait {
   if ((Get-Service -Name ZNetDaemon).Status -ne 'Running') {
     Start-Service -Name ZNetDaemon
@@ -220,8 +232,7 @@ try {
     try {
       if ($serviceWasRunning) {
         Write-Host '==> stopping ZNetDaemon service'
-        Stop-Service -InputObject $svc
-        $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
+        Stop-ZNetAndWait $svc
       }
 
       $runningUi = Get-Process -Name z-net -ErrorAction SilentlyContinue
@@ -247,8 +258,7 @@ try {
       try {
         if ($published) {
           if ($serviceWasRunning -and (Get-Service -Name ZNetDaemon).Status -ne 'Stopped') {
-            Stop-Service -Name ZNetDaemon
-            (Get-Service -Name ZNetDaemon).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
+            Stop-ZNetAndWait (Get-Service -Name ZNetDaemon)
           }
           [System.IO.Directory]::Move($out, $staging)
         }

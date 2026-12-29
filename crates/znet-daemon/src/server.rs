@@ -211,8 +211,8 @@ impl ControlServer {
     }
 
     #[cfg(unix)]
-    fn bind_unix(&self) -> std::io::Result<UnixListener> {
-        use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+    fn bind_unix(&self) -> std::io::Result<LockedListener> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
         let parent = self
             .path
             .parent()
@@ -232,24 +232,9 @@ impl ControlServer {
             self.path.clone()
         };
         // Serialize stale-socket recovery, including concurrent process starts.
-        use nix::fcntl::{Flock, FlockArg};
         let mut lock_path = path.as_os_str().to_owned();
         lock_path.push(".lock");
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-            .open(lock_path)?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file() || metadata.uid() != nix::unistd::geteuid().as_raw() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "untrusted control socket lock",
-            ));
-        }
-        let _lock = Flock::lock(file, FlockArg::LockExclusiveNonblock)
-            .map_err(|(_, e)| std::io::Error::from(e))?;
+        let lock = exclusive_file_lock(Path::new(&lock_path))?;
         let listener = match UnixListener::bind(&path) {
             Ok(listener) => listener,
             Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
@@ -296,7 +281,10 @@ impl ControlServer {
             let _ = std::fs::remove_file(&path);
             return Err(error);
         }
-        Ok(listener)
+        Ok(LockedListener {
+            listener,
+            _lock: lock,
+        })
     }
 
     pub async fn bind(&self) -> std::io::Result<BoundControlServer> {
@@ -339,10 +327,38 @@ impl ControlServer {
     }
 }
 
+#[cfg(unix)]
+pub struct LockedListener {
+    listener: UnixListener,
+    _lock: nix::fcntl::Flock<std::fs::File>,
+}
+
+/// Keep the inode locked even when an installer unlinks the socket path.
+/// Never remove the lock file: another starter may already hold it open.
+#[cfg(unix)]
+pub fn exclusive_file_lock(lock_path: &Path) -> std::io::Result<nix::fcntl::Flock<std::fs::File>> {
+    use nix::fcntl::{Flock, FlockArg};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(lock_path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.uid() != nix::unistd::geteuid().as_raw() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "untrusted control socket lock",
+        ));
+    }
+    Flock::lock(file, FlockArg::LockExclusiveNonblock).map_err(|(_, e)| std::io::Error::from(e))
+}
+
 pub enum BoundControlServer {
     Tcp(TcpListener, Arc<str>),
     #[cfg(unix)]
-    Unix(UnixListener, u32),
+    Unix(LockedListener, u32),
 }
 
 impl BoundControlServer {
@@ -356,7 +372,8 @@ impl BoundControlServer {
                 Ok(Box::pin(serve_tcp(stream, state, token.clone())))
             }
             #[cfg(unix)]
-            Self::Unix(listener, authorized_uid) => {
+            Self::Unix(locked, authorized_uid) => {
+                let listener = &locked.listener;
                 let stream = listener.accept().await?.0;
                 let authorized = stream.peer_cred().is_ok_and(|credentials| {
                     credentials.uid() == 0 || credentials.uid() == *authorized_uid
@@ -965,7 +982,14 @@ mod tests {
         let first = server.bind().await.unwrap();
         assert!(server.bind().await.is_err());
         assert!(UnixStream::connect(&path).await.is_ok());
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            server.bind().await.is_err(),
+            "unlinked live socket must remain exclusive"
+        );
         drop(first);
+        let stale = server.bind().await.unwrap();
+        drop(stale);
         assert!(server.bind().await.is_ok());
         std::fs::remove_file(&path).unwrap();
     }

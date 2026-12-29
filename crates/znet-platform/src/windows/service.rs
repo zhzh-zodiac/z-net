@@ -109,7 +109,6 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
         return;
     };
     let handle_thread = std::thread::spawn(worker_fn);
-    report(SERVICE_RUNNING, 0);
     let failed = match handle_thread.join() {
         Ok(Ok(())) => false,
         Ok(Err(err)) => {
@@ -150,4 +149,50 @@ pub fn run_windows_service(on_stop: StopFn, worker: WorkerFn) -> Result<(), Stri
         ));
     }
     Ok(())
+}
+
+/// Only called after control bind and platform startup have succeeded.
+pub fn report_daemon_ready() {
+    report(SERVICE_RUNNING, 0);
+}
+
+/// Existence of the kernel object, not recursive mutex acquisition, is the lease.
+/// The non-inheritable handle closes on normal shutdown and process death.
+pub fn daemon_instance() -> std::io::Result<std::os::windows::io::OwnedHandle> {
+    named_instance(r"Global\z-net.znetd.network-owner")
+}
+
+fn named_instance(name: &str) -> std::io::Result<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    let name = name.encode_utf16().chain([0]).collect::<Vec<_>>();
+    // SAFETY: the UTF-16 name is terminated, the security attributes are null.
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    // SAFETY: read the calling thread's error before any other system call.
+    let error = unsafe { GetLastError() };
+    if handle.is_null() {
+        return Err(std::io::Error::from_raw_os_error(error as i32));
+    }
+    // SAFETY: CreateMutexW returned a new owned handle, also on name collision.
+    let lease = unsafe { OwnedHandle::from_raw_handle(handle) };
+    if error == ERROR_ALREADY_EXISTS {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "another znetd is running",
+        ));
+    }
+    Ok(lease)
+}
+
+#[test]
+fn instance_is_exclusive_until_handle_drop() {
+    let name = format!(r"Local\znet-test-{}", std::process::id());
+    let first = named_instance(&name).unwrap();
+    assert_eq!(
+        named_instance(&name).unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    drop(first);
+    assert!(named_instance(&name).is_ok());
 }

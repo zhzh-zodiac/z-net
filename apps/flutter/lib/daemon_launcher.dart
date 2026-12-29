@@ -211,15 +211,22 @@ try {
     if (isCustomEndpoint) return false;
     try {
       if (isMacOS) {
-        if (client is! UdsDaemonClient ||
-            !await File(macosDaemonPlistPath).exists()) {
+        if (client is! UdsDaemonClient) return false;
+        final installed = await File(macosDaemonPlistPath).exists();
+        final loaded = installed &&
+            (await _commandRunner('/bin/launchctl', [
+              'print',
+              'system/com.znet.daemon',
+            ])).exitCode == 0;
+        if (!loaded) {
+          // A stopped helper may leave its socket. The user-mode preview
+          // cannot claim /var/run and must never unlink the helper socket.
+          if (endpoint == macosHelperSocket) {
+            client.path = endpoint =
+                '${Directory.systemTemp.path}/znet-daemon.sock';
+          }
           return false;
         }
-        final result = await _commandRunner('/bin/launchctl', [
-          'print',
-          'system/com.znet.daemon',
-        ]);
-        if (result.exitCode != 0) return false;
         client.path = endpoint = macosHelperSocket;
       } else if (isWindows) {
         final result = await _commandRunner(systemCommand('sc.exe'), [
@@ -400,18 +407,10 @@ target_cfg="\$target_dir/znet.toml"
 log_dir='/Library/Logs/z-net'
 plist=/Library/LaunchDaemons/com.znet.daemon.plist
 
+[[ -x "\$(dirname "\$source_bin")/znet-cli" ]] || { echo 'Missing znet-cli' >&2; exit 1; }
 install -d -m 755 "\$(dirname "\$helper")" "\$target_dir" "\$log_dir"
 
-# 先卸载旧服务并等待其彻底退出，避免 bootout 异步清理导致紧接的 bootstrap 报 I/O error (5)
-launchctl bootout system/com.znet.daemon 2>/dev/null || true
-for ((i=0; i<20; i++)); do
-  if ! launchctl print system/com.znet.daemon >/dev/null 2>&1; then
-    break
-  fi
-  sleep 0.5
-done
-rm -f /var/run/znetd.sock
-
+$_stopMacHelper
 # 先删除旧文件再安装，确保 Apple Silicon 使用全新 inode 避免 AMFI 缓存冲突
 rm -f "\$helper"
 install -m 755 "\$source_bin" "\$helper"
@@ -472,13 +471,12 @@ done
 if [[ \$bootstrapped -eq 0 ]]; then
   launchctl bootstrap system "\$plist"
 fi
-launchctl kickstart -k system/com.znet.daemon 2>/dev/null || true
 
 for ((i=0; i<30; i++)); do
-  if [[ -S /var/run/znetd.sock ]]; then exit 0; fi
+  if [[ -S /var/run/znetd.sock ]] && "\$source_bin_dir/znet-cli" --socket /var/run/znetd.sock status >/dev/null 2>&1; then exit 0; fi
   sleep 0.5
 done
-echo 'Helper did not create /var/run/znetd.sock' >&2
+echo 'Helper did not answer a status request on /var/run/znetd.sock' >&2
 exit 1
 ''';
   }
@@ -615,6 +613,7 @@ foreach (\$name in @('znetd.exe', 'znet-cli.exe', 'wintun.dll', 'easytier-core.e
 }
 \$daemon = Join-Path \$binDir 'znetd.exe'
 \$cli = Join-Path \$binDir 'znet-cli.exe'
+$_windowsInvokeSc$_stopWindowsService
 \$legacy = 'C:\\ProgramData\\z-net\\znet.toml'
 if (-not (Test-Path -LiteralPath \$target) -and (Test-Path -LiteralPath \$legacy) -and
     (-not (Test-Path -LiteralPath \$source) -or ((Get-Item -LiteralPath \$legacy).LastWriteTimeUtc -gt (Get-Item -LiteralPath \$source).LastWriteTimeUtc))) {
@@ -634,14 +633,11 @@ if (-not (Test-Path -LiteralPath \$target) -or (\$$migrateNewerConfig -and (Test
     }
   }
 }
-${_windowsInvokeSc}if (Get-Service -Name ZNetDaemon -ErrorAction SilentlyContinue) {
-  & sc.exe stop ZNetDaemon | Out-Null
-  try { (Get-Service ZNetDaemon).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30)) } catch { throw 'Service did not stop' }
+if (\$service) {
   Invoke-Sc @('delete', 'ZNetDaemon')
   for (\$i = 0; \$i -lt 30 -and (Get-Service ZNetDaemon -ErrorAction SilentlyContinue); \$i++) { Start-Sleep -Seconds 1 }
   if (Get-Service ZNetDaemon -ErrorAction SilentlyContinue) { throw 'Service is still pending deletion' }
 }
-Get-Process -Name znetd -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 \$secret = New-Object byte[] 32
 \$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
 try { \$rng.GetBytes(\$secret) } finally { \$rng.Dispose() }
@@ -672,6 +668,16 @@ foreach (\$rule in @(
 }
 Invoke-Sc @('start', 'ZNetDaemon')
 (Get-Service ZNetDaemon).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+\$servicePid = (Get-CimInstance Win32_Service -Filter "Name='ZNetDaemon'" -ErrorAction Stop).ProcessId
+\$listener = Get-NetTCPConnection -State Listen -LocalAddress 127.0.0.1 -LocalPort 17777 -ErrorAction Stop
+if (-not \$servicePid -or \$listener.OwningProcess -ne \$servicePid) { throw 'Wrong z-net control listener owner' }
+\$ready = \$false
+for (\$i = 0; \$i -lt 30; \$i++) {
+  & \$cli --socket tcp://127.0.0.1:17777 status | Out-Null
+  if (\$LASTEXITCODE -eq 0) { \$ready = \$true; break }
+  Start-Sleep -Seconds 1
+}
+if (-not \$ready) { throw 'Service started but status request failed' }
 \$cutoff = (Get-Date).ToUniversalTime().AddMinutes(-5)
 Get-ChildItem -LiteralPath \$installRoot -Directory -Filter 'bin-*' -ErrorAction SilentlyContinue |
   Where-Object { \$_.FullName -ne \$binDir -and \$_.LastWriteTimeUtc -lt \$cutoff } |
@@ -752,6 +758,32 @@ function Invoke-Sc {
 }
 ''';
 
+  static const _stopWindowsService = r'''
+$registered = Get-CimInstance Win32_Service -Filter "Name='ZNetDaemon'" -ErrorAction Stop
+$service = if ($registered) { Get-Service -Name ZNetDaemon -ErrorAction Stop }
+if ($service) {
+  $service.Refresh()
+  if ($service.Status -ne 'Stopped') {
+    $oldPid = (Get-CimInstance Win32_Service -Filter "Name='ZNetDaemon'" -ErrorAction Stop).ProcessId
+    $oldProcess = if ($oldPid) { Get-Process -Id $oldPid -ErrorAction SilentlyContinue }
+    if ($oldProcess) { $null = $oldProcess.Handle } # Pin this process before SCM stop.
+    if ($service.Status -ne 'StopPending') {
+      Invoke-Sc @('stop', 'ZNetDaemon')
+    }
+    $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
+    if ($oldProcess -and -not $oldProcess.WaitForExit(30000)) {
+      throw "ZNetDaemon PID $oldPid did not exit"
+    }
+  }
+  $service.Dispose()
+}
+# Refuse to overlap an orphan in our protected installation. Do not
+# terminate a portable copy or an independent EasyTier by image name.
+$remaining = Get-Process -Name znetd, easytier-core -ErrorAction SilentlyContinue |
+  Where-Object { $_.Path -and $_.Path.StartsWith(($installRoot + '\'), [StringComparison]::OrdinalIgnoreCase) }
+if ($remaining) { throw "z-net managed process still running: $($remaining.Id -join ',')" }
+''';
+
   static const _windowsInstallRoot = r'''
 $programFiles = if ($env:ProgramW6432) { $env:ProgramW6432 } else { [Environment]::GetFolderPath('ProgramFiles') }
 $installRoot = Join-Path $programFiles 'z-net'
@@ -770,19 +802,8 @@ $ErrorActionPreference = 'Stop'
 try {
 ''',
     _windowsInvokeSc,
-    r'''
-$service = Get-Service -Name ZNetDaemon -ErrorAction SilentlyContinue
-if ($service) {
-  $service.Refresh()
-  if ($service.Status -ne 'Stopped') {
-    if ($service.Status -ne 'StopPending') {
-      Invoke-Sc @('stop', 'ZNetDaemon')
-    }
-    $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
-  }
-  $service.Dispose()
-}
-''',
+    _windowsInstallRoot,
+    _stopWindowsService,
     if (uninstall)
       r'''
 if ($service) {
@@ -797,16 +818,7 @@ if ($service) {
   }
 }
 ''',
-    r'''
-Get-Process -Name znetd, easytier-core -ErrorAction SilentlyContinue | ForEach-Object {
-  if (-not $_.HasExited) {
-    $_ | Stop-Process -Force
-    if (-not $_.WaitForExit(5000)) { throw "Process $($_.Id) did not exit" }
-  }
-}
-''',
     if (uninstall) ...[
-      _windowsInstallRoot,
       r'''
 Get-NetFirewallRule |
   Where-Object { $_.DisplayName -in @('z-net daemon (znetd)', 'z-net EasyTier (easytier-core)') } |
@@ -824,37 +836,56 @@ if (Test-Path -LiteralPath $installRoot) {
     _windowsErrorHandler,
   ].join();
 
-  static String macosHelperStopScript() => r'''
-#!/bin/bash
-set -euo pipefail
-launchctl bootout system/com.znet.daemon 2>/dev/null || true
-for ((i=0; i<20; i++)); do
-  launchctl print system/com.znet.daemon >/dev/null 2>&1 || break
+  static const _stopMacHelper = r'''
+# Only the root helper installed by z-net is in scope. A missing launchd
+# label alone cannot prove that an earlier generation has stopped.
+managed_pids() {
+  /bin/ps -axww -o uid=,pid=,comm= | /usr/bin/awk -v exe="/usr/local/libexec/znet/$1" '$1 == 0 && $3 == exe {print $2}'
+}
+helper_loaded() {
+  local result=0
+  launchctl print system/com.znet.daemon >/dev/null 2>&1 || result=$?
+  case "$result" in
+    0) return 0 ;;
+    113) return 1 ;; # launchd did not find this service
+    *) echo "Cannot query z-net service (launchctl $result)" >&2; exit 1 ;;
+  esac
+}
+old_pids=$(managed_pids znetd)
+if helper_loaded; then
+  launchctl bootout system/com.znet.daemon
+fi
+for ((i=0; i<60; i++)); do
+  if ! helper_loaded; then break; fi
   sleep 0.5
 done
-for name in znetd easytier-core; do
-  pkill -TERM -x "$name" 2>/dev/null || true
-  for ((i=0; i<10; i++)); do
-    pgrep -x "$name" >/dev/null || break
-    sleep 0.2
-  done
-  if pgrep -x "$name" >/dev/null; then
-    pkill -KILL -x "$name" 2>/dev/null || true
-    for ((i=0; i<5; i++)); do
-      pgrep -x "$name" >/dev/null || break
-      sleep 0.2
-    done
-  fi
-  if pgrep -x "$name" >/dev/null; then
-    echo "$name is still running" >&2
-    exit 1
-  fi
-done
-if launchctl print system/com.znet.daemon >/dev/null 2>&1; then
-  echo 'com.znet.daemon is still loaded' >&2
+if helper_loaded; then
+  echo 'z-net service is still loaded' >&2
   exit 1
 fi
-rm -f /var/run/znetd.sock
+# Detached pre-lock helpers can survive a previous bootout. Recheck each
+# captured identity before TERM. Never force-kill or unlink on timeout.
+for pid in $old_pids; do
+  if [[ "$(/bin/ps -ww -p "$pid" -o uid=,comm= | /usr/bin/awk '$1 == 0 {print $2}' || true)" == /usr/local/libexec/znet/znetd ]]; then
+    kill -TERM "$pid" 2>/dev/null || true
+  fi
+done
+for ((i=0; i<60; i++)); do
+  live=$(managed_pids znetd)
+  core=$(managed_pids easytier-core)
+  if [[ -z "$live$core" ]]; then break; fi
+  sleep 0.5
+done
+if [[ -n "$live$core" ]] || helper_loaded; then
+  echo "z-net shutdown incomplete (daemon: $live, core: $core); refusing to replace the helper" >&2
+  exit 1
+fi
+''';
+
+  static String macosHelperStopScript() => '''
+#!/bin/bash
+set -euo pipefail
+$_stopMacHelper
 ''';
 
   static String macosHelperUninstallScript() =>

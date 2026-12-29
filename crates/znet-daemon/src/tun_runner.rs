@@ -258,6 +258,9 @@ pub(super) async fn real_mode(
     let server_state = Arc::clone(&state);
     let server_task = tokio::spawn(async move { server.serve(server_state).await });
 
+    #[cfg(windows)]
+    znet_platform::windows::report_daemon_ready();
+
     while state.phase() != Phase::Stopping {
         if state.takeover_requested() {
             let current_runtime = state.runtime().unwrap_or_else(|| Arc::clone(&runtime));

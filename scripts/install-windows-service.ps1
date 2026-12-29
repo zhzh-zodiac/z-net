@@ -73,6 +73,30 @@ foreach ($name in @('znetd.exe', 'znet-cli.exe', 'wintun.dll', 'easytier-core.ex
 }
 $daemon = Join-Path $binDir 'znetd.exe'
 $cli = Join-Path $binDir 'znet-cli.exe'
+$registered = Get-CimInstance Win32_Service -Filter "Name='ZNetDaemon'" -ErrorAction Stop
+$service = if ($registered) { Get-Service -Name ZNetDaemon -ErrorAction Stop }
+if ($service) {
+  $service.Refresh()
+  if ($service.Status -ne 'Stopped') {
+    $oldPid = (Get-CimInstance Win32_Service -Filter "Name='ZNetDaemon'" -ErrorAction Stop).ProcessId
+    $oldProcess = if ($oldPid) { Get-Process -Id $oldPid -ErrorAction SilentlyContinue }
+    if ($oldProcess) { $null = $oldProcess.Handle } # Pin this process before SCM stop.
+    if ($service.Status -ne 'StopPending') {
+      & sc.exe stop ZNetDaemon | Out-Null
+      if ($LASTEXITCODE -ne 0) { throw 'Failed to request service stop' }
+    }
+    $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
+    if ($oldProcess -and -not $oldProcess.WaitForExit(30000)) {
+      throw "ZNetDaemon PID $oldPid did not exit"
+    }
+  }
+  $service.Dispose()
+}
+# Refuse to overlap an orphan in our protected installation. Do not
+# terminate a portable copy or an independent EasyTier by image name.
+$remaining = Get-Process -Name znetd, easytier-core -ErrorAction SilentlyContinue |
+  Where-Object { $_.Path -and $_.Path.StartsWith(($installRoot + '\'), [StringComparison]::OrdinalIgnoreCase) }
+if ($remaining) { throw "z-net managed process still running: $($remaining.Id -join ',')" }
 if (-not (Test-Path -LiteralPath $target)) {
   $source = $ConfigPath
   if (-not (Test-Path -LiteralPath $source)) {
@@ -87,15 +111,12 @@ if (-not (Test-Path -LiteralPath $target)) {
     Copy-Item -Path (Join-Path $oldSubs '*') -Destination $targetSubs -Recurse -Force -ErrorAction SilentlyContinue
   }
 }
-if (Get-Service -Name ZNetDaemon -ErrorAction SilentlyContinue) {
-  & sc.exe stop ZNetDaemon | Out-Null
-  try { (Get-Service ZNetDaemon).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30)) } catch { throw 'Service did not stop' }
+if ($service) {
   & sc.exe delete ZNetDaemon | Out-Null
   if ($LASTEXITCODE -ne 0) { throw 'Failed to delete existing service' }
   for ($i = 0; $i -lt 30 -and (Get-Service ZNetDaemon -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Seconds 1 }
   if (Get-Service ZNetDaemon -ErrorAction SilentlyContinue) { throw 'Service is still pending deletion' }
 }
-Get-Process -Name znetd -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 $secret = New-Object byte[] 32
 $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
 try { $rng.GetBytes($secret) } finally { $rng.Dispose() }
@@ -126,9 +147,12 @@ foreach ($rule in @(
 & sc.exe start ZNetDaemon | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'Failed to start service' }
 (Get-Service ZNetDaemon).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+$servicePid = (Get-CimInstance Win32_Service -Filter "Name='ZNetDaemon'" -ErrorAction Stop).ProcessId
+$listener = Get-NetTCPConnection -State Listen -LocalAddress 127.0.0.1 -LocalPort 17777 -ErrorAction Stop
+if (-not $servicePid -or $listener.OwningProcess -ne $servicePid) { throw 'Wrong z-net control listener owner' }
 $ready = $false
 for ($i = 0; $i -lt 30; $i++) {
-  & $cli --socket tcp://127.0.0.1:17777 status
+  & $cli --socket tcp://127.0.0.1:17777 status | Out-Null
   if ($LASTEXITCODE -eq 0) { $ready = $true; break }
   Start-Sleep -Seconds 1
 }

@@ -38,7 +38,13 @@ void main() {
     expect(script, contains(r'Set-Acl -LiteralPath $path -AclObject $security'));
     expect(script, contains('ErrorLogPath'));
     expect(script, contains('Get-Process -Name znetd'));
+    expect(script, isNot(contains('Stop-Process')));
+    expect(script, contains(r'$oldProcess.WaitForExit(30000)'));
+    expect(script.indexOf('WaitForExit('), lessThan(script.indexOf("Invoke-Sc @('delete'")));
+    expect(script, contains(r'$_.Path.StartsWith'));
     expect(script, contains("WaitForStatus('Running'"));
+    expect(script, contains(r'$listener.OwningProcess -ne $servicePid'));
+    expect(script, contains('--socket tcp://127.0.0.1:17777 status'));
     expect(script, isNot(contains(r'"C:\Portable App\znetd.exe" --service')));
   });
 
@@ -123,7 +129,7 @@ void main() {
     },
   );
 
-  test('Windows stop waits for the service and stops stray processes', () {
+  test('Windows stop waits for the service and rejects residual processes', () {
     final script = DaemonLauncher.windowsServiceStopScript();
     expect(script, contains("Invoke-Sc @('stop', 'ZNetDaemon')"));
     expect(
@@ -132,6 +138,7 @@ void main() {
     );
     expect(script, contains(r"$ErrorActionPreference = 'Continue'"));
     expect(script, contains('Get-Process -Name znetd, easytier-core'));
+    expect(script, isNot(contains('Stop-Process')));
     expect(script, contains('ErrorLogPath'));
     expect(script, isNot(contains("Invoke-Sc @('delete'")));
     expect(script, isNot(contains('Remove-Item')));
@@ -143,6 +150,7 @@ void main() {
     expect(script, contains("Invoke-Sc @('delete', 'ZNetDaemon')"));
     expect(script, contains('::UtcNow.AddSeconds(30)'));
     expect(script, contains('Get-Process -Name znetd, easytier-core'));
+    expect(script, isNot(contains('Stop-Process')));
     expect(script, contains('Remove-NetFirewallRule'));
     expect(script, contains('z-net daemon (znetd)'));
     expect(script, contains('z-net EasyTier (easytier-core)'));
@@ -153,17 +161,72 @@ void main() {
     expect(script, isNot(contains(r'Remove-Item -LiteralPath $installRoot')));
   });
 
-  test('macOS stop unloads the helper and clears its stale socket', () {
-    final script = DaemonLauncher.macosHelperStopScript();
-    expect(
-      script,
-      contains('launchctl bootout system/com.znet.daemon 2>/dev/null || true'),
+  test('standalone installers keep the same shutdown checks as the app', () {
+    String read(String name) => File('../../scripts/$name')
+        .readAsStringSync()
+        .replaceAll('\r\n', '\n');
+    final mac = DaemonLauncher.macosHelperStopScript();
+    final macStop = mac.substring(mac.indexOf('# Only the root')).trim();
+    final win = DaemonLauncher.windowsServiceStopScript();
+    final winStop = win.substring(
+      win.indexOf(r'$registered ='),
+      win.indexOf('} catch {', win.indexOf(r'$remaining =')),
+    ).trim();
+    for (final action in ['install', 'uninstall']) {
+      expect(read('$action-macos-helper.sh'), contains(macStop));
+      final standalone = read('$action-windows-service.ps1');
+      expect(standalone, contains(winStop.split('Invoke-Sc').first.trim()));
+      expect(standalone, contains(winStop.substring(winStop.indexOf(r'$service.WaitForStatus'))));
+    }
+  });
+
+  test('macOS waits for the previous helper without unlinking IPC', () async {
+    final stop = DaemonLauncher.macosHelperStopScript();
+    final install = DaemonLauncher.macosHelperInstallScript(
+      '/tmp/znetd', '/tmp/test.toml', controlUid: 501,
     );
-    expect(script, contains('for name in znetd easytier-core'));
-    expect(script, contains('pkill -TERM -x'));
-    expect(script, contains('rm -f /var/run/znetd.sock'));
-    expect(script, isNot(contains('LaunchDaemons')));
-    expect(script, isNot(contains('/usr/local/libexec/znet')));
+    for (final script in [stop, install]) {
+      expect(script, contains('old_pids='));
+      expect(script, contains('kill -TERM'));
+      expect(script, contains('z-net shutdown incomplete'));
+      expect(script, isNot(contains('rm -f /var/run/znetd.sock')));
+      expect(script, isNot(contains('pkill')));
+      expect(script, isNot(contains('kickstart -k')));
+      if (!Platform.isWindows) {
+        final syntax = await Process.run('/bin/bash', ['-n', '-c', script]);
+        expect(syntax.exitCode, 0, reason: syntax.stderr.toString());
+      }
+    }
+    expect(install.indexOf('shutdown incomplete'), lessThan(install.indexOf(r'rm -f "$helper"')));
+    expect(install, contains('--socket /var/run/znetd.sock status'));
+    expect(stop, isNot(contains('LaunchDaemons')));
+  });
+
+  test('macOS bootout failure and orphan timeout prevent replacement', () async {
+    if (Platform.isWindows) return;
+    final stop = DaemonLauncher.macosHelperStopScript();
+    for (final mode in ['query-failure', 'bootout-failure', 'orphan', 'clean']) {
+      final mock = stop.replaceAll('/bin/ps ', 'test_ps ').replaceAll('/usr/bin/awk ', 'awk ');
+      final result = await Process.run('/bin/bash', [
+        '-c',
+        r'''
+launchctl() {
+  if [[ "$mode" == query-failure || "$1" == bootout ]]; then return 1; fi
+  if [[ "$mode" == bootout-failure ]]; then return 0; fi
+  return 113
+}
+test_ps() {
+  echo '0 55 /unrelated/easytier-core'
+  if [[ "$mode" == orphan ]]; then echo '0 44 /usr/local/libexec/znet/znetd'; fi
+}
+kill() { echo "unexpected signal"; exit 99; }
+sleep() { :; }
+''' + mock,
+      ], environment: {'mode': mode});
+      expect(result.exitCode == 0, mode == 'clean', reason: mode);
+      expect(result.exitCode, isNot(99));
+      if (mode == 'orphan') expect(result.stderr, contains('shutdown incomplete'));
+    }
   });
 
   test('macOS uninstall also removes the plist and helper binaries', () {
@@ -565,6 +628,20 @@ void main() {
       }
     },
   );
+
+  test('stopped macOS helper leaves its socket reserved for the next service', () async {
+    final dir = await Directory.systemTemp.createTemp('znet-stopped-');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final client = _ProbeClient()..path = DaemonLauncher.macosHelperSocket;
+    final app = DaemonLauncher(
+      endpoint: client.path,
+      isMacOS: true,
+      macosDaemonPlistPath: '${dir.path}/missing.plist',
+    );
+    expect(await app.waitForServiceReadyIfExpected(client), false);
+    expect(client.path, '${Directory.systemTemp.path}/znet-daemon.sock');
+    expect(app.endpoint, client.path);
+  });
 
   test(
     'loaded macOS service owns socket through timeout and ensureRunning',

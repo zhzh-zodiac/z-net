@@ -162,6 +162,28 @@ fn main() {
 }
 
 fn run_with_runtime(args: Args) -> Result<(), String> {
+    // Keep the machine-wide lease until runtime teardown and log drain finish.
+    // A custom control endpoint must not create a second network owner.
+    #[cfg(target_os = "macos")]
+    let _instance = if !args.dry_run {
+        Some(
+            znet_daemon::server::exclusive_file_lock(std::path::Path::new(
+                "/var/run/znetd.instance.lock",
+            ))
+            .map_err(|e| format!("cannot acquire znetd instance lock: {e}"))?,
+        )
+    } else {
+        None
+    };
+    #[cfg(windows)]
+    let _instance = if !args.dry_run {
+        Some(
+            znet_platform::windows::daemon_instance()
+                .map_err(|e| format!("cannot acquire znetd instance lock: {e}"))?,
+        )
+    } else {
+        None
+    };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

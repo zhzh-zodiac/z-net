@@ -39,7 +39,7 @@ pub use network::{
 #[cfg(target_os = "windows")]
 pub use process::SystemIpHelper;
 #[cfg(target_os = "windows")]
-pub use service::run_windows_service;
+pub use service::{daemon_instance, report_daemon_ready, run_windows_service};
 #[cfg(target_os = "windows")]
 pub use wintun::{WintunAdapter, WintunSession};
 
