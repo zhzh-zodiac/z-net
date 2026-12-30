@@ -142,11 +142,13 @@ class SoftwareUpdateCard extends StatelessWidget {
     required this.onConfig,
     required this.onDownload,
     required this.onInstall,
+    this.installing = false,
     required this.onCancel,
   });
 
   final String appVersion, daemonVersion;
   final Map<String, dynamic> status;
+  final bool installing;
   final VoidCallback onCheck, onDownload, onInstall, onCancel;
   final ValueChanged<Map<String, dynamic>> onConfig;
 
@@ -396,9 +398,9 @@ class SoftwareUpdateCard extends StatelessWidget {
     if (state == 'ready') {
       return FilledButton.icon(
         key: const Key('update-install'),
-        onPressed: onInstall,
+        onPressed: installing ? null : onInstall,
         icon: const Icon(Icons.restart_alt_rounded, size: 16),
-        label: const Text('重启并安装'),
+        label: Text(installing ? '正在准备安装…' : '重启并安装'),
       );
     }
     return FilledButton.icon(

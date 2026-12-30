@@ -111,6 +111,71 @@ class _Owner extends DaemonLauncher {
 }
 
 void main() {
+  for (final mode in ['ready', 'bad-hash', 'early-exit']) {
+    test('Windows PowerShell GUI preflight $mode', () async {
+      final root = await Directory.systemTemp.createTemp("z-net 测试' ");
+      addTearDown(() => root.delete(recursive: true));
+      final client = _Service();
+      final op = await DesktopUpgrade.create(
+        client,
+        DaemonLauncher(endpoint: 'unused'),
+        '1.0.0',
+        '2.0.0',
+        'windows-x64-installer',
+        root: Directory('${root.path}/app-updates'),
+      );
+      final package = await File(
+        '${root.path}/test.exe',
+      ).writeAsString('fixture');
+      final script = File('${op.prefix}.ps1');
+      final body = UpdaterApplier.windowsScript(
+        archive: package.path,
+        directory: root.path,
+        processId: pid,
+        prefix: op.prefix,
+        operation: op.id,
+        targetVersion: op.target,
+        previousVersion: op.previous,
+        sha256: mode == 'bad-hash'
+            ? '0' * 64
+            : (await sha256.bind(package.openRead()).first).toString(),
+        installed: true,
+        owned: false,
+      );
+      // Stop before the old process wait. Never run the fixture as a program.
+      final probe = mode == 'early-exit'
+          ? 'exit 2'
+          : body.replaceFirst(
+              r"$step = 'waiting-for-exit'",
+              r"Note 'done' $op; exit 0",
+            );
+      await script.writeAsString('\ufeff$probe', flush: true);
+      final result = op.run(() => UpdaterApplier.launchWindows(op, script));
+      if (mode == 'ready') {
+        await result;
+        expect(await op.readMarker('go'), op.id);
+        for (var i = 0; i < 50 && await op.readMarker('done') == null; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        }
+        expect(await op.readMarker('done'), op.id);
+      } else {
+        await expectLater(
+          result,
+          throwsA(
+            isA<StateError>().having(
+              (e) => e.message,
+              'message',
+              contains(mode == 'bad-hash' ? '校验失败' : 'PowerShell'),
+            ),
+          ),
+        );
+        expect(await op.readMarker('go'), isNull);
+        expect(await op.readMarker('stop'), op.id);
+      }
+      expect(client.calls, everyElement('upgrade-status'));
+    }, skip: !Platform.isWindows);
+  }
+
   test('a marker write failure cannot strand a stopped owned daemon', () async {
     final root = await Directory.systemTemp.createTemp('znet-marker-');
     addTearDown(() => root.delete(recursive: true));

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'desktop_upgrade.dart';
 import 'package:crypto/crypto.dart';
@@ -69,6 +70,40 @@ class UpdaterApplier {
     return parts.isNotEmpty && parts.first == 'z-net.app';
   }
 
+  // Windows PowerShell 5.1 can fail before running a script if it inherits
+  // invalid console handles. Supply pipes even when launched by a GUI.
+  static Future<void> launchWindows(DesktopUpgrade upgrade, File script) async {
+    final child = await Process.start(
+      upgrade.launcher.systemCommand('powershell.exe'),
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        script.absolute.path.replaceAll('/', '\\'),
+      ],
+      mode: ProcessStartMode.detachedWithStdio,
+    );
+    // Detached processes have no exitCode. Drain both streams without logging
+    // potentially sensitive output. Only a matching ready file permits handoff.
+    Future<void> drain(Stream<List<int>> stream) async {
+      try {
+        await stream.drain<void>();
+      } on IOException {
+        // The executor can close its handles when it exits.
+      }
+    }
+
+    unawaited(drain(child.stdout));
+    unawaited(drain(child.stderr).whenComplete(upgrade.executorClosed));
+    try {
+      await child.stdin.close();
+    } on IOException {
+      // A child that already exited will also close stderr.
+    }
+  }
+
   static String windowsScript({
     required String archive,
     required String directory,
@@ -106,7 +141,7 @@ function Check-Files($path) {
     $actual = & (Join-Path $path $name) --version
     if ($LASTEXITCODE -ne 0 -or ($actual -split ' ')[1] -ne $version) { throw "Version mismatch $name" }
   }
-  & (Join-Path $path 'easytier-core.exe') --znet-underlay-index 1 --znet-owner-stdin --version
+  & (Join-Path $path 'easytier-core.exe') --znet-underlay-index 1 --znet-owner-stdin --version | Out-Null
   if ($LASTEXITCODE -ne 0) { throw 'Incompatible EasyTier' }
 }
 $work = "$prefix.work"
@@ -118,8 +153,11 @@ $oldExited = $false
 $step = 'preflight'
 try {
   Stage 'staging'
+  if (Test-Path -LiteralPath "$prefix.stop") { Stage 'cancelled'; exit 1 }
+  $step = 'archive'
   Check-Archive
   if (-not $installed) {
+    $step = 'portable-staging'
     New-Item -ItemType Directory -Path $work -ErrorAction Stop | Out-Null
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = [IO.Compression.ZipFile]::OpenRead($archive)
@@ -239,7 +277,11 @@ try {
   throw 'Startup confirmation timed out'
 } catch {
   try { Note 'reason' $step } catch {}
-  if (-not $handed) { Stage 'failed'; throw }
+  if (-not $handed) {
+    if (Test-Path -LiteralPath "$prefix.stop") { Stage 'cancelled'; exit 1 }
+    Stage 'failed'
+    throw
+  }
   Stage 'repair-required'
   # A timeout is not permission to relaunch the still-running portable app.
   if (-not $oldExited -or $installed -or ($client -and -not $client.HasExited)) { throw }
@@ -574,13 +616,7 @@ Start-Process -FilePath (Join-Path $target 'z-net.exe') -WorkingDirectory $targe
         owned: upgrade.owned,
       );
       await script.writeAsString('\ufeff$body', flush: true);
-      launchUpdate = () async {
-        await Process.start(
-          upgrade.launcher.systemCommand('powershell.exe'),
-          ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script.path],
-          mode: ProcessStartMode.detached,
-        );
-      };
+      launchUpdate = () => launchWindows(upgrade, script);
     } else if (Platform.isMacOS) {
       if (expectedPlatform != 'macos-arm64' || !path.endsWith('.tar.gz')) {
         throw const FormatException('需要 macOS 更新包');

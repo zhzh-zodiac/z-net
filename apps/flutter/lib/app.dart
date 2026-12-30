@@ -455,6 +455,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
     onConfig: (config) => _updateAction(() => _client.updateConfigSet(config)),
     onDownload: _downloadUpdate,
     onInstall: _installUpdate,
+    installing: _installingUpdate,
     onCancel: () => _updateAction(() => _client.updateCancel()),
   );
 

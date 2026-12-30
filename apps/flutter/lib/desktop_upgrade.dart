@@ -168,6 +168,9 @@ class DesktopUpgrade {
     return (await File(path).readAsString()).trim();
   }
 
+  bool _executorClosed = false;
+  void executorClosed() => _executorClosed = true;
+
   Future<void> run(Future<void> Function() launch) async {
     final marker = File('${dir.path}/current');
     if (await marker.exists()) {
@@ -197,11 +200,27 @@ class DesktopUpgrade {
       await launch();
       final clock = Stopwatch()..start();
       while (await readMarker('ready') != id) {
-        if (await readMarker('stage') == 'failed' ||
-            clock.elapsed > const Duration(seconds: 90)) {
-          throw StateError('安装执行器未通过预检，后台保持原状');
+        final stage = await readMarker('stage');
+        final limit = Platform.isWindows && stage == null ? 20 : 90;
+        final timeout = clock.elapsed > Duration(seconds: limit);
+        if (stage == 'failed' || _executorClosed || timeout) {
+          if (timeout && !_executorClosed && await readMarker('ready') == id) {
+            break;
+          }
+          final detail = switch (await readMarker('reason')) {
+            'archive' => '无法读取更新包或文件校验失败，请重新下载',
+            'portable-staging' => '便携版解压或备份失败，请检查磁盘空间和目录权限',
+            _ when stage == null && Platform.isWindows =>
+              '未收到 PowerShell 更新脚本的启动确认，请检查系统策略或使用官方安装包',
+            _ when timeout => '安装预检超时，请检查磁盘和更新目录',
+            _ => '安装执行器在预检期间退出，请使用官方安装包',
+          };
+          throw StateError('$detail。后台保持原状。记录目录 ${dir.path}');
         }
         await Future<void>.delayed(const Duration(milliseconds: 200));
+      }
+      if (_executorClosed) {
+        throw StateError('安装执行器已退出，后台保持原状');
       }
       final before = record['before'] as UpgradeSnapshot;
       final current = await _status(client);
@@ -233,6 +252,7 @@ class DesktopUpgrade {
         }
         await launcher.shutdownGracefully(forUpdate: true);
       }
+      if (_executorClosed) throw StateError('安装执行器在交接前已退出');
       await _write('$prefix.go', id);
     } catch (_) {
       launcher.updatingClient = false;
