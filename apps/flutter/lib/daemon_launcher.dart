@@ -1212,6 +1212,54 @@ auto_takeover = false
     await request('shutdown');
   }
 
+  /// Cmd-Q releases the TUN without changing auto_takeover. Only an explicit
+  /// full quit may boot out the system service. Never target a custom socket
+  /// or stop an unrelated user daemon that happens to share our endpoint.
+  Future<bool> quitMac({required bool stopService}) async {
+    if (!isMacOS || updatingClient) return false;
+    _restart?.cancel();
+    _stopping = true;
+    try {
+      try {
+        await _starting;
+      } catch (_) {
+        // A failed startup may still have left a managed service running.
+      }
+      final owned = _ownedProcess;
+      if (owned != null) {
+        await _stopOwned(owned, verify: true);
+        return true;
+      }
+      if (isCustomEndpoint) return true;
+      final result = await _commandRunner('/bin/launchctl', [
+        'print',
+        'system/com.znet.daemon',
+      ]);
+      if (result.exitCode == 113) return true;
+      if (result.exitCode != 0) {
+        throw DaemonException('无法查询系统服务（launchctl ${result.exitCode}）');
+      }
+      if (stopService) {
+        // Authorize before changing any live state. The stop script waits for
+        // both the helper and its managed EasyTier process to exit.
+        return await _runMacosElevated(macosHelperStopScript());
+      }
+      final client = UdsDaemonClient(
+        macosHelperSocket,
+        timeout: const Duration(seconds: 3),
+      );
+      await pauseMacService(client);
+      return true;
+    } finally {
+      _stopping = false;
+    }
+  }
+
+  static Future<void> pauseMacService(DaemonClient client) async {
+    await client.desktopRequest('pause-takeover');
+    await _waitForStableNetwork(client.status, allowRunning: false);
+  }
+
   Future<void> shutdownGracefully({bool forUpdate = false}) async {
     if (!forUpdate && updatingClient) return;
     _restart?.cancel();
@@ -1220,7 +1268,6 @@ auto_takeover = false
       await _starting;
     } catch (_) {}
     final process = _ownedProcess;
-    final tcpClient = _ownedTcpClient;
     if (process == null) {
       try {
         final client = createDaemonClient(
@@ -1240,6 +1287,11 @@ auto_takeover = false
       }
       return;
     }
+    await _stopOwned(process, verify: forUpdate);
+  }
+
+  Future<void> _stopOwned(Process process, {required bool verify}) async {
+    final tcpClient = _ownedTcpClient;
     final request = tcpClient?.request ?? UdsDaemonClient(endpoint).request;
     try {
       final live = DaemonProtocol.object(
@@ -1248,10 +1300,10 @@ auto_takeover = false
       if (!ownsDaemon(live)) throw const DaemonException('后台实例已改变，停止交接');
       await stopOwnedDaemon(
         (command) => request(command, const {}, const Duration(seconds: 3)),
-        forUpdate: forUpdate,
+        forUpdate: verify,
       );
     } catch (_) {
-      if (forUpdate) {
+      if (verify) {
         _stopping = false;
         rethrow;
       }
@@ -1261,7 +1313,7 @@ auto_takeover = false
     try {
       await process.exitCode.timeout(const Duration(seconds: 45));
     } on TimeoutException {
-      if (forUpdate) {
+      if (verify) {
         _stopping = false;
         rethrow;
       }

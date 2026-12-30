@@ -668,8 +668,11 @@ extension _SettingsPageExt on _DashboardState {
           ],
           const SizedBox(height: 12),
           Text(
-            '开机自启仅控制程序随系统启动。在线更新会保留主控台的系统接管开关。'
-            '手动退出应用会关闭后台服务的接管，Windows 最小化到托盘不受影响。',
+            Platform.isMacOS
+                ? '关闭窗口后，代理和组网继续运行。⌘Q 退出客户端并暂停本次代理，系统服务仍可维持组网。'
+                      '如需断开组网，请从菜单栏选择「完全退出并停止后台服务」。退出和在线更新均保留开机自启及接管偏好。'
+                : '开机自启仅控制程序随系统启动。在线更新会保留主控台的系统接管开关。'
+                      '手动退出应用会关闭后台服务的接管，Windows 最小化到托盘不受影响。',
             style: TextStyle(fontSize: 11, color: palette.textMuted),
           ),
         ],

@@ -41,6 +41,7 @@ import 'widgets/znet_logo_mark.dart';
 
 export 'services/platform_capabilities.dart';
 
+part 'macos_menu.dart';
 part 'pages/capture_sheet.dart';
 part 'pages/console_page.dart';
 part 'pages/remote_peer_console_page.dart';
@@ -93,7 +94,7 @@ class _ZnetAppState extends State<ZnetApp> {
   void initState() {
     super.initState();
     final launcher = widget.launcher;
-    if (launcher != null) {
+    if (launcher != null && !Platform.isMacOS) {
       _lifecycle = AppLifecycleListener(
         onExitRequested: () async {
           if (launcher.updatingClient) return AppExitResponse.cancel;
@@ -198,6 +199,9 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
   bool _demo = false;
   bool _loading = true;
   bool _busy = false;
+  bool _menuOnline = false;
+  bool get _hasMacMenu =>
+      Platform.isMacOS && !_mobile && widget.launcher != null;
   bool _installingUpdate = false;
   AutoStartStatus? _autoStartStatus;
   bool _autoStartLoading = false;
@@ -485,9 +489,16 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
       controller.start();
       return;
     }
+    if (_hasMacMenu) {
+      _macChannel.setMethodCallHandler(_menuCommand);
+      _publishMenu();
+    }
     if (widget.onLoadAutoStart != null) unawaited(_refreshAutoStart());
     _resumeListener = AppLifecycleListener(
       onResume: () {
+        if (_hasMacMenu && !_busy && !_loading) {
+          unawaited(_refresh(silent: true));
+        }
         if (_page == 3 && widget.onLoadAutoStart != null) {
           unawaited(_refreshAutoStart(silent: true));
         }
@@ -536,6 +547,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
 
   @override
   void dispose() {
+    if (_hasMacMenu) _macChannel.setMethodCallHandler(null);
     _controller?.dispose();
     _resumeListener?.dispose();
     _poll?.cancel();
@@ -674,7 +686,10 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
           identical(client, widget.client)) {
         unawaited(DesktopUpgrade.retryPending(client, _appVersion));
       }
-      _probePeers(status);
+      final background =
+          _hasMacMenu &&
+          WidgetsBinding.instance.lifecycleState == AppLifecycleState.hidden;
+      if (!background) _probePeers(status);
       statusReceived = true;
       if (notice != null) _toast(notice!);
       if (_tunnel case final tunnel?) {
@@ -705,7 +720,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
         client.sceneList(),
         client.outboundList(),
         client.netRoutes(),
-        client.conns(),
+        background ? Future.value(_conns) : client.conns(),
         client.subscriptionList(),
       ]);
       if (!mounted || version != _version) return;
@@ -730,6 +745,9 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
           _logPath = _status['log_path'] as String;
         }
       });
+      _menuOnline = true;
+      _publishMenu();
+      if (background) return;
       if (_page == 3 &&
           (_status['debug_logging'] == true || _logLines.isNotEmpty)) {
         unawaited(_refreshLogs(silent: true));
@@ -737,6 +755,8 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
       await _refreshMetrics();
     } catch (error) {
       if (!mounted || version != _version) return;
+      _menuOnline = false;
+      if (silent) _publishMenu();
       if (!statusReceived && _diagnostics != null) setState(_resetDiagnostics);
       if (_mobile && !statusReceived) {
         _probes.clear();
@@ -752,6 +772,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
         _loadError = error.toString();
         _loading = false;
       });
+      _publishMenu();
       if (_status.isNotEmpty) _toast('刷新失败：$error');
     }
   }
@@ -967,6 +988,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
       _toast('操作失败：$error');
     } finally {
       if (mounted) setState(() => _busy = false);
+      _publishMenu();
     }
   }
 
@@ -1083,6 +1105,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
       _resetLatency();
       _resetMetricsClient();
     });
+    _publishMenu();
     await _refresh();
     _toast(
       value
@@ -1105,7 +1128,10 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
     return null;
   }
 
-  Future<void> _toggleTakeover(bool enabled) async {
+  Future<void> _toggleTakeover(
+    bool enabled, {
+    bool confirmedInMenu = false,
+  }) async {
     if (_mobile) {
       return _action(
         () => _client.setTakeover(enabled),
@@ -1113,7 +1139,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
       );
     }
     if (_busy) return;
-    if (!enabled) {
+    if (!enabled && !confirmedInMenu) {
       final confirmed = await showDialog<bool>(
         context: context,
         builder: (dialogContext) => AlertDialog(
@@ -1148,6 +1174,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
       _busy = true;
       _takeoverPendingTarget = enabled;
     });
+    _publishMenu();
     var settled = false;
     var failed = false;
     try {
@@ -1279,6 +1306,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
             _takeoverPendingTarget = null;
           }
         });
+        _publishMenu();
       }
     }
   }
@@ -1359,6 +1387,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
           _resetDiagnostics();
         });
       }
+      _publishMenu();
       _toast(succeeded ? '后台服务已$verb' : '已取消授权');
     } catch (error) {
       _toast('后台服务$verb失败：$error');

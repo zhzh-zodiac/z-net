@@ -22,8 +22,8 @@
 
 ### 非目标（Out of Scope）
 
-- **保持现有窗口生命周期**：Windows 已实现系统托盘（`apps/flutter/windows/runner/flutter_window.cpp` 通过 `Shell_NotifyIconW` 拦截 `WM_CLOSE` 并隐藏窗口，托盘菜单提供恢复与显式退出）；macOS 保持关闭最后一个窗口后退出（`AppDelegate.swift`）。本期不新增静默/最小化登录启动模式。
-- **区分手动退出与在线更新**。开机自启与自动接管独立。手动退出 GUI 时，`shutdownGracefully()` 向外部服务发送 `setTakeover(false)`，持久化 `auto_takeover = false`。Windows 关闭窗口到托盘不触发退出。在线更新只查询外部服务状态，保留接管开关。
+- **关闭窗口后继续运行**。Windows 隐藏到系统托盘，macOS 保留原窗口和菜单栏入口。登录启动方式不变。
+- **区分手动退出与在线更新**。Windows 正常退出仍向外部服务发送 `setTakeover(false)`。macOS 正常退出仅暂停本次接管并确认网络恢复，完全退出经授权停止系统服务，不卸载、不更改开机自启。详见 [macOS 菜单栏和退出](../README.md#macos-菜单栏和退出)。在线更新只查询外部服务状态，保留接管开关。
 - **不支持 Linux 桌面 GUI**：当前仓库无 `apps/flutter/linux/`，Linux 仅为无头出口节点，继续使用 `scripts/install-linux-service.sh`。
 - **不重构既有安装器，也不由自启开关自动触发安装（B1）**：`installMacosHelper` / `installWindowsService` 的既有临时脚本提权机制与 `_findDaemonBinary()` 保持向后兼容，但**本功能的自启开关仅管理已安装的服务**；未安装时在卡片内提供独立「安装后台服务」入口跳转复用现有 `_installService()`，绝不由自启开关自动触发安装。新增的「切换自启策略」提权操作全部使用固定内联命令，绝不写入用户可写临时脚本。
 
@@ -300,7 +300,7 @@ class AutoStartStatus {
    - 开关值反映 `guiRegistered`（保证即便 `guiDisabledBySystem` 或 `guiPathMismatch`，用户也能一键关闭清理残留注册项）。
    - 若 `guiPathMismatch == true`：显示当前指向路径，并提供独立按钮 **`使用当前应用路径`**（`Key('autostart-gui-repair-path')`），仅调用 `onSetAutoStart(gui: true)`，不触发后台服务提权。
    - 若 `guiDisabledBySystem == true`：显示 amber 提示，并提供按钮 **`打开系统设置`**（`Key('autostart-open-system-settings')`）。
-4. **底部小注**说明开机自启、在线更新、手动退出和 Windows 最小化到托盘对系统接管的影响。
+4. **底部小注**说明开机自启、在线更新、手动退出和关闭窗口对系统接管的影响。
 
 ### 6.2 并发与异步版本控制（M7）
 

@@ -70,7 +70,9 @@ Future<void> desktopBootstrap() async {
       onEmergencyResetNetwork: launcher == null
           ? null
           : () => launcher.emergencyResetNetworkElevated(),
-      onDisposeDaemon: launcher?.dispose,
+      // macOS handles quit explicitly. Disposing the engine on session end
+      // must not issue a second, persistent set-takeover(false).
+      onDisposeDaemon: Platform.isMacOS ? null : launcher?.dispose,
     ),
   );
   if (launcher != null && supportsServices && !isCustomEndpoint) {
