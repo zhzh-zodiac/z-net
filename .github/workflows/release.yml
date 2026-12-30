@@ -10,6 +10,11 @@ on:
         description: 'Artifact version suffix (defaults to short SHA)'
         required: false
         default: ''
+      macos_only:
+        description: 'Build macOS artifacts only, without publishing a release'
+        type: boolean
+        required: false
+        default: false
       skip_tests:
         description: 'Skip unit tests before packaging'
         type: boolean
@@ -103,6 +108,20 @@ jobs:
           cargo test --workspace
           (cd apps/flutter && flutter pub get && flutter analyze --no-fatal-infos && flutter test)
 
+      - name: Test macOS windows and menu bar
+        if: ${{ !inputs.skip_tests }}
+        working-directory: apps/flutter
+        shell: bash
+        run: |
+          set -euo pipefail
+          flutter build macos --debug --config-only --no-pub
+          export TEST_RUNNER_ZNET_SOCKET="/tmp/znet-xctest-${GITHUB_RUN_ID}.sock"
+          export TEST_RUNNER_ZNET_CONFIG="${RUNNER_TEMP}/znet-xctest.toml"
+          export TEST_RUNNER_ZNET_DRY_RUN=1
+          xcodebuild test -workspace macos/Runner.xcworkspace -scheme Runner \
+            -configuration Debug -destination 'platform=macOS,arch=arm64' \
+            -derivedDataPath "${RUNNER_TEMP}/znet-xctest" -parallel-testing-enabled NO
+
       - name: Fetch Flutter dependencies
         if: ${{ inputs.skip_tests }}
         working-directory: apps/flutter
@@ -129,6 +148,7 @@ jobs:
           if-no-files-found: error
 
   build-windows:
+    if: ${{ !inputs.macos_only }}
     name: Package Windows (x64)
     runs-on: windows-latest
     steps:
@@ -313,6 +333,7 @@ jobs:
           if-no-files-found: error
 
   build-linux:
+    if: ${{ !inputs.macos_only }}
     name: Package Linux Headless (x86_64)
     runs-on: ubuntu-latest
     steps:
@@ -394,6 +415,7 @@ jobs:
           if-no-files-found: error
 
   release:
+    if: ${{ !inputs.macos_only }}
     name: Publish GitHub Release
     needs: [build-macos, build-windows, build-linux]
     runs-on: ubuntu-latest
