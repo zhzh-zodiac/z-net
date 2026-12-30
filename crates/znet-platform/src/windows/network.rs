@@ -212,6 +212,37 @@ mod tests {
     use super::*;
     use crate::InterfaceKind;
     use std::sync::Mutex;
+
+    #[test]
+    fn overlay_adapter_requires_the_configured_virtual_interface() {
+        assert!(matches_overlay_adapter(53, "et0", "et0"));
+        assert!(matches_overlay_adapter(53, "Office", "office"));
+        assert!(!matches_overlay_adapter(53, "et01", "et0"));
+        assert!(!matches_overlay_adapter(53, "EasyTier", "et0"));
+        assert!(!matches_overlay_adapter(53, "ZNet0", "znet0"));
+        assert!(!matches_overlay_adapter(6, "et0", "et0"));
+        assert!(!matches_overlay_adapter(71, "et0", "et0"));
+        assert!(!matches_overlay_adapter(53, "", ""));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an isolated Windows runner with Wintun and administrator rights"]
+    fn live_easytier_adapter_identity() {
+        use crate::windows::WintunSession;
+        let dll = std::env::var_os("ZNET_TEST_WINTUN_DLL").unwrap();
+        let session = WintunSession::open("et0", "et0", Some(std::path::Path::new(&dll))).unwrap();
+        let index = session.interface_index();
+        for _ in 0..100 {
+            if is_active_tunnel(index, "et0") {
+                assert!(!is_active_tunnel(index, "et1"));
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("live EasyTier-style Wintun adapter {index} was rejected");
+    }
+
     struct Source(Mutex<Option<PhysicalInterface>>);
     impl InterfaceSource for Source {
         fn current(&self) -> Result<Option<PhysicalInterface>, PlatformError> {
@@ -602,24 +633,46 @@ pub fn probe_adapter_ipv4_dns(index: u32) -> Vec<std::net::Ipv4Addr> {
 }
 
 #[cfg(target_os = "windows")]
-pub fn is_active_tunnel(index: u32) -> bool {
+pub fn is_active_tunnel(index: u32, expected: &str) -> bool {
     use windows_sys::Win32::NetworkManagement::IpHelper::{GetIfEntry2, MIB_IF_ROW2};
     let mut row = MIB_IF_ROW2 {
         InterfaceIndex: index,
         ..Default::default()
     };
     // SAFETY: The index identifies the interface. IP Helper fills the remaining fields.
-    if unsafe { GetIfEntry2(&mut row) } != 0 || row.OperStatus != 1 {
+    if unsafe { GetIfEntry2(&mut row) } != 0 {
         return false;
     }
-    let description = String::from_utf16_lossy(&row.Description).to_ascii_lowercase();
-    // Wintun reports IF_TYPE_PROP_VIRTUAL (53). Exclude the proxy adapter.
-    let alias = String::from_utf16_lossy(&row.Alias).to_ascii_lowercase();
-    row.Type == 53
-        && (description.contains("wintun")
-            || description.contains("easytier")
-            || alias.contains("easytier"))
-        && !alias.starts_with("znet")
+    #[cfg(test)]
+    eprintln!(
+        "Wintun index={index} type={} status={} alias={:?} description={:?}",
+        row.Type,
+        row.OperStatus,
+        String::from_utf16_lossy(&row.Alias).trim_end_matches('\0'),
+        String::from_utf16_lossy(&row.Description).trim_end_matches('\0')
+    );
+    if row.OperStatus != 1 {
+        return false;
+    }
+    let end = row
+        .Alias
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(row.Alias.len());
+    let Ok(alias) = String::from_utf16(&row.Alias[..end]) else {
+        return false;
+    };
+    matches_overlay_adapter(row.Type, &alias, expected)
+}
+
+// The pinned rust-tun passes the device name as both alias and tunnel type.
+// An "et0 Tunnel" description need not contain "Wintun" or "EasyTier".
+#[cfg(any(windows, test))]
+fn matches_overlay_adapter(kind: u32, alias: &str, expected: &str) -> bool {
+    kind == 53 // IF_TYPE_PROP_VIRTUAL
+        && !expected.is_empty()
+        && alias.eq_ignore_ascii_case(expected)
+        && !alias.to_ascii_lowercase().starts_with("znet")
 }
 
 #[cfg(windows)]

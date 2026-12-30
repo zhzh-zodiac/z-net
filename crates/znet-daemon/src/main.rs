@@ -1198,7 +1198,7 @@ fn audit_overlay(
 }
 
 // A VIP alone can also match a physical address on an overlapping LAN.
-fn active_tun_index(ip: std::net::Ipv4Addr) -> Option<std::num::NonZeroU32> {
+fn active_tun_index(_state: &DaemonState, ip: std::net::Ipv4Addr) -> Option<std::num::NonZeroU32> {
     let index = znet_platform::find_interface_index_by_ipv4(ip)?;
     #[cfg(target_os = "linux")]
     {
@@ -1227,8 +1227,11 @@ fn active_tun_index(ip: std::net::Ipv4Addr) -> Option<std::num::NonZeroU32> {
         return None;
     }
     #[cfg(windows)]
-    if !znet_platform::windows::is_active_tunnel(index.get()) {
-        return None;
+    {
+        let name = _state.runtime()?.config().network.effective_dev_name()?;
+        if !znet_platform::windows::is_active_tunnel(index.get(), &name) {
+            return None;
+        }
     }
     Some(index)
 }
@@ -1276,7 +1279,7 @@ impl RemoteControlManager {
         }
         let binding = vip.filter(|_| native).and_then(|n| match n.addr() {
             IpAddr::V4(v) => {
-                active_tun_index(v).map(|i| (SocketAddr::new(v.into(), config.port), i))
+                active_tun_index(state, v).map(|i| (SocketAddr::new(v.into(), config.port), i))
             }
             _ => None,
         });
@@ -1360,7 +1363,9 @@ fn refresh_overlay_transport(
     let desktop = provider.requires_physical_underlay();
     let binding = live_vip
         .and_then(|net| match net.addr() {
-            IpAddr::V4(v4) if desktop && state.remote_snapshot_valid() => active_tun_index(v4),
+            IpAddr::V4(v4) if desktop && state.remote_snapshot_valid() => {
+                active_tun_index(state, v4)
+            }
             IpAddr::V4(v4) if !desktop => znet_platform::find_interface_index_by_ipv4(v4),
             _ => None,
         })

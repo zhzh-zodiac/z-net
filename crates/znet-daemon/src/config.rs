@@ -802,6 +802,16 @@ impl NetworkConfig {
         }
     }
 
+    /// Use the same adapter identity for sidecar startup and live VIP checks.
+    pub fn effective_dev_name(&self) -> Option<String> {
+        self.dev_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .or_else(default_easytier_dev_name)
+    }
+
     /// 校验并转成 EasyTier 配置（完整原生 TUN 模式，`no_tun = false`）。
     pub fn to_easytier(&self) -> NetResult<EasyTierConfig> {
         self.validate()?;
@@ -819,7 +829,7 @@ impl NetworkConfig {
             listeners: self.effective_listeners(),
             rpc_portal: self.effective_rpc_portal(),
             no_tun: false,
-            dev_name: self.dev_name.clone().or_else(default_easytier_dev_name),
+            dev_name: self.effective_dev_name(),
             bind_device: self.bind_device,
             underlay_index: None,
             underlay_dns: Vec::new(),

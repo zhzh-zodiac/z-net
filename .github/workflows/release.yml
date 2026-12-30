@@ -244,6 +244,14 @@ jobs:
           }
           Get-ChildItem easytier
 
+      - name: Verify EasyTier adapter identity with the bundled Wintun driver
+        if: ${{ !inputs.skip_tests }}
+        shell: pwsh
+        run: |
+          $env:ZNET_TEST_WINTUN_DLL = (Resolve-Path .\wintun.dll).Path
+          cargo test --locked -p znet-platform --lib live_easytier_adapter_identity -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       # prost-wkt-types runs before EasyTier's own Windows protoc bootstrap.
       - name: Prepare Windows EasyTier build dependencies
         shell: pwsh
