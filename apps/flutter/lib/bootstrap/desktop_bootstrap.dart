@@ -28,15 +28,19 @@ Future<void> desktopBootstrap() async {
   final DaemonLauncher? launcher = endpoint == null
       ? null
       : DaemonLauncher(endpoint: endpoint, isCustomEndpoint: isCustomEndpoint);
-  if (launcher != null) {
+  Future<void> startDaemon() async {
     try {
-      await launcher.ensureRunning(client);
+      await launcher?.ensureRunning(client);
     } catch (_) {
       // Fallback to offline prompt / retry button inside the app.
     }
   }
 
   final supportsServices = Platform.isWindows || Platform.isMacOS;
+  // Show the window while the service starts. Dashboard joins the same
+  // ensureRunning future, and installation still needs a separate receipt.
+  final startup = startDaemon();
+  if (!supportsServices || isCustomEndpoint) await startup;
   final autoStart = launcher != null && supportsServices
       ? AutoStartManager(launcher: launcher)
       : null;
@@ -81,6 +85,7 @@ Future<void> desktopBootstrap() async {
       client,
       launcher,
       const String.fromEnvironment('ZNET_VERSION'),
+      startup: startup,
     );
   }
 }

@@ -108,7 +108,14 @@ jobs:
           cargo test --workspace
           cargo build --locked -p znet-daemon -p znet-cli
           python3 scripts/test-desktop-handoff.py target/debug
-          (cd apps/flutter && flutter pub get && flutter analyze --no-fatal-infos && flutter test)
+          # Run the isolated Windows installer scripts on macOS with pwsh.
+          # The fixtures use POSIX executables and never run a real installer.
+          pwsh_path="$(command -v pwsh)"
+          daemon="$PWD/target/debug/znetd"
+          cd apps/flutter
+          flutter pub get
+          flutter analyze --no-fatal-infos
+          flutter test --dart-define="ZNET_TEST_DAEMON=$daemon" --dart-define="ZNET_TEST_PWSH=$pwsh_path"
 
       - name: Test macOS windows and menu bar
         if: ${{ !inputs.skip_tests }}

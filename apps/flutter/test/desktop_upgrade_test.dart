@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -68,6 +69,24 @@ class _OwnedClient extends _Service {
         'id': fields['id'],
         'state': live['state'] == 'offline' ? 'pending' : 'cancelled',
       };
+    }
+    return super.request(command, fields, requestTimeout);
+  }
+}
+
+class _DelayedFinish extends _OwnedClient {
+  final finishing = Completer<void>();
+  final resume = Completer<void>();
+
+  @override
+  Future<Object?> request(
+    String command, [
+    Map<String, Object?> fields = const {},
+    Duration? requestTimeout,
+  ]) async {
+    if (command == 'upgrade-finish') {
+      finishing.complete();
+      await resume.future;
     }
     return super.request(command, fields, requestTimeout);
   }
@@ -168,13 +187,162 @@ void main() {
     );
   }
 
+  for (final owned in [false, true]) {
+    test(
+      'installed UI stays open on failed daemon verification (owned=$owned)',
+      () async {
+        final root = await Directory.systemTemp.createTemp('znet-installed-');
+        addTearDown(() => root.delete(recursive: true));
+        final client = owned ? _OwnedClient() : _Service();
+        final launcher = owned ? _Owner() : DaemonLauncher(endpoint: 'unused');
+        final op = await DesktopUpgrade.create(
+          client,
+          launcher,
+          '1.0.0',
+          '2.0.0',
+          'windows-x64-installer',
+          root: root,
+        );
+        await op.run(() => File('${op.prefix}.ready').writeAsString(op.id));
+        final next = owned ? _Owner() : DaemonLauncher(endpoint: 'unused');
+        client.live['config'] = 'changed';
+        await File('${op.prefix}.stage').writeAsString('launched');
+        await DesktopUpgrade.afterFirstFrame(client, next, '2.0.0', root: root);
+        expect(await op.readMarker('ack'), '${op.id} repair-required');
+        expect(client.calls, isNot(contains('upgrade-finish')));
+        if (next is _Owner) expect(next.stopped, 0);
+        expect(DesktopUpgrade.notice.value, contains('客户端已启动'));
+        DesktopUpgrade.notice.value = null;
+      },
+    );
+  }
+
+  test(
+    'a frame is not an acknowledgment and a superseded install cannot exit the UI',
+    () async {
+      final root = await Directory.systemTemp.createTemp('znet-late-');
+      addTearDown(() => root.delete(recursive: true));
+      final client = _Service(), launcher = DaemonLauncher(endpoint: 'unused');
+      final op = await DesktopUpgrade.create(
+        client,
+        launcher,
+        '1.0.0',
+        '2.0.0',
+        'macos-arm64',
+        root: root,
+      );
+      await op.run(() => File('${op.prefix}.ready').writeAsString(op.id));
+      final stage = File('${op.prefix}.stage');
+      await stage.writeAsString('launched');
+      await DesktopUpgrade.afterFirstFrame(
+        client,
+        launcher,
+        '1.0.0',
+        root: root,
+      );
+      expect(await op.readMarker('frame'), isNull);
+      final gate = Completer<void>();
+      final done = DesktopUpgrade.afterFirstFrame(
+        client,
+        launcher,
+        '2.0.0',
+        root: root,
+        startup: gate.future,
+      );
+      try {
+        final clock = Stopwatch()..start();
+        while (await op.readMarker('frame') == null &&
+            clock.elapsed.inSeconds < 5) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+        expect(await op.readMarker('frame'), '${op.id} 2.0.0');
+        expect(await op.readMarker('ack'), isNull);
+        await stage.writeAsString('repair-required');
+      } finally {
+        gate.complete();
+        await done;
+      }
+      expect(await op.readMarker('ack'), isNull);
+      DesktopUpgrade.notice.value = null;
+    },
+  );
+
+  test('late finish cannot acknowledge an abandoned rollback', () async {
+    final root = await Directory.systemTemp.createTemp('znet-late-finish-');
+    addTearDown(() => root.delete(recursive: true));
+    final client = _DelayedFinish(), launcher = _Owner();
+    final op = await DesktopUpgrade.create(
+      client,
+      launcher,
+      '1.0.0',
+      '2.0.0',
+      'macos-arm64',
+      root: root,
+    );
+    await op.run(() => File('${op.prefix}.ready').writeAsString(op.id));
+    final stage = File('${op.prefix}.stage');
+    await stage.writeAsString('rollback');
+    client.live['instance_id'] = 'restored';
+    final done = DesktopUpgrade.afterFirstFrame(
+      client,
+      _Owner(),
+      '1.0.0',
+      root: root,
+    );
+    await client.finishing.future.timeout(const Duration(seconds: 5));
+    await stage.writeAsString('repair-required');
+    client.resume.complete();
+    await done;
+    expect(await op.readMarker('ack'), isNull);
+    expect(await op.readMarker('stage'), 'repair-required');
+    DesktopUpgrade.notice.value = null;
+  });
+
+  test(
+    'failed rollback receipt restarts the owned daemon and keeps the UI',
+    () async {
+      final root = await Directory.systemTemp.createTemp('znet-stop-ack-');
+      addTearDown(() => root.delete(recursive: true));
+      final client = _OwnedClient(), launcher = _Owner();
+      final op = await DesktopUpgrade.create(
+        client,
+        launcher,
+        '1.0.0',
+        '2.0.0',
+        'macos-arm64',
+        root: root,
+      );
+      await op.run(() => File('${op.prefix}.ready').writeAsString(op.id));
+      await File('${op.prefix}.stage').writeAsString('launched');
+      await File('${op.prefix}.ack.new').create();
+      final next = _Owner();
+      client.live['config'] = 'changed';
+      await DesktopUpgrade.afterFirstFrame(client, next, '2.0.0', root: root);
+      expect(await op.readMarker('ack'), isNull);
+      expect(next.stopped, 1);
+      expect(next.restarted, 1);
+      expect(DesktopUpgrade.notice.value, contains('尚未确认'));
+      DesktopUpgrade.notice.value = null;
+    },
+  );
+
   // Run the generated PowerShell against a throwaway archive and fake app.
   // Never start the machine's real installer or touch the real installation.
   const shell = String.fromEnvironment('ZNET_TEST_PWSH');
   if (shell.isNotEmpty && Platform.isMacOS) {
     for (final mode in [
       'installer',
+      'installer-lock',
+      'installer-early',
+      'installer-crash',
+      'installer-frame-exit',
+      'installer-handshake',
+      'installer-setup-fail',
+      'installer-bad-files',
+      'installer-delayed',
+      'installer-no-ack',
       'portable',
+      'portable-busy',
       'pending',
       'rollback',
       'rollback-pending',
@@ -184,7 +352,7 @@ void main() {
         final root = await Directory.systemTemp.createTemp("znet-升级-");
         addTearDown(() => root.delete(recursive: true));
         final prefix = '${root.path}/operation';
-        final installed = mode == 'installer';
+        final installed = mode.startsWith('installer');
         final target = await Directory("${root.path}/app's path").create();
         final source = installed
             ? target
@@ -237,13 +405,38 @@ function Expand-Archive($LiteralPath,$DestinationPath) {
   Microsoft.PowerShell.Archive\Expand-Archive -LiteralPath $LiteralPath -DestinationPath $DestinationPath
   & /bin/chmod +x (Get-ChildItem -LiteralPath $DestinationPath -Filter '*.exe').FullName
 }
+if ($env:ZNET_MODE -eq 'portable-busy') {
+  function Get-Process { return [pscustomobject]@{Id=$oldPid} }
+}
 function Start-Process($FilePath,$ArgumentList,$WorkingDirectory,[switch]$PassThru,[switch]$Wait) {
   if ($FilePath -eq $archive) {
+    if (!$ArgumentList.EndsWith('/DIR="' + $target + '"') -or !$Wait) { throw 'Wrong installation target or wait mode' }
     Note 'setup' 'called'
+    if ($env:ZNET_MODE -eq 'installer-setup-fail') { return [pscustomobject]@{ExitCode=3} }
+    if ($env:ZNET_MODE -eq 'installer-bad-files') { Remove-Item -LiteralPath (Join-Path $target 'Packet.dll') }
     return [pscustomobject]@{ExitCode=0}
   }
+  $script:launches++
+  Note 'launches' "$script:launches"
+  if ($env:ZNET_MODE -eq 'installer-lock' -and $script:launches -eq 1) { throw 'temporarily locked' }
   $client = [pscustomobject]@{HasExited=$true}
   $client | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { return $true }
+  if ($env:ZNET_MODE -eq 'installer-crash' -or ($env:ZNET_MODE -eq 'installer-early' -and $script:launches -eq 1)) { return $client }
+  if ($env:ZNET_MODE -eq 'installer-frame-exit') { Note 'frame' "$op $version"; return $client }
+  if ($env:ZNET_MODE -eq 'installer-handshake') { Note 'ack' "$op repair-required"; return $client }
+  if ($env:ZNET_MODE -eq 'installer-no-ack') {
+    $client.HasExited = $false
+    $client | Add-Member -Force -MemberType ScriptMethod -Name WaitForExit -Value { return $false }
+    return $client
+  }
+  if ($env:ZNET_MODE -eq 'installer-delayed') {
+    Note 'frame' "$op $version"
+    $client | Add-Member -Force -MemberType ScriptMethod -Name WaitForExit -Value {
+      if (++$script:ticks -eq 160) { Note 'ack' "$op $version verified" }
+      return $false
+    }
+    return $client
+  }
   if ($env:ZNET_MODE -like '*rollback*') {
     if ([IO.File]::ReadAllText($FilePath) -eq 'previous') {
       if ($env:ZNET_MODE -eq 'bad-rollback') { Note 'ack' "$op 2.0.0 verified" }
@@ -268,27 +461,64 @@ function Start-Process($FilePath,$ArgumentList,$WorkingDirectory,[switch]$PassTh
           },
         ).timeout(const Duration(seconds: 20));
         final rollback = mode.contains('rollback');
+        final failure = const {
+          'portable-busy': 'waiting-for-exit',
+          'installer-no-ack': 'startup-confirmation',
+          'installer-crash': 'client-exited',
+          'installer-frame-exit': 'client-exited',
+          'installer-handshake': 'handshake',
+          'installer-setup-fail': 'replace',
+          'installer-bad-files': 'check-files',
+        }[mode];
+        if (mode == 'portable-busy') {
+          expect(await File('$prefix.launches').exists(), isFalse);
+          expect(
+            await File('${target.path}/z-net.exe').readAsString(),
+            'previous',
+          );
+          expect(await File('$prefix.reason').readAsString(), failure);
+        }
+        if (installed) {
+          final launches = File('$prefix.launches');
+          expect(
+            await launches.exists() ? await launches.readAsString() : '0',
+            switch (mode) {
+              'installer-setup-fail' || 'installer-bad-files' => '0',
+              'installer-lock' || 'installer-early' || 'installer-crash' => '2',
+              _ => '1',
+            },
+            reason: result.stderr.toString(),
+          );
+          if (failure != null) {
+            expect(await File('$prefix.reason').readAsString(), failure);
+          }
+        }
         expect(
           result.exitCode,
-          rollback ? 1 : 0,
+          rollback || failure != null ? 1 : 0,
           reason: result.stderr.toString(),
         );
         expect(
           await File('$prefix.stage').readAsString(),
-          switch (mode) {
-            'rollback' => 'rolled-back',
-            'bad-rollback' => 'repair-required',
-            'pending' || 'rollback-pending' => mode,
-            _ => 'verified',
-          },
+          failure != null
+              ? 'repair-required'
+              : switch (mode) {
+                  'rollback' => 'rolled-back',
+                  'bad-rollback' => 'repair-required',
+                  'pending' || 'rollback-pending' => mode,
+                  _ => 'verified',
+                },
           reason: result.stderr.toString(),
         );
         expect(await File('$prefix.setup').exists(), installed);
         expect(await File('$prefix.recovered').exists(), rollback);
-        expect(await File('${target.path}/znetd.exe').exists(), !rollback);
+        expect(
+          await File('${target.path}/znetd.exe').exists(),
+          !rollback && mode != 'portable-busy',
+        );
         expect(
           await Directory('$prefix.backup').exists(),
-          rollback || mode == 'pending',
+          rollback || mode == 'pending' || mode == 'portable-busy',
         );
       });
     }
@@ -534,7 +764,17 @@ function Start-Process($FilePath,$ArgumentList,$WorkingDirectory,[switch]$PassTh
     expect(DesktopUpgrade.assess(external, '2.0.0', live), 'mismatch');
   });
 
-  for (final mode in ['verified', 'pending', 'failure', 'rollback-pending']) {
+  for (final mode in [
+    'verified',
+    'pending',
+    'failure',
+    'rollback-pending',
+    'external-failure',
+    'retry-open',
+    'retry-no-frame',
+    'slow-frame',
+    'no-ack',
+  ]) {
     test(
       'isolated app directory exchange preserves backup and handles $mode',
       () async {
@@ -563,42 +803,76 @@ function Start-Process($FilePath,$ArgumentList,$WorkingDirectory,[switch]$PassTh
         }
         await File('${target.path}/old').writeAsString('original');
         await File('$prefix.go').writeAsString('test');
-        final rollback = mode == 'failure' || mode == 'rollback-pending';
-        final script = UpdaterApplier.macScript(
-          stagedApp: source.path,
-          targetApp: target.path,
-          processId: 99999999,
-          prefix: prefix,
-          previousVersion: '1.0.0',
-          targetVersion: '2.0.0',
-          operation: 'test',
-          launchCommand: rollback
-              ? 'if [[ -f "\$target/old" ]]; then note ack "test 1.0.0 ${mode == 'failure' ? 'verified' : 'pending'}"; else return 1; fi'
-              : 'test -f "\$backup/old" && note ack "test 2.0.0 $mode"',
-        ).replaceAll(RegExp(r'/usr/bin/codesign [^;]+;'), '/usr/bin/true;');
+        final rollback =
+            mode == 'failure' ||
+            mode == 'external-failure' ||
+            mode == 'rollback-pending';
+        final launch = switch (mode) {
+          'no-ack' =>
+            r'note frame "test 2.0.0"; note ack "another 2.0.0 verified"',
+          'external-failure' =>
+            r'if [[ -f "$target/old" ]]; then note ack "test 1.0.0 verified"; else /usr/bin/false; fi',
+          'retry-open' =>
+            r'if [[ -f "$prefix.attempt" ]]; then note ack "test 2.0.0 verified"; else touch "$prefix.attempt"; /usr/bin/false; fi',
+          'retry-no-frame' =>
+            r'if [[ -f "$prefix.attempt" ]]; then note ack "test 2.0.0 verified"; else touch "$prefix.attempt"; fi',
+          'slow-frame' =>
+            r'if [[ -f "$prefix.frame" ]]; then note attempt duplicate; fi; note frame "test 2.0.0"',
+          _ =>
+            rollback
+                ? 'if [[ -f "\$target/old" ]]; then note ack "test 1.0.0 ${mode == 'failure' ? 'verified' : 'pending'}"; else return 1; fi'
+                : 'test -f "\$backup/old" && note ack "test 2.0.0 $mode"',
+        };
+        final script =
+            UpdaterApplier.macScript(
+                  stagedApp: source.path,
+                  targetApp: target.path,
+                  processId: 99999999,
+                  prefix: prefix,
+                  previousVersion: '1.0.0',
+                  targetVersion: '2.0.0',
+                  operation: 'test',
+                  launchCommand: launch,
+                )
+                .replaceAll(
+                  RegExp(r'/usr/bin/codesign [^;]+;'),
+                  '/usr/bin/true;',
+                )
+                .replaceFirst('set -euo pipefail', r'''set -euo pipefail
+sleep() { if [[ "${n:-0}" == 160 && ! -f "$prefix.ack" ]]; then note ack "test 2.0.0 verified"; fi; }
+''');
         final file = await File('$prefix.sh').writeAsString(script);
         final result = await Process.run('/bin/bash', [
           file.path,
         ]).timeout(const Duration(seconds: 12));
         expect(
           result.exitCode,
-          rollback ? 1 : 0,
+          rollback || mode == 'no-ack' ? 1 : 0,
           reason: result.stderr.toString(),
         );
         expect(
           (await File('$prefix.stage').readAsString()).trim(),
-          mode == 'failure' ? 'rolled-back' : mode,
+          switch (mode) {
+            'no-ack' => 'repair-required',
+            'failure' || 'external-failure' => 'rolled-back',
+            'pending' || 'rollback-pending' => mode,
+            _ => 'verified',
+          },
         );
+        if (mode == 'slow-frame') {
+          expect(await File('$prefix.attempt').exists(), isFalse);
+        }
         expect(await File('${target.path}/old').exists(), rollback);
         expect(
           await File('${target.path}.bak.test/old').exists(),
-          mode == 'pending',
+          mode == 'pending' || mode == 'no-ack',
         );
         expect(
           await File('${target.path}/Contents/MacOS/znetd').exists(),
           !rollback,
         );
       },
+      timeout: const Timeout(Duration(seconds: 25)),
     );
   }
 }

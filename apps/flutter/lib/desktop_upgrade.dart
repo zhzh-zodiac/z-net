@@ -316,6 +316,7 @@ class DesktopUpgrade {
     DaemonClient client,
     DaemonLauncher launcher,
     String app, {
+    Future<void>? startup,
     Directory? root,
   }) async {
     try {
@@ -355,6 +356,24 @@ class DesktopUpgrade {
         notice.value = '升级中断。请检查 ${dir.path} 中的修复说明，保留原备份。';
         return;
       }
+      if (version(app) != (rollback ? op.previous : op.target)) {
+        notice.value = '当前客户端版本与升级记录不符，已停止自动处理。';
+        return;
+      }
+      if (!pending) {
+        // Only suppress a redundant launch. A frame cannot confirm an upgrade.
+        try {
+          await _write('${op.prefix}.frame', '$id ${version(app)}');
+        } on FileSystemException {
+          // Older scripts do not require this optional marker.
+        }
+      }
+      await startup;
+      Future<bool> stillCurrent() async =>
+          (await marker.readAsString()).trim() == id &&
+          await op.readMarker('stage') == stage &&
+          await op.readMarker('go') == id;
+      if (!await stillCurrent()) return;
       if (pending) {
         _pending = op;
         notice.value = rollback ? '已恢复原版本，联网待验证。' : '已安装，联网待验证。保留上次应用备份。';
@@ -381,6 +400,7 @@ class DesktopUpgrade {
         if (result == 'mismatch' || op.owned != launcher.ownsDaemon(live)) {
           break;
         }
+        if (!await stillCurrent()) return;
         var ack = result;
         if (op.owned) {
           final accepted = DaemonProtocol.object(
@@ -396,6 +416,7 @@ class DesktopUpgrade {
               ].contains(accepted['state'])) {
             throw StateError('升级回执不匹配');
           }
+          if (!await stillCurrent()) return;
           if (accepted['state'] == 'pending') ack = 'pending';
         }
         if (ack == 'pending') _pending = op;
@@ -412,6 +433,14 @@ class DesktopUpgrade {
       if (rollback) {
         throw StateError('无法核对回退版本');
       }
+      if (!await stillCurrent()) return;
+      // The EXE installer has no restorable directory. Sending "stopped"
+      // here would close the only UI without any process to bring it back.
+      if (op.record['platform'] == 'windows-x64-installer') {
+        await _write('${op.prefix}.ack', '$id repair-required');
+        notice.value = '客户端已启动，但后台未通过升级核对。请检查后台状态和版本，必要时重新运行安装包。';
+        return;
+      }
       // Never authorize replacing a live, unverified network owner.
       if (op.owned) {
         final live = await _status(client);
@@ -420,9 +449,20 @@ class DesktopUpgrade {
             live['state'] == 'restore-failed') {
           throw StateError('无法确认接管归属');
         }
+        if (!await stillCurrent()) return;
         await launcher.shutdownGracefully(forUpdate: true);
       }
-      await _write('${op.prefix}.ack', '$id stopped');
+      try {
+        // A slow network restore may outlive the installer. Only exit when
+        // a current rollback operation can actually receive the stop receipt.
+        if (!await stillCurrent()) {
+          throw StateError('安装执行器已停止等待');
+        }
+        await _write('${op.prefix}.ack', '$id stopped');
+      } catch (_) {
+        if (op.owned) await launcher.ensureRunning(client);
+        rethrow;
+      }
       exit(1);
     } catch (_) {
       notice.value = '升级尚未确认。请先检查后台和网络还原状态，并保留应用备份。';

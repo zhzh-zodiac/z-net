@@ -114,6 +114,8 @@ $backup = "$prefix.backup"
 $client = $null
 $copied = $false
 $handed = $false
+$oldExited = $false
+$step = 'preflight'
 try {
   Stage 'staging'
   Check-Archive
@@ -154,12 +156,18 @@ try {
     Start-Sleep -Seconds 1
   }
   if (-not $handed) { throw 'Handoff not confirmed' }
+  $step = 'waiting-for-exit'
   Wait-Process -Id $oldPid -Timeout 55 -ErrorAction SilentlyContinue
-  if (Get-Process -Id $oldPid -ErrorAction SilentlyContinue) { Stage 'repair-required'; exit 1 }
+  if (Get-Process -Id $oldPid -ErrorAction SilentlyContinue) { throw 'Old client still running' }
+  $oldExited = $true
+  $step = 'check-archive'
   Check-Archive
   Stage 'replacing'
+  $step = 'replace'
   if ($installed) {
-    $setup = Start-Process -FilePath $archive -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /NORESTARTAPPLICATIONS' -Wait -PassThru
+    # Check-Files and the new process must use the same installation as setup.
+    $arguments = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /NORESTARTAPPLICATIONS /DIR="' + $target + '"'
+    $setup = Start-Process -FilePath $archive -ArgumentList $arguments -Wait -PassThru
     if ($setup.ExitCode -ne 0) { throw "Installer failed: $($setup.ExitCode)" }
   } else {
     $copied = $true
@@ -169,15 +177,42 @@ try {
       [IO.File]::Copy((Join-Path $source $name),$dest,$true)
     }
   }
-  Check-Files $target
+  $step = 'check-files'
+  # Antivirus or the installer can briefly hold files after setup exits.
+  for ($attempt=0;;$attempt++) {
+    try { Check-Files $target; break }
+    catch {
+      if (-not $installed -or $attempt -ge 2) { throw }
+      Start-Sleep -Seconds 1
+    }
+  }
   Stage 'launched'
-  $client = Start-Process -FilePath (Join-Path $target 'z-net.exe') -WorkingDirectory $target -PassThru
-  for ($n=0;$n -lt 155;$n++) {
+  $retried = $false
+  $limit = 155
+  for ($n=0;$n -lt $limit;$n++) {
+    if ($null -eq $client) {
+      $step = 'launch'
+      try {
+        $client = Start-Process -FilePath (Join-Path $target 'z-net.exe') -WorkingDirectory $target -PassThru
+      } catch {
+        if (-not $installed -or $retried) { throw }
+        $retried = $true
+        Start-Sleep -Seconds 1
+        continue
+      }
+    }
+    $step = 'startup-confirmation'
+    # A visible client may need two 50s start / 45s stop attempts, a 60s
+    # health check and a final graceful stop. Keep the no-frame timeout short.
+    if ($limit -eq 155 -and (Test-Path -LiteralPath "$prefix.frame")) {
+      if ([IO.File]::ReadAllText("$prefix.frame") -ceq "$op $version") { $limit = 330 }
+    }
     if (Test-Path -LiteralPath "$prefix.ack") {
       $ack = [IO.File]::ReadAllText("$prefix.ack")
-      if ($ack -eq "$op stopped") { $null=$client.WaitForExit(5000); throw 'New app requested rollback' }
-      if ($ack -eq "$op $version pending") { Stage 'pending'; exit 0 }
-      if ($ack -eq "$op $version verified") {
+      if ($ack -ceq "$op repair-required") { $step = 'handshake'; throw 'Client cannot verify the daemon' }
+      if ($ack -ceq "$op stopped") { $null=$client.WaitForExit(5000); throw 'New app requested rollback' }
+      if ($ack -ceq "$op $version pending") { Stage 'pending'; exit 0 }
+      if ($ack -ceq "$op $version verified") {
         Stage 'verified'
         if (-not $installed) {
           Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue
@@ -186,13 +221,28 @@ try {
         exit 0
       }
     }
-    if ($client.WaitForExit(1000)) { throw 'Updated client exited during startup' }
+    if ($client.WaitForExit(1000)) {
+      # A receipt can arrive between the read and WaitForExit.
+      if (Test-Path -LiteralPath "$prefix.ack") {
+        if ([IO.File]::ReadAllText("$prefix.ack") -cin @("$op stopped","$op $version pending","$op $version verified")) { continue }
+      }
+      $step = 'client-exited'
+      if (-not $installed -or $retried -or $n -ge 15 -or
+          (Test-Path -LiteralPath "$prefix.frame") -or (Test-Path -LiteralPath "$prefix.ack")) {
+        throw 'Updated client exited during startup'
+      }
+      $retried = $true
+      $client = $null
+      Start-Sleep -Seconds 1
+    }
   }
   throw 'Startup confirmation timed out'
 } catch {
+  try { Note 'reason' $step } catch {}
   if (-not $handed) { Stage 'failed'; throw }
   Stage 'repair-required'
-  if ($installed -or ($client -and -not $client.HasExited)) { throw }
+  # A timeout is not permission to relaunch the still-running portable app.
+  if (-not $oldExited -or $installed -or ($client -and -not $client.HasExited)) { throw }
   if ($owned -and $client -and (!(Test-Path -LiteralPath "$prefix.ack") -or ([IO.File]::ReadAllText("$prefix.ack") -ne "$op stopped"))) {
     # A child may still own the machine. Only an exclusive, successful restore permits rollback.
     & (Join-Path $target 'znetd.exe') --recover-network
@@ -281,7 +331,7 @@ op=${shellQuote(operation)}
 prefix=${shellQuote(prefix)}
 version=${shellQuote(targetVersion)}
 previous=${shellQuote(previousVersion)}
-note() { printf '%s\\n' "\$2" | $writer /usr/bin/tee "\$prefix.\$1" >/dev/null; }
+note() { printf '%s\\n' "\$2" | $writer /usr/bin/tee "\$prefix.\$1" >/dev/null || return 1; }
 verify_app() { /usr/bin/codesign $verify "\$1"; }
 launch_app() { $launchCommand; }
 run_probe() { $writer "\$@"; }
@@ -292,6 +342,7 @@ incoming="$target.update-new.$op"
 failed="$target.failed.$op"
 moved=0
 started=0
+handed=0
 recover() {
   trap - ERR
   if [[ $started == 1 ]]; then
@@ -303,9 +354,9 @@ recover() {
     [[ ! -e "$target" ]] || /bin/mv "$target" "$failed"
     /bin/mv "$backup" "$target"
   fi
-  if [[ -f "$prefix.go" ]]; then
+  if [[ $handed == 1 ]]; then
     note stage rollback
-    launch_app
+    if ! launch_app; then note stage repair-required; exit 1; fi
     for ((n=0;n<120;n++)); do
       if [[ -f "$prefix.ack" ]]; then
         ack=$(cat "$prefix.ack")
@@ -326,7 +377,7 @@ note stage staging
 /bin/test -d "$target"
 /usr/bin/ditto "$source_app" "$incoming"
 /usr/bin/xattr -dr com.apple.quarantine "$incoming" 2>/dev/null || true
-verify_app "$incoming"
+verify_app "$incoming" || recover
 for name in z-net znetd znet-cli easytier-core easytier-cli; do
   test -x "$incoming/Contents/MacOS/$name"
 done
@@ -349,18 +400,35 @@ for ((n=0;n<55;n++)); do
   sleep 1
 done
 if kill -0 $processId 2>/dev/null; then note stage repair-required; exit 1; fi
+handed=1
 '''
         r'''
-verify_app "$incoming"
+verify_app "$incoming" || recover
 note stage moving-old
 /bin/mv "$target" "$backup"
 moved=1
 note stage moving-new
 /bin/mv "$incoming" "$target"
 note stage launched
-launch_app
+# A failing external command inside a function can bypass ERR on Bash 3.2.
+# Handle open explicitly, and use normal LaunchServices reopen semantics.
+retried=0
+if ! launch_app; then
+  retried=1
+  sleep 1
+  launch_app || recover
+fi
 started=1
-for ((n=0;n<155;n++)); do
+limit=155
+for ((n=0;n<limit;n++)); do
+  if [[ $limit == 155 && -f "$prefix.frame" && "$(cat "$prefix.frame")" == "$op $version" ]]; then
+    limit=330
+  elif [[ $limit == 155 && $n == 20 && $retried == 0 && ! -f "$prefix.ack" ]]; then
+    # open can succeed even if the app dies before drawing its first frame.
+    # Do not replace the bundle on an uncertain launch, or force a second instance.
+    retried=1
+    launch_app || true
+  fi
   if [[ -f "$prefix.ack" ]]; then
     ack=$(cat "$prefix.ack")
     if [[ "$ack" == "$op stopped" ]]; then
@@ -507,13 +575,11 @@ Start-Process -FilePath (Join-Path $target 'z-net.exe') -WorkingDirectory $targe
       );
       await script.writeAsString('\ufeff$body', flush: true);
       launchUpdate = () async {
-        await Process.start('powershell.exe', [
-          '-NoProfile',
-          '-ExecutionPolicy',
-          'Bypass',
-          '-File',
-          script.path,
-        ], mode: ProcessStartMode.detached);
+        await Process.start(
+          upgrade.launcher.systemCommand('powershell.exe'),
+          ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script.path],
+          mode: ProcessStartMode.detached,
+        );
       };
     } else if (Platform.isMacOS) {
       if (expectedPlatform != 'macos-arm64' || !path.endsWith('.tar.gz')) {
@@ -585,7 +651,7 @@ Start-Process -FilePath (Join-Path $target 'z-net.exe') -WorkingDirectory $targe
       } on FileSystemException {
         needsAdmin = true;
       }
-      String launch = '/usr/bin/open -n ${shellQuote(target)}';
+      String launch = '/usr/bin/open ${shellQuote(target)}';
       var writer = '';
       if (needsAdmin) {
         final uid = '${(await Process.run('/usr/bin/id', ['-u'])).stdout}'
