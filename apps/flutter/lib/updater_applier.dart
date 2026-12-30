@@ -70,23 +70,19 @@ class UpdaterApplier {
     return parts.isNotEmpty && parts.first == 'z-net.app';
   }
 
-  // Windows PowerShell 5.1 can fail before running a script if it inherits
-  // invalid console handles. Supply pipes even when launched by a GUI.
+  // Windows PowerShell 5.1 can exit before reading -File in Dart's detached
+  // modes. Start normally so we can observe its exit before authorizing setup.
   static Future<void> launchWindows(DesktopUpgrade upgrade, File script) async {
-    final child = await Process.start(
-      upgrade.launcher.systemCommand('powershell.exe'),
-      [
-        '-NoProfile',
-        '-NonInteractive',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-File',
-        script.absolute.path.replaceAll('/', '\\'),
-      ],
-      mode: ProcessStartMode.detachedWithStdio,
-    );
-    // Detached processes have no exitCode. Drain both streams without logging
-    // potentially sensitive output. Only a matching ready file permits handoff.
+    final child =
+        await Process.start(upgrade.launcher.systemCommand('powershell.exe'), [
+          '-NoProfile',
+          '-NonInteractive',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-File',
+          script.absolute.path.replaceAll('/', '\\'),
+        ]);
+    // Drain without exposing paths or package details in logs.
     Future<void> drain(Stream<List<int>> stream) async {
       try {
         await stream.drain<void>();
@@ -96,11 +92,12 @@ class UpdaterApplier {
     }
 
     unawaited(drain(child.stdout));
-    unawaited(drain(child.stderr).whenComplete(upgrade.executorClosed));
+    unawaited(drain(child.stderr));
+    unawaited(child.exitCode.then((_) => upgrade.executorClosed()));
     try {
       await child.stdin.close();
     } on IOException {
-      // A child that already exited will also close stderr.
+      // The exit handler above also covers an early pipe close.
     }
   }
 
@@ -130,6 +127,10 @@ class UpdaterApplier {
 \$oldPid = $processId
 '''
         r'''
+# Use the Windows PowerShell modules shipped with this host even when
+# started under a parent using PowerShell Core.
+$originalModulePath = $env:PSModulePath
+if ($PSVersionTable.PSEdition -eq 'Desktop') { $env:PSModulePath = "$PSHOME\Modules" }
 function Note([string]$key,[string]$value) { [IO.File]::WriteAllText("$prefix.$key", $value) }
 function Stage([string]$value) { Note 'stage' $value }
 function Check-Archive { if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $hash) { throw 'Archive changed' } }
@@ -200,6 +201,7 @@ try {
   $oldExited = $true
   $step = 'check-archive'
   Check-Archive
+  $env:PSModulePath = $originalModulePath
   Stage 'replacing'
   $step = 'replace'
   if ($installed) {
@@ -299,6 +301,7 @@ try {
     }
   }
   Stage 'rollback'
+  $env:PSModulePath = $originalModulePath
   $old = Start-Process -FilePath (Join-Path $target 'z-net.exe') -WorkingDirectory $target -PassThru
   for ($n=0;$n -lt 120;$n++) {
     if (Test-Path -LiteralPath "$prefix.ack") {
