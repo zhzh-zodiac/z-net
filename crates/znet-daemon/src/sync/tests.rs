@@ -352,7 +352,8 @@ fn compare_and_swap_detects_external_changes_including_comments_and_network_chan
         match mode {
             0 => {
                 let text = std::fs::read_to_string(&f.path).unwrap();
-                std::fs::write(&f.path, format!("# local\n{text}")).unwrap();
+                // Keep the Windows UTF-8 BOM at the start of the file.
+                std::fs::write(&f.path, format!("{text}\n# local\n")).unwrap();
             }
             1 => {
                 f.state.set_takeover_persisted(true).unwrap();
