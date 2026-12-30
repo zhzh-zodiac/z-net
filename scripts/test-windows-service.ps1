@@ -1,5 +1,5 @@
-# Exercise the real installer transaction on PowerShell without any OS service,
-# network, registry or filesystem writes. Never run the elevated entry point.
+# Exercise the installer transaction against a disposable profile. Mock OS
+# services, networking and registration. Never run the elevated entry point.
 $ErrorActionPreference = 'Stop'
 $source = Join-Path $PSScriptRoot 'install-windows-service.ps1'
 $ast = [Management.Automation.Language.Parser]::ParseFile($source, [ref]$null, [ref]$null)
@@ -53,7 +53,9 @@ function Save-Stage($phase) {
     if ($phase -eq 'stopping') {
         if ($case -eq 'legacy-marker') { throw 'disk full' }
         if ($case -eq 'legacy-other-pid') { $script:currentPid=78 }
-        if ($case -eq 'legacy-profile-change') { $script:hash='B' }
+        if ($case -eq 'legacy-profile-change') {
+            [IO.File]::WriteAllText($target, "[daemon]`nauto_takeover = false`n")
+        }
     }
     if ($case -eq 'other-before-register' -and $phase -eq 'registering') { $script:installed='other' }
     if ($case -eq 'other-before-stop' -and $phase -eq 'stopping') { $script:installed='other' }
@@ -84,7 +86,6 @@ function Invoke-Previous {
     return "znetd $priorVersion (, x86_64-pc-windows-msvc)"
 }
 function Test-Path { return $case -ne 'missing-executable' }
-function Get-FileHash { return @{Hash=$script:hash} }
 function Get-Item { return @{Length=42;LastWriteTimeUtc=[DateTimeOffset]::FromUnixTimeSeconds(1577836800).UtcDateTime} }
 function Get-Process { return @{Path=$previousDaemon} }
 function Get-Service {
@@ -122,8 +123,6 @@ foreach ($case in @('success','offline','recovery-failed','lost-owner','bad-rece
     $priorVersion=if ($case.StartsWith('legacy-')) { '0.0.38' } else { '0.0.39' }
     $legacy=Test-LegacyDaemon $previousDaemon 'old' $wasRunning
     if ($legacy -ne $case.StartsWith('legacy-')) { throw 'Incorrect legacy detection' }
-    $target='profile'
-    $hash=$legacyHash='A'
     $legacyPaused=$false
     $active=$legacy -and $case -ne 'legacy-paused'
     $pauses=0
@@ -146,7 +145,20 @@ foreach ($case in @('success','offline','recovery-failed','lost-owner','bad-rece
     $lastPhase=$starts=''
     $stops=0
     $failure=$null
-    try { . $serviceTransaction } catch { $failure=$_ }
+    # Windows PowerShell can load the module's Get-FileHash over a test
+    # function of the same name. Exercise the real hash check on both hosts.
+    $target=[IO.Path]::GetTempFileName()
+    try {
+        $saved=([string]$candidate.auto_takeover).ToLowerInvariant()
+        [IO.File]::WriteAllText($target, "[daemon]`nauto_takeover = $saved`n")
+        $legacyHash=(Get-FileHash -LiteralPath $target).Hash
+        try { . $serviceTransaction } catch { $failure=$_ }
+    } finally {
+        [IO.File]::Delete($target)
+    }
+    if ($case -eq 'legacy-profile-change' -and "$failure" -notlike '*0.0.38 profile changed*') {
+        throw "Expected the profile change guard to reject the edit. Error $failure"
+    }
     $expected = switch ($case) {
         'legacy-running' { '1,new,new,verified' }
         'legacy-paused' { '1,new,new,verified' }
