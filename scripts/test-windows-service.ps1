@@ -5,11 +5,19 @@ $source = Join-Path $PSScriptRoot 'install-windows-service.ps1'
 $ast = [Management.Automation.Language.Parser]::ParseFile($source, [ref]$null, [ref]$null)
 $statements = $ast.EndBlock.Statements
 $names = @('Read-Registration','Set-Program','Start-Verified','Assert-ControlPortFree',
-    'Read-LegacyStatus','Wait-LegacyState','Assert-LegacyProfile','Test-LegacyDaemon')
+    'Read-LegacyStatus','Wait-LegacyState','Assert-LegacyProfile','Test-LegacyDaemon','Read-FileDigest')
 $functions = $statements | Where-Object { $_.Name -in $names }
 $transaction = $statements | Where-Object { $_ -is [Management.Automation.Language.TryStatementAst] }
 if (@($functions).Count -ne $names.Count -or @($transaction).Count -ne 1) { throw 'Installer entry points missing' }
-foreach ($fn in $functions) { . ([scriptblock]::Create($fn.Extent.Text)) }
+foreach ($fn in $functions) {
+    # Scope fake executable metadata to the installer code. Windows PowerShell
+    # also uses filesystem commands inside its Get-FileHash implementation.
+    $body = $fn.Extent.Text
+    if ($fn.Name -in @('Test-LegacyDaemon','Read-LegacyStatus')) {
+        $body = $body.Replace('Test-Path ', 'Test-FixturePath ').Replace('Get-Item ', 'Get-FixtureItem ')
+    }
+    . ([scriptblock]::Create($body))
+}
 $serviceTransaction = [scriptblock]::Create($ast.Extent.Text.Substring($transaction.Extent.StartOffset))
 function Read-Status {
     $id = if ($case -in @('lost-owner','foreign-handoff')) { 'another' } elseif ($prepared) { $op }
@@ -85,8 +93,8 @@ function Invoke-Previous {
     $global:LASTEXITCODE=0
     return "znetd $priorVersion (, x86_64-pc-windows-msvc)"
 }
-function Test-Path { return $case -ne 'missing-executable' }
-function Get-Item { return @{Length=42;LastWriteTimeUtc=[DateTimeOffset]::FromUnixTimeSeconds(1577836800).UtcDateTime} }
+function Test-FixturePath { return $case -ne 'missing-executable' }
+function Get-FixtureItem { return @{Length=42;LastWriteTimeUtc=[DateTimeOffset]::FromUnixTimeSeconds(1577836800).UtcDateTime} }
 function Get-Process { return @{Path=$previousDaemon} }
 function Get-Service {
     $s=[PSCustomObject]@{}
@@ -107,6 +115,12 @@ function Get-NetFirewallRule {}
 function New-NetFirewallRule {}
 function Remove-NetFirewallRule {}
 function Start-Sleep { throw 'Unexpected delay' }
+
+# A directory has no file digest. Some hosts skip it, others throw.
+$rejected=$false
+try { $null=Read-FileDigest $PSScriptRoot } catch { $rejected=$true }
+if (!$rejected) { throw 'Missing file digest accepted' }
+Write-Host 'PASS missing file digest rejected'
 
 $case='missing-executable'
 $rejected=$false
@@ -151,7 +165,7 @@ foreach ($case in @('success','offline','recovery-failed','lost-owner','bad-rece
     try {
         $saved=([string]$candidate.auto_takeover).ToLowerInvariant()
         [IO.File]::WriteAllText($target, "[daemon]`nauto_takeover = $saved`n")
-        $legacyHash=(Get-FileHash -LiteralPath $target).Hash
+        $legacyHash=Read-FileDigest $target
         try { . $serviceTransaction } catch { $failure=$_ }
     } finally {
         [IO.File]::Delete($target)

@@ -57,6 +57,15 @@ function Open-ProtectedDirectory($path, $security) {
     }
   }
 }
+# A skipped file can yield no output from Get-FileHash. Two missing results
+# must never count as a successful copy or an unchanged legacy profile.
+function Read-FileDigest($file) {
+  $digest = (Get-FileHash -LiteralPath $file -Algorithm SHA256 -ErrorAction Stop).Hash
+  if ($digest -isnot [string] -or $digest -notmatch '^[0-9a-f]{64}$') {
+    throw "Cannot verify file digest for $file"
+  }
+  return $digest
+}
 Open-ProtectedDirectory $installRoot $installAcl
 $configDir = Join-Path $installRoot 'config'
 Open-ProtectedDirectory $configDir $installAcl
@@ -69,7 +78,7 @@ foreach ($name in @('znetd.exe', 'znet-cli.exe', 'wintun.dll', 'easytier-core.ex
     if ((Get-Item -LiteralPath $inputFile -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected package link' }
     # Copy bytes into a newly created file so the destination inherits its ACL.
     [IO.File]::WriteAllBytes((Join-Path $binDir $name), [IO.File]::ReadAllBytes($inputFile))
-    if ((Get-FileHash -LiteralPath $inputFile).Hash -ne (Get-FileHash -LiteralPath (Join-Path $binDir $name)).Hash) { throw "Copy failed for $name" }
+    if ((Read-FileDigest $inputFile) -ne (Read-FileDigest (Join-Path $binDir $name))) { throw "Copy failed for $name" }
   } else {
     throw "Missing $inputFile"
   }
@@ -161,7 +170,7 @@ function Assert-ControlPortFree {
   if ($busy) { throw 'Control port 17777 is still in use' }
 }
 function Assert-LegacyProfile {
-  if ((Get-FileHash -LiteralPath $target).Hash -ne $legacyHash) {
+  if ((Read-FileDigest $target) -ne $legacyHash) {
     throw 'The original 0.0.38 profile changed. Refusing automatic replacement or restart.'
   }
 }
@@ -239,7 +248,7 @@ function Copy-ProfileFile($source,$destination) {
   $item = Get-Item -LiteralPath $source -Force
   if ($item.PSIsContainer -or $item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unsafe profile file' }
   [IO.File]::WriteAllBytes($destination, [IO.File]::ReadAllBytes($source))
-  if ((Get-FileHash -LiteralPath $source).Hash -ne (Get-FileHash -LiteralPath $destination).Hash) { throw 'Profile copy mismatch' }
+  if ((Read-FileDigest $source) -ne (Read-FileDigest $destination)) { throw 'Profile copy mismatch' }
 }
 function Import-FirstProfile {
   if (Test-Path -LiteralPath $target) { return }
@@ -302,7 +311,7 @@ if ($registered) {
     $previous = @{version='0.0.38'}
     $backup = Join-Path $stage 'legacy.toml'
     Copy-ProfileFile $target $backup
-    $legacyHash = (Get-FileHash -LiteralPath $backup).Hash
+    $legacyHash = Read-FileDigest $backup
   } elseif ($wasRunning) {
     $old = Read-Status
     if ($old.pid -ne $registered.ProcessId -or $old.launch_mode -ne 'service') { throw 'Old service PID mismatch' }

@@ -157,6 +157,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Test Windows service upgrades and recovery
+        if: ${{ !inputs.skip_tests }}
+        shell: pwsh
+        run: |
+          powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\test-windows-service.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh -NoProfile -NonInteractive -File scripts\test-windows-service.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Resolve version label
         id: meta
         shell: pwsh
@@ -261,8 +270,6 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           cargo test --workspace
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\test-windows-service.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Push-Location apps\flutter
           try {
