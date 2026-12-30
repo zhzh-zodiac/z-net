@@ -48,9 +48,10 @@ pub fn render(command: &Command, response: &Response) -> String {
         Command::Json(_) => serde_json::to_string_pretty(response).unwrap_or_default(),
         Command::Update { .. } => crate::update::render(&data),
         Command::Status => render_status(&data),
-        Command::UpgradeStatus | Command::UpgradePrepare { .. } | Command::UpgradeFinish { .. } => {
-            data.to_string()
-        }
+        Command::PauseTakeover
+        | Command::UpgradeStatus
+        | Command::UpgradePrepare { .. }
+        | Command::UpgradeFinish { .. } => data.to_string(),
         Command::RemoteControlInit { .. } | Command::RemoteControlStatus => {
             render_remote_control(&data, matches!(command, Command::RemoteControlInit { .. }))
         }

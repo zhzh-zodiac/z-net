@@ -112,7 +112,9 @@ extension _SettingsPageExt on _DashboardState {
           const SizedBox(width: 10),
           Expanded(
             child: Text(
-              '检测到后台服务（znetd）仍为旧版本，建议立即更新重启以启用最新的路由自愈与诊断日志功能。',
+              _status['version'] == '0.0.38'
+                  ? '后台仍是 0.0.38。请直接更新后台服务，无需卸载。升级会短暂中断连接，并保留原配置和接管偏好。'
+                  : '检测到后台服务（znetd）仍为旧版本，建议立即更新重启以启用最新的路由自愈与诊断日志功能。',
               style: TextStyle(fontSize: 12.5, color: palette.textPrimary),
             ),
           ),

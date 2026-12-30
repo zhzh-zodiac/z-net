@@ -84,7 +84,9 @@ void main() {
     );
     expect(script, contains('--service'));
     expect(script, contains(r'C:\ProgramData\z-net\znet.toml'));
-    expect(script, isNot(contains('LastWriteTimeUtc')));
+    // Only binary fingerprinting may read mtimes. Profile migration never does.
+    expect(script, isNot(contains(r'$source.LastWriteTimeUtc')));
+    expect(script, contains(r'$file.LastWriteTimeUtc'));
     expect(script, contains('--print-service-installer'));
     expect(script, contains('upgrade-prepare'));
     expect(script, contains('upgrade-finish'));
@@ -627,6 +629,71 @@ sleep() { :; }
     expect(config, isNot(contains('instance_name = "znet-desktop"')));
   });
 
+  test('offline macOS repair uses bundled recovery only when needed', () async {
+    if (Platform.isWindows) return;
+    final temp = await Directory.systemTemp.createTemp('znet-offline-');
+    addTearDown(() => temp.delete(recursive: true));
+    final script = DaemonLauncher.macosNetworkResetScript();
+    final standalone = File(
+      '../../scripts/reset-network-macos.sh',
+    ).readAsStringSync().replaceAll('\r\n', '\n');
+    expect(
+      script.replaceFirst(
+        RegExp(r'^bundled=.*$', multiLine: true),
+        'bundled=/Applications/z-net.app/Contents/MacOS/znetd',
+      ),
+      standalone,
+    );
+    // Only run an isolated copy. Neither launchd nor the system helper may run.
+    final harness = script
+        .replaceFirst(r'if [[ $EUID -ne 0 ]]', 'if false')
+        .replaceFirst(
+          'helper=/usr/local/libexec/znet/znetd',
+          'helper=./installed',
+        )
+        .replaceFirst(
+          RegExp(r'^bundled=.*$', multiLine: true),
+          'bundled=./bundled',
+        )
+        .replaceAll('/bin/launchctl', 'mock_launchctl')
+        .replaceFirst('result=0', r'''
+mock_launchctl() { [[ "$1" == print ]] || exit 12; return "$JOB"; }
+result=0''');
+    expect(harness, isNot(contains('/bin/launchctl')));
+    expect(harness, isNot(contains('/usr/local/libexec')));
+    expect(harness, contains('bundled=./bundled'));
+    Future<void> tool(String name, {bool legacy = false}) async {
+      final file = File('${temp.path}/$name');
+      await file.writeAsString(
+        legacy
+            ? '#!/bin/bash\nexit 2\n'
+            : r'''#!/bin/bash
+case "$1" in
+  --help) echo --recover-network ;;
+  --recover-network) echo "$0" ;;
+  *) exit 8 ;;
+esac
+''',
+      );
+      await Process.run('/bin/chmod', ['+x', file.path]);
+    }
+
+    Future<ProcessResult> run({int job = 113}) => Process.run(
+      '/bin/bash',
+      ['-c', harness],
+      workingDirectory: temp.path,
+      environment: {'JOB': '$job'},
+    );
+    expect((await run()).exitCode, isNot(0));
+    await tool('bundled');
+    expect((await run()).stdout, contains('bundled'));
+    await tool('installed', legacy: true);
+    expect((await run()).stdout, contains('bundled'));
+    await tool('installed');
+    expect((await run()).stdout, contains('installed'));
+    expect((await run(job: 5)).exitCode, isNot(0));
+  });
+
   test('offline recovery uses the owner lease, never broad cleanup', () {
     for (final script in [
       DaemonLauncher.windowsNetworkResetScript(),
@@ -936,6 +1003,174 @@ write_phase() { echo "$1" > phase; }
   });
 
   test(
+    'Windows repairs 38 and stopped SCM services only on the local endpoint',
+    () async {
+      const old = {'version': '0.0.38'};
+      const refused = SocketException(
+        'refused',
+        osError: OSError('refused', 10061),
+      );
+      Future<void> check(
+        Object before, {
+        int job = 1060,
+        String state = '1',
+        bool allow = false,
+        int port = 17777,
+        bool custom = false,
+      }) async {
+        var elevated = false;
+        final app = DaemonLauncher(
+          endpoint: 'tcp://127.0.0.1:$port',
+          isWindows: true,
+          isCustomEndpoint: custom,
+          environment: {
+            'ZNET_DAEMON_BIN': Platform.resolvedExecutable,
+            'ZNET_CONFIG': 'unused',
+          },
+          commandRunner: (command, args) async {
+            if (command.endsWith('sc.exe')) {
+              expect(args, ['query', 'ZNetDaemon']);
+              return ProcessResult(1, job, 'STATE : $state', '');
+            }
+            expect(command, endsWith('powershell.exe'));
+            expect(args.last, contains('RunAs'));
+            elevated = true;
+            return ProcessResult(1, 0, '', '');
+          },
+        );
+        final attempt = app.installWindowsService(
+          _WindowsRepairClient(port, before),
+          autoStart: true,
+        );
+        if (allow) {
+          expect(await attempt, isTrue);
+        } else {
+          await expectLater(
+            attempt,
+            throwsA(anyOf(isA<SocketException>(), isA<DaemonException>())),
+          );
+        }
+        expect(elevated, allow);
+      }
+
+      await check(old, allow: true);
+      await check({'launch_mode': 'service'}, allow: true);
+      await check(refused, allow: true);
+      await check(refused, job: 0, allow: true);
+      for (final state in ['2', '3', '4', '5', '6', '7']) {
+        await check(refused, job: 0, state: state);
+      }
+      await check(refused, job: 5);
+      await check(refused, port: 17778);
+      await check(
+        const SocketException('timeout', osError: OSError('timeout', 10060)),
+      );
+      await check(const DaemonException('authentication failed'));
+      await check(old, custom: true);
+      await check({...old, 'pid': 333});
+      await check({...old, 'launch_mode': 'standalone'});
+      await check({'version': '0.0.39'});
+    },
+  );
+
+  test(
+    'Windows offline repair uses the same checks as the standalone tool',
+    () {
+      final script = DaemonLauncher.windowsNetworkResetScript();
+      final standalone = File(
+        '../../scripts/reset-network-windows.ps1',
+      ).readAsStringSync().replaceAll('\r\n', '\n');
+      expect(
+        script,
+        contains(
+          standalone.substring(
+            standalone.indexOf(r"$ErrorActionPreference = 'Stop'"),
+          ),
+        ),
+      );
+      expect(
+        script.indexOf(r'Test-RecoveryTool $helper'),
+        lessThan(script.indexOf('Stop-Service')),
+      );
+      expect(script, contains('ErrorLogPath'));
+    },
+  );
+
+  test(
+    'macOS repair handles 0.0.38 and stopped jobs only on the managed socket',
+    () async {
+      const socket = DaemonLauncher.macosHelperSocket;
+      const old = {'version': '0.0.38'};
+      const refused = SocketException(
+        'refused',
+        osError: OSError('refused', 61),
+      );
+      const missing = SocketException(
+        'missing',
+        osError: OSError('missing', 2),
+      );
+      Future<void> check(
+        Object before, {
+        int job = 113,
+        bool allow = false,
+        String endpoint = socket,
+        bool custom = false,
+      }) async {
+        final calls = <String>[];
+        final app = DaemonLauncher(
+          endpoint: endpoint,
+          isCustomEndpoint: custom,
+          isMacOS: true,
+          environment: {
+            'ZNET_DAEMON_BIN': Platform.resolvedExecutable,
+            'ZNET_CONFIG': 'unused',
+          },
+          commandRunner: (cmd, args) async {
+            calls.add(cmd);
+            if (cmd == '/bin/launchctl') {
+              expect(args, ['print', 'system/com.znet.daemon']);
+              return ProcessResult(1, job, '', '');
+            }
+            if (cmd == '/usr/bin/id') return ProcessResult(1, 0, '501', '');
+            expect(cmd, '/usr/bin/osascript');
+            expect(args.last, contains('--print-service-installer'));
+            return ProcessResult(1, 0, '', '');
+          },
+        );
+        final client = _RepairClient(endpoint, before);
+        final attempt = app.installMacosHelper(client);
+        if (allow) {
+          expect(await attempt, isTrue);
+          expect(client.path, socket);
+          expect(calls.last, '/usr/bin/osascript');
+          expect(calls.contains('/bin/launchctl'), before is SocketException);
+        } else {
+          await expectLater(
+            attempt,
+            throwsA(anyOf(isA<SocketException>(), isA<DaemonException>())),
+          );
+          expect(calls, isNot(contains('/usr/bin/osascript')));
+        }
+      }
+
+      await check(old, allow: true);
+      await check(refused, allow: true);
+      await check(missing, allow: true);
+      await check({'launch_mode': 'service'}, allow: true);
+      await check(refused, job: 0);
+      await check(refused, job: 5);
+      await check(refused, endpoint: '/tmp/other.sock');
+      await check(
+        const SocketException('denied', osError: OSError('denied', 13)),
+      );
+      await check(old, custom: true);
+      await check(old, endpoint: '/tmp/other.sock');
+      await check({...old, 'launch_mode': 'standalone'});
+      await check({'version': '0.0.39'});
+    },
+  );
+
+  test(
     'stopped macOS helper leaves its socket reserved for the next service',
     () async {
       final dir = await Directory.systemTemp.createTemp('znet-stopped-');
@@ -1003,5 +1238,43 @@ class _ProbeClient extends UdsDaemonClient {
   Future<Map<String, dynamic>> status() async {
     if (++calls < 2) throw const DaemonException('starting');
     return {};
+  }
+}
+
+class _RepairClient extends UdsDaemonClient with _RepairReplies {
+  _RepairClient(super.path, this.before);
+  @override
+  final Object before;
+}
+
+class _WindowsRepairClient extends TcpDaemonClient with _RepairReplies {
+  _WindowsRepairClient(int port, this.before) : super('127.0.0.1', port);
+  @override
+  final Object before;
+}
+
+mixin _RepairReplies on DaemonCommands {
+  Object get before;
+  @override
+  Future<Map<String, dynamic>> status() async {
+    final value = before;
+    if (value is Exception) throw value;
+    return before as Map<String, dynamic>;
+  }
+
+  @override
+  Future<Object?> request(
+    String command, [
+    Map<String, Object?> fields = const {},
+    Duration? requestTimeout,
+  ]) async {
+    expect(command, 'upgrade-status');
+    return {
+      'launch_mode': 'service',
+      'state': 'paused',
+      'version': const String.fromEnvironment(
+        'ZNET_VERSION',
+      ).replaceFirst(RegExp('^v'), ''),
+    };
   }
 }

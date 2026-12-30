@@ -137,6 +137,63 @@ function Set-Program($path,$previousPath) {
   $actual = Read-Registration $path 0
   if ($actual.StartMode -ne $registered.StartMode) { throw 'Service registration changed unexpectedly' }
 }
+# 0.0.38 has authenticated status and pause-takeover, but no handoff RPC.
+# Never infer legacy support from a failed modern handshake.
+function Test-LegacyDaemon($exe, $directory, $running) {
+  # A stopped registration can outlive the files. Do not execute an
+  # unverified path or require the missing binary for an offline reinstall.
+  if (!(Test-Path -LiteralPath $exe -PathType Leaf)) {
+    if ($running) { throw 'Missing running service executable' }
+    return $false
+  }
+  if (((Get-Item -LiteralPath $directory -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+      ((Get-Item -LiteralPath $exe -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    throw 'Untrusted service executable'
+  }
+  $priorVersion = & $exe --version
+  if ($LASTEXITCODE -ne 0 -or $priorVersion -notmatch '^znetd ([^ ]+) ') { throw 'Unknown previous service version' }
+  return $Matches[1] -ceq '0.0.38'
+}
+function Assert-ControlPortFree {
+  $busy = Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object {
+    $_.LocalPort -eq 17777 -and $_.LocalAddress -in @('127.0.0.1','0.0.0.0','::','::ffff:127.0.0.1')
+  }
+  if ($busy) { throw 'Control port 17777 is still in use' }
+}
+function Assert-LegacyProfile {
+  if ((Get-FileHash -LiteralPath $target).Hash -ne $legacyHash) {
+    throw 'The original 0.0.38 profile changed. Refusing automatic replacement or restart.'
+  }
+}
+function Read-LegacyStatus($servicePid) {
+  $live = Read-Registration $registered.PathName $servicePid
+  $listener = @(Get-NetTCPConnection -State Listen -LocalAddress 127.0.0.1 -LocalPort 17777 -ErrorAction Stop)
+  if (!$servicePid -or $live.State -ne 'Running' -or $listener.Count -ne 1 -or
+      $listener[0].OwningProcess -ne $servicePid -or
+      (Get-Process -Id $servicePid -ErrorAction Stop).Path -ne $previousDaemon) {
+    throw '0.0.38 service, control listener and executable must have the same owner'
+  }
+  $reply = & $cli --socket tcp://127.0.0.1:17777 status --json
+  if ($LASTEXITCODE -ne 0) { throw 'Cannot authenticate the 0.0.38 service' }
+  $data = ($reply -join [Environment]::NewLine | ConvertFrom-Json).data
+  $file = Get-Item -LiteralPath $previousDaemon
+  $fingerprint = '{0}:{1}' -f $file.Length, ([DateTimeOffset]$file.LastWriteTimeUtc).ToUnixTimeSeconds()
+  if ($data.version -cne '0.0.38' -or $data.daemon_fingerprint -cne $fingerprint -or
+      $data.takeover -isnot [bool] -or $data.restore_retry_pending -isnot [bool] -or
+      $data.restore_retry_pending -or $null -ne $data.restore_error -or $data.phase -eq 'restore-failed') {
+    throw 'Unverified 0.0.38 identity or network restoration'
+  }
+  return $data
+}
+function Wait-LegacyState($servicePid, [bool]$enabled) {
+  $expected = if ($enabled) { 'running' } else { 'paused' }
+  for ($i=0; $i -lt 45; $i++) {
+    $state = Read-LegacyStatus $servicePid
+    if ($state.phase -eq $expected -and $state.takeover -eq $enabled) { return }
+    Start-Sleep -Seconds 1
+  }
+  throw "0.0.38 did not reach $expected"
+}
 function Start-Verified($expected,$finish) {
   $path = if ($finish -eq 'upgrade-finish') { $binPath } else { $registered.PathName }
   $null = Read-Registration $path 0
@@ -147,6 +204,10 @@ function Start-Verified($expected,$finish) {
     $listener = Get-NetTCPConnection -State Listen -LocalAddress 127.0.0.1 -LocalPort 17777 -ErrorAction SilentlyContinue
     if ($listener) {
       if (-not $servicePid -or $listener.OwningProcess -ne $servicePid) { throw 'Wrong z-net control listener owner' }
+      if ($legacy -and $finish -eq 'upgrade-cancel') {
+        Wait-LegacyState $servicePid $candidate.auto_takeover
+        return
+      }
       $live = Read-Status
       if ($live.pid -ne $servicePid -or $live.launch_mode -ne 'service' -or $live.version -ne $expected -or $live.state -eq 'restore-failed') {
         throw 'Wrong owner, version or failed restoration'
@@ -154,6 +215,9 @@ function Start-Verified($expected,$finish) {
       if ($live.config -ne $candidate.config) { throw 'Running profile changed' }
       if ($live.state -in @('paused','running','offline')) {
         if ($live.state -eq 'offline') { $script:receiptState='pending' }
+        if ($legacy -and ($live.auto_takeover -ne $candidate.auto_takeover -or $live.requested -ne $candidate.auto_takeover)) {
+          throw 'The new service did not retain the 0.0.38 takeover preference'
+        }
         if (!$prepared -and $null -ne $live.handoff) { throw 'Unexpected active handoff' }
         if ($prepared) {
           if ($live.handoff -cne $op) { throw 'Lost handoff before service verification' }
@@ -210,6 +274,8 @@ if ($LASTEXITCODE -ne 0 -or ($cliVersion -split ' ')[1] -ne $candidate.version) 
 $registered = Get-CimInstance Win32_Service -Filter "Name='ZNetDaemon'" -ErrorAction Stop
 $script:receiptState='verified'
 $wasRunning = $registered -and $registered.State -ne 'Stopped'
+$legacy=$false
+$legacyPaused=$false
 $prepared=$false
 $changed=$false
 $stopped=$false
@@ -227,7 +293,17 @@ if ($registered) {
   $oldBin = Split-Path -Parent $previousDaemon
   $registered | Select-Object -Property @('PathName','StartMode','StartName') | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $stage 'service.json') -Encoding UTF8
   if (!(Test-Path -LiteralPath $tokenPath -PathType Leaf) -or [IO.File]::ReadAllText($tokenPath).Trim() -notmatch '^[0-9a-fA-F]{64}$') { throw 'Missing service credential, repair required' }
-  if ($wasRunning) {
+  if ((Split-Path -Leaf $oldBin) -notmatch '^bin-[0-9a-f]{32}$' -or (Split-Path -Parent $oldBin) -ne $installRoot) {
+    throw 'Untrusted service executable'
+  }
+  $legacy = Test-LegacyDaemon $previousDaemon $oldBin $wasRunning
+  if ($legacy) {
+    if ($candidate.strict) { throw '0.0.38 cannot roll back this binding configuration' }
+    $previous = @{version='0.0.38'}
+    $backup = Join-Path $stage 'legacy.toml'
+    Copy-ProfileFile $target $backup
+    $legacyHash = (Get-FileHash -LiteralPath $backup).Hash
+  } elseif ($wasRunning) {
     $old = Read-Status
     if ($old.pid -ne $registered.ProcessId -or $old.launch_mode -ne 'service') { throw 'Old service PID mismatch' }
     $previous = Test-Config $previousDaemon $target
@@ -235,7 +311,19 @@ if ($registered) {
   }
 }
 try {
-  if ($wasRunning) {
+  if ($legacy -and $wasRunning) {
+    Assert-LegacyProfile
+    $initial = Read-LegacyStatus $registered.ProcessId
+    if ($initial.phase -eq 'running' -and $initial.takeover -and $candidate.auto_takeover) {
+      $legacyPaused=$true
+      & $cli --socket tcp://127.0.0.1:17777 pause-takeover | Out-Null
+      if ($LASTEXITCODE -ne 0) { throw 'Failed to pause 0.0.38' }
+      Wait-LegacyState $registered.ProcessId $false
+    } elseif ($initial.phase -ne 'paused' -or $initial.takeover -or $candidate.auto_takeover) {
+      throw 'Pause takeover in the dashboard and verify restoration before upgrading 0.0.38.'
+    }
+    Assert-LegacyProfile
+  } elseif ($wasRunning) {
     $prepared=$true
     $accepted = & $cli --socket tcp://127.0.0.1:17777 upgrade-prepare $op service $candidate.version
     if ($LASTEXITCODE -ne 0 -or ($accepted | ConvertFrom-Json).config -ne $candidate.config) { throw 'Cannot prepare upgrade' }
@@ -250,12 +338,23 @@ try {
     if ($prior.state -ne 'paused') { throw 'Network restore timeout' }
   }
   Save-Stage 'stopping'
+  if (!$wasRunning) { Assert-ControlPortFree }
+  if ($legacy -and $wasRunning) {
+    Assert-LegacyProfile
+    $ready = Read-LegacyStatus $registered.ProcessId
+    if ($ready.phase -ne 'paused' -or $ready.takeover) { throw '0.0.38 resumed before service stop' }
+  }
   Stop-Owned (Read-Registration $registered.PathName $registered.ProcessId)
   $stopped=$true
+  Assert-ControlPortFree
   & $daemon --recover-network
   if ($LASTEXITCODE -ne 0) { throw 'Outstanding network recovery' }
   $checked=Test-Config $daemon $target
   if ($checked.config -ne $candidate.config) { throw 'Configuration changed' }
+  if ($legacy) {
+    Assert-LegacyProfile
+    if ($checked.auto_takeover -ne $candidate.auto_takeover) { throw 'Takeover preference changed' }
+  }
   $checkedForSwitch=$true
   Save-Stage 'registering'
   if ($registered) {
@@ -303,9 +402,24 @@ try {
 } catch {
   # A failed stage write must not prevent rollback of a stopped service.
   try { Save-Stage 'repair-required' } catch { Write-Warning "Could not record failure in $stage" }
+  if (!$stopped -and $legacyPaused) {
+    # A pause is runtime-only. Restart the same service only if its owner,
+    # saved intent and restored network are still confirmed.
+    Assert-LegacyProfile
+    Wait-LegacyState $registered.ProcessId $false
+    Assert-LegacyProfile
+    Stop-Owned (Read-Registration $registered.PathName $registered.ProcessId)
+    Assert-ControlPortFree
+    & $daemon --recover-network
+    if ($LASTEXITCODE -ne 0) { throw 'Pending network restoration after legacy pause' }
+    Assert-LegacyProfile
+    Start-Verified $previous.version 'upgrade-cancel'
+    Save-Stage 'rolled-back'
+  }
   if (!$stopped -and $prepared) { & $cli --socket tcp://127.0.0.1:17777 upgrade-cancel $op | Out-Null }
   if ($started) {
     Stop-Owned (Read-Registration $binPath)
+    Assert-ControlPortFree
     & $daemon --recover-network
     if ($LASTEXITCODE -ne 0) { throw 'Network recovery failed. Keep backups and repair before switching.' }
   }
@@ -314,8 +428,12 @@ try {
     else { Remove-NetFirewallRule -Name $item.Name }
   }
   if ($changed -or ($checkedForSwitch -and $wasRunning)) {
-    $rollback = Test-Config $previousDaemon $target
-    if ($rollback.config -ne $candidate.config) { throw 'Profile changed, repair required' }
+    if ($legacy) {
+      Assert-LegacyProfile
+    } elseif ($wasRunning) {
+      $rollback = Test-Config $previousDaemon $target
+      if ($rollback.config -ne $candidate.config) { throw 'Profile changed, repair required' }
+    }
     if ($changed) {
       # CIM may reject Change without updating the original registration.
       $current = Get-CimInstance Win32_Service -Filter "Name='ZNetDaemon'" -ErrorAction Stop

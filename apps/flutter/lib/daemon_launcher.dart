@@ -204,6 +204,37 @@ try {
     return state.installed == true && state.enabled == false;
   }
 
+  Future<bool> _windowsServiceLoaded() async {
+    final result = await _commandRunner(systemCommand('sc.exe'), [
+      'query',
+      'ZNetDaemon',
+    ]);
+    if (result.exitCode == 1060) return false;
+    if (result.exitCode != 0) {
+      throw DaemonException('无法确认后台服务状态（sc ${result.exitCode}）');
+    }
+    var status = RegExp(
+      r'^\s*STATE\s*:\s*([1-7])\b',
+      multiLine: true,
+    ).firstMatch(result.stdout.toString())?[1];
+    if (status == null) {
+      // sc.exe can localize the field names. Ask SCM for the numeric
+      // ServiceControllerStatus instead of guessing from translated text.
+      final query = await _commandRunner(systemCommand('powershell.exe'), [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        '[int](Get-Service -Name ZNetDaemon -ErrorAction Stop).Status',
+      ]);
+      status = query.stdout.toString().trim();
+      if (query.exitCode != 0 || !RegExp(r'^[1-7]$').hasMatch(status)) {
+        throw const DaemonException('无法识别后台服务状态');
+      }
+    }
+    // StopPending, Paused and other transitions still reserve the endpoint.
+    return status != '1';
+  }
+
   Future<bool> waitForServiceReadyIfExpected(
     DaemonClient client, {
     Duration timeout = const Duration(seconds: 45),
@@ -236,34 +267,7 @@ try {
         }
         client.path = endpoint = macosHelperSocket;
       } else if (isWindows) {
-        final result = await _commandRunner(systemCommand('sc.exe'), [
-          'query',
-          'ZNetDaemon',
-        ]);
-        if (result.exitCode == 1060) return false;
-        if (result.exitCode != 0) {
-          throw DaemonException('无法确认后台服务状态（sc ${result.exitCode}），已停止启动自管后台');
-        }
-        var status = RegExp(
-          r'^\s*STATE\s*:\s*([1-7])\b',
-          multiLine: true,
-        ).firstMatch(result.stdout.toString())?[1];
-        if (status == null) {
-          // sc.exe can localize the field names. Ask SCM for the numeric
-          // ServiceControllerStatus instead of guessing from translated text.
-          final query = await _commandRunner(systemCommand('powershell.exe'), [
-            '-NoProfile',
-            '-NonInteractive',
-            '-Command',
-            '[int](Get-Service -Name ZNetDaemon -ErrorAction Stop).Status',
-          ]);
-          status = query.stdout.toString().trim();
-          if (query.exitCode != 0 || !RegExp(r'^[1-7]$').hasMatch(status)) {
-            throw const DaemonException('无法识别后台服务状态，已停止启动自管后台');
-          }
-        }
-        // StopPending, Paused and other transitions still reserve the endpoint.
-        if (status == '1') return false;
+        if (!await _windowsServiceLoaded()) return false;
       } else {
         return false;
       }
@@ -465,7 +469,54 @@ exec /bin/bash -c "\$installer" znet-install "\$daemon" ${_shQuote(configPath)} 
       throw const DaemonException('自定义后台请使用独立安装脚本');
     }
     final owned = _ownedProcess != null;
-    final current = await client.status();
+    final macService =
+        isMacOS &&
+        !owned &&
+        client is UdsDaemonClient &&
+        client.path == endpoint &&
+        endpoint == macosHelperSocket;
+    final windowsService =
+        isWindows &&
+        !owned &&
+        client is TcpDaemonClient &&
+        client.host == '127.0.0.1' &&
+        client.port == 17777 &&
+        endpoint == 'tcp://127.0.0.1:17777';
+    final Map<String, dynamic> current;
+    try {
+      current = await client.status();
+    } on SocketException catch (error) {
+      // WSAECONNREFUSED is repairable only after SCM confirms absence
+      // or a complete stop. The elevated installer checks the listener again.
+      if (windowsService && error.osError?.errorCode == 10061) {
+        if (await _windowsServiceLoaded()) {
+          throw const DaemonException('后台仍在运行或切换中，请等待服务停止后再重装');
+        }
+        return;
+      }
+      // A stopped or uninstalled launchd job can leave its socket behind.
+      // Only ENOENT / ECONNREFUSED on the system socket are repairable here.
+      if (!macService || !const [2, 61].contains(error.osError?.errorCode)) {
+        rethrow;
+      }
+      final job = await _commandRunner('/bin/launchctl', [
+        'print',
+        'system/com.znet.daemon',
+      ]);
+      if (job.exitCode != 113) {
+        throw const DaemonException('无法确认后台服务已停止，请稍后重试');
+      }
+      return; // The installer rechecks launchd and detached root processes.
+    }
+    // 0.0.38 predates launch_mode and upgrade-status. Only the installer
+    // can verify the registered system process and its executable.
+    if ((macService || windowsService) &&
+        current['version'] == '0.0.38' &&
+        !current.containsKey('launch_mode') &&
+        !current.containsKey('instance_id') &&
+        !current.containsKey('pid')) {
+      return;
+    }
     if (owned && !ownsDaemon(current) ||
         !owned && current['launch_mode'] != 'service') {
       throw const DaemonException('无法确认后台归属。旧版请先正常停止并核对网络还原，再使用独立安装脚本。');
@@ -507,7 +558,7 @@ exec /bin/bash -c "\$installer" znet-install "\$daemon" ${_shQuote(configPath)} 
     DaemonClient client, {
     bool? autoStart,
   }) async {
-    if (!Platform.isMacOS) return false;
+    if (!isMacOS) return false;
     final daemonPath = _findDaemonBinary();
     if (daemonPath == null) return false;
     // Only a UI-owned daemon uses the user config. During a service upgrade
@@ -584,7 +635,7 @@ $_windowsErrorHandler
     DaemonClient client, {
     bool? autoStart,
   }) async {
-    if (!Platform.isWindows) return false;
+    if (!isWindows) return false;
     final daemonPath = _findDaemonBinary();
     if (daemonPath == null) return false;
     final owned = _ownedProcess != null;
@@ -851,7 +902,6 @@ rm -rf /usr/local/libexec/znet
   Future<bool> _runWindowsElevated(
     String source, {
     bool passControlUserSid = false,
-    bool passErrorLog = true,
   }) async {
     final tempDir = await Directory.systemTemp.createTemp('znet-service-');
     try {
@@ -859,7 +909,7 @@ rm -rf /usr/local/libexec/znet
       final command = windowsElevationCommand(
         source,
         passControlUserSid: passControlUserSid,
-        errorLogPath: passErrorLog ? errorLog.path : null,
+        errorLogPath: errorLog.path,
       );
       final result = await _commandRunner(systemCommand('powershell.exe'), [
         '-NoProfile',
@@ -911,29 +961,80 @@ end run
   }
 
   // Offline recovery uses the same lease and structured record as normal shutdown.
-  static String windowsNetworkResetScript() => r'''
+  static String windowsNetworkResetScript() {
+    final bundled = _psQuote(
+      '${File(Platform.resolvedExecutable).parent.path}\\znetd.exe',
+    );
+    const reset = r'''
 $ErrorActionPreference = 'Stop'
-$service = Get-CimInstance Win32_Service -Filter "Name='ZNetDaemon'"
-if (!$service -or $service.PathName -notmatch '^"([^"]+\\znetd\.exe)"') { throw 'Cannot identify the installed z-net recovery helper' }
-$helper = $Matches[1]
-if (!(Test-Path -LiteralPath $helper -PathType Leaf)) { throw 'Missing recovery helper' }
-Stop-Service -Name ZNetDaemon -ErrorAction Stop
-(Get-Service ZNetDaemon).WaitForStatus('Stopped',[timespan]::FromSeconds(45))
+function Test-RecoveryTool($file) {
+  if (!(Test-Path -LiteralPath $file -PathType Leaf)) { return $false }
+  if ((Get-Item -LiteralPath $file -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
+  $usage = & $file --help
+  return ($LASTEXITCODE -eq 0 -and ($usage -match '--recover-network'))
+}
+$service = Get-CimInstance Win32_Service -Filter "Name='ZNetDaemon'" -ErrorAction Stop
+$helper = $bundled
+if ($service) {
+  $programFiles = if ($env:ProgramW6432) { $env:ProgramW6432 } else { [Environment]::GetFolderPath('ProgramFiles') }
+  $root = Join-Path $programFiles 'z-net'
+  if ($service.StartName -notin @('LocalSystem','NT AUTHORITY\SYSTEM') -or
+      $service.PathName -notmatch '^"([^"]+\\znetd\.exe)" --service --config "([^"]+)" --socket tcp://127\.0\.0\.1:17777$') { throw 'Unexpected service registration' }
+  $installed = [IO.Path]::GetFullPath($Matches[1])
+  if ($Matches[2] -ne (Join-Path $root 'config\znet.toml') -or
+      $installed -notmatch ('^'+[regex]::Escape($root)+'\\bin-[0-9a-f]{32}\\znetd\.exe$')) { throw 'Unexpected recovery helper path' }
+  foreach ($directory in @($root, (Split-Path -Parent $installed))) {
+    if ((Test-Path -LiteralPath $directory) -and
+        ((Get-Item -LiteralPath $directory -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+      throw 'Unexpected recovery directory link'
+    }
+  }
+  if (Test-RecoveryTool $installed) { $helper = $installed }
+}
+if (!(Test-RecoveryTool $helper)) { throw 'Missing compatible z-net recovery tool. Reinstall the full package.' }
+if ($service -and $service.State -ne 'Stopped') {
+  $live = Get-CimInstance Win32_Service -Filter "Name='ZNetDaemon'" -ErrorAction Stop
+  if ($live.PathName -cne $service.PathName -or $live.ProcessId -ne $service.ProcessId -or
+      $live.StartName -ne $service.StartName) { throw 'Service owner changed' }
+  Stop-Service -Name ZNetDaemon -ErrorAction Stop
+  (Get-Service ZNetDaemon).WaitForStatus('Stopped',[timespan]::FromSeconds(45))
+}
 & $helper --recover-network
-if ($LASTEXITCODE -ne 0) { throw 'Unresolved network recovery' }
+if ($LASTEXITCODE -ne 0) { throw 'Unresolved network recovery. Check for a running daemon or pending restore.' }
 & ipconfig /flushdns | Out-Null
 ''';
+    return '''
+param([string]\$ErrorLogPath)
+try {
+  \$bundled = '$bundled'
+$reset$_windowsErrorHandler''';
+  }
 
-  static String macosNetworkResetScript() => r'''
+  static String macosNetworkResetScript() =>
+      r'''
 #!/bin/bash
 # The helper takes the machine lease before touching any recorded resources.
 set -eu
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 if [[ $EUID -ne 0 ]]; then echo 'Administrator privileges required' >&2; exit 1; fi
 helper=/usr/local/libexec/znet/znetd
-[[ -x "$helper" ]] || { echo "Missing z-net recovery helper" >&2; exit 1; }
-if launchctl print system/com.znet.daemon >/dev/null 2>&1; then
-  launchctl bootout system/com.znet.daemon
+# The installed binary may be absent or predate --recover-network.
+bundled=__BUNDLED_DAEMON__
+can_recover() {
+  [[ -f "$1" && -x "$1" && ! -L "$1" ]] &&
+    "$1" --help 2>&1 | grep -q -- '--recover-network'
+}
+if ! can_recover "$helper"; then
+  can_recover "$bundled" || { echo "找不到网络还原工具，请重新安装完整应用" >&2; exit 1; }
+  helper="$bundled"
 fi
+result=0
+/bin/launchctl print system/com.znet.daemon >/dev/null 2>&1 || result=$?
+case "$result" in
+  0) /bin/launchctl bootout system/com.znet.daemon ;;
+  113) ;;
+  *) echo "无法确认后台服务状态 ($result)" >&2; exit 1 ;;
+esac
 for attempt in {1..45}; do
   if "$helper" --recover-network; then exit 0; fi
   if ! pgrep -x znetd >/dev/null; then exit 1; fi
@@ -941,26 +1042,23 @@ for attempt in {1..45}; do
 done
 echo 'z-net network owner has not released its lease' >&2
 exit 1
-''';
+'''
+          .replaceFirst(
+            '__BUNDLED_DAEMON__',
+            _shQuote('${File(Platform.resolvedExecutable).parent.path}/znetd'),
+          );
 
   /// Runs an elevated local cleanup script directly (without relying on
   /// `znetd` RPC) so the user can recover connectivity even if the daemon is
   /// hung or crashed.
   Future<bool> emergencyResetNetworkElevated() async {
-    try {
-      if (isWindows) {
-        return await _runWindowsElevated(
-          windowsNetworkResetScript(),
-          passErrorLog: false,
-        );
-      }
-      if (isMacOS) {
-        return await _runMacosElevated(macosNetworkResetScript());
-      }
-      return false;
-    } catch (_) {
-      return false;
+    if (isMacOS) {
+      return _runMacosElevated(macosNetworkResetScript());
     }
+    if (isWindows) {
+      return _runWindowsElevated(windowsNetworkResetScript());
+    }
+    return false;
   }
 
   /// Derives a safe default EasyTier `instance_name` from the OS hostname.

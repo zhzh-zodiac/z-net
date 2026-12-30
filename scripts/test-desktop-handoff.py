@@ -2,7 +2,7 @@
 """Run unprivileged with [current-bin-dir] [previous-v0.0.38-bin-dir] [--interfaces].
 
 Build znet-daemon and znet-cli in each checkout. Only temporary profiles,
-Unix sockets and --dry-run processes are used. No real takeover or overlay.
+local sockets and --dry-run processes are used. No real takeover or overlay.
 """
 import json
 import os
@@ -208,12 +208,50 @@ def interrupted(directory):
     print("PASS  lost sync response, SIGKILL after disk commit and after upgrade prepare, restart and undo")
 
 
+def verify_legacy_tcp(directory, previous):
+    # Exercise the Windows wire protocol on loopback using a disposable token.
+    # Use a separate profile with saved takeover enabled, but never attach a TUN.
+    path = directory / "legacy-tcp.toml"
+    path.write_text(PROFILE.replace("auto_takeover = false", "auto_takeover = true"))
+    before = path.read_bytes()
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        endpoint = f"tcp://127.0.0.1:{sock.getsockname()[1]}"
+    env = dict(os.environ, ZNET_CONTROL_TOKEN=secrets.token_hex(32))
+    daemon = previous / "znetd"
+    proc = subprocess.Popen([daemon, "--dry-run", "--config", path, "--socket", endpoint],
+                            cwd=directory, env=env, stdout=subprocess.DEVNULL)
+    try:
+        command = [CLI, "--socket", endpoint]
+        for _ in range(100):
+            assert proc.poll() is None
+            reply = subprocess.run(command + ["status", "--json"], capture_output=True, env=env, timeout=5)
+            if reply.returncode == 0:
+                break
+            time.sleep(0.05)
+        assert reply.returncode == 0, reply.stderr
+        data = json.loads(reply.stdout)["data"]
+        assert data["version"] == "0.0.38" and not {"pid", "launch_mode", "instance_id"} & data.keys()
+        meta = daemon.stat()
+        assert data["daemon_fingerprint"] == f"{meta.st_size}:{int(meta.st_mtime)}"
+        assert data["restore_retry_pending"] is False
+        pause = subprocess.check_output(command + ["pause-takeover"], env=env, timeout=5)
+        assert json.loads(pause)["enabled"] is False
+    finally:
+        proc.terminate()
+        proc.wait(timeout=8)
+    assert path.read_bytes() == before
+    print("PASS  authenticated TCP to 0.0.38, fingerprint and runtime pause with saved takeover on")
+
+
 def migrate(directory, previous):
     node = Node(directory / "old", PROFILE + 'bind_interface = "en7"\n' + RULE)
     old_bytes = node.profile.read_bytes()
     with node.run(previous / "znetd"):
         old = node.rpc("status")
         assert "upgrade-handoff" not in old.get("capabilities", [])
+        assert node.cli("pause-takeover")["enabled"] is False
+        assert node.profile.read_bytes() == old_bytes
         snapshot = node.rpc("export-snapshot")
         assert snapshot["version"] == 1
 
@@ -327,16 +365,119 @@ echo "IDLE"
     print("PASS  macOS service ownership checked before stop and rollback")
 
 
+def verify_legacy_upgrade(installer, stage):
+    # Exercise the actual 0.0.38 branch without access to launchd or root.
+    script = installer.decode()
+    field = next(line for line in script.splitlines() if line.startswith("field() {"))
+    legacy = script[script.index("legacy_status() {"):script.index("prepare_modern() {")]
+    previous = script[script.index("check_previous() {"):script.index("verify_service() {")]
+    same = script[script.index("same_plist() {"):script.index("start_owned() {")]
+    rollback = script[script.index("recover_service() {"):script.index("trap recover_service ERR")]
+    harness = field + "\n" + same + legacy + previous + rollback + r'''
+stage=$1
+legacy=1
+legacy_paused=0
+helper="$stage/znetd"
+target_cfg="$stage/znet.toml"
+plist="$stage/service.plist"
+original_plist="$stage/previous.plist"
+managed_pids() { echo 42; }
+launchctl() { [[ $1 == print ]] || exit 21; echo "pid = $JOB"; }
+rpc() {
+  case "$*" in
+    "status --json")
+      if [[ -f "$stage/paused" && ! -f "$stage/resumed" ]]; then echo "$AFTER"; else echo "$BEFORE"; fi ;;
+    pause-takeover) touch "$stage/paused" ;;
+    *) exit 22 ;;
+  esac
+}
+sleep() { exit 23; }
+start_owned() { echo "restart"; touch "$stage/resumed"; }
+stop_owned() { echo "stop"; }
+write_phase() { echo "$1"; }
+stopped=0
+if [[ "$CASE" == fail-* ]]; then trap recover_service ERR; fi
+prepare_legacy
+if [[ "$CASE" == fail-* ]]; then
+  if [[ "$CASE" == fail-user-edit ]]; then echo edited > "$target_cfg"; fi
+  if [[ "$CASE" == fail-new-pid ]]; then JOB=43; fi
+  if [[ "$CASE" == fail-signal ]]; then kill -TERM "$$"; fi
+  false
+fi
+[[ $old_pid == 42 ]] || exit 24
+check_previous "$helper"
+restart_previous
+'''
+    helper = stage / "znetd"
+    helper.write_text("legacy")
+    recovery = stage / "new/znetd"
+    recovery.parent.mkdir()
+    recovery.write_text('#!/bin/bash\n[[ $1 == --recover-network ]] || exit 1\necho recover\n')
+    recovery.chmod(0o700)
+    fingerprint = f"{helper.stat().st_size}:{int(helper.stat().st_mtime)}"
+    config = stage / "znet.toml"
+    config.write_text("original")
+    plist = dict(Label="com.znet.daemon", ProgramArguments=[
+        str(helper), "--service", "--config", str(config), "--socket", "/var/run/znetd.sock"])
+    good = dict(phase="paused", takeover=False, version="0.0.38",
+                daemon_fingerprint=fingerprint, restore_retry_pending=False)
+    running = dict(good, phase="running", takeover=True)
+    for case, before, after, enabled, success in [
+        ("paused", good, good, False, True),
+        ("running", running, good, True, True),
+        ("unknown", dict(good, version="0.0.37"), good, False, False),
+        ("wrong-pid", good, good, False, False),
+        ("other-plist", good, good, False, False),
+        ("extra-arguments", good, good, False, False),
+        ("wrong-binary", dict(good, daemon_fingerprint="other"), good, False, False),
+        ("paused-temporarily", good, good, True, False),
+        ("restore-error", running, dict(good, restore_error="pending"), True, False),
+        ("retry", running, dict(good, restore_retry_pending=True), True, False),
+        ("timeout", running, running, True, False),
+        ("changed-profile", good, good, False, False),
+        ("fail-marker", running, good, True, False),
+        ("fail-signal", running, good, True, False),
+        ("fail-user-edit", running, good, True, False),
+        ("fail-new-pid", running, good, True, False),
+    ]:
+        config.write_text("original")
+        (stage / "paused").unlink(missing_ok=True)
+        (stage / "resumed").unlink(missing_ok=True)
+        (stage / "candidate").write_text(json.dumps(dict(auto_takeover=enabled)))
+        (stage / "legacy.toml").write_text("different" if case == "changed-profile" else "original")
+        for name in ["previous.plist", "service.plist"]:
+            job = dict(plist)
+            if case == "other-plist":
+                job["Label"] = "other"
+            if case == "extra-arguments":
+                job["ProgramArguments"] = plist["ProgramArguments"] + ["--dry-run"]
+            (stage / name).write_text(json.dumps(job))
+        result = subprocess.run(
+            ["/bin/bash", "-eu", "-c", harness, "legacy-test", stage],
+            env=dict(os.environ, CASE=case, JOB="43" if case == "wrong-pid" else "42",
+                     BEFORE=json.dumps(dict(data=before)), AFTER=json.dumps(dict(data=after))),
+            text=True, capture_output=True, timeout=8)
+        assert (result.returncode == 0) == success, (case, result)
+        if case in ("fail-marker", "fail-signal"):
+            assert result.stdout.splitlines() == [
+                "repair-required", "stop", "recover", "restart", "rolled-back"], (case, result)
+        else:
+            assert ("restart" in result.stdout) == success, (case, result)
+            assert "stop" not in result.stdout, (case, result)
+    print("PASS  macOS 0.0.38 paused/running, rollback, wrong owner, changed profile and failed restore")
+
+
 def verify_installer_receipts(installer, stage):
     # Load just the read-only receipt verifier, never the root installer.
     script = installer.decode()
     verifier = script[script.index("verify_service() {"):script.index("recover_service() {")]
     field = next(line for line in script.splitlines() if line.startswith("field() {"))
-    (stage / "candidate").write_text('{"config":"A"}')
+    (stage / "candidate").write_text('{"config":"A","auto_takeover":false}')
     harness = field + "\n" + verifier + r'''
 stage=$1
 op=ABCD
 prepared=$3
+legacy=$4
 receipt=verified
 managed_pids() { echo 42; }
 rpc() {
@@ -355,12 +496,16 @@ echo "$receipt"
         ("finish", "ABCD", "waiting", None),
         ("finish", None, "unprepared", "verified"),
         ("finish", "another-install", "unprepared", None),
+        ("finish", None, "legacy", "verified"),
+        ("finish", None, "legacy-changed", None),
     ]:
         status = dict(launch_mode="service", pid=42, version="v1", state="paused",
-                      config="A", handoff=owner)
+                      config="A", handoff=owner, auto_takeover=False,
+                      requested=outcome == "legacy-changed")
         result = subprocess.run(
             ["/bin/bash", "-eu", "-c", harness, "receipt-test", stage, "upgrade-" + action,
-             "0" if outcome == "unprepared" else "1"],
+             "0" if outcome == "unprepared" or outcome.startswith("legacy") else "1",
+             "1" if outcome.startswith("legacy") else "0"],
             env=dict(os.environ, STATUS=json.dumps(status),
                      REPLY=json.dumps(dict(id="ABCD", state=outcome))),
             text=True, capture_output=True, timeout=4,
@@ -381,9 +526,11 @@ if __name__ == "__main__":
         if sys.platform == "darwin":
             verify_installer_owner(installer, Path(work))
             verify_installer_receipts(installer, Path(work))
+            verify_legacy_upgrade(installer, Path(work))
         exercise(Path(work))
         interrupted(Path(work))
         if len(ARGS) > 1:
+            verify_legacy_tcp(Path(work), Path(ARGS[1]).resolve())
             migrate(Path(work), Path(ARGS[1]).resolve())
         if "--interfaces" in sys.argv:
             check_interfaces(Path(work))

@@ -106,6 +106,7 @@ pub fn request_for(command: &Command) -> Option<Request> {
             port: *port,
             rotate: *rotate,
         }),
+        Command::PauseTakeover => Some(Request::PauseTakeover),
         Command::UpgradeStatus => Some(Request::UpgradeStatus),
         Command::UpgradePrepare { id, mode, version } => Some(Request::UpgradePrepare {
             id: id.clone(),

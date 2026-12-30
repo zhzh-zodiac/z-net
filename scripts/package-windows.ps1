@@ -201,11 +201,9 @@ try {
     Get-ChildItem -LiteralPath $FlutterRelease -Force |
       Copy-Item -Destination $staging -Recurse -Force
     Copy-Item -LiteralPath $daemonExe, $cliExe -Destination $staging -Force
-    foreach ($resetScript in @('reset-network-windows.ps1', 'reset-network-windows.bat')) {
-      $resetPath = Join-Path $PSScriptRoot $resetScript
-      if (Test-Path -LiteralPath $resetPath) {
-        Copy-Item -LiteralPath $resetPath -Destination (Join-Path $staging $resetScript) -Force
-      }
+    foreach ($scriptName in @('reset-network-windows.ps1', 'reset-network-windows.bat',
+        'install-windows-service.ps1', 'repair-windows-service.bat')) {
+      Copy-Item -LiteralPath (Join-Path $PSScriptRoot $scriptName) -Destination $staging -Force
     }
     foreach ($etBin in @('easytier-core.exe', 'easytier-cli.exe', 'Packet.dll')) {
       $etCandidates = @(

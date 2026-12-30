@@ -116,10 +116,12 @@ install -m 755 "$cli_src" "$out/znet-cli"
 install -m 755 "$repo_root/scripts/install-macos-helper.sh" "$out/install-macos-helper.sh"
 install -m 755 "$repo_root/scripts/uninstall-macos-helper.sh" "$out/uninstall-macos-helper.sh"
 
+install -m 755 "$repo_root/scripts/repair-macos-helper.command" "$out/repair-macos-helper.command"
 if [[ $make_dmg -eq 1 ]]; then
   dmg_stage="$package_temp/dmg"
   mkdir -- "$dmg_stage"
   cp -R "$out/z-net.app" "$dmg_stage/z-net.app"
+  cp "$out/repair-macos-helper.command" "$dmg_stage/"
   ln -s /Applications "$dmg_stage/Applications"
   hdiutil create -volname "z-net" -srcfolder "$dmg_stage" -format UDZO "$package_temp/bundle.dmg" >/dev/null
 fi

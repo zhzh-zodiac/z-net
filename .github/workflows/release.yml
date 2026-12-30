@@ -106,6 +106,8 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --workspace
+          cargo build --locked -p znet-daemon -p znet-cli
+          python3 scripts/test-desktop-handoff.py target/debug
           (cd apps/flutter && flutter pub get && flutter analyze --no-fatal-infos && flutter test)
 
       - name: Test macOS windows and menu bar
@@ -259,6 +261,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           cargo test --workspace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\test-windows-service.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Push-Location apps\flutter
           try {
