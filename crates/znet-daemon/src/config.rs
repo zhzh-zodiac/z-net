@@ -1442,9 +1442,9 @@ impl OutboundConfig {
 pub struct UrlTestGroupConfig {
     /// 组名；场景可以直接指向它。
     pub name: String,
-    /// 参与测速的线路名（至少两个）。
+    /// 参与测速的线路名（至少一个）。
     pub nodes: Vec<String>,
-    /// 探测 URL；仅用于日志与诊断（`TransportProber` 测的是建连 RTT）。
+    /// HTTP(S) 探测目标，路径和查询参数也参与测速缓存匹配。
     #[serde(default = "default_urltest_url")]
     pub url: String,
     /// 两轮探测间隔。

@@ -20,6 +20,11 @@ use znet_transport::{resolve_server, BoxFuture, HostResolver, Transport};
 
 /// 探测接口。
 pub trait Prober: Send + Sync {
+    /// 同一节点仅在目标相同且超时预算一致时才能复用探测。
+    fn cache_target(&self) -> Option<&str> {
+        None
+    }
+
     /// Shared across groups. Queueing does not consume a node's network timeout.
     fn limit(&self) -> Option<&tokio::sync::Semaphore> {
         None
@@ -130,9 +135,17 @@ pub struct NodeLatency {
     pub tested_at_millis: i64,
 }
 
+// 每个节点只保留最新样本，避免配置反复修改后积累过期 URL。
+// UI 可以展示最近一次测速，选优则必须匹配该样本的探测条件。
+struct CachedProbe {
+    target: Option<String>,
+    timeout: Duration,
+    sample: NodeLatency,
+}
+
 #[derive(Default)]
 struct NodeProbe {
-    latest: RwLock<Option<NodeLatency>>,
+    latest: RwLock<Option<CachedProbe>>,
     /// 同一节点的并发探测串行仲裁；等待者复用刚完成的结果。
     lock: tokio::sync::Mutex<()>,
 }
@@ -176,7 +189,8 @@ impl NodeLatencyCache {
             .latest
             .read()
             .unwrap()
-            .clone()
+            .as_ref()
+            .map(|entry| entry.sample.clone())
     }
 
     pub fn remove(&self, node: &str) {
@@ -186,7 +200,11 @@ impl NodeLatencyCache {
     }
 
     pub fn insert(&self, node: impl Into<String>, entry: NodeLatency) {
-        *self.slot(node.into()).latest.write().unwrap() = Some(entry);
+        *self.slot(node.into()).latest.write().unwrap() = Some(CachedProbe {
+            target: None,
+            timeout: DEFAULT_TIMEOUT,
+            sample: entry,
+        });
     }
 
     async fn probe(
@@ -197,7 +215,13 @@ impl NodeLatencyCache {
     ) -> (NetResult<Duration>, i64) {
         let probe = self.slot(name.to_owned());
         let _guard = probe.lock.lock().await;
-        if let Some(entry) = probe.latest.read().unwrap().as_ref() {
+        let target = prober.cache_target();
+        if let Some(cached) =
+            probe.latest.read().unwrap().as_ref().filter(|cached| {
+                cached.target.as_deref() == target && cached.timeout == config.timeout
+            })
+        {
+            let entry = &cached.sample;
             let age = now_millis().saturating_sub(entry.tested_at_millis);
             if age >= 0 && (age as u128) < config.interval.as_millis() {
                 let result = match (entry.available, entry.latency_ms) {
@@ -209,13 +233,17 @@ impl NodeLatencyCache {
         }
         let result = timed_probe(prober, name, config.timeout).await;
         let tested_at_millis = now_millis();
-        *probe.latest.write().unwrap() = Some(NodeLatency {
-            latency_ms: result
-                .as_ref()
-                .ok()
-                .map(|latency| latency.as_millis() as u64),
-            available: result.is_ok(),
-            tested_at_millis,
+        *probe.latest.write().unwrap() = Some(CachedProbe {
+            target: target.map(str::to_owned),
+            timeout: config.timeout,
+            sample: NodeLatency {
+                latency_ms: result
+                    .as_ref()
+                    .ok()
+                    .map(|latency| latency.as_millis() as u64),
+                available: result.is_ok(),
+                tested_at_millis,
+            },
         });
         (result, tested_at_millis)
     }
@@ -519,6 +547,27 @@ mod tests {
         );
         assert!(!snapshot.node("down").unwrap().available);
         assert!(snapshot.tested_at_millis.unwrap() > at + 1);
+    }
+
+    #[tokio::test]
+    async fn same_node_with_different_timeouts_requires_a_new_probe() {
+        let prober = FakeProber::new(&[("a", Some(10))]);
+        let cache = Arc::new(NodeLatencyCache::new());
+        let group = |timeout| {
+            UrlTest::new(
+                nodes(&["a"]),
+                prober.clone(),
+                UrlTestConfig {
+                    timeout,
+                    ..UrlTestConfig::default()
+                },
+            )
+            .with_latency_cache(cache.clone())
+        };
+        group(Duration::from_secs(1)).run_once().await;
+        group(Duration::from_secs(2)).run_once().await;
+        group(Duration::from_secs(2)).run_once().await;
+        assert_eq!(prober.calls().len(), 2);
     }
 
     #[tokio::test]

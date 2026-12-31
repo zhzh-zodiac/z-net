@@ -178,11 +178,23 @@ impl Runtime {
             None => Arc::new(NodeLatencyCache::new()),
             Some(old) => {
                 // 旧运行时仍可能在测速，发布新运行时前就要隔离被替换的节点。
+                let lines: HashMap<_, _> = config
+                    .outbounds
+                    .iter()
+                    .map(|line| (line.name(), line))
+                    .collect();
                 let removed = old
                     .subscriptions
                     .iter()
                     .filter(|(id, before)| subscriptions.get(*id) != Some(*before))
                     .flat_map(|(_, cache)| cache.nodes.iter().map(|n| n.outbound_name.as_str()))
+                    .chain(
+                        old.config
+                            .outbounds
+                            .iter()
+                            .filter(|line| lines.get(line.name()).copied() != Some(*line))
+                            .map(|line| line.name()),
+                    )
                     .collect();
                 old.latency_cache.without_nodes(&removed)
             }
@@ -807,6 +819,7 @@ impl znet_sub::ProxyDialer for FetchGuard {
 
 /// Measures an HTTP 204 round trip through the actual outbound protocol.
 pub struct ProxyHttpProber {
+    probe_url: String,
     lines: HashMap<String, Line>,
     target: znet_core::Target,
     host: String,
@@ -855,6 +868,7 @@ impl ProxyHttpProber {
             None => url.path().to_owned(),
         };
         Ok(Self {
+            probe_url: probe_url.to_owned(),
             lines,
             target,
             host,
@@ -865,6 +879,10 @@ impl ProxyHttpProber {
     }
 }
 impl Prober for ProxyHttpProber {
+    fn cache_target(&self) -> Option<&str> {
+        Some(&self.probe_url)
+    }
+
     fn limit(&self) -> Option<&tokio::sync::Semaphore> {
         Some(&self.limit)
     }
@@ -1167,6 +1185,63 @@ upstream_outbound = "atrust"
     }
 
     #[tokio::test]
+    async fn batch_urltest_isolates_targets_on_the_same_node_in_both_orders() {
+        for targets in [["ok", "bad"], ["bad", "ok"]] {
+            let mut cfg = config();
+            let mut group = cfg.urltest[0].clone();
+            group.nodes = vec!["direct".into()];
+            // All outbounds are covered, so the batch issues no extra public probes.
+            cfg.outbounds.retain(|line| line.name() == "direct");
+            cfg.daemon.default_exit = Some("direct".into());
+            cfg.scenes.clear();
+            cfg.sharing = Default::default();
+            cfg.urltest = ["a", "b"]
+                .into_iter()
+                .zip(targets)
+                .map(|(name, target)| {
+                    let mut test = group.clone();
+                    test.name = name.into();
+                    test.url = format!("http://192.0.2.1/probe?case={target}");
+                    test
+                })
+                .collect();
+
+            let transport = Arc::new(MockTransport::new());
+            let mut listener = transport
+                .listen_addr("192.0.2.1:80".parse().unwrap())
+                .await
+                .unwrap();
+            let server = tokio::spawn(async move {
+                for target in targets {
+                    let (mut conn, _) = listener.accept().await.unwrap();
+                    let request = read_probe_request(&mut conn).await;
+                    assert!(request
+                        .starts_with(format!("GET /probe?case={target} HTTP/1.1\r\n").as_bytes()));
+                    let status = if target == "ok" {
+                        "204 No Content"
+                    } else {
+                        "503 Unavailable"
+                    };
+                    conn.write_all(format!("HTTP/1.1 {status}\r\n\r\n").as_bytes())
+                        .await
+                        .unwrap();
+                }
+            });
+            let rt = Runtime::build(cfg, transport).unwrap();
+            let views = rt.run_urltest(None).await.unwrap();
+            assert_eq!(views.len(), 2);
+            for (view, target) in views.iter().zip(targets) {
+                assert_eq!(view.nodes[0].available, target == "ok");
+                assert_eq!(
+                    view.fastest.as_deref(),
+                    (target == "ok").then_some("direct")
+                );
+            }
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn explicit_group_bypasses_latency_cache() {
         let rt = Runtime::build(config(), Arc::new(MockTransport::new())).unwrap();
         rt.latency_cache().insert(
@@ -1261,13 +1336,18 @@ server = "127.0.0.1:1080"
         direct_task.await.unwrap();
     }
 
-    async fn reply_204(mut conn: BoxStreamConn) {
+    async fn read_probe_request(conn: &mut BoxStreamConn) -> Vec<u8> {
         let mut request = Vec::new();
         while !request.ends_with(b"\r\n\r\n") {
             let mut b = [0];
             assert_eq!(conn.read(&mut b).await.unwrap(), 1);
             request.push(b[0]);
         }
+        request
+    }
+
+    async fn reply_204(mut conn: BoxStreamConn) {
+        let request = read_probe_request(&mut conn).await;
         assert!(request.starts_with(b"GET /generate_204 HTTP/1.1\r\n"));
         conn.write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
             .await
@@ -1514,6 +1594,29 @@ nodes = ["proxy"]
                 .and_then(|entry| entry.latency_ms),
             Some(42)
         );
+    }
+
+    #[test]
+    fn rebuild_discards_old_measurements_when_a_server_changes_under_the_same_name() {
+        let rt = Runtime::build(config(), Arc::new(MockTransport::new())).unwrap();
+        let sample = znet_proxy::urltest::NodeLatency {
+            latency_ms: Some(17),
+            available: true,
+            tested_at_millis: crate::pipeline::now_millis(),
+        };
+        rt.latency_cache().insert("atrust", sample.clone());
+        rt.latency_cache().insert("direct", sample.clone());
+        let mut next = config();
+        let crate::config::OutboundConfig::Socks5 { server, .. } = &mut next.outbounds[1] else {
+            panic!("expected SOCKS5 fixture");
+        };
+        *server = "127.0.0.1:2080".into();
+        let rebuilt = rt.rebuild(next).unwrap();
+        assert_eq!(rebuilt.latency_cache().get("atrust"), None);
+        // A late probe on the old runtime must not repopulate the edited line.
+        rt.latency_cache().insert("atrust", sample.clone());
+        assert_eq!(rebuilt.latency_cache().get("atrust"), None);
+        assert_eq!(rebuilt.latency_cache().get("direct"), Some(sample));
     }
 
     /// 重载时更新白名单，同时保留地址池。
