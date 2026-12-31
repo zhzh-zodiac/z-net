@@ -17,6 +17,11 @@ target_dir='/Library/Application Support/z-net'
 target_cfg="$target_dir/znet.toml"
 plist=/Library/LaunchDaemons/com.znet.daemon.plist
 log_dir='/Library/Logs/z-net'
+repair_only=${6:-normal}
+if [[ "$repair_only" == repair ]]; then
+  [[ -f "$target_cfg" && -f "$plist" && -x "$helper" ]] || exit 1
+  auto_start=preserve
+fi
 for path in "$target_dir" "$target_cfg" "$helper_dir" "$plist" "$log_dir" "$log_dir/znetd.log" /usr/local/libexec; do
   if [[ -L "$path" ]]; then echo "Unexpected link $path" >&2; exit 1; fi
 done
@@ -32,8 +37,24 @@ done
 if [[ -d "$helper_dir" ]]; then
   [[ "$(stat -f '%u' "$helper_dir")" == 0 && ! -L "$helper" ]] || exit 1
 fi
+# shlock checks whether the recorded installer PID is still alive.
+lock=/usr/local/libexec/.znet-install.lock
+/usr/bin/shlock -p "$$" -f "$lock" || { echo '另一个后台维护操作仍在运行' >&2; exit 1; }
+# Only the fresh preflight copy is disposable. Recovery later points
+# $stage at the original operation, which must survive every failure.
+scratch=
+cleanup_preflight() {
+  if [[ -n "$scratch" && -d "$scratch" && ! -L "$scratch" ]]; then
+    rm -f "$scratch/new/"{znetd,znet-cli,easytier-core,easytier-cli} "$scratch/"{cli,candidate,previous.plist,service.plist} || true
+    rmdir "$scratch/new" "$scratch" 2>/dev/null || true
+  fi
+  rm -f "$lock"
+}
+trap cleanup_preflight EXIT
+action_mode=${5:-install}
 op=$(/usr/bin/uuidgen | tr -d '-')
 stage=$(mktemp -d "/usr/local/libexec/.znet-restore.$op.XXXXXX")
+if [[ "$repair_only" == repair ]]; then scratch=$stage; fi
 install -d -m 755 "$stage/new"
 for name in znetd znet-cli easytier-core easytier-cli; do
   src="$source_bin_dir/$name"
@@ -48,39 +69,67 @@ install -m 755 "$stage/new/znet-cli" "$stage/cli"
 "$stage/new/easytier-core" --znet-underlay-index 1 --znet-owner-stdin --version >/dev/null
 version=$("$stage/new/znetd" --version | awk '{print $2}')
 [[ -n "$version" && "$("$stage/cli" --version | awk '{print $2}')" == "$version" ]] || exit 1
-rpc() { "$stage/cli" --socket /var/run/znetd.sock "$@"; }
+control_cli="$stage/cli"
+rpc() { "$control_cli" --socket /var/run/znetd.sock "$@"; }
 field() { /usr/bin/plutil -extract "$1" raw -o - -; }
 write_phase() { printf '%s\n' "$1" > "$stage/phase.new"; mv -f "$stage/phase.new" "$stage/phase"; }
 migrate_profile() {
   local source_cfg=$1 target_cfg=$2 target_dir=$3 src cache dst entry new
   if [[ -f "$target_cfg" ]]; then return; fi
-  [[ -f "$source_cfg" && ! -L "$source_cfg" ]] || { echo 'Missing user profile' >&2; return 1; }
-  src="$(dirname "$source_cfg")/subscriptions"
   dst="$target_dir/subscriptions"
-  new="$(mktemp -d "$target_dir/.migration.XXXXXX")"
-  install -m 600 "$source_cfg" "$new/znet.toml"
-  cmp -s "$source_cfg" "$new/znet.toml"
-  if [[ -e "$src" || -L "$src" ]]; then
-    [[ -d "$src" && ! -L "$src" && ! -e "$dst" && ! -L "$dst" ]] || return 1
-    cache="$new/subscriptions"
-    install -d -m 700 "$cache"
-    for entry in "$src"/*.json; do
-      if [[ ! -e "$entry" && ! -L "$entry" ]]; then continue; fi
-      [[ -f "$entry" && ! -L "$entry" ]] || return 1
-      install -m 600 "$entry" "$cache/"
-      cmp -s "$entry" "$cache/$(basename "$entry")"
-    done
+  local pending="$target_dir/.pending-import"
+  [[ ! -L "$pending" && ! -L "$dst" ]] || return 1
+  if [[ ! -d "$pending" ]]; then
+    [[ ! -e "$pending" ]] || return 1
+    [[ -f "$source_cfg" && ! -L "$source_cfg" ]] || { echo 'Missing user profile' >&2; return 1; }
+    src="$(dirname "$source_cfg")/subscriptions"
+    new="$(mktemp -d "$target_dir/.migration.XXXXXX")"
+    install -m 600 "$source_cfg" "$new/znet.toml"
+    cmp -s "$source_cfg" "$new/znet.toml"
+    if [[ -e "$src" || -L "$src" ]]; then
+      [[ -d "$src" && ! -L "$src" ]] || return 1
+      cache="$new/subscriptions"
+      install -d -m 700 "$cache"
+      for entry in "$src"/*.json; do
+        if [[ ! -e "$entry" && ! -L "$entry" ]]; then continue; fi
+        [[ -f "$entry" && ! -L "$entry" ]] || return 1
+        install -m 600 "$entry" "$cache/"
+        cmp -s "$entry" "$cache/$(basename "$entry")"
+      done
+    fi
+    "$stage/new/znetd" --check-config "$new/znet.toml" >/dev/null
+    # v0.0.45 could publish the cache before the profile without a journal.
+    # Only adopt an exact snapshot. Never rename over a pre-existing cache.
+    if [[ -e "$dst" ]]; then
+      [[ -d "$new/subscriptions" && -d "$dst" ]] || return 1
+      local unsafe
+      unsafe=$(find "$dst" ! -type d ! -type f -print) || return 1
+      [[ -z "$unsafe" ]] && diff -qr "$new/subscriptions" "$dst" || return 1
+      mv "$new/subscriptions" "$new/expected"
+    elif [[ -d "$new/subscriptions" ]]; then
+      cp -R "$new/subscriptions" "$new/expected"
+    fi
+    # Publish a complete snapshot before either final rename. A retry must
+    # use the same snapshot even when the user's profile has since changed.
+    mv "$new" "$pending"
   fi
-  "$stage/new/znetd" --check-config "$new/znet.toml" >/dev/null
-  if [[ -d "$new/subscriptions" ]]; then mv "$new/subscriptions" "$dst"; fi
-  if ! mv "$new/znet.toml" "$target_cfg"; then
-    if [[ -n "${cache:-}" && -d "$dst" ]]; then mv "$dst" "$new/subscriptions"; fi
-    return 1
+  [[ -f "$pending/znet.toml" && ! -L "$pending/znet.toml" ]] || return 1
+  "$stage/new/znetd" --check-config "$pending/znet.toml" >/dev/null
+  if [[ -d "$pending/expected" ]]; then
+    if [[ -d "$pending/subscriptions" ]]; then
+      [[ ! -e "$dst" ]] || return 1
+      mv "$pending/subscriptions" "$dst"
+    fi
+    [[ -d "$dst" && -z "$(find "$dst" ! -type d ! -type f -print)" ]] || return 1
+    diff -qr "$pending/expected" "$dst" || return 1
+  elif [[ -e "$dst" ]]; then return 1
   fi
-  rmdir "$new"
+  mv "$pending/znet.toml" "$target_cfg"
+  if [[ -d "$pending/expected" ]]; then rm -rf "$pending/expected"; fi
+  rmdir "$pending"
 }
 
-if [[ ! -f "$target_cfg" && -z "$source_cfg" ]]; then
+if [[ ! -f "$target_cfg" && -z "$source_cfg" && ! -d "$target_dir/.pending-import" ]]; then
   user="${SUDO_USER:-}"
   [[ -n "$user" ]] || { echo 'SUDO_USER is required for first install.' >&2; exit 1; }
   home="$(dscl . -read "/Users/$user" NFSHomeDirectory | sed 's/^NFSHomeDirectory: //')"
@@ -88,12 +137,61 @@ if [[ ! -f "$target_cfg" && -z "$source_cfg" ]]; then
 fi
 migrate_profile "$source_cfg" "$target_cfg" "$target_dir"
 "$stage/new/znetd" --check-config "$target_cfg" > "$stage/candidate"
+check_idle_handoff() {
+  local remaining
+  remaining=$(field handoff_remaining_secs < "$1") || return 1
+  [[ "$remaining" =~ ^[0-9]+$ ]] || return 1
+  if [[ "$remaining" != 0 || "$(field handoff_present < "$1" 2>/dev/null || true)" == true ]]; then
+    echo "上次交接尚未确认（兼容窗口剩余 ${remaining} 秒）。请核对备份和服务归属。" >&2
+    return 1
+  fi
+}
+# Before any policy change, bind transport-only recovery to the same
+# registered job and to an outstanding operation in the system profile.
+require_repair_job() {
+  local job pid
+  [[ "$(field handoff_present < "$repair_observation")" == true ||
+     -n "$(field rollback_id < "$repair_observation")" ]] || {
+    echo '后台未响应，未找到中断的升级，未更改服务。' >&2
+    return 1
+  }
+  job=$(launchctl print system/com.znet.daemon) || return 1
+  pid=$(awk '$1 == "pid" && $2 == "=" {print $3}' <<< "$job")
+  [[ "$(awk '$1 == "path" && $2 == "=" {print $3}' <<< "$job")" == "$plist" &&
+     "$(awk '$1 == "program" && $2 == "=" {print $3}' <<< "$job")" == "$helper" &&
+     ( -z "$pid" || "$pid" =~ ^[1-9][0-9]*$ ) && "$pid" == "$(managed_pids znetd)" ]] || return 1
+}
 original_plist=
 if [[ -f "$plist" ]]; then
   original_plist="$stage/previous.plist"
   cp -p "$plist" "$original_plist"
   previous_uid=$(/usr/bin/plutil -extract EnvironmentVariables.ZNET_CONTROL_UID raw -o - "$plist" 2>/dev/null || true)
   if [[ "$previous_uid" =~ ^[0-9]+$ ]]; then control_uid="$previous_uid"; fi
+fi
+# Only the root helper installed by z-net is in scope. A missing launchd
+# label alone cannot prove that an earlier generation has stopped.
+managed_pids() {
+  /bin/ps -axww -o uid=,pid=,comm= | /usr/bin/awk -v exe="/usr/local/libexec/znet/$1" '$1 == 0 && $3 == exe {print $2}'
+}
+helper_loaded() {
+  local result=0
+  launchctl print system/com.znet.daemon >/dev/null 2>&1 || result=$?
+  case "$result" in
+    0) return 0 ;;
+    113) return 1 ;; # launchd did not find this service
+    *) echo "Cannot query z-net service (launchctl $result)" >&2; exit 1 ;;
+  esac
+}
+if [[ "$repair_only" == repair ]]; then
+  repair_observation="$stage/candidate"
+  require_repair_job
+fi
+# A hard kill bypasses EXIT. Repair the temporary enable before reading policy.
+manual_marker="$target_dir/.restore-manual-start"
+if [[ -e "$manual_marker" || -L "$manual_marker" ]]; then
+  [[ ! -L "$manual_marker" && "$(stat -f '%u' "$manual_marker")" == 0 ]] || exit 1
+  /bin/launchctl disable system/com.znet.daemon
+  rm -f "$manual_marker"
 fi
 if [[ "$auto_start" == preserve ]]; then
   entries=$(/bin/launchctl print-disabled system)
@@ -131,20 +229,6 @@ chown root:wheel "$stage/service.plist"
 chmod 644 "$stage/service.plist"
 
 /usr/bin/plutil -lint "$stage/service.plist" >/dev/null
-# Only the root helper installed by z-net is in scope. A missing launchd
-# label alone cannot prove that an earlier generation has stopped.
-managed_pids() {
-  /bin/ps -axww -o uid=,pid=,comm= | /usr/bin/awk -v exe="/usr/local/libexec/znet/$1" '$1 == 0 && $3 == exe {print $2}'
-}
-helper_loaded() {
-  local result=0
-  launchctl print system/com.znet.daemon >/dev/null 2>&1 || result=$?
-  case "$result" in
-    0) return 0 ;;
-    113) return 1 ;; # launchd did not find this service
-    *) echo "Cannot query z-net service (launchctl $result)" >&2; exit 1 ;;
-  esac
-}
 stop_owned() {
 local old_pids
 same_plist "$1" || { echo "Service registration changed. Verify ownership before repair." >&2; return 1; }
@@ -153,6 +237,7 @@ old_pids=$(managed_pids znetd)
 # A failed new job can have exited already. Check its staged plist instead.
 if [[ $# == 2 && "$old_pids" != "${2:-}" ]]; then return 1; fi
 if helper_loaded; then
+  if [[ ${repair_only:-normal} == repair ]]; then require_repair_job || return 1; fi
   if [[ $# == 2 && -z "${2:-}" ]]; then return 1; fi
   launchctl bootout system/com.znet.daemon
 elif [[ $# == 2 && -n "${2:-}" ]]; then
@@ -194,8 +279,11 @@ same_plist() {
 }
 start_owned() {
   same_plist "$1" || return 1
+  if [[ "$auto_start" == manual ]]; then
+    : > "$manual_marker" || return 1
+    restore_disabled=1
+  fi
   /bin/launchctl enable system/com.znet.daemon
-  if [[ "$auto_start" == manual ]]; then restore_disabled=1; fi
   /bin/launchctl bootstrap system "$plist"
 }
 restore_disabled=0
@@ -205,22 +293,32 @@ cleanup_autostart() {
   if [[ $restore_disabled -eq 1 ]]; then
     if ! /bin/launchctl disable system/com.znet.daemon; then
       echo 'Failed to restore disabled auto-start state' >&2
-      exit 1
+      rc=1
+    else
+      rm -f "$manual_marker"
     fi
   fi
+  if [[ -n "${lock:-}" ]]; then cleanup_preflight; fi
   exit "$rc"
 }
 trap cleanup_autostart EXIT
+verify_profile=
 old_pid=
 legacy=0
 legacy_paused=0
 prepared=0
 stopped=0
-new_started=0
-moved=0
 loaded=0
 verified_network=0
 receipt=verified
+protocol=$(field service_protocol < "$stage/candidate")
+[[ "$protocol" == 2 ]] || exit 1
+if [[ -n "$original_plist" ]]; then
+  [[ "$(field Label < "$plist")" == com.znet.daemon &&
+     "$(field ProgramArguments.0 < "$plist")" == "$helper" &&
+     "$(field ProgramArguments.1 < "$plist")" == --service &&
+     "$(field ProgramArguments.3 < "$plist")" == "$target_cfg" ]] || { echo '服务路径或配置不符，请先核对登记信息。' >&2; exit 1; }
+fi
 # 0.0.38 has no upgrade-status, PID in status, or --check-config. Pin the
 # job to launchd, the root process, the installed binary and the system profile.
 legacy_status() {
@@ -279,8 +377,31 @@ prepare_modern() {
   [[ "$old_pid" =~ ^[1-9][0-9]*$ && "$old_pid" == "$(managed_pids znetd)" ]] || return 1
   [[ "$(field version < "$stage/before")" == "$old_version" ]] || return 1
   "$helper" --check-config "$target_cfg" >/dev/null
+  [[ "$(field launch_mode < "$stage/before")" == service &&
+     "$(field config < "$stage/before")" == "$(field config < "$stage/candidate")" ]] || return 1
+  local old_protocol persist=0
+  old_protocol=$(field service_protocol < "$stage/before" 2>/dev/null) || old_protocol=1
+  if [[ "$old_protocol" == 1 && "$(field auto_takeover < "$stage/before")" == true ]]; then
+    persist=1
+    rpc disable-takeover >/dev/null
+  fi
+  if [[ $persist == 1 ]]; then
+    for ((i=0;i<45;i++)); do
+      reply=$(rpc upgrade-status)
+      [[ "$(field pid <<< "$reply")" == "$old_pid" && "$(field launch_mode <<< "$reply")" == service ]] || return 1
+      state=$(field state <<< "$reply")
+      if [[ "$state" == paused ]]; then break; fi
+      [[ "$state" != restore-failed ]] || return 1
+      sleep 1
+    done
+    [[ "$(field auto_takeover <<< "$reply")" == false && "$(field requested <<< "$reply")" == false ]] || return 1
+    [[ "$state" == paused ]] || { echo '旧后台未确认路由和 DNS 还原，未替换文件。' >&2; return 1; }
+  fi
   prepared=1
   rpc upgrade-prepare "$op" service "$version" > "$stage/accepted"
+  if [[ "$old_protocol" == 1 ]]; then
+    [[ "$(field auto_takeover < "$stage/accepted")" == false && "$(field requested < "$stage/accepted")" == false ]] || return 1
+  fi
   [[ "$(field config < "$stage/accepted")" == "$(field config < "$stage/candidate")" ]] || return 1
   for ((i=0;i<45;i++)); do
     reply=$(rpc upgrade-status)
@@ -292,7 +413,7 @@ prepare_modern() {
     [[ "$state" != restore-failed ]] || return 1
     sleep 1
   done
-  [[ "$state" == paused ]] || return 1
+  [[ "$state" == paused ]] || { echo '等待旧服务还原路由和 DNS 超时，已停止替换。' >&2; return 1; }
 }
 # The old executable cannot preflight a profile. Only restart 0.0.38
 # with the byte-identical profile that was checked before the migration.
@@ -304,12 +425,16 @@ check_previous() {
   fi
 }
 restart_previous() {
-  local i pid state expected
   start_owned "$stage/previous.plist"
+  verify_previous
+}
+verify_previous() {
+  local i pid state expected
   if [[ "$legacy" == 0 ]]; then
     verify_service "$old_version" upgrade-cancel
     return
   fi
+  check_previous "$helper" || return 1
   expected=$(field auto_takeover < "$stage/candidate")
   for ((i=0;i<45;i++)); do
     pid=$(managed_pids znetd)
@@ -323,16 +448,24 @@ restart_previous() {
   return 1
 }
 verify_service() {
-  local expected=$1 result local_state reply action=$2 outcome
+  local expected=$1 result local_state reply action=$2 outcome instance
+  local_state=unreachable
   for ((j=0;j<55;j++)); do
     if reply=$(rpc upgrade-status 2>/dev/null); then
       [[ "$(field launch_mode <<< "$reply")" == service && "$(field version <<< "$reply")" == "$expected" ]] || return 1
       [[ "$(field pid <<< "$reply")" == "$(managed_pids znetd)" ]] || return 1
-      [[ "$(field config <<< "$reply")" == "$(field config < "$stage/candidate")" ]] || return 1
+      [[ "$(field config <<< "$reply")" == "$(field config < "${verify_profile:-$stage/candidate}")" ]] || return 1
       local_state=$(field state <<< "$reply")
       if [[ "$local_state" == restore-failed ]]; then return 1; fi
       if [[ "$local_state" == paused || "$local_state" == running || "$local_state" == offline ]]; then
-        if [[ $legacy == 1 ]]; then
+        if [[ ${protocol:-1} == 2 && $action == upgrade-finish ]]; then
+          instance=$(field instance_id <<< "$reply") || return 1
+          [[ -n "$instance" && "$local_state" == paused && "$(field service_protocol <<< "$reply")" == 2 &&
+             "$(field requested <<< "$reply")" == false ]] || return 1
+          if [[ -f "$stage/before" ]]; then
+            [[ "$instance" != "$(field instance_id < "$stage/before")" ]] || return 1
+          fi
+        elif [[ $legacy == 1 ]]; then
           local expected_takeover
           expected_takeover=$(field auto_takeover < "$stage/candidate") || return 1
           [[ "$(field auto_takeover <<< "$reply")" == "$expected_takeover" &&
@@ -358,6 +491,7 @@ verify_service() {
     fi
     sleep 1
   done
+  echo "后台 $expected 核验超时（$local_state），未确认控制接口或配置。" >&2
   return 1
 }
 recover_service() {
@@ -385,45 +519,292 @@ recover_service() {
     write_phase rolled-back
     exit 1
   fi
-  if [[ "$stopped" == 0 && $prepared == 1 ]]; then rpc upgrade-cancel "$op" || true; fi
-  if [[ $new_started == 1 ]]; then
-    # A failed first install has no previous helper. It still owns a KeepAlive
-    # job and possibly a live takeover. Stop it before restoring any files.
-    stop_owned "$stage/service.plist"
-    same_plist "$stage/service.plist" || exit 1
-    mv "$plist" "$stage/failed.plist" || exit 1
-    "$helper" --recover-network || exit 1
-    if [[ $moved == 0 && $loaded == 0 && ! -e "$stage/previous.plist" ]]; then
-      mv "$helper_dir" "$stage/failed" || exit 1
-      write_phase first-install-stopped
-      exit 1
-    fi
+  if [[ $stopped == 0 ]]; then
+    if [[ $prepared == 1 ]]; then rpc upgrade-cancel "$op" || true; fi
+    exit 1
   fi
-  if [[ $stopped == 1 && $moved == 0 && $loaded == 1 && $verified_network == 1 ]]; then
+  if [[ $prepared == 1 ]]; then
+    rollback_transaction
+  elif [[ $loaded == 1 && $verified_network == 1 ]]; then
     check_previous "$helper"
     restart_previous
-    write_phase rolled-back
-  elif [[ $moved == 1 && -x "$stage/previous/znetd" && -f "$stage/previous.plist" ]]; then
-    # A different installer may have taken ownership while the helper was stopped.
-    if [[ -e "$plist" || -L "$plist" ]]; then
-      same_plist "$stage/service.plist" || same_plist "$stage/previous.plist" || exit 1
-    fi
-    # Never restore an incompatible executable or bypass pending network recovery.
-    check_previous "$stage/previous/znetd"
-    if [[ -d "$helper_dir" ]]; then mv "$helper_dir" "$stage/failed"; fi
-    mv "$stage/previous" "$helper_dir"
-    install -m 644 "$stage/previous.plist" "$plist"
-    if [[ $loaded == 1 ]]; then
-      restart_previous
-    fi
     write_phase rolled-back
   fi
   exit 1
 }
+# Resume only a previously staged operation. The same routine also handles
+# errors in the live installer. Never infer ownership from an elapsed timeout.
+check_manifest() {
+  [[ -d "$1" && ! -L "$1" && -f "$2" ]] || return 1
+  (cd "$1" && /usr/bin/shasum -a 256 -c "$2" >/dev/null)
+}
+# v0.0.45 predates the digest files. Pin both binaries once, only for
+# the recorded service owner and profile. Never resume this old candidate.
+import_v045_backup() {
+  local original="$helper_dir" replacement="$stage/new" profile previous next part
+  profile=$(field config < "$stage/candidate")
+  [[ -f "$stage/previous.plist" && -f "$stage/before" &&
+     "$(field version < "$stage/candidate")" == 0.0.45 && "$(field target < "$marker")" == 0.0.45 &&
+     "$(field instance_id < "$stage/before")" == "$(field owner < "$marker")" &&
+     "$(field launch_mode < "$stage/before")" == service &&
+     "$(field config < "$stage/before")" == "$profile" &&
+     "$(field version < "$stage/before")" == "$(field version < "$marker")" ]] || exit 1
+  if [[ -d "$stage/previous" ]]; then original="$stage/previous"; fi
+  # The 0.0.45 rollback moves the candidate away before restoring the old
+  # directory and plist. A kill between any two of those renames is valid.
+  if [[ -e "$stage/failed" || -L "$stage/failed" ]]; then
+    [[ -d "$stage/failed" && ! -e "$replacement" && ! -L "$replacement" &&
+       ( "$original" == "$helper_dir" || ! -e "$helper_dir" ) ]] || exit 1
+    replacement="$stage/failed"
+  elif [[ ! -d "$replacement" ]]; then
+    [[ "$original" != "$helper_dir" ]] || exit 1
+    replacement="$helper_dir"
+  fi
+  [[ ! -L "$original" && ! -L "$replacement" && ! -L "$original/znetd" && ! -L "$replacement/znetd" ]] || exit 1
+  for part in znet-cli easytier-core easytier-cli; do
+    [[ -f "$replacement/$part" && ! -L "$replacement/$part" ]] || exit 1
+  done
+  [[ -f "$stage/cli" && ! -L "$stage/cli" ]] && cmp -s "$replacement/znet-cli" "$stage/cli" || exit 1
+  previous=$("$original/znetd" --check-config "$target_cfg")
+  next=$("$replacement/znetd" --check-config "$target_cfg")
+  [[ "$(field version <<< "$previous")" == "$(field version < "$marker")" &&
+     "$(field version <<< "$next")" == 0.0.45 &&
+     "$(field config <<< "$previous")" == "$profile" && "$(field config <<< "$next")" == "$profile" ]] || exit 1
+  (cd "$original" && /usr/bin/shasum -a 256 znetd) > "$stage/original.sha.new"
+  (cd "$replacement" && /usr/bin/shasum -a 256 znetd znet-cli easytier-core easytier-cli) > "$stage/candidate.sha.new"
+  field version < "$marker" > "$stage/old-version"
+  mv "$stage/original.sha.new" "$stage/original.sha"
+  mv "$stage/candidate.sha.new" "$stage/candidate.sha"
+}
+# v1 hides expired transfers from upgrade-status and refuses upgrade-cancel.
+# Check the live owner and the fresh disk observation before stopping it.
+stop_interrupted_original() {
+  local live pid instance proto active i
+  pid=$(managed_pids znetd)
+  [[ "$pid" =~ ^[1-9][0-9]*$ && "$(field version < "$marker")" == "$old_version" ]] || exit 1
+  live=$(rpc upgrade-status) || {
+    echo '原后台未响应，无法核验交接归属。请先正常停止后台服务，再重试修复。' >&2
+    exit 1
+  }
+  instance=$(field instance_id <<< "$live")
+  proto=$(field service_protocol <<< "$live" 2>/dev/null) || proto=1
+  for ((i=0;i<45;i++)); do
+    [[ -n "$instance" && "$(field instance_id <<< "$live")" == "$instance" &&
+       "$(field pid <<< "$live")" == "$pid" && "$(field launch_mode <<< "$live")" == service &&
+       "$(field config <<< "$live")" == "$current_profile" &&
+       "$(field version <<< "$live")" == "$old_version" && "$(field state <<< "$live")" != restore-failed ]] || exit 1
+    active=$(field handoff <<< "$live" 2>/dev/null) || active=
+    if [[ "$proto" == 2 ]]; then
+      # Unlike v1, a v2 service never expires a service handoff.
+      [[ "$active" == "$op" && "$(field state <<< "$live")" == paused ]] || exit 1
+      if [[ ${rolling:-0} == 1 ]]; then
+        stop_owned "$stage/previous.plist" "$pid"
+        return
+      fi
+      rpc upgrade-cancel "$op" >/dev/null
+      write_phase cancelled
+      exit 1
+    fi
+    [[ "$proto" == 1 ]] || exit 1
+    if [[ "$active" != "$op" ]]; then
+      # plutil cannot extract a JSON null as a raw scalar. Require an
+      # explicit null from the authenticated v1 response, never a missing key.
+      [[ "$expired" == true && ( -z "$active" || "$active" == null ) ]] &&
+        grep -Eq '"handoff"[[:space:]]*:[[:space:]]*null[[:space:]]*[,}]' <<< "$live" || { echo 'Previous handoff changed' >&2; exit 1; }
+    fi
+    if [[ "$(field state <<< "$live")" == paused && "$(field requested <<< "$live")" == false &&
+          "$(field auto_takeover <<< "$live")" == false ]]; then
+      stop_owned "$stage/previous.plist" "$pid"
+      return
+    fi
+    if [[ $i == 0 ]]; then rpc disable-takeover >/dev/null; fi
+    sleep 1
+    live=$(rpc upgrade-status)
+  done
+  exit 1
+}
+rollback_transaction() {
+  local rc=0 candidate_installed=0 original_running=0
+  "$repair_bin" --service-receipt "$target_cfg" "$op" || rc=$?
+  case "$rc" in
+    0) write_phase verified; exit 0 ;;
+    1) ;;
+    *) echo '无法读取确认回执，保留服务和备份。' >&2; exit 1 ;;
+  esac
+  write_phase repair-required
+  if [[ -d "$stage/previous" || ( ! -f "$stage/original.sha" && ! -d "$stage/new" ) ]]; then
+    if [[ -d "$helper_dir" ]]; then
+      check_manifest "$helper_dir" "$stage/candidate.sha" || exit 1
+      candidate_installed=1
+    fi
+  elif [[ -f "$stage/original.sha" ]]; then
+    check_manifest "$helper_dir" "$stage/original.sha" || exit 1
+  fi
+  if [[ -e "$plist" || -L "$plist" ]]; then
+    same_plist "$stage/previous.plist" || same_plist "$stage/service.plist" || { echo "Service registration changed" >&2; exit 1; }
+  fi
+  if helper_loaded; then
+    if [[ $candidate_installed == 1 ]]; then
+      stop_owned "$stage/service.plist"
+    else
+      same_plist "$stage/previous.plist" || exit 1
+      if [[ -z "$(managed_pids znetd)" ]]; then
+        stop_owned "$stage/previous.plist"
+      elif [[ -f "$target_cfg.handoff-v1.json" ]]; then
+        stop_interrupted_original
+      else
+        original_running=1
+      fi
+    fi
+  fi
+  if [[ $original_running == 0 ]]; then
+    [[ -z "$(managed_pids znetd)" ]] || exit 1
+    # This offline call takes the machine lock, restores networking and saves
+    # rollback_id before removing the v1 handoff. Repeating it is safe.
+    "$repair_bin" --rollback-service "$target_cfg" "$op"
+    prepared=0
+    if [[ $candidate_installed == 1 ]]; then
+      [[ ! -e "$stage/failed" ]] || exit 1
+      mv "$helper_dir" "$stage/failed"
+    fi
+    if [[ -d "$stage/previous" ]]; then
+      [[ ! -e "$helper_dir" ]] || exit 1
+      if [[ -f "$stage/original.sha" ]]; then
+        check_manifest "$stage/previous" "$stage/original.sha" || exit 1
+        check_previous "$stage/previous/znetd"
+      fi
+      mv "$stage/previous" "$helper_dir"
+    fi
+    if [[ -f "$stage/previous.plist" ]]; then
+      if ! same_plist "$stage/previous.plist"; then
+        if [[ -e "$plist" ]]; then same_plist "$stage/service.plist" || exit 1; fi
+        install -m 644 "$stage/previous.plist" "$plist.$op"
+        mv -f "$plist.$op" "$plist"
+      fi
+      if [[ $loaded == 1 ]]; then restart_previous; fi
+    elif [[ -e "$plist" ]]; then
+      same_plist "$stage/service.plist" || exit 1
+      mv "$plist" "$stage/failed.plist"
+    fi
+  else
+    prepared=0
+    verify_previous
+  fi
+  write_phase rolled-back
+  "$repair_bin" --end-rollback "$target_cfg" "$op"
+}
+repair_bin="$stage/new/znetd"
+prior=$(field rollback_id < "$stage/candidate")
+if [[ "$(field handoff_present < "$stage/candidate")" == true || -n "$prior" ]]; then
+  scratch=$stage
+  marker="$target_cfg.handoff-v1.json"
+  rolling=0
+  if [[ -n "$prior" ]]; then rolling=1; else prior=$(field id < "$marker"); fi
+  [[ "$prior" =~ ^[A-Fa-f0-9]{32}$ ]] || exit 1
+  backups=(/usr/local/libexec/.znet-restore."$prior".*)
+  backup=${backups[0]}
+  [[ ${#backups[@]} == 1 && -d "$backup" && ! -L "$backup" &&
+     "$(stat -f '%u:%Lp' "$backup")" == 0:700 ]] || exit 1
+  user_stopped=$(field stop_requested < "$stage/candidate" 2>/dev/null) || user_stopped=false
+  # A reboot can reload a stopped job. Do not acknowledge the candidate
+  # (which can resume takeover) just because launchd brought it back.
+  if [[ "$user_stopped" == true && "$action_mode" != start ]] && helper_loaded; then
+    echo '已停用的后台被系统重新拉起，请先停止后台，再手动启动核验。' >&2
+    exit 1
+  fi
+  saved_profile=$(field config < "$backup/candidate")
+  current_profile=$(field config < "$stage/candidate")
+  v1_profile=$(field rollback_v1_config < "$stage/candidate" 2>/dev/null) || v1_profile=
+  # A v1 daemon can save edits after the original files are back but before
+  # --end-rollback. Only finish that restart. Never replay the file switch.
+  if [[ "$rolling" == 1 && -n "$v1_profile" && ! -e "$marker" &&
+        ! -e "$backup/previous" && -f "$backup/before" ]] && same_plist "$backup/previous.plist"; then
+    [[ "$v1_profile" == "$saved_profile" && -n "$current_profile" ]] || exit 1
+    check_manifest "$helper_dir" "$backup/original.sha" || exit 1
+    verify_profile="$stage/candidate"
+    stage=$backup
+    op=$prior
+    old_version=$(cat "$stage/old-version")
+    actual=$("$helper" --check-config "$target_cfg")
+    [[ "$(field version <<< "$actual")" == "$old_version" &&
+       "$(field config <<< "$actual")" == "$current_profile" ]] || exit 1
+    prepared=0
+    if helper_loaded; then
+      verify_service "$old_version" upgrade-cancel
+    else
+      [[ -z "$(managed_pids znetd)" ]] || exit 1
+      "$repair_bin" --recover-network
+      if [[ "$user_stopped" != true ]]; then restart_previous; fi
+    fi
+    write_phase rolled-back
+    "$repair_bin" --end-rollback "$target_cfg" "$op"
+    echo '已核验回退后的旧服务，请重新执行安装。' >&2
+    exit 1
+  fi
+  binding=$(field rollback_config < "$stage/candidate" 2>/dev/null) || binding=$current_profile
+  [[ "$saved_profile" == "$binding" ]] || exit 1
+  verify_profile="$stage/candidate"
+  if [[ -f "$marker" ]]; then
+    [[ "$(field id < "$marker")" == "$prior" && "$(field mode < "$marker")" == service &&
+       "$(field config < "$marker")" == "$binding" ]] || exit 1
+  fi
+  expired=$(field handoff_expired < "$stage/candidate")
+  phase=$(cat "$backup/phase")
+  stage=$backup
+  op=$prior
+  if [[ ! -f "$stage/candidate.sha" ]]; then
+    if field service_protocol < "$stage/candidate" >/dev/null 2>&1; then exit 1; fi
+    import_v045_backup
+  fi
+  if ! field service_protocol < "$stage/candidate" >/dev/null 2>&1; then phase=repair-required; fi
+  prepared=1
+  if [[ -f "$stage/was-running" || -f "$stage/before" ]]; then loaded=1; fi
+  if [[ "$user_stopped" == true ]]; then loaded=0; fi
+  if [[ -f "$stage/legacy.toml" ]]; then legacy=1; fi
+  if [[ -f "$stage/old-version" ]]; then old_version=$(cat "$stage/old-version"); fi
+  if [[ $rolling == 1 || "$phase" != pending-start && "$phase" != starting ]] ||
+     [[ "$(field target < "$marker")" != "$version" ]]; then
+    rollback_transaction
+    echo '已恢复上次操作，请重新执行安装。' >&2
+    exit 1
+  fi
+  same_plist "$stage/service.plist" || { echo "Service registration changed" >&2; exit 1; }
+  check_manifest "$helper_dir" "$stage/candidate.sha" || exit 1
+  for name in znetd znet-cli easytier-core easytier-cli; do cmp -s "$helper_dir/$name" "$(dirname "$repair_bin")/$name"; done
+  stopped=1
+  trap recover_service ERR
+  if ! helper_loaded; then
+    if [[ ( "$phase" == pending-start || "$user_stopped" == true ) && "$action_mode" != start ]]; then echo '文件已更新，启动后验证'; exit 0; fi
+    [[ -z "$(managed_pids znetd)" ]] || exit 1
+    "$repair_bin" --verify-service "$target_cfg" "$op"
+    start_owned "$stage/service.plist"
+  fi
+  verify_service "$version" upgrade-finish
+  trap - ERR
+  write_phase "$receipt"
+  exit 0
+fi
+check_idle_handoff "$stage/candidate"
+[[ "$repair_only" != repair ]] || exit 1
+if [[ "$action_mode" == start ]]; then
+  [[ -n "$original_plist" && -x "$helper" && -z "$(managed_pids znetd)" &&
+     "$(field ProgramArguments.0 < "$plist")" == "$helper" &&
+     "$(field Label < "$plist")" == com.znet.daemon ]] || exit 1
+  if helper_loaded; then exit 1; fi
+  "$stage/new/znetd" --recover-network
+  start_owned "$original_plist"
+  rm -f "$stage/new/"{znetd,znet-cli,easytier-core,easytier-cli} "$stage/cli"
+  exit 0
+fi
 trap recover_service ERR
 write_phase preflight
+ln "$repair_bin" "$stage/repair"
+repair_bin="$stage/repair"
+(cd "$stage/new" && /usr/bin/shasum -a 256 znetd znet-cli easytier-core easytier-cli) > "$stage/candidate.sha"
 if [[ -x "$helper" ]]; then
+  (cd "$helper_dir" && /usr/bin/shasum -a 256 znetd) > "$stage/original.sha"
   old_version=$("$helper" --version | awk '{print $2}')
+  echo "$old_version" > "$stage/old-version"
   if [[ "$old_version" == 0.0.38 ]]; then
     [[ "$(field strict < "$stage/candidate")" == false ]] || { echo "Cannot roll back binding configuration to 0.0.38" >&2; exit 1; }
     legacy=1
@@ -432,6 +813,7 @@ if [[ -x "$helper" ]]; then
 fi
 if helper_loaded; then
   loaded=1
+  touch "$stage/was-running"
   [[ -x "$helper" && -f "$stage/previous.plist" ]] || exit 1
   if [[ "$legacy" == 1 ]]; then
     prepare_legacy
@@ -452,6 +834,7 @@ stop_owned "$original_plist" "$old_pid"
 stopped=1
 "$stage/new/znetd" --recover-network
 "$stage/new/znetd" --check-config "$target_cfg" > "$stage/checked"
+if [[ $prepared == 0 ]]; then check_idle_handoff "$stage/checked"; fi
 if [[ "$(field config < "$stage/checked")" != "$(field config < "$stage/candidate")" ]]; then
   echo 'Configuration changed during service replacement' >&2
   recover_service
@@ -462,14 +845,24 @@ if [[ "$legacy" == 1 ]]; then
 fi
 same_plist "$original_plist"
 verified_network=1
+operation=--stage-service
+if [[ $prepared == 1 ]]; then operation=--verify-service; fi
+"$stage/new/znetd" "$operation" "$target_cfg" "$op"
+prepared=1
 write_phase moving-old
-if [[ -d "$helper_dir" ]]; then mv "$helper_dir" "$stage/previous"; moved=1; fi
+if [[ -d "$helper_dir" ]]; then mv "$helper_dir" "$stage/previous"; fi
 write_phase moving-new
 mv "$stage/new" "$helper_dir"
 same_plist "$original_plist"
-install -o root -g wheel -m 644 "$stage/service.plist" "$plist"
+install -o root -g wheel -m 644 "$stage/service.plist" "$plist.$op"
+mv -f "$plist.$op" "$plist"
+if [[ $loaded == 0 && -n "$original_plist" ]]; then
+  write_phase pending-start
+  trap - ERR
+  echo '文件已更新，启动后验证'
+  exit 0
+fi
 write_phase starting
-new_started=1
 start_owned "$stage/service.plist"
 verify_service "$version" upgrade-finish
 trap - ERR INT TERM HUP

@@ -168,13 +168,19 @@ fn disable_takeover_and_overlay(state: &DaemonState) -> Result<(), String> {
     state.set_takeover_error(None);
     state.abort_upgrade_for_reset().map_err(|e| e.to_string())?;
     if state.runtime().is_some() {
-        state
-            .update_config(None, |config| {
-                config.daemon.auto_takeover = false;
-                config.network.enabled = false;
-                Ok(())
-            })
-            .map_err(|err| err.to_string())?;
+        if state.rollback_pending() {
+            state
+                .reset_during_rollback()
+                .map_err(|err| err.to_string())?;
+        } else {
+            state
+                .update_config(None, |config| {
+                    config.daemon.auto_takeover = false;
+                    config.network.enabled = false;
+                    Ok(())
+                })
+                .map_err(|err| err.to_string())?;
+        }
         if let Some(runtime) = state.runtime() {
             let network = &runtime.config().network;
             state.set_network_config(

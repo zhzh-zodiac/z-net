@@ -202,7 +202,7 @@ try {
       Copy-Item -Destination $staging -Recurse -Force
     Copy-Item -LiteralPath $daemonExe, $cliExe -Destination $staging -Force
     foreach ($scriptName in @('reset-network-windows.ps1', 'reset-network-windows.bat',
-        'install-windows-service.ps1', 'repair-windows-service.bat')) {
+        'install-windows-service.ps1', 'uninstall-windows-service.ps1', 'repair-windows-service.bat')) {
       Copy-Item -LiteralPath (Join-Path $PSScriptRoot $scriptName) -Destination $staging -Force
     }
     foreach ($etBin in @('easytier-core.exe', 'easytier-cli.exe', 'Packet.dll')) {

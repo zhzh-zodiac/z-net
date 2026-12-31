@@ -48,6 +48,8 @@ fn handle_scoped(state: &DaemonState, request: &Request, scope: ControlScope) ->
                     json!("upgrade-handoff"),
                 ]);
             };
+            value["service_rollback_pending"] = json!(state.rollback_pending());
+            value["service_handoff_pending"] = json!(state.service_handoff_pending());
             value["network_verified"] = json!(state.network_verified());
             value["waiting_network"] = json!(state.waiting_network());
             value["version"] = json!(znet_updater::VERSION);

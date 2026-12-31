@@ -94,6 +94,52 @@ extension _SettingsPageExt on _DashboardState {
   }
 
   Widget _helperUpgradeBanner(ZnetPalette palette) {
+    final restore =
+        _status['restore_error'] != null ||
+        _status['phase'] == 'restore-failed';
+    final version = '客户端 $_appVersion · 后台 ${_status['version'] ?? '未连接'}';
+    final problem = _serviceFailure ?? widget.launcher?.serviceProblem;
+    final String message;
+    final String label;
+    VoidCallback? action = _installService;
+    if (_installingService) {
+      message = '正在维护并核验后台服务，已用时 $_serviceSeconds 秒。如系统提示，请确认授权。';
+      label = '处理中';
+    } else if (_serviceDisabled) {
+      message = '系统已禁用后台服务，请先在 Windows 服务管理器中启用。';
+      label = '已禁用';
+      action = null;
+    } else if (_serviceStopped) {
+      message =
+          problem ??
+          (widget.launcher?.verificationPendingStart == true
+              ? '后台文件已更新，启动后验证。'
+              : '后台已停止。启动可能需要系统授权。');
+      label = '启动后台';
+      action = () => _installService(startOnly: true);
+    } else if (_rollbackPending && !restore) {
+      message = problem ?? '后台回滚尚未完成。请继续修复后再修改配置或开启接管。';
+      label = '继续修复后台';
+    } else if (_servicePending && !restore) {
+      message = problem ?? '上次后台更新尚未确认，接管保持暂停。继续时会核对服务和备份。';
+      label = '继续后台更新';
+    } else if (_serviceFault) {
+      message = restore
+          ? '网络还原未完成。${_takeoverStatusError()}'
+          : '接管已暂停。${_takeoverStatusError()}';
+      label = restore ? '重试还原' : '重试接管';
+      action = restore
+          ? () => _action(
+              () async => DaemonProtocol.object(
+                await _client.desktopRequest('retry-restore'),
+              ),
+              (_) => '已请求重试还原，等待后台复核',
+            )
+          : () => _toggleTakeover(true);
+    } else {
+      message = problem ?? '后台有新版本。更新时会短暂中断连接，可能需要系统授权。';
+      label = problem == null ? '更新后台服务' : '重试后台更新';
+    }
     return Container(
       key: const Key('helper-upgrade-banner'),
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
@@ -112,17 +158,30 @@ extension _SettingsPageExt on _DashboardState {
           const SizedBox(width: 10),
           Expanded(
             child: Text(
-              _status['version'] == '0.0.38'
-                  ? '后台仍是 0.0.38。请直接更新后台服务，无需卸载。升级会短暂中断连接，并保留原配置和接管偏好。'
-                  : '检测到后台服务（znetd）仍为旧版本，建议立即更新重启以启用最新的路由自愈与诊断日志功能。',
+              '$version\n$message',
+              maxLines: 5,
+              overflow: TextOverflow.ellipsis,
               style: TextStyle(fontSize: 12.5, color: palette.textPrimary),
             ),
           ),
           const SizedBox(width: 10),
+          if (!_installingService &&
+              _serviceFault &&
+              !restore &&
+              _status['auto_takeover'] == true)
+            TextButton(
+              onPressed: _busy ? null : () => _toggleTakeover(false),
+              child: const Text('关闭自动接管'),
+            ),
           FilledButton(
             key: const Key('upgrade-helper-button'),
-            onPressed: _busy ? null : _installService,
-            child: const Text('更新后台服务'),
+            onPressed: _busy ? null : action,
+            child: _installingService
+                ? const SizedBox.square(
+                    dimension: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : Text(label),
           ),
         ],
       ),
@@ -142,7 +201,7 @@ extension _SettingsPageExt on _DashboardState {
         content: SizedBox(
           width: 440,
           child: Text(
-            '将立即关闭代理接管与 EasyTier，强制清理残留虚拟路由与系统 DNS 规则并刷新 DNS 缓存，使本机快速恢复直连上网。\n\n你的节点、订阅和组网配置都会保留，不会被删除。',
+            '将立即关闭代理接管与 EasyTier，强制清理残留虚拟路由与系统 DNS 规则并刷新 DNS 缓存。还原后请自行确认互联网连接。\n\n你的节点、订阅和组网配置都会保留，不会被删除。',
             style: TextStyle(
               fontSize: 12.5,
               height: 1.5,
@@ -188,7 +247,7 @@ extension _SettingsPageExt on _DashboardState {
           warnings.isNotEmpty) {
         _toast('网络还原未完成：${warnings.isEmpty ? '后台未确认还原' : warnings}');
       } else {
-        _toast('网络配置已还原，已恢复直连上网');
+        _toast('系统网络配置已还原，互联网连通性尚未验证');
       }
     } catch (error) {
       if (!mounted) return;
@@ -626,7 +685,7 @@ extension _SettingsPageExt on _DashboardState {
               onPressed: locked || widget.onInstallService == null
                   ? null
                   : _installService,
-              child: const Text('安装后台服务'),
+              child: Text(_installingService ? '正在安装并核验…' : '安装后台服务'),
             )
           else if (status != null) ...[
             if (!installed || status.daemonState == AutoStartState.unknown)
@@ -666,7 +725,11 @@ extension _SettingsPageExt on _DashboardState {
                 child: const Text('打开系统设置'),
               ),
             ] else if (status.guiRegistered && !status.daemonEnabled)
-              hint('未开启后台服务自启，登录后将以非特权模式启动，开启接管时需授权。'),
+              hint(
+                status.daemonInstalled
+                    ? '后台未设置自启。登录后可手动启动后台，系统可能要求授权。'
+                    : '尚未安装后台服务，安装时需要系统授权。',
+              ),
           ],
           const SizedBox(height: 12),
           Text(
@@ -891,18 +954,49 @@ extension _SettingsPageExt on _DashboardState {
                           icon: const Icon(Icons.refresh, size: 16),
                           label: const Text('重试还原本机网络'),
                         ),
+                      if (widget.launcher != null &&
+                          !_mobile &&
+                          !widget.launcher!.isCustomEndpoint)
+                        TextButton.icon(
+                          onPressed: () async {
+                            await Clipboard.setData(
+                              const ClipboardData(
+                                text:
+                                    'https://github.com/zhzh-zodiac/z-net/releases/latest',
+                              ),
+                            );
+                            if (mounted) _toast('已复制官方完整安装包下载页地址');
+                          },
+                          icon: const Icon(Icons.link, size: 16),
+                          label: const Text('复制官方安装包链接'),
+                        ),
                       if (widget.onInstallService != null)
                         OutlinedButton.icon(
                           key: const Key('install-windows-service'),
-                          onPressed: _busy ? null : _installService,
+                          onPressed: _busy || _serviceDisabled
+                              ? null
+                              : _installService,
                           icon: const Icon(Icons.security_rounded, size: 16),
                           label: Text(
-                            Platform.isMacOS
-                                ? '安装 / 重装后台服务（免密码）'
-                                : '安装 / 重装后台服务（免 UAC）',
+                            _installingService
+                                ? '正在安装并核验…'
+                                : _serviceStopped || _helperOutdated
+                                ? '更新后台服务'
+                                : _serviceRegistered
+                                ? '修复后台'
+                                : '安装后台服务',
                           ),
                         ),
-                      if (widget.onStopService != null)
+                      if (_serviceStopped && !_serviceDisabled)
+                        OutlinedButton.icon(
+                          key: const Key('start-background-service'),
+                          onPressed: _busy
+                              ? null
+                              : () => _installService(startOnly: true),
+                          icon: const Icon(Icons.play_arrow_rounded, size: 16),
+                          label: const Text('启动后台'),
+                        ),
+                      if (widget.onStopService != null && !_serviceStopped)
                         OutlinedButton.icon(
                           key: const Key('stop-background-service'),
                           onPressed: _busy ? null : _stopService,

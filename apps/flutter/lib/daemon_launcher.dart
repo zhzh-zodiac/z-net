@@ -26,6 +26,9 @@ class DaemonLauncher {
        environment = environment ?? Platform.environment;
 
   String endpoint;
+  bool serviceStopped = false;
+  bool verificationPendingStart = false;
+  String? serviceProblem;
   final bool isCustomEndpoint, isMacOS, isWindows;
   final String macosDaemonPlistPath;
   final Map<String, String> environment;
@@ -204,12 +207,12 @@ try {
     return state.installed == true && state.enabled == false;
   }
 
-  Future<bool> _windowsServiceLoaded() async {
+  Future<bool?> _windowsServiceLoaded({bool forRepair = false}) async {
     final result = await _commandRunner(systemCommand('sc.exe'), [
       'query',
       'ZNetDaemon',
     ]);
-    if (result.exitCode == 1060) return false;
+    if (result.exitCode == 1060) return null;
     if (result.exitCode != 0) {
       throw DaemonException('无法确认后台服务状态（sc ${result.exitCode}）');
     }
@@ -232,6 +235,9 @@ try {
       }
     }
     // StopPending, Paused and other transitions still reserve the endpoint.
+    if (forRepair && status != '1' && status != '4') {
+      throw const DaemonException('后台仍在切换中，请稍后重试');
+    }
     return status != '1';
   }
 
@@ -241,10 +247,20 @@ try {
     Duration pollInterval = const Duration(milliseconds: 250),
   }) async {
     if (isCustomEndpoint) return false;
+    serviceStopped = false;
+    serviceProblem = null;
     try {
       if (isMacOS) {
         if (client is! UdsDaemonClient) return false;
-        final installed = await File(macosDaemonPlistPath).exists();
+        final kind = await FileSystemEntity.type(
+          macosDaemonPlistPath,
+          followLinks: false,
+        );
+        if (kind != FileSystemEntityType.notFound &&
+            kind != FileSystemEntityType.file) {
+          throw const DaemonException('后台 plist 文件异常，已停止启动自管后台');
+        }
+        final installed = kind == FileSystemEntityType.file;
         final code = installed
             ? (await _commandRunner('/bin/launchctl', [
                 'print',
@@ -255,6 +271,11 @@ try {
         // must not give another daemon ownership of this machine.
         if (code != 0 && code != 113) {
           throw DaemonException('无法确认后台服务状态（launchctl $code），已停止启动自管后台');
+        }
+        if (installed && code == 113) {
+          client.path = endpoint = macosHelperSocket;
+          serviceStopped = true;
+          return true;
         }
         if (code == 113) {
           // A stopped helper may leave its socket. The user-mode preview
@@ -267,7 +288,12 @@ try {
         }
         client.path = endpoint = macosHelperSocket;
       } else if (isWindows) {
-        if (!await _windowsServiceLoaded()) return false;
+        final loaded = await _windowsServiceLoaded();
+        if (loaded == null) return false;
+        if (!loaded) {
+          serviceStopped = true;
+          return true;
+        }
       } else {
         return false;
       }
@@ -279,7 +305,7 @@ try {
       if (await _isAlive(
         client,
       ).timeout(timeout - timer.elapsed, onTimeout: () => false)) {
-        break;
+        return true;
       }
       final remaining = timeout - timer.elapsed;
       if (remaining <= Duration.zero) break;
@@ -287,6 +313,7 @@ try {
         remaining < pollInterval ? remaining : pollInterval,
       );
     }
+    serviceProblem = '后台已登记，控制接口尚未响应。请检查服务启动状态和本机认证。';
     return true;
   }
 
@@ -446,6 +473,8 @@ try {
     String configPath, {
     int? controlUid,
     bool? autoStart,
+    bool startOnly = false,
+    bool repairOnly = false,
   }) =>
       '''
 #!/bin/bash
@@ -457,10 +486,10 @@ exec /bin/bash -c "\$installer" znet-install "\$daemon" ${_shQuote(configPath)} 
           ? 'preserve'
           : autoStart
           ? 'automatic'
-          : 'manual'}
+          : 'manual'} ${startOnly ? 'start' : 'install'}${repairOnly ? ' repair' : ''}
 ''';
 
-  Future<void> _prepareServiceInstall(
+  Future<bool> _prepareServiceInstall(
     DaemonClient client,
     String executable,
     String profile,
@@ -485,28 +514,30 @@ exec /bin/bash -c "\$installer" znet-install "\$daemon" ${_shQuote(configPath)} 
     final Map<String, dynamic> current;
     try {
       current = await client.status();
-    } on SocketException catch (error) {
-      // WSAECONNREFUSED is repairable only after SCM confirms absence
-      // or a complete stop. The elevated installer checks the listener again.
-      if (windowsService && error.osError?.errorCode == 10061) {
-        if (await _windowsServiceLoaded()) {
-          throw const DaemonException('后台仍在运行或切换中，请等待服务停止后再重装');
-        }
-        return;
+    } on Exception catch (error) {
+      // Only transport failures on the managed endpoint qualify. A running
+      // job permits recovery of a proven interrupted operation, never install.
+      final code = error is SocketException ? error.osError?.errorCode : null;
+      final timeout = error is TimeoutException;
+      if (windowsService && (code == 10061 || timeout || code == 10060)) {
+        final loaded = await _windowsServiceLoaded(forRepair: true);
+        if (loaded != true && code != 10061) rethrow;
+        serviceStopped = loaded == false;
+        return loaded == true;
       }
-      // A stopped or uninstalled launchd job can leave its socket behind.
-      // Only ENOENT / ECONNREFUSED on the system socket are repairable here.
-      if (!macService || !const [2, 61].contains(error.osError?.errorCode)) {
+      if (!macService || (!timeout && !const [2, 61, 60].contains(code))) {
         rethrow;
       }
       final job = await _commandRunner('/bin/launchctl', [
         'print',
         'system/com.znet.daemon',
       ]);
-      if (job.exitCode != 113) {
+      if (job.exitCode == 0) return true;
+      if (job.exitCode != 113 || timeout || code == 60) {
         throw const DaemonException('无法确认后台服务已停止，请稍后重试');
       }
-      return; // The installer rechecks launchd and detached root processes.
+      serviceStopped = await File(macosDaemonPlistPath).exists();
+      return false;
     }
     // 0.0.38 predates launch_mode and upgrade-status. Only the installer
     // can verify the registered system process and its executable.
@@ -515,14 +546,15 @@ exec /bin/bash -c "\$installer" znet-install "\$daemon" ${_shQuote(configPath)} 
         !current.containsKey('launch_mode') &&
         !current.containsKey('instance_id') &&
         !current.containsKey('pid')) {
-      return;
+      return false;
     }
     if (owned && !ownsDaemon(current) ||
         !owned && current['launch_mode'] != 'service') {
       throw const DaemonException('无法确认后台归属。旧版请先正常停止并核对网络还原，再使用独立安装脚本。');
     }
     if (!owned) {
-      return;
+      serviceStopped = false;
+      return false;
     }
     final suffix = Platform.isWindows ? '.exe' : '';
     final folder = File(executable).parent;
@@ -551,27 +583,74 @@ exec /bin/bash -c "\$installer" znet-install "\$daemon" ${_shQuote(configPath)} 
       throw const DaemonException('EasyTier 版本不兼容');
     }
     await shutdownGracefully(forUpdate: true);
+    return false;
+  }
+
+  Future<bool> startBackgroundService(DaemonClient client) => isWindows
+      ? installWindowsService(client, startOnly: true)
+      : installMacosHelper(client, startOnly: true);
+
+  Future<bool> _confirmService(DaemonClient client, bool startOnly) async {
+    // Authorization may outlive a service transition or an interrupted
+    // upgrade. Only report pending start after a fresh OS check.
+    if (!startOnly) {
+      if (isWindows) {
+        serviceStopped = await _windowsServiceLoaded() == false;
+      } else if (isMacOS && await File(macosDaemonPlistPath).exists()) {
+        final job = await _commandRunner('/bin/launchctl', [
+          'print',
+          'system/com.znet.daemon',
+        ]);
+        if (job.exitCode != 0 && job.exitCode != 113) {
+          throw const DaemonException('无法确认维护后的后台运行状态');
+        }
+        serviceStopped = job.exitCode == 113;
+      } else {
+        serviceStopped = false;
+      }
+      if (serviceStopped) {
+        verificationPendingStart = true;
+        return true;
+      }
+    }
+    final timer = Stopwatch()..start();
+    while (timer.elapsed < const Duration(seconds: 45)) {
+      if (await _installedServiceReady(client, startOnly: startOnly)) {
+        serviceStopped = verificationPendingStart = false;
+        serviceProblem = null;
+        return true;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+    }
+    throw const DaemonException('系统操作已结束，45 秒内未确认后台版本或控制接口，请检查服务和本机认证');
   }
 
   /// Installs or repairs the macOS root launchd helper after one admin prompt.
   Future<bool> installMacosHelper(
     DaemonClient client, {
     bool? autoStart,
+    bool startOnly = false,
   }) async {
     if (!isMacOS) return false;
     final daemonPath = _findDaemonBinary();
-    if (daemonPath == null) return false;
+    if (daemonPath == null) throw const DaemonException('找不到随应用安装的 znetd');
     // Only a UI-owned daemon uses the user config. During a service upgrade
     // _ensureConfigFile may create a newer file containing just defaults.
     final owned = _ownedProcess != null;
     final configPath = await _ensureConfigFile();
-    await _prepareServiceInstall(client, daemonPath, configPath);
+    final repairOnly = await _prepareServiceInstall(
+      client,
+      daemonPath,
+      configPath,
+    );
 
     try {
       final script = macosHelperInstallScript(
         daemonPath,
         configPath,
         autoStart: autoStart,
+        startOnly: startOnly,
+        repairOnly: repairOnly,
         controlUid: int.parse(
           (await _commandRunner('/usr/bin/id', [
             '-u',
@@ -579,20 +658,11 @@ exec /bin/bash -c "\$installer" znet-install "\$daemon" ${_shQuote(configPath)} 
         ),
       );
       if (await _runMacosElevated(script)) {
-        final previousEndpoint = endpoint;
         endpoint = macosHelperSocket;
         if (client is UdsDaemonClient) {
           client.path = macosHelperSocket;
         }
-        final deadline = DateTime.now().add(const Duration(seconds: 45));
-        while (DateTime.now().isBefore(deadline)) {
-          if (await _installedServiceReady(client)) return true;
-          await Future<void>.delayed(const Duration(milliseconds: 250));
-        }
-        endpoint = previousEndpoint;
-        if (client is UdsDaemonClient) {
-          client.path = previousEndpoint;
-        }
+        return await _confirmService(client, startOnly);
       }
     } catch (error) {
       if (owned) {
@@ -615,6 +685,8 @@ exec /bin/bash -c "\$installer" znet-install "\$daemon" ${_shQuote(configPath)} 
     String daemonPath,
     String configPath, {
     bool autoStart = true,
+    bool startOnly = false,
+    bool repairOnly = false,
   }) {
     final daemon = _psQuote(daemonPath), config = _psQuote(configPath);
     return '''
@@ -625,7 +697,7 @@ try {
   \$body=& \$sourceDaemon --print-service-installer
   if (\$LASTEXITCODE -ne 0 -or !\$body) { throw 'Missing packaged installer' }
   \$install=[scriptblock]::Create((\$body -join [Environment]::NewLine))
-  & \$install -DistDir (Split-Path -Parent \$sourceDaemon) -ConfigPath '$config' -ControlUserSid \$ControlUserSid -AutoStart ${autoStart ? 'Automatic' : 'Manual'}
+  & \$install -DistDir (Split-Path -Parent \$sourceDaemon) -ConfigPath '$config' -ControlUserSid \$ControlUserSid -AutoStart ${autoStart ? 'Automatic' : 'Manual'}${startOnly ? ' -StartOnly' : ''}${repairOnly ? ' -RepairOnly' : ''}
 $_windowsErrorHandler
 ''';
   }
@@ -634,13 +706,18 @@ $_windowsErrorHandler
   Future<bool> installWindowsService(
     DaemonClient client, {
     bool? autoStart,
+    bool startOnly = false,
   }) async {
     if (!isWindows) return false;
     final daemonPath = _findDaemonBinary();
-    if (daemonPath == null) return false;
+    if (daemonPath == null) throw const DaemonException('找不到随应用安装的 znetd');
     final owned = _ownedProcess != null;
     final configPath = await _ensureConfigFile();
-    await _prepareServiceInstall(client, daemonPath, configPath);
+    final repairOnly = await _prepareServiceInstall(
+      client,
+      daemonPath,
+      configPath,
+    );
 
     DaemonException? installError;
     try {
@@ -648,6 +725,8 @@ $_windowsErrorHandler
         windowsServiceInstallScript(
           daemonPath,
           configPath,
+          startOnly: startOnly,
+          repairOnly: repairOnly,
           autoStart: autoStart ?? !await probeDaemonDisabledForReinstall(),
         ),
         passControlUserSid: true,
@@ -655,16 +734,12 @@ $_windowsErrorHandler
         if (client is TcpDaemonClient) {
           client.runtimeToken = null;
         }
-        final deadline = DateTime.now().add(const Duration(seconds: 45));
-        while (DateTime.now().isBefore(deadline)) {
-          if (await _installedServiceReady(client)) return true;
-          await Future<void>.delayed(const Duration(milliseconds: 250));
-        }
+        return await _confirmService(client, startOnly);
       }
     } on DaemonException catch (error) {
       installError = error;
-    } catch (_) {
-      // Fall back to the unprivileged daemon.
+    } catch (error) {
+      installError = DaemonException('后台维护失败：$error');
     }
     if (owned) {
       try {
@@ -748,9 +823,23 @@ try {
 ''',
     _windowsInvokeSc,
     _windowsInstallRoot,
+    "\$tool = '${_psQuote('${File(Platform.resolvedExecutable).parent.path}\\znetd.exe')}'\n",
+    r'''
+$lease = [IO.File]::Open((Join-Path $installRoot 'service.lock'),'OpenOrCreate','ReadWrite','None')
+$profilePath = Join-Path $installRoot 'config\znet.toml'
+$operation = 'idle'
+if ((Test-Path -LiteralPath "$profilePath.handoff-v1.json") -or (Test-Path -LiteralPath "$profilePath.service-upgrade.json")) {
+  $operation = & $tool --record-service-stop $profilePath
+  if ($LASTEXITCODE -ne 0 -or $operation -notin @('pending','idle')) { throw 'Cannot record service stop' }
+}
+''',
     _stopWindowsService,
     if (uninstall)
       r'''
+if ($operation -eq 'pending') {
+  & $tool --retire-service $profilePath
+  if ($LASTEXITCODE -ne 0) { throw 'Cannot retire service upgrade. Registration and backup preserved.' }
+}
 if ($service) {
   Invoke-Sc @('delete', 'ZNetDaemon')
   $deadline = [DateTime]::UtcNow.AddSeconds(30)
@@ -773,8 +862,11 @@ if (Test-Path -LiteralPath $installRoot) {
   if (Test-Path -LiteralPath $tokenPath) {
     Remove-Item -LiteralPath $tokenPath -Force
   }
-  Get-ChildItem -LiteralPath $installRoot -Directory -Filter 'bin-*' -Force |
-    Remove-Item -Recurse -Force
+  # An interrupted rollback still references the old binaries in its backup.
+  if ($operation -eq 'idle') {
+    Get-ChildItem -LiteralPath $installRoot -Directory -Filter 'bin-*' -Force |
+      Remove-Item -Recurse -Force
+  }
 }
 ''',
     ],
@@ -831,12 +923,26 @@ fi
       '''
 #!/bin/bash
 set -euo pipefail
-$_stopMacHelper
-''';
+tool=${_shQuote('${File(Platform.resolvedExecutable).parent.path}/znetd')}
+'''
+      r'''
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+lock=/usr/local/libexec/.znet-install.lock
+/usr/bin/shlock -p "$$" -f "$lock" || { echo '另一个后台维护操作仍在运行' >&2; exit 1; }
+trap 'rm -f "$lock"' EXIT
+profile='/Library/Application Support/z-net/znet.toml'
+operation=idle
+if [[ -e "$profile.handoff-v1.json" || -e "$profile.service-upgrade.json" ]]; then
+  operation=$("$tool" --record-service-stop "$profile")
+  [[ "$operation" == pending || "$operation" == idle ]] || exit 1
+fi
+'''
+      '$_stopMacHelper';
 
   static String macosHelperUninstallScript() =>
       macosHelperStopScript() +
       r'''
+if [[ "$operation" == pending ]]; then "$tool" --retire-service "$profile"; fi
 rm -f /Library/LaunchDaemons/com.znet.daemon.plist
 rm -rf /usr/local/libexec/znet
 ''';
@@ -854,23 +960,23 @@ rm -rf /usr/local/libexec/znet
     if (!Platform.isWindows && !Platform.isMacOS) return false;
     if (_ownedProcess != null) {
       await shutdownGracefully();
-    } else {
-      try {
-        await client.setTakeover(false).timeout(const Duration(seconds: 2));
-      } catch (_) {
-        // The service may already be stopped or unreachable.
-      }
     }
-    if (Platform.isWindows) {
-      return _runWindowsElevated(
-        uninstall
-            ? windowsServiceUninstallScript()
-            : windowsServiceStopScript(),
-      );
+    // System shutdown runs the daemon's restore hook. Never persist a new
+    // preference before the user has even answered the authorization prompt.
+    final success = Platform.isWindows
+        ? await _runWindowsElevated(
+            uninstall
+                ? windowsServiceUninstallScript()
+                : windowsServiceStopScript(),
+          )
+        : await _runMacosElevated(
+            uninstall ? macosHelperUninstallScript() : macosHelperStopScript(),
+          );
+    if (success) {
+      serviceStopped = !uninstall;
+      verificationPendingStart = false;
     }
-    return _runMacosElevated(
-      uninstall ? macosHelperUninstallScript() : macosHelperStopScript(),
-    );
+    return success;
   }
 
   /// Keep the script as data until the elevated PowerShell receives it.
@@ -1143,7 +1249,11 @@ auto_takeover = false
   Future<void> _ensureRunning(DaemonClient client) async {
     if (_ownedProcess != null) return;
     if (!Platform.isWindows && !Platform.isMacOS && !Platform.isLinux) return;
-    if (await _isAlive(client)) return;
+    if (await _isAlive(client)) {
+      serviceStopped = false;
+      serviceProblem = null;
+      return;
+    }
     if (!isCustomEndpoint && await waitForServiceReadyIfExpected(client)) {
       return;
     }
@@ -1424,7 +1534,10 @@ auto_takeover = false
     _ownedTcpClient = null;
   }
 
-  Future<bool> _installedServiceReady(DaemonClient client) async {
+  Future<bool> _installedServiceReady(
+    DaemonClient client, {
+    required bool startOnly,
+  }) async {
     try {
       final s = DaemonProtocol.object(
         await client.desktopRequest('upgrade-status'),
@@ -1432,8 +1545,13 @@ auto_takeover = false
       const version = String.fromEnvironment('ZNET_VERSION');
       return s['launch_mode'] == 'service' &&
           s['handoff'] == null &&
-          ['paused', 'running', 'offline'].contains(s['state']) &&
-          (version.isEmpty ||
+          (s['service_protocol'] == 2
+              ? s['service_ready'] == true
+              : (s['service_protocol'] == null || s['service_protocol'] == 1) &&
+                    s['service_ready'] != false &&
+                    ['paused', 'running', 'offline'].contains(s['state'])) &&
+          (startOnly ||
+              version.isEmpty ||
               s['version'] == version.replaceFirst(RegExp('^v'), ''));
     } catch (_) {
       return false;

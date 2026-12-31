@@ -100,6 +100,11 @@ jobs:
           command -v protoc >/dev/null || brew install protobuf
           bash scripts/build-easytier.sh
 
+      - name: Migrate real v0.0.43 and v0.0.45 service state
+        if: ${{ !inputs.skip_tests }}
+        shell: bash
+        run: python3 scripts/test-service-migration.py
+
       - name: Run Rust & Flutter tests
         if: ${{ !inputs.skip_tests }}
         shell: bash
@@ -163,15 +168,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Test Windows service upgrades and recovery
-        if: ${{ !inputs.skip_tests }}
-        shell: pwsh
-        run: |
-          powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\test-windows-service.ps1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          pwsh -NoProfile -NonInteractive -File scripts\test-windows-service.ps1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Resolve version label
         id: meta
@@ -278,6 +274,20 @@ jobs:
       - name: Build pinned EasyTier core with physical egress support
         shell: bash
         run: bash scripts/build-easytier.sh
+
+      - name: Migrate real v0.0.43 and v0.0.45 service state
+        if: ${{ !inputs.skip_tests }}
+        shell: bash
+        run: python scripts/test-service-migration.py
+
+      - name: Test Windows service upgrades and recovery
+        if: ${{ !inputs.skip_tests }}
+        shell: pwsh
+        run: |
+          powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\test-windows-service.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh -NoProfile -NonInteractive -File scripts\test-windows-service.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run Rust & Flutter tests
         if: ${{ !inputs.skip_tests }}

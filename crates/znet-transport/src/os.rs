@@ -18,7 +18,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
-use std::sync::{Arc,RwLock};
+use std::sync::{Arc, RwLock};
 
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -114,7 +114,11 @@ where
     let Some(index) = index else {
         return Ok(());
     };
-    let value = if ipv4 { index.get().to_be_bytes() } else { index.get().to_ne_bytes() };
+    let value = if ipv4 {
+        index.get().to_be_bytes()
+    } else {
+        index.get().to_ne_bytes()
+    };
     let level = if ipv4 { 0 } else { 41 }; // IPPROTO_IP / IPPROTO_IPV6
                                            // SAFETY: `sock` is live and `value` points to four bytes for the duration of setsockopt.
     let rc = unsafe {
@@ -134,10 +138,55 @@ where
     }
 }
 
+/// Only local ENETUNREACH on several distinct public IPv4 networks is
+/// evidence of a broken bound default route. Do not probe any third party.
+#[derive(Debug, Default)]
+struct RouteFailures {
+    first: Option<std::time::Instant>,
+    networks: Vec<u32>,
+}
+impl RouteFailures {
+    fn record(&mut self, ip: std::net::Ipv4Addr, error: Option<io::ErrorKind>) {
+        let [a, b, _, _] = ip.octets();
+        if a == 0
+            || a >= 240
+            || (a == 100 && (64..=127).contains(&b))
+            || (a == 198 && (18..=19).contains(&b))
+            || ip.is_documentation()
+            || ip.is_private()
+            || ip.is_link_local()
+            || ip.is_loopback()
+            || ip.is_multicast()
+            || ip.is_unspecified()
+            || ip.is_broadcast()
+        {
+            return;
+        }
+        if self.expired() || error.is_none() {
+            *self = Self::default();
+        }
+        if error == Some(io::ErrorKind::NetworkUnreachable) && self.networks.len() < 3 {
+            let network = u32::from(ip) >> 8;
+            if !self.networks.contains(&network) {
+                self.first.get_or_insert_with(std::time::Instant::now);
+                self.networks.push(network);
+            }
+        }
+    }
+    fn expired(&self) -> bool {
+        self.first
+            .is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(5))
+    }
+    fn unreachable(&self) -> bool {
+        self.networks.len() >= 3 && !self.expired()
+    }
+}
+
 /// 基于系统 socket 的 [`Transport`](crate::Transport) 实现。
 #[derive(Debug, Default, Clone)]
 pub struct OsTransport {
     require_interface: bool,
+    failures: Arc<std::sync::Mutex<RouteFailures>>,
     interface: Arc<RwLock<Option<InterfaceBinding>>>,
 }
 
@@ -158,6 +207,7 @@ impl OsTransport {
     /// 绑定到指定接口名（macOS 的 `en0`、`utun3` 等）。
     pub fn with_interface_name(name: impl Into<String>) -> Self {
         Self {
+            failures: Default::default(),
             require_interface: false,
             interface: Arc::new(RwLock::new(Some(InterfaceBinding::Name(name.into())))),
         }
@@ -166,6 +216,7 @@ impl OsTransport {
     /// 绑定到已解析的接口索引。
     pub fn with_interface_index(index: NonZeroU32) -> Self {
         Self {
+            failures: Default::default(),
             require_interface: false,
             interface: Arc::new(RwLock::new(Some(InterfaceBinding::Index(index)))),
         }
@@ -177,7 +228,13 @@ impl OsTransport {
     }
 
     pub fn update_interface(&self, interface: Option<InterfaceBinding>) {
-        *self.interface.write().expect("interface lock poisoned") = interface;
+        let mut current = self.interface.write().expect("interface lock poisoned");
+        *current = interface;
+        *self.failures.lock().unwrap() = RouteFailures::default();
+    }
+
+    pub fn bound_route_unreachable(&self) -> bool {
+        self.failures.lock().unwrap().unreachable()
     }
 
     /// 当前接口绑定。
@@ -209,7 +266,17 @@ impl OsTransport {
             TcpSocket::new_v6()?
         };
         apply_binding(&sock, index, addr.is_ipv4())?;
-        let stream = sock.connect(addr).await?;
+        let result = sock.connect(addr).await;
+        if let (Some(index), std::net::IpAddr::V4(ip)) = (index, addr.ip()) {
+            let binding = self.interface.read().unwrap();
+            if matches!(&*binding, Some(InterfaceBinding::Index(i)) if *i == index) {
+                self.failures
+                    .lock()
+                    .unwrap()
+                    .record(ip, result.as_ref().err().map(io::Error::kind));
+            }
+        }
+        let stream = result?;
         // 代理隧道里小包多，Nagle 会放大延迟；失败不影响功能。
         let _ = stream.set_nodelay(true);
         Ok(Box::new(TcpConn { stream }))
@@ -358,5 +425,25 @@ impl Datagram for OsDatagram {
 
     fn local_endpoint(&self) -> Option<Endpoint> {
         self.udp.local_addr().ok().map(Endpoint::direct)
+    }
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+    #[test]
+    fn requires_multiple_networks_and_clears_on_success() {
+        let mut failures = RouteFailures::default();
+        for i in 1..=4 {
+            failures.record([8, 8, 8, i].into(), Some(io::ErrorKind::NetworkUnreachable));
+            failures.record([9, 9, i, 1].into(), Some(io::ErrorKind::TimedOut));
+        }
+        assert!(!failures.unreachable());
+        for i in [1, 2] {
+            failures.record([9, 9, i, 1].into(), Some(io::ErrorKind::NetworkUnreachable));
+        }
+        assert!(failures.unreachable());
+        failures.record([8, 8, 4, 4].into(), None);
+        assert!(!failures.unreachable());
     }
 }

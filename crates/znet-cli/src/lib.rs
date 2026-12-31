@@ -106,6 +106,7 @@ pub fn request_for(command: &Command) -> Option<Request> {
             port: *port,
             rotate: *rotate,
         }),
+        Command::DisableTakeover => Some(Request::SetTakeover { enabled: false }),
         Command::PauseTakeover => Some(Request::PauseTakeover),
         Command::UpgradeStatus => Some(Request::UpgradeStatus),
         Command::UpgradePrepare { id, mode, version } => Some(Request::UpgradePrepare {
@@ -966,6 +967,15 @@ mod tests {
 
     #[test]
     fn every_command_maps_to_a_request() {
+        let persistent = parse_args(["disable-takeover"]).unwrap();
+        assert_eq!(
+            request_for(&persistent.command),
+            Some(Request::SetTakeover { enabled: false })
+        );
+        assert_eq!(
+            request_for(&Command::PauseTakeover),
+            Some(Request::PauseTakeover)
+        );
         assert_eq!(request_for(&Command::Status), Some(Request::Status));
         assert_eq!(request_for(&Command::NetRoutes), Some(Request::NetRoutes));
         assert_eq!(request_for(&Command::SceneList), Some(Request::SceneList));

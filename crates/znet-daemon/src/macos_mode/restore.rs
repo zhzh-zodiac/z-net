@@ -276,6 +276,40 @@ pub(crate) fn restore_desktop(live: bool) -> Result<(), String> {
     recover_dns(None)
 }
 
+pub(super) fn scoped_default_health(device: &str, via: Ipv4Addr) -> Result<HealthCheck, String> {
+    check_scoped_default(&table()?, device, via, || {
+        let journal = Journal::<Resource>::load(&path()?)?.ok_or("no active takeover journal")?;
+        Ok(journal.entries.iter().any(|entry| {
+            matches!(
+                entry,
+                Resource::Gateway { device: dev, prefix, via: gw, scoped: true }
+                    if dev == device && *gw == via && prefix == "0.0.0.0/0"
+            )
+        }))
+    })
+}
+
+fn check_scoped_default(
+    routes: &str,
+    device: &str,
+    via: Ipv4Addr,
+    owned: impl FnOnce() -> Result<bool, String>,
+) -> Result<HealthCheck, String> {
+    match route_state(routes, "0.0.0.0/0", device, Some(via), true)? {
+        Ownership::Ours => Ok(HealthCheck::Healthy),
+        Ownership::Other => Ok(HealthCheck::Mismatch(format!(
+            "conflicting scoped default on {device}, expected gateway {via}"
+        ))),
+        Ownership::Missing if owned()? => Ok(HealthCheck::RepairNeeded),
+        // A pre-existing route was never ours. Start a new transaction so
+        // the replacement is journaled before it is added.
+        Ownership::Missing => Ok(HealthCheck::NeedReapply {
+            reason: format!("pre-existing scoped default disappeared on {device} via {via}"),
+            next_physical: None,
+        }),
+    }
+}
+
 pub(super) fn repair_missing(valid: &dyn Fn() -> bool) -> Result<usize, String> {
     let j = Journal::<Resource>::load(&path()?)?.ok_or("no active takeover journal")?;
     let mut n = 0;
@@ -309,6 +343,28 @@ pub(super) fn repair_missing(valid: &dyn Fn() -> bool) -> Result<usize, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scoped_default_ignores_host_cache_and_recovers_only_owned_routes_in_place() {
+        let routes = "default 172.20.54.1 UGScg en8\ndefault 172.20.54.1 UGScIg en0\n1.1.1.1 172.20.54.1 UGHWIi en8\n";
+        let via = Ipv4Addr::new(172, 20, 54, 1);
+        assert_eq!(
+            check_scoped_default(routes, "en8", via, || Ok(true)).unwrap(),
+            HealthCheck::RepairNeeded
+        );
+        assert!(matches!(
+            check_scoped_default(routes, "en8", via, || Ok(false)).unwrap(),
+            HealthCheck::NeedReapply { .. }
+        ));
+        assert_eq!(
+            check_scoped_default(routes, "en0", via, || unreachable!()).unwrap(),
+            HealthCheck::Healthy
+        );
+        assert!(matches!(
+            check_scoped_default(routes, "en0", Ipv4Addr::LOCALHOST, || unreachable!()).unwrap(),
+            HealthCheck::Mismatch(_)
+        ));
+    }
+
     #[test]
     fn route_ownership_checks_device_scope_and_gateway() {
         let table="default 192.168.0.1 UGSc en0\ndefault 192.168.0.2 UGScI en1\n0/1 link#30 UCS utun3\n10 192.168.0.1 UGSc en0\n";

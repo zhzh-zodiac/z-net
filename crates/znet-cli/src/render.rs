@@ -49,6 +49,7 @@ pub fn render(command: &Command, response: &Response) -> String {
         Command::Update { .. } => crate::update::render(&data),
         Command::Status => render_status(&data),
         Command::PauseTakeover
+        | Command::DisableTakeover
         | Command::UpgradeStatus
         | Command::UpgradePrepare { .. }
         | Command::UpgradeFinish { .. } => data.to_string(),

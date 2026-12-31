@@ -214,6 +214,20 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
   final Map<String, Map<String, dynamic>> _speedtestResults = {};
   bool _topologyExpanded = true;
   bool _helperOutdated = false;
+  bool _installingService = false;
+  int _serviceSeconds = 0;
+  String? _serviceFailure;
+  bool get _serviceStopped => widget.launcher?.serviceStopped == true;
+  bool get _serviceDisabled => _autoStartStatus?.daemonSystemDisabled == true;
+  bool get _rollbackPending => _status['service_rollback_pending'] == true;
+  bool get _servicePending =>
+      _rollbackPending || _status['service_handoff_pending'] == true;
+  bool get _serviceFault =>
+      _status['launch_mode'] == 'service' && _takeoverStatusError() != null;
+  bool get _serviceRegistered =>
+      _status['launch_mode'] == 'service' ||
+      _autoStartStatus?.daemonInstalled == true ||
+      _serviceStopped;
   bool _loadingLogs = false;
   List<String> _logLines = [];
   String? _logPath;
@@ -680,6 +694,11 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
       String? notice;
       setState(() {
         _status = status;
+        if (status['launch_mode'] == 'service') {
+          widget.launcher?.serviceStopped = false;
+          widget.launcher?.serviceProblem = null;
+          if (_takeoverStatusError() != null) _takeoverPendingTarget = null;
+        }
         notice = _updateDiagnostics(diagnostics);
       });
       if (widget.launcher != null &&
@@ -773,7 +792,9 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
       }
       if (silent) return;
       setState(() {
-        _loadError = error.toString();
+        _loadError = _serviceStopped
+            ? '后台服务已停止'
+            : widget.launcher?.serviceProblem ?? error.toString();
         _loading = false;
       });
       _publishMenu();
@@ -1143,6 +1164,10 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
       );
     }
     if (_busy) return;
+    if (enabled && _servicePending) {
+      _toast(_rollbackPending ? '请先完成后台回滚' : '请先完成后台更新');
+      return;
+    }
     if (!enabled && !confirmedInMenu) {
       final confirmed = await showDialog<bool>(
         context: context,
@@ -1214,11 +1239,14 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
       }
       if (!mounted) return;
       final shouldInstallService =
-          enabled &&
-          (needsInstall ||
-              takeoverError?.toLowerCase().contains('administrator') == true);
+          needsInstall &&
+          !_serviceRegistered &&
+          (widget.launcher == null ||
+              (await widget.launcher!.probeDaemonAutoStart()).installed ==
+                  false);
+      if (!mounted) return;
       if (shouldInstallService && widget.onInstallService != null) {
-        _toast('正在请求管理员权限安装后台服务（仅需一次）...');
+        _toast('安装后台服务需要系统授权');
         final installed = await _changeService(widget.onInstallService!);
         if (!mounted) return;
         if (!installed) {
@@ -1255,23 +1283,23 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
                 ? '后台已安装，联网后将自动接管'
                 : _verifyingNetwork
                 ? '后台已安装，正在核对接管状态'
-                : Platform.isMacOS
-                ? '已自动安装系统服务并开启单 TUN 接管（后续免密码授权）'
-                : '已自动安装系统服务并开启单 TUN 接管（后续免 UAC 弹窗）',
+                : '已安装后台服务并开启单 TUN 接管',
           );
           return;
         }
       } else if (needsInstall) {
         failed = true;
-        _toast('当前为空跑模式（无 TUN 权限），请以管理员/root 权限启动后台服务后再开启接管');
+        _toast(
+          _serviceRegistered
+              ? '后台已登记，请检查驱动和服务状态'
+              : '当前为空跑模式（无 TUN 权限），请检查后台服务状态',
+        );
         return;
       }
       if (takeoverError != null) {
         failed = true;
         final hint = !enabled
             ? '还原系统网络失败：$takeoverError'
-            : takeoverError.toLowerCase().contains('administrator')
-            ? '开启接管失败：需要管理员权限（请安装后台服务，或右键以管理员身份运行 z-net.exe）'
             : '开启接管失败：$takeoverError';
         _toast(hint);
       } else if (settled) {
@@ -1315,31 +1343,66 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
     }
   }
 
-  Future<void> _installService() async {
-    if (_busy || widget.onInstallService == null) return;
-    setState(() => _busy = true);
-    _toast('正在请求管理员权限安装后台服务（仅需一次）...');
+  Future<void> _installService({bool startOnly = false}) async {
+    if (_busy ||
+        _installingUpdate ||
+        widget.onInstallService == null ||
+        _serviceDisabled) {
+      return;
+    }
+    final action = startOnly
+        ? () => widget.launcher!.startBackgroundService(_client)
+        : widget.onInstallService!;
+    setState(() {
+      _busy = _installingService = true;
+      _serviceSeconds = 0;
+      _serviceFailure = null;
+    });
+    final elapsed = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (mounted) setState(() => _serviceSeconds = timer.tick);
+    });
     try {
-      final installed = await _changeService(widget.onInstallService!);
+      final installed = await _changeService(action);
       if (!mounted) return;
+      if (!installed) {
+        _toast('已取消授权');
+        return;
+      }
+      if (_serviceStopped) {
+        _toast('后台文件已更新，服务保持停止，启动后验证');
+        return;
+      }
       await _refresh(silent: true);
       if (!mounted) return;
       setState(() {
         _helperOutdated = widget.launcher?.isServiceOutdated(_status) ?? false;
       });
       _toast(
-        !installed
-            ? '后台服务安装未完成，请检查授权或重试'
+        _serviceFault
+            ? '后台已启动，请检查网络诊断'
             : _waitingForNetwork
-            ? '后台服务已安装，联网待验证'
-            : _verifyingNetwork
-            ? '后台服务已启动，网络待核对'
-            : '后台服务已安装并启动',
+            ? '后台已启动，等待联网'
+            : _verifyingNetwork || _status['phase'] == 'starting'
+            ? '后台已启动，网络待核对'
+            : _status['phase'] == 'paused'
+            ? '后台已启动，接管已暂停。如需恢复，请在主控台开启接管。'
+            : '后台服务已启动',
       );
     } catch (error) {
-      _toast('后台服务安装失败：$error');
+      if (mounted) {
+        setState(
+          () => _serviceFailure = '后台服务${startOnly ? "启动" : "维护"}失败：$error',
+        );
+        _toast('后台操作未完成，请查看顶部提示');
+      }
     } finally {
-      if (mounted) setState(() => _busy = false);
+      elapsed.cancel();
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _installingService = false;
+        });
+      }
     }
   }
 
@@ -1386,6 +1449,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
           _loading = false;
           _takeoverPendingTarget = null;
           _helperOutdated = false;
+          _serviceFailure = null;
           _loadError = '后台服务已$verb';
           _resetLatency();
           _resetDiagnostics();
@@ -1526,7 +1590,14 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
                             ),
                           ),
                         ),
-                      if (_helperOutdated &&
+                      if ((_helperOutdated ||
+                              _installingService ||
+                              _servicePending ||
+                              _serviceFault ||
+                              _serviceFailure != null ||
+                              _serviceStopped ||
+                              _serviceDisabled ||
+                              widget.launcher?.serviceProblem != null) &&
                           !_demo &&
                           widget.onInstallService != null) ...[
                         const SizedBox(height: 12),

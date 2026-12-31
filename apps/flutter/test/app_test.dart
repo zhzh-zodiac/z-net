@@ -32,6 +32,18 @@ class WaitingTakeoverClient extends MockDaemonClient {
   }
 }
 
+class RollingBackClient extends WaitingTakeoverClient {
+  bool pending = true;
+
+  @override
+  Future<Map<String, dynamic>> status() async => {
+    ...await super.status(),
+    'launch_mode': 'service',
+    'service_rollback_pending': pending,
+    'service_handoff_pending': pending,
+  };
+}
+
 class AdministratorTakeoverClient extends MockDaemonClient {
   bool installed = false;
   int enableAttempts = 0;
@@ -39,6 +51,7 @@ class AdministratorTakeoverClient extends MockDaemonClient {
   @override
   Future<Map<String, dynamic>> status() async => {
     ...await super.status(),
+    'launch_mode': 'service',
     'phase': installed && enableAttempts > 0 ? 'running' : 'paused',
     'takeover': installed && enableAttempts > 0,
     if (!installed && enableAttempts > 0)
@@ -282,6 +295,24 @@ void main() {
       expect(control('master-switch'), findsNothing);
     });
 
+    testWidgets('后台安装等待期间持续显示进度，失败后恢复按钮', (tester) async {
+      final pending = Completer<bool>();
+      await open(tester, install: () => pending.future);
+      final button = find.byKey(const Key('install-windows-service'));
+      await tester.ensureVisible(button);
+      await tester.pumpAndSettle();
+      await tester.tap(button);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 8));
+      expect(find.text('正在安装并核验…'), findsOneWidget);
+      expect(tester.widget<OutlinedButton>(button).onPressed, isNull);
+      pending.completeError(Exception('路由核验超时'));
+      await tester.pumpAndSettle();
+      expect(find.text('正在安装并核验…'), findsNothing);
+      expect(tester.widget<OutlinedButton>(button).onPressed, isNotNull);
+      expect(find.textContaining('路由核验超时'), findsOneWidget);
+    });
+
     testWidgets('未安装时允许单独开启 GUI，安装完成后刷新', (tester) async {
       var installed = false;
       var registered = false;
@@ -330,8 +361,9 @@ void main() {
     });
 
     for (final daemonOnly in [true, false]) {
-      testWidgets('仅 ${daemonOnly ? 'daemon' : 'GUI'} 开启时总开关先全开再全关',
-          (tester) async {
+      testWidgets('仅 ${daemonOnly ? 'daemon' : 'GUI'} 开启时总开关先全开再全关', (
+        tester,
+      ) async {
         final calls = <(bool?, bool?)>[];
         await open(
           tester,
@@ -771,6 +803,30 @@ void main() {
     },
   );
 
+  testWidgets('rollback blocks takeover until the installer finishes', (
+    tester,
+  ) async {
+    size(tester);
+    final client = RollingBackClient();
+    await tester.pumpWidget(
+      ZnetApp(client: client, onInstallService: () async => true),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('继续修复后台'), findsOneWidget);
+    final toggle = find.byKey(const Key('takeover-switch'));
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(client.toggles, isEmpty);
+    expect(find.text('请先完成后台回滚'), findsOneWidget);
+    client.pending = false;
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    expect(find.text('继续修复后台'), findsNothing);
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(client.toggles, [true]);
+  });
+
   testWidgets(
     'takeover waits for network readback before displaying verified status',
     (tester) async {
@@ -806,40 +862,41 @@ void main() {
     expect(find.text('已暂停接管，路由与 DNS 已还原'), findsNothing);
   });
 
-  testWidgets('administrator error installs service and retries takeover', (
-    tester,
-  ) async {
-    size(tester);
-    final client = AdministratorTakeoverClient();
-    var installations = 0;
-    await tester.pumpWidget(
-      ZnetApp(
-        client: client,
-        onInstallService: () async {
-          installations++;
-          client.installed = true;
-          return true;
-        },
-      ),
-    );
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('takeover-switch')));
-    await tester.pumpAndSettle();
-    expect(installations, 1);
-    expect(client.enableAttempts, 2);
-    expect((await client.status())['phase'], 'running');
-    expect(
-      tester
-          .widget<ZnetSwitch>(find.byKey(const Key('takeover-switch')))
-          .loading,
-      false,
-    );
-    expect(find.textContaining('已自动安装系统服务并开启单 TUN 接管'), findsOneWidget);
-  });
+  testWidgets(
+    'administrator error offers retry without reinstalling the service',
+    (tester) async {
+      size(tester);
+      final client = AdministratorTakeoverClient();
+      var installations = 0;
+      await tester.pumpWidget(
+        ZnetApp(
+          client: client,
+          onInstallService: () async {
+            installations++;
+            client.installed = true;
+            return true;
+          },
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('takeover-switch')));
+      await tester.pumpAndSettle();
+      expect(installations, 0);
+      expect(client.enableAttempts, 1);
+      expect((await client.status())['phase'], 'paused');
+      expect(
+        tester
+            .widget<ZnetSwitch>(find.byKey(const Key('takeover-switch')))
+            .loading,
+        false,
+      );
+      expect(find.text('重试接管'), findsOneWidget);
+    },
+  );
 
   testWidgets('cancelled UAC clears takeover loading state', (tester) async {
     size(tester);
-    final client = AdministratorTakeoverClient();
+    final client = DegradedTakeoverClient();
     var installations = 0;
     await tester.pumpWidget(
       ZnetApp(
@@ -854,7 +911,7 @@ void main() {
     await tester.tap(find.byKey(const Key('takeover-switch')));
     await tester.pumpAndSettle();
     expect(installations, 1);
-    expect(client.enableAttempts, 1);
+    expect(client.enableAttempts, 0);
     expect(
       tester
           .widget<ZnetSwitch>(find.byKey(const Key('takeover-switch')))
@@ -892,7 +949,7 @@ void main() {
           .loading,
       false,
     );
-    expect(find.textContaining('已自动安装系统服务并开启单 TUN 接管'), findsOneWidget);
+    expect(find.textContaining('已安装后台服务并开启单 TUN 接管'), findsOneWidget);
   });
 
   testWidgets('degraded dry-run without installer clears loading state', (
@@ -1485,49 +1542,50 @@ void main() {
     },
   );
 
-  testWidgets('Settings reset-network button resets online and falls back when daemon fails', (
-    tester,
-  ) async {
-    size(tester);
-    final client = MockDaemonClient();
-    await tester.pumpWidget(ZnetApp(client: client));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('同步与设置'));
-    await tester.pumpAndSettle();
-    final resetBtn = find.byKey(const Key('reset-network-button'));
-    await tester.ensureVisible(resetBtn);
-    await tester.tap(resetBtn);
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('confirm-reset-network')));
-    await tester.pumpAndSettle();
-    final after = await client.status();
-    expect(after['takeover'], false);
-    expect(after['overlay_enabled'], false);
+  testWidgets(
+    'Settings reset-network button resets online and falls back when daemon fails',
+    (tester) async {
+      size(tester);
+      final client = MockDaemonClient();
+      await tester.pumpWidget(ZnetApp(client: client));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('同步与设置'));
+      await tester.pumpAndSettle();
+      final resetBtn = find.byKey(const Key('reset-network-button'));
+      await tester.ensureVisible(resetBtn);
+      await tester.tap(resetBtn);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('confirm-reset-network')));
+      await tester.pumpAndSettle();
+      final after = await client.status();
+      expect(after['takeover'], false);
+      expect(after['overlay_enabled'], false);
 
-    // Offline fallback path when daemon RPC fails
-    var fallbackCalled = false;
-    final failing = _FailingResetClient();
-    await tester.pumpWidget(
-      ZnetApp(
-        key: const ValueKey('fallback-reset-app'),
-        client: failing,
-        onEmergencyResetNetwork: () async {
-          fallbackCalled = true;
-          return true;
-        },
-      ),
-    );
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('同步与设置').first);
-    await tester.pumpAndSettle();
-    await tester.ensureVisible(resetBtn);
-    await tester.tap(resetBtn);
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('confirm-reset-network')));
-    await tester.pumpAndSettle();
-    expect(fallbackCalled, true);
-  });
-  for (final outcome in ['partial', 'failed']) {
+      // Offline fallback path when daemon RPC fails
+      var fallbackCalled = false;
+      final failing = _FailingResetClient();
+      await tester.pumpWidget(
+        ZnetApp(
+          key: const ValueKey('fallback-reset-app'),
+          client: failing,
+          onEmergencyResetNetwork: () async {
+            fallbackCalled = true;
+            return true;
+          },
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('同步与设置').first);
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(resetBtn);
+      await tester.tap(resetBtn);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('confirm-reset-network')));
+      await tester.pumpAndSettle();
+      expect(fallbackCalled, true);
+    },
+  );
+  for (final outcome in ['success', 'partial', 'failed']) {
     testWidgets('Settings displays a $outcome reset report', (tester) async {
       size(tester);
       var fallbackCalled = false;
@@ -1549,8 +1607,12 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('confirm-reset-network')));
       await tester.pumpAndSettle();
-      final message = outcome == 'partial' ? '网络配置部分还原' : '网络还原未完成';
-      expect(find.text('$message：DNS restore failed'), findsOneWidget);
+      final message = switch (outcome) {
+        'success' => '系统网络配置已还原，互联网连通性尚未验证',
+        'partial' => '网络配置部分还原：DNS restore failed',
+        _ => '网络还原未完成：DNS restore failed',
+      };
+      expect(find.text(message), findsOneWidget);
       expect(find.text('网络配置已还原，已恢复直连上网'), findsNothing);
       expect(fallbackCalled, false);
     });
@@ -1564,15 +1626,16 @@ void main() {
       addTearDown(tester.view.reset);
       final client = MockDaemonClient();
       final completer = Completer<Map<String, dynamic>>();
-      client.onNetSpeedtest = (
-        target, {
-        int durationSecs = 3,
-        int streams = 4,
-        String mode = 'both',
-      }) {
-        expect(target, '10.144.0.2');
-        return completer.future;
-      };
+      client.onNetSpeedtest =
+          (
+            target, {
+            int durationSecs = 3,
+            int streams = 4,
+            String mode = 'both',
+          }) {
+            expect(target, '10.144.0.2');
+            return completer.future;
+          };
       await tester.pumpWidget(ZnetApp(client: client));
       await tester.pumpAndSettle();
 
@@ -1614,7 +1677,9 @@ void main() {
       expect(
         find.descendant(
           of: summary,
-          matching: find.text('↑ 121.3 Mbps · ↓ 139.2 Mbps · RTT 9.6 ms (±0.4)'),
+          matching: find.text(
+            '↑ 121.3 Mbps · ↓ 139.2 Mbps · RTT 9.6 ms (±0.4)',
+          ),
         ),
         findsOneWidget,
       );
@@ -1626,14 +1691,15 @@ void main() {
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.reset);
     final client = MockDaemonClient();
-    client.onNetSpeedtest = (
-      target, {
-      int durationSecs = 3,
-      int streams = 4,
-      String mode = 'both',
-    }) async {
-      throw const DaemonException('连接对端测速端口失败');
-    };
+    client.onNetSpeedtest =
+        (
+          target, {
+          int durationSecs = 3,
+          int streams = 4,
+          String mode = 'both',
+        }) async {
+          throw const DaemonException('连接对端测速端口失败');
+        };
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
 
@@ -1648,10 +1714,7 @@ void main() {
     final summary = find.byKey(const Key('peer-speedtest-result-10.144.0.2'));
     expect(summary, findsOneWidget);
     expect(
-      find.descendant(
-        of: summary,
-        matching: find.text('测速失败：连接对端测速端口失败'),
-      ),
+      find.descendant(of: summary, matching: find.text('测速失败：连接对端测速端口失败')),
       findsOneWidget,
     );
   });
@@ -1672,7 +1735,7 @@ class _ResetReportClient extends MockDaemonClient {
   Future<Map<String, dynamic>> resetNetwork() async => {
     ...await super.resetNetwork(),
     'outcome': outcome,
-    'warnings': ['DNS restore failed'],
+    'warnings': outcome == 'success' ? <String>[] : ['DNS restore failed'],
   };
 }
 

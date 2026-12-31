@@ -6,6 +6,8 @@ param(
   [string]$DistDir = (Join-Path (Split-Path -Parent $PSScriptRoot) 'dist\z-net-windows-x64'),
   [string]$ConfigPath = 'C:\ProgramData\z-net\znet.toml',
   [ValidateSet('Automatic','Manual','Preserve')][string]$AutoStart='Preserve',
+  [switch]$StartOnly,
+  [switch]$RepairOnly,
   [string]$ControlUserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 )
 $ErrorActionPreference = 'Stop'
@@ -31,8 +33,9 @@ $installAcl.SetSecurityDescriptorSddlForm($privateAcl.GetSecurityDescriptorSddlF
 $installAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
   $userSid, 'ReadAndExecute', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
 
-function Open-ProtectedDirectory($path, $security) {
+function Open-ProtectedDirectory($path, $security, [switch]$VerifyOnly) {
   if (-not (Test-Path -LiteralPath $path)) {
+    if ($VerifyOnly) { throw 'Missing protected directory' }
     [IO.Directory]::CreateDirectory($path, $security) | Out-Null
   }
   $item = Get-Item -LiteralPath $path -Force
@@ -47,6 +50,7 @@ function Open-ProtectedDirectory($path, $security) {
   if ($actual.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin @($adminsSid.Value, $systemSid.Value) -or
       -not $actual.AreAccessRulesProtected -or -not $actualRules.Count -or
       (Compare-Object $expectedRules $actualRules -Property $properties)) {
+    if ($VerifyOnly) { throw "Unexpected backup ACL at $path" }
     Set-Acl -LiteralPath $path -AclObject $security
     $actual = Get-Acl -LiteralPath $path
     $actualRules = $actual.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
@@ -66,12 +70,36 @@ function Read-FileDigest($file) {
   }
   return $digest
 }
-Open-ProtectedDirectory $installRoot $installAcl
+Open-ProtectedDirectory $installRoot $installAcl -VerifyOnly:$RepairOnly
 $configDir = Join-Path $installRoot 'config'
-Open-ProtectedDirectory $configDir $installAcl
+Open-ProtectedDirectory $configDir $installAcl -VerifyOnly:$RepairOnly
+# Held until the elevated script exits, including recovery. Process exit releases it.
+$lease = [IO.File]::Open((Join-Path $installRoot 'service.lock'),'OpenOrCreate','ReadWrite','None')
 $target = Join-Path $configDir 'znet.toml'
 $binDir = Join-Path $installRoot ('bin-' + [Guid]::NewGuid().ToString('N'))
+function Remove-PreflightCopies($bin,$backup) {
+  # This new GUID directory was never registered. Keep all previous bins.
+  foreach ($name in @('znetd.exe','znet-cli.exe','wintun.dll','easytier-core.exe','easytier-cli.exe','Packet.dll')) {
+    Remove-Item -LiteralPath (Join-Path $bin $name) -ErrorAction SilentlyContinue
+  }
+  # No recursive removal. Only remove empty directories created for this probe.
+  try { [IO.Directory]::Delete($bin) } catch { }
+  if ($backup) {
+    foreach ($name in @('phase','phase.new','service.json')) {
+      Remove-Item -LiteralPath (Join-Path $backup $name) -ErrorAction SilentlyContinue
+    }
+    try { [IO.Directory]::Delete($backup) } catch { }
+  }
+}
+$scratchBin=$scratchStage=$null
+# Only recovery uses disposable copies. Resume-ServiceUpgrade uses a
+# different, protected $stage and must never delete the original operation.
+trap {
+  if ($scratchBin) { Remove-PreflightCopies $scratchBin $scratchStage }
+  break
+}
 Open-ProtectedDirectory $binDir $installAcl
+if ($RepairOnly) { $scratchBin=$binDir }
 foreach ($name in @('znetd.exe', 'znet-cli.exe', 'wintun.dll', 'easytier-core.exe', 'easytier-cli.exe', 'Packet.dll')) {
   $inputFile = Join-Path $DistDir $name
   if (Test-Path -LiteralPath $inputFile -PathType Leaf) {
@@ -89,8 +117,20 @@ $cli = Join-Path $binDir 'znet-cli.exe'
 $op = [Guid]::NewGuid().ToString('N')
 $stage = Join-Path $installRoot ("restore-" + $op)
 Open-ProtectedDirectory $stage $privateAcl
+if ($RepairOnly) { $scratchStage=$stage }
+function Save-Record($name,$value) {
+  $file = Join-Path $stage $name
+  [IO.File]::WriteAllText("$file.new",$value,[Text.Encoding]::UTF8)
+  if ([IO.File]::Exists($file)) { [IO.File]::Replace("$file.new",$file,"$file.previous") }
+  else { [IO.File]::Move("$file.new",$file) }
+}
+function Save-Switch {
+  Save-Record 'switch.json' (@{path=$binPath;firewall=$firewall;wasRunning=$wasRunning
+    original=[bool]$registered;config=$candidate.config;version=$candidate.version
+    oldVersion=$previous.version;oldDigest=$previousDigest;digest=$candidateDigest;legacy=$legacy;legacyHash=$legacyHash} | ConvertTo-Json -Depth 4)
+}
 function Save-Stage($phase) {
-  [IO.File]::WriteAllText((Join-Path $stage 'phase'),$phase)
+  Save-Record 'phase' $phase
 }
 # SCM names survive a reinstall. Check the registration again at each
 # handoff, including rollback, before touching a possibly different owner.
@@ -104,6 +144,17 @@ function Read-Registration($expectedPath,$expectedPid=$null) {
   }
   return $live
 }
+function Assert-RepairJob($live,$exe) {
+  if (!$candidate.handoff_present -and !$candidate.rollback_id) { throw 'No interrupted upgrade. Service unchanged.' }
+  if (!$live -or $live.State -ne 'Running' -or !$live.ProcessId -or
+      (Get-Process -Id $live.ProcessId -ErrorAction Stop).Path -ne $exe) { throw 'Unverified service process' }
+  $listeners=@(Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object {
+    $_.LocalPort -eq 17777 -and $_.LocalAddress -in @('127.0.0.1','0.0.0.0','::','::ffff:127.0.0.1')
+  })
+  if ($listeners.Count -gt 1 -or ($listeners.Count -and $listeners[0].OwningProcess -ne $live.ProcessId)) {
+    throw 'Unverified service listener'
+  }
+}
 function Stop-Owned($registered) {
 $service = if ($registered) { Get-Service -Name ZNetDaemon -ErrorAction Stop }
 if ($service) {
@@ -113,6 +164,10 @@ if ($service) {
     $oldProcess = if ($oldPid) { Get-Process -Id $oldPid -ErrorAction SilentlyContinue }
     if ($oldProcess) { $null = $oldProcess.Handle } # Pin this process before SCM stop.
     if ($service.Status -ne 'StopPending') {
+      if ($RepairOnly) {
+        $expectedProgram=$registered.PathName.Split('"')[1]
+        Assert-RepairJob (Read-Registration $registered.PathName $oldPid) $expectedProgram
+      }
       & sc.exe stop ZNetDaemon | Out-Null
       if ($LASTEXITCODE -ne 0) { throw 'Failed to request service stop' }
     }
@@ -203,10 +258,12 @@ function Wait-LegacyState($servicePid, [bool]$enabled) {
   }
   throw "0.0.38 did not reach $expected"
 }
-function Start-Verified($expected,$finish) {
+function Start-Verified($expected,$finish,$alreadyRunning=$false) {
   $path = if ($finish -eq 'upgrade-finish') { $binPath } else { $registered.PathName }
-  $null = Read-Registration $path 0
-  Start-Service ZNetDaemon -ErrorAction Stop
+  if (!$alreadyRunning) {
+    $null = Read-Registration $path 0
+    Start-Service ZNetDaemon -ErrorAction Stop
+  }
   (Get-Service ZNetDaemon).WaitForStatus('Running', [TimeSpan]::FromSeconds(45))
   $servicePid = (Read-Registration $path).ProcessId
   for ($i=0;$i -lt 55;$i++) {
@@ -224,7 +281,12 @@ function Start-Verified($expected,$finish) {
       if ($live.config -ne $candidate.config) { throw 'Running profile changed' }
       if ($live.state -in @('paused','running','offline')) {
         if ($live.state -eq 'offline') { $script:receiptState='pending' }
-        if ($legacy -and ($live.auto_takeover -ne $candidate.auto_takeover -or $live.requested -ne $candidate.auto_takeover)) {
+        if ($candidate.service_protocol -eq 2 -and $finish -eq 'upgrade-finish') {
+          if (!$live.instance_id -or (!$alreadyRunning -and $old -and $live.instance_id -eq $old.instance_id) -or
+              $live.service_protocol -ne 2 -or $live.state -ne 'paused' -or $live.requested -ne $false) {
+            throw 'The candidate must be paused before acknowledging service readiness'
+          }
+        } elseif ($legacy -and ($live.auto_takeover -ne $candidate.auto_takeover -or $live.requested -ne $candidate.auto_takeover)) {
           throw 'The new service did not retain the 0.0.38 takeover preference'
         }
         if (!$prepared -and $null -ne $live.handoff) { throw 'Unexpected active handoff' }
@@ -234,7 +296,7 @@ function Start-Verified($expected,$finish) {
           if ($LASTEXITCODE -ne 0) { throw 'Unable to verify handoff' }
           $data = $receipt | ConvertFrom-Json
           $expectedState = if ($finish -eq 'upgrade-finish') { 'verified' } else { 'cancelled' }
-          if ($data.id -cne $op -or $data.state -cnotin @($expectedState,'pending')) { throw 'Mismatched handoff receipt' }
+          if ($data.id -cne $op -or -not (@($expectedState,'pending') -ccontains $data.state)) { throw 'Mismatched handoff receipt' }
           if ($data.state -eq 'pending') { $script:receiptState='pending' }
         }
         return
@@ -242,7 +304,7 @@ function Start-Verified($expected,$finish) {
     }
     Start-Sleep -Seconds 1
   }
-  throw 'Version and network handshake timed out'
+  throw 'Service control handshake timed out. Check SCM, credentials and configuration.'
 }
 function Copy-ProfileFile($source,$destination) {
   $item = Get-Item -LiteralPath $source -Force
@@ -250,33 +312,66 @@ function Copy-ProfileFile($source,$destination) {
   [IO.File]::WriteAllBytes($destination, [IO.File]::ReadAllBytes($source))
   if ((Read-FileDigest $source) -ne (Read-FileDigest $destination)) { throw 'Profile copy mismatch' }
 }
+function Get-CacheManifest($path) {
+  Open-ProtectedDirectory $path $privateAcl -VerifyOnly
+  Get-ChildItem -LiteralPath $path -Force -ErrorAction Stop | Sort-Object Name | ForEach-Object {
+    if ($_.PSIsContainer -or $_.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected cache entry' }
+    (Read-FileDigest $_.FullName) + ' ' + $_.Name
+  }
+}
+function Publish-Profile($new) { [IO.File]::Move($new,$target) }
 function Import-FirstProfile {
   if (Test-Path -LiteralPath $target) { return }
-  $source = $ConfigPath
-  if (-not (Test-Path -LiteralPath $source)) { $source = Join-Path $env:APPDATA 'z-net\znet.toml' }
-  $new = Join-Path $stage 'znet.toml'
-  Copy-ProfileFile $source $new
-  $sourceSubs = Join-Path (Split-Path -Parent $source) 'subscriptions'
-  $dest = Join-Path $configDir 'subscriptions'
-  $cache = Join-Path $stage 'subscriptions'
-  if (Test-Path -LiteralPath $sourceSubs) {
-    if ((Test-Path -LiteralPath $dest) -or ((Get-Item -LiteralPath $sourceSubs -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Existing or linked subscription cache' }
-    Open-ProtectedDirectory $cache $privateAcl
-    Get-ChildItem -LiteralPath $sourceSubs -Filter '*.json' -Force -ErrorAction Stop | ForEach-Object {
-      Copy-ProfileFile $_.FullName (Join-Path $cache $_.Name)
+  $pending=Join-Path $configDir '.pending-import'
+  $dest=Join-Path $configDir 'subscriptions'
+  if (!(Test-Path -LiteralPath $pending)) {
+    $source = $ConfigPath
+    if (-not (Test-Path -LiteralPath $source)) { $source = Join-Path $env:APPDATA 'z-net\znet.toml' }
+    $import=Join-Path $stage 'import'
+    Open-ProtectedDirectory $import $privateAcl
+    $new=Join-Path $import 'znet.toml'
+    Copy-ProfileFile $source $new
+    $sourceSubs=Join-Path (Split-Path -Parent $source) 'subscriptions'
+    $cache=Join-Path $import 'subscriptions'
+    if (Test-Path -LiteralPath $sourceSubs) {
+      if ((Get-Item -LiteralPath $sourceSubs -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked subscription cache' }
+      Open-ProtectedDirectory $cache $privateAcl
+      Get-ChildItem -LiteralPath $sourceSubs -Filter '*.json' -Force -ErrorAction Stop | ForEach-Object {
+        Copy-ProfileFile $_.FullName (Join-Path $cache $_.Name)
+      }
+      [IO.File]::WriteAllText((Join-Path $import 'manifest'),(@(Get-CacheManifest $cache) -join "`n"))
     }
+    $null=Test-Config $daemon $new
+    # A v0.0.45 import could leave only the final cache. Adopt it only
+    # after comparing every regular file against this new private snapshot.
+    if (Test-Path -LiteralPath $dest) {
+      $expected=Join-Path $import 'manifest'
+      if (!(Test-Path -LiteralPath $expected) -or [IO.File]::ReadAllText($expected) -cne (@(Get-CacheManifest $dest) -join "`n")) {
+        throw 'Existing subscription cache differs'
+      }
+      [IO.Directory]::Move($cache,(Join-Path $stage 'imported-cache'))
+    }
+    [IO.Directory]::Move($import,$pending)
   }
-  $null = Test-Config $daemon $new
-  if (Test-Path -LiteralPath $cache) { [IO.Directory]::Move($cache,$dest) }
-  try { [IO.File]::Move($new,$target) } catch {
-    if ((Test-Path -LiteralPath $dest) -and (Test-Path -LiteralPath $sourceSubs)) { [IO.Directory]::Move($dest,$cache) }
-    throw
-  }
+  Open-ProtectedDirectory $pending $privateAcl -VerifyOnly
+  $new=Join-Path $pending 'znet.toml'
+  $null=Test-Config $daemon $new
+  $cache=Join-Path $pending 'subscriptions'
+  $manifest=Join-Path $pending 'manifest'
+  if (Test-Path -LiteralPath $manifest) {
+    if (Test-Path -LiteralPath $cache) { [IO.Directory]::Move($cache,$dest) }
+    if ([IO.File]::ReadAllText($manifest) -cne (@(Get-CacheManifest $dest) -join "`n")) { throw 'Imported cache changed' }
+  } elseif (Test-Path -LiteralPath $dest) { throw 'Unexpected subscription cache' }
+  Publish-Profile $new
+  [IO.File]::Delete($manifest)
+  [IO.Directory]::Delete($pending)
 }
 Save-Stage 'preflight'
 & (Join-Path $binDir 'easytier-core.exe') --znet-underlay-index 1 --znet-owner-stdin --version
 if ($LASTEXITCODE -ne 0) { throw 'Incompatible EasyTier' }
-Import-FirstProfile
+if ($RepairOnly) {
+  if (!(Test-Path -LiteralPath $target -PathType Leaf)) { throw 'Missing system profile' }
+} else { Import-FirstProfile }
 $candidate = Test-Config $daemon $target
 $cliVersion = & $cli --version
 if ($LASTEXITCODE -ne 0 -or ($cliVersion -split ' ')[1] -ne $candidate.version) { throw 'Mismatched znet-cli' }
@@ -286,16 +381,16 @@ $wasRunning = $registered -and $registered.State -ne 'Stopped'
 $legacy=$false
 $legacyPaused=$false
 $prepared=$false
-$changed=$false
 $stopped=$false
-$checkedForSwitch=$false
-$created=$false
 $started=$false
 $firewall=@()
+$recovering = $candidate.handoff_present -or $candidate.rollback_id
+$candidateDigest=Read-FileDigest $daemon
+$previousDigest=$null
 $tokenPath = Join-Path $installRoot 'control.token'
 $binPath = '"{0}" --service --config "{1}" --socket tcp://127.0.0.1:17777' -f $daemon, $target
 if ($registered) {
-  if ($registered.StartName -notin @('LocalSystem','NT AUTHORITY\SYSTEM') -or $registered.StartMode -eq 'Disabled' -or
+  if ($registered.StartName -notin @('LocalSystem','NT AUTHORITY\SYSTEM') -or $registered.StartMode -notin @('Auto','Manual') -or
       $registered.PathName -notmatch '^"([^"]+\\znetd\.exe)" --service --config "([^"]+)" --socket tcp://127\.0\.0\.1:17777$') { throw 'Unexpected service registration' }
   $previousDaemon = [IO.Path]::GetFullPath($Matches[1])
   if ($Matches[2] -ne $target -or -not $previousDaemon.StartsWith(($installRoot+'\bin-'),[StringComparison]::OrdinalIgnoreCase)) { throw 'Unrecognized service owner' }
@@ -305,20 +400,292 @@ if ($registered) {
   if ((Split-Path -Leaf $oldBin) -notmatch '^bin-[0-9a-f]{32}$' -or (Split-Path -Parent $oldBin) -ne $installRoot) {
     throw 'Untrusted service executable'
   }
-  $legacy = Test-LegacyDaemon $previousDaemon $oldBin $wasRunning
-  if ($legacy) {
-    if ($candidate.strict) { throw '0.0.38 cannot roll back this binding configuration' }
-    $previous = @{version='0.0.38'}
-    $backup = Join-Path $stage 'legacy.toml'
-    Copy-ProfileFile $target $backup
-    $legacyHash = Read-FileDigest $backup
-  } elseif ($wasRunning) {
-    $old = Read-Status
-    if ($old.pid -ne $registered.ProcessId -or $old.launch_mode -ne 'service') { throw 'Old service PID mismatch' }
-    $previous = Test-Config $previousDaemon $target
-    if ($previous.version -ne $old.version -or $previous.strict -ne $candidate.strict) { throw 'Unsafe rollback version' }
+  if ($RepairOnly) {
+    Open-ProtectedDirectory $oldBin $installAcl -VerifyOnly
+    Assert-RepairJob $registered $previousDaemon
+  }
+  if (!$recovering) {
+    if (Test-Path -LiteralPath $previousDaemon -PathType Leaf) { $previousDigest=Read-FileDigest $previousDaemon }
+    $legacy = Test-LegacyDaemon $previousDaemon $oldBin $wasRunning
+    if ($legacy) {
+      if ($candidate.strict) { throw '0.0.38 cannot roll back this binding configuration' }
+      $previous = @{version='0.0.38'}
+      $backup = Join-Path $stage 'legacy.toml'
+      Copy-ProfileFile $target $backup
+      $legacyHash = Read-FileDigest $backup
+    } elseif ($wasRunning) {
+      $old = Read-Status
+      if ($old.pid -ne $registered.ProcessId -or $old.launch_mode -ne 'service') { throw 'Old service PID mismatch' }
+      $previous = Test-Config $previousDaemon $target
+      if ($previous.version -ne $old.version -or $previous.strict -ne $candidate.strict) { throw 'Unsafe rollback version' }
+    }
   }
 }
+# Resume only the registered bin directory from a protected operation.
+function Restore-Firewall($changes) {
+  foreach ($item in $changes) {
+    $rule=Get-NetFirewallRule -Name $item.Name -ErrorAction SilentlyContinue
+    if (!$rule -and !$item.Previous) { continue }
+    if (!$rule) { throw 'Original firewall rule disappeared. Preserve backup for repair.' }
+    $filter=$rule | Get-NetFirewallApplicationFilter
+    if ($item.Previous -and $filter.Program -eq $item.Previous) { continue }
+    if ($filter.Program -ne $item.Program) { throw 'Firewall ownership changed. Preserve external rule.' }
+    if ($item.Previous) { $filter | Set-NetFirewallApplicationFilter -Program $item.Previous | Out-Null }
+    else { Remove-NetFirewallRule -Name $item.Name }
+  }
+}
+function Test-Committed {
+  & $daemon --service-receipt $target $op | Out-Null
+  if ($LASTEXITCODE -eq 0) { return $true }
+  if ($LASTEXITCODE -ne 1) { throw 'Cannot read commit receipt. Preserve the service and backup.' }
+  return $false
+}
+function Remove-CandidateService {
+  $null=Read-Registration $binPath 0
+  & sc.exe delete ZNetDaemon | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw 'New service cleanup failed' }
+}
+# Shared by normal failures and resumed rollbacks. $registered always means
+# the pre-upgrade registration, including its original running state.
+function Undo-ServiceUpgrade {
+  $live=Get-CimInstance Win32_Service -Filter "Name='ZNetDaemon'" -ErrorAction Stop
+  $replacement=$live -and $live.PathName -ceq $binPath
+  if ($replacement) {
+    Stop-Owned (Read-Registration $binPath $live.ProcessId)
+  } elseif ($registered) {
+    $live=Read-Registration $registered.PathName
+  } elseif ($live) { throw 'Foreign service registration during rollback' }
+  $alreadyRestored=$registered -and !$replacement -and $live.ProcessId
+  if (!$alreadyRestored) {
+    Assert-ControlPortFree
+    & $daemon --rollback-service $target $op
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot confirm rollback ownership or network restoration' }
+  } elseif (!$candidate.rollback_id -or $candidate.handoff_present) {
+    throw 'Unexpected running service during rollback'
+  }
+  $prepared=$false
+  $v1=$false
+  if ($registered) {
+    if ($previousDigest -and (Read-FileDigest $previousDaemon) -ne $previousDigest) { throw 'Backup executable changed' }
+    if ($legacy) { Assert-LegacyProfile }
+    elseif ($wasRunning) {
+      $originalInfo=Test-Config $previousDaemon $target
+      if ($originalInfo.config -ne $candidate.config) { throw 'Profile changed' }
+      $v1=!$originalInfo.service_protocol
+      # A v1 service will accept writes immediately, including on SCM auto-start.
+      if ($v1) { Restore-Firewall $firewall }
+    }
+    if ($replacement) { Set-Program $registered.PathName $binPath }
+  } elseif ($replacement) { Remove-CandidateService }
+  # An unrelated firewall edit must not strand the original service offline.
+  $firewallError=$null
+  if (!$v1) {
+    try { Restore-Firewall $firewall } catch { $firewallError=$_ }
+  }
+  if ($wasRunning) { Start-Verified $previous.version 'upgrade-cancel' ([bool]$alreadyRestored) }
+  if ($firewallError) { throw $firewallError }
+  Save-Stage 'rolled-back'
+  & $daemon --end-rollback $target $op
+  if ($LASTEXITCODE -ne 0) { throw 'Rollback completion not confirmed. Retry repair.' }
+}
+# v0.0.45 wrote service.json and phase, but no switch.json. Build a
+# rollback-only record after checking the old and registered programs.
+function Import-V045Switch {
+  if (!$candidate.handoff_present -or !$registered -or $marker.target -ne '0.0.45' -or
+      !$marker.owner -or $marker.owner -eq 'installer' -or !$marker.version) { throw 'Missing service switch record' }
+  $prior=Get-Content -LiteralPath (Join-Path $stage 'service.json') -Raw | ConvertFrom-Json
+  if ($prior.StartName -ne $registered.StartName -or $registered.StartMode -notin @('Auto','Manual') -or
+      $prior.PathName -notmatch '^"([^"]+\\znetd\.exe)" --service --config "([^"]+)" --socket tcp://127\.0\.0\.1:17777$' -or
+      $Matches[2] -ne $target) { throw 'Unexpected historical registration' }
+  $original=$Matches[1]
+  $folder=Split-Path -Parent $original
+  if ([IO.Path]::GetFullPath($original) -cne $original -or (Split-Path -Parent $folder) -ne $installRoot -or
+      (Split-Path -Leaf $folder) -notmatch '^bin-[0-9a-f]{32}$') { throw 'Invalid historical service path' }
+  $changed=$prior.PathName -cne $registered.PathName
+  $rules=@()
+  foreach ($exe in @($original,$previousDaemon)) {
+    $dir=Split-Path -Parent $exe
+    Open-ProtectedDirectory $dir $installAcl -VerifyOnly
+    if ((Get-Item -LiteralPath $exe -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked service binary' }
+    $info=Test-Config $exe $target
+    $expected=if ($exe -eq $original) { $marker.version } else { $marker.target }
+    if ($info.config -ne $marker.config -or $info.version -ne $expected -or $info.service_protocol) { throw 'Unverified historical service' }
+  }
+  $path=$null
+  if ($changed) {
+    $path=$registered.PathName
+    foreach ($rule in @(@{Name='z-net daemon (znetd)';File='znetd.exe'},
+                        @{Name='z-net EasyTier (easytier-core)';File='easytier-core.exe'})) {
+      $program=Join-Path $oldBin $rule.File
+      foreach ($existing in @(Get-NetFirewallRule -DisplayName $rule.Name -ErrorAction SilentlyContinue)) {
+        if (($existing | Get-NetFirewallApplicationFilter).Program -ne $program) { continue }
+        $previousProgram=if ($existing.Name -ne "z-net-$op-$($rule.File)") { Join-Path $folder $rule.File }
+        $rules+=@{Name=$existing.Name;Program=$program;Previous=$previousProgram}
+      }
+    }
+  }
+  Save-Record 'switch.json' (@{historical=$true;original=$true;wasRunning=$true;path=$path
+    config=$marker.config;version=$marker.target;oldVersion=$marker.version;firewall=$rules
+    oldDigest=(Read-FileDigest $original);digest=(Read-FileDigest $previousDaemon)} | ConvertTo-Json -Depth 4)
+}
+function Stop-InterruptedOriginal($live) {
+  $owner=$null
+  for ($i=0;$i -lt 45;$i++) {
+    $null=Read-Registration $live.PathName $live.ProcessId
+    $listeners=@(Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object {
+      $_.LocalAddress -eq '127.0.0.1' -and $_.LocalPort -eq 17777
+    })
+    if (!$listeners.Count) { throw 'Previous service is unreachable. Stop it normally and retry repair.' }
+    if ($listeners.Count -ne 1 -or $listeners[0].OwningProcess -ne $live.ProcessId) { throw 'Previous listener changed' }
+    $old=Read-Status
+    if (!$old.instance_id -or ($owner -and $old.instance_id -cne $owner) -or $old.pid -ne $live.ProcessId -or
+        $old.config -ne $candidate.config -or $old.version -ne $marker.version -or $old.version -ne $previous.version -or
+        $old.launch_mode -ne 'service' -or $old.state -eq 'restore-failed') { throw 'Previous service changed' }
+    $owner=$old.instance_id
+    if ($old.service_protocol -eq 2) {
+      # A v2 service must report its active handoff even after ten minutes.
+      if ($old.handoff -cne $op -or $old.state -ne 'paused') { throw 'Previous handoff changed' }
+      if ($candidate.rollback_id) {
+        # Only offline recovery may remove the remaining handoff.
+        Stop-Owned (Read-Registration $live.PathName $live.ProcessId)
+        return
+      }
+      & $cli --socket tcp://127.0.0.1:17777 upgrade-cancel $op | Out-Null
+      if ($LASTEXITCODE -ne 0) { throw 'Cannot cancel interrupted transfer' }
+      Save-Stage 'cancelled'
+      throw 'Interrupted transfer cancelled. Original service retained. Retry the upgrade.'
+    }
+    if ($old.service_protocol -or ($old.handoff -cne $op -and
+        ($old.PSObject.Properties.Name -notcontains 'handoff' -or $null -ne $old.handoff -or $candidate.handoff_expired -ne $true))) { throw 'Previous handoff changed' }
+    if ($old.state -eq 'paused' -and $old.auto_takeover -eq $false -and $old.requested -eq $false) {
+      Stop-Owned (Read-Registration $live.PathName $live.ProcessId)
+      return
+    }
+    if (!$i) {
+      & $cli --socket tcp://127.0.0.1:17777 disable-takeover | Out-Null
+      if ($LASTEXITCODE -ne 0) { throw 'Cannot persist recovery pause' }
+    }
+    Start-Sleep -Seconds 1
+  }
+  throw 'Cannot confirm network restoration before rollback'
+}
+function Resume-ServiceUpgrade {
+  $op=$candidate.rollback_id
+  $binding=if ($candidate.rollback_config) { $candidate.rollback_config } else { $candidate.config }
+  if ($candidate.handoff_present) {
+    $marker=Get-Content -LiteralPath "$target.handoff-v1.json" -Raw | ConvertFrom-Json
+    if (($op -and $marker.id -cne $op) -or $marker.mode -ne 'service' -or $marker.config -ne $binding) {
+      throw 'Interrupted handoff owner or profile mismatch'
+    }
+    $op=$marker.id
+  }
+  if ($op -notmatch '^[a-f0-9]{32}$') { throw 'Invalid interrupted operation' }
+  $stage=Join-Path $installRoot ("restore-" + $op)
+  if (!(Test-Path -LiteralPath $stage -PathType Container)) { throw 'Missing protected service backup' }
+  Open-ProtectedDirectory $stage $privateAcl -VerifyOnly
+  if (!(Test-Path -LiteralPath (Join-Path $stage 'switch.json'))) { Import-V045Switch }
+  $phase=[IO.File]::ReadAllText((Join-Path $stage 'phase'))
+  $saved=Get-Content -LiteralPath (Join-Path $stage 'switch.json') -Raw | ConvertFrom-Json
+  if ($candidate.handoff_present -and $saved.version -ne $marker.target) { throw 'Unexpected backup profile or version' }
+  $binPath=$saved.path
+  $live=$registered
+  if ($candidate.stop_requested -and !$StartOnly -and $live.ProcessId) {
+    throw 'A stopped service was reloaded. Stop it before explicitly starting verification.'
+  }
+  $isNew=$live -and $live.PathName -ceq $binPath
+  if ($isNew -and (Read-FileDigest $previousDaemon) -ne $saved.digest) { throw 'Candidate executable changed' }
+  $registered=$null
+  if ($saved.original) {
+    $registered=Get-Content -LiteralPath (Join-Path $stage 'service.json') -Raw | ConvertFrom-Json
+    if (!$live -or $registered.StartName -ne $live.StartName -or $live.StartMode -notin @('Auto','Manual') -or
+        (!$isNew -and $registered.PathName -cne $live.PathName) -or
+        $registered.PathName -notmatch '^"([^"]+\\znetd\.exe)" --service --config "([^"]+)" --socket tcp://127\.0\.0\.1:17777$' -or
+        $Matches[2] -ne $target -or (Split-Path -Parent (Split-Path -Parent $Matches[1])) -ne $installRoot -or
+        (Split-Path -Leaf (Split-Path -Parent $Matches[1])) -notmatch '^bin-[0-9a-f]{32}$') { throw 'Unexpected backup registration' }
+    $previousDaemon=$registered.PathName.Split('"')[1]
+  } elseif ($live -and !$isNew) { throw 'Unexpected service during first installation' }
+  $previousDigest=$saved.oldDigest
+  $previous=@{version=$saved.oldVersion}
+  $legacy=$saved.legacy
+  $legacyHash=$saved.legacyHash
+  $firewall=$saved.firewall
+  $wasRunning=$saved.wasRunning -and !$candidate.stop_requested
+  # Original registration and v1 receipt prove that only the restart/ack
+  # remains. The old process may have already saved a new, valid profile.
+  if ($candidate.rollback_id -and !$candidate.handoff_present -and $candidate.rollback_v1_config -and
+      !$isNew -and $registered -and $saved.wasRunning -and !$legacy) {
+    if ($candidate.rollback_v1_config -cne $saved.config -or
+        (Read-FileDigest $previousDaemon) -ne $previousDigest) { throw 'Unverified restored service' }
+    $info=Test-Config $previousDaemon $target
+    if ($info.service_protocol -or $info.version -ne $previous.version -or !$info.config -or
+        $info.config -cne $candidate.config) { throw 'Restored profile mismatch' }
+    $null=Read-Registration $registered.PathName $live.ProcessId
+    if (!$live.ProcessId) {
+      Assert-ControlPortFree
+      & $daemon --recover-network
+      if ($LASTEXITCODE) { throw 'Pending network restoration' }
+    }
+    $prepared=$false
+    if ($wasRunning -or $live.ProcessId) { Start-Verified $previous.version 'upgrade-cancel' ([bool]$live.ProcessId) }
+    Save-Stage 'rolled-back'
+    & $daemon --end-rollback $target $op
+    if ($LASTEXITCODE) { throw 'Rollback completion not confirmed. Retry repair.' }
+    throw 'Interrupted upgrade rolled back. Retry the upgrade.'
+  }
+  if ($saved.config -ne $binding) { throw 'Unexpected backup profile or version' }
+  $prepared=$true
+  if (!$isNew -and $live.ProcessId -and $candidate.handoff_present) {
+    if ((Read-FileDigest $previousDaemon) -ne $previousDigest) { throw 'Backup executable changed' }
+    Stop-InterruptedOriginal $live
+  }
+  if ($saved.historical -or !$isNew -or $candidate.rollback_id -or $phase -notin @('pending-start','starting') -or $saved.version -ne $candidate.version) {
+    Undo-ServiceUpgrade
+    throw 'Interrupted upgrade rolled back. Retry the upgrade.'
+  }
+  foreach ($name in @('znetd.exe','znet-cli.exe','wintun.dll','easytier-core.exe','easytier-cli.exe','Packet.dll')) {
+    if ((Read-FileDigest (Join-Path $oldBin $name)) -ne (Read-FileDigest (Join-Path $binDir $name))) {
+      throw 'Staged service files differ from this package'
+    }
+  }
+  if (!$live.ProcessId) {
+    if (!$StartOnly -and ($phase -eq 'pending-start' -or $candidate.stop_requested)) { Write-Host 'Files updated. Verification pending start.'; return }
+    Assert-ControlPortFree
+    & $daemon --verify-service $target $op
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot verify previous network restoration' }
+  }
+  try {
+    Start-Verified $candidate.version 'upgrade-finish' ([bool]$live.ProcessId)
+  } catch {
+    if (Test-Committed) { Save-Stage 'verified'; return }
+    Save-Stage 'repair-required'
+    Undo-ServiceUpgrade
+    throw
+  }
+  Save-Stage $script:receiptState
+}
+if ($candidate.service_protocol -ne 2) { throw 'Missing service upgrade protocol' }
+if ($RepairOnly -and (!$registered -or !$recovering)) { throw 'No interrupted service upgrade' }
+if ($recovering) {
+  $scratchBin=$binDir
+  $scratchStage=$stage
+  Resume-ServiceUpgrade
+  Remove-PreflightCopies $binDir $stage
+  $lease.Dispose()
+  return
+}
+if ($StartOnly) {
+  if (!$registered -or $wasRunning) { throw 'Expected a stopped registered service' }
+  $null=Read-Registration $registered.PathName 0
+  Assert-ControlPortFree
+  & $daemon --recover-network
+  if ($LASTEXITCODE -ne 0) { throw 'Pending network restoration' }
+  Start-Service ZNetDaemon -ErrorAction Stop
+  Remove-PreflightCopies $binDir $stage
+  $lease.Dispose()
+  return
+}
+Save-Stage 'preflight'
+Save-Switch
 try {
   if ($legacy -and $wasRunning) {
     Assert-LegacyProfile
@@ -333,9 +700,29 @@ try {
     }
     Assert-LegacyProfile
   } elseif ($wasRunning) {
+    $persist=$old.service_protocol -ne 2 -and $old.auto_takeover
+    if ($persist) {
+      if ($old.config -ne $candidate.config) { throw 'Previous configuration changed' }
+      & $cli --socket tcp://127.0.0.1:17777 disable-takeover | Out-Null
+      if ($LASTEXITCODE -ne 0) { throw 'Cannot persist migration pause' }
+      for ($i=0;$i -lt 45;$i++) {
+        $prior=Read-Status
+        if ($prior.pid -ne $registered.ProcessId -or $prior.launch_mode -ne 'service' -or
+            $prior.state -eq 'restore-failed') { throw 'Previous service identity changed or restoration failed' }
+        if ($prior.state -eq 'paused') { break }
+        Start-Sleep -Seconds 1
+      }
+      if ($prior.state -ne 'paused' -or ($persist -and ($prior.auto_takeover -ne $false -or $prior.requested -ne $false))) {
+        throw 'Persistent pause or network restoration not confirmed'
+      }
+    }
     $prepared=$true
     $accepted = & $cli --socket tcp://127.0.0.1:17777 upgrade-prepare $op service $candidate.version
     if ($LASTEXITCODE -ne 0 -or ($accepted | ConvertFrom-Json).config -ne $candidate.config) { throw 'Cannot prepare upgrade' }
+    if ($old.service_protocol -ne 2) {
+      $snapshot=$accepted | ConvertFrom-Json
+      if ($snapshot.auto_takeover -ne $false -or $snapshot.requested -ne $false) { throw 'Migration pause changed' }
+    }
     for ($i=0;$i -lt 45;$i++) {
       $prior=Read-Status
       if ($prior.pid -ne $registered.ProcessId -or $prior.launch_mode -ne 'service' -or
@@ -364,10 +751,15 @@ try {
     Assert-LegacyProfile
     if ($checked.auto_takeover -ne $candidate.auto_takeover) { throw 'Takeover preference changed' }
   }
-  $checkedForSwitch=$true
+  if ($candidate.service_protocol -eq 2) {
+    $operation = if (!$prepared) { '--stage-service' } else { '--verify-service' }
+    & $daemon $operation $target $op
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot stage paused service handoff' }
+    $prepared=$true
+  }
+  if ($candidate.service_protocol -eq 2) { Save-Switch }
   Save-Stage 'registering'
   if ($registered) {
-    $changed=$true
     Set-Program $binPath $registered.PathName
   } else {
     if ($AutoStart -eq 'Preserve') { $AutoStart='Automatic' }
@@ -380,7 +772,6 @@ try {
       [IO.File]::Move($tokenStage, $tokenPath)
     }
     New-Service -Name ZNetDaemon -BinaryPathName $binPath -DisplayName 'z-net daemon' -StartupType $AutoStart | Out-Null
-    $created=$true
     & sc.exe failure ZNetDaemon reset= 86400 actions= restart/5000/restart/10000/restart/30000 | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Failed to configure service recovery' }
   }
@@ -394,21 +785,33 @@ try {
     foreach ($existing in $priorRules) {
       $filter = $existing | Get-NetFirewallApplicationFilter
       if ($registered -and $filter.Program -eq (Join-Path $oldBin $rule.File)) {
-        $firewall+=@{Name=$existing.Name;Previous=$filter.Program}
+        $firewall+=@{Name=$existing.Name;Previous=$filter.Program;Program=$program}
+        if ($candidate.service_protocol -eq 2) { Save-Switch }
         $filter | Set-NetFirewallApplicationFilter -Program $program | Out-Null
         $updated=$true
       }
     }
     if (!$updated) {
       $unique = "z-net-$op-$($rule.File)"
+      $firewall+=@{Name=$unique;Previous=$null;Program=$program}
+      if ($candidate.service_protocol -eq 2) { Save-Switch }
       New-NetFirewallRule -Name $unique -DisplayName $rule.Name -Direction Inbound -Action Allow -Program $program -Profile Any | Out-Null
-      $firewall+=@{Name=$unique;Previous=$null}
     }
   }
-  Save-Stage 'starting'
-  $started=$true
-  Start-Verified $candidate.version 'upgrade-finish'
+  if ($candidate.service_protocol -eq 2) {
+    Save-Switch
+  }
+  if ($registered -and !$wasRunning -and $candidate.service_protocol -eq 2) {
+    $script:receiptState='pending-start'
+  } else {
+    Save-Stage 'starting'
+    $started=$true
+    Start-Verified $candidate.version 'upgrade-finish'
+  }
 } catch {
+  if ($candidate.service_protocol -eq 2 -and $started) {
+    if (Test-Committed) { Save-Stage 'verified'; return }
+  }
   # A failed stage write must not prevent rollback of a stopped service.
   try { Save-Stage 'repair-required' } catch { Write-Warning "Could not record failure in $stage" }
   if (!$stopped -and $legacyPaused) {
@@ -426,43 +829,14 @@ try {
     Save-Stage 'rolled-back'
   }
   if (!$stopped -and $prepared) { & $cli --socket tcp://127.0.0.1:17777 upgrade-cancel $op | Out-Null }
-  if ($started) {
-    Stop-Owned (Read-Registration $binPath)
-    Assert-ControlPortFree
-    & $daemon --recover-network
-    if ($LASTEXITCODE -ne 0) { throw 'Network recovery failed. Keep backups and repair before switching.' }
-  }
-  foreach ($item in $firewall) {
-    if ($item.Previous) { Get-NetFirewallRule -Name $item.Name | Get-NetFirewallApplicationFilter | Set-NetFirewallApplicationFilter -Program $item.Previous | Out-Null }
-    else { Remove-NetFirewallRule -Name $item.Name }
-  }
-  if ($changed -or ($checkedForSwitch -and $wasRunning)) {
-    if ($legacy) {
-      Assert-LegacyProfile
-    } elseif ($wasRunning) {
-      $rollback = Test-Config $previousDaemon $target
-      if ($rollback.config -ne $candidate.config) { throw 'Profile changed, repair required' }
-    }
-    if ($changed) {
-      # CIM may reject Change without updating the original registration.
-      $current = Get-CimInstance Win32_Service -Filter "Name='ZNetDaemon'" -ErrorAction Stop
-      if ($current.PathName -cne $registered.PathName) {
-        Set-Program $registered.PathName $binPath
-      } else {
-        $null = Read-Registration $registered.PathName 0
-      }
-    }
-    if ($wasRunning) { Start-Verified $previous.version 'upgrade-cancel' }
-    Save-Stage 'rolled-back'
-  }
-  if ($created) {
-    $null = Read-Registration $binPath 0
-    & sc.exe delete ZNetDaemon | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'New service cleanup failed' }
+  if ($candidate.service_protocol -eq 2 -and $stopped -and $prepared) {
+    Undo-ServiceUpgrade
+    throw
   }
   throw
 }
 # Acknowledgement closes the handoff. A logging failure after this point
 # cannot safely be treated as a failed service replacement.
 Save-Stage $script:receiptState
+if ($lease) { $lease.Dispose() }
 Write-Host "ZNetDaemon $($candidate.version) $script:receiptState. Retained backup: $stage"

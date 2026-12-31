@@ -1,7 +1,19 @@
 #Requires -RunAsAdministrator
-<# Remove the SYSTEM daemon. C:\ProgramData\z-net\znet.toml is preserved. #>
+<# Remove the SYSTEM daemon. Preserve the system profile and recovery backups. #>
+param([string]$DistDir = $PSScriptRoot)
 $ErrorActionPreference = 'Stop'
-$installRoot = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'z-net'
+$programFiles = if ($env:ProgramW6432) { $env:ProgramW6432 } else { [Environment]::GetFolderPath('ProgramFiles') }
+$installRoot = Join-Path $programFiles 'z-net'
+# Scope the exclusive handle to this script even when run from a persistent shell.
+$tool = Join-Path $DistDir 'znetd.exe'
+$lease = [IO.File]::Open((Join-Path $installRoot 'service.lock'),'OpenOrCreate','ReadWrite','None')
+try {
+$profilePath = Join-Path $installRoot 'config\znet.toml'
+$operation = 'idle'
+if ((Test-Path -LiteralPath "$profilePath.handoff-v1.json") -or (Test-Path -LiteralPath "$profilePath.service-upgrade.json")) {
+  $operation = & $tool --record-service-stop $profilePath
+  if ($LASTEXITCODE -ne 0 -or $operation -notin @('pending','idle')) { throw 'Cannot record service stop' }
+}
 $registered = Get-CimInstance Win32_Service -Filter "Name='ZNetDaemon'" -ErrorAction Stop
 $service = if ($registered) { Get-Service -Name ZNetDaemon -ErrorAction Stop }
 if ($service) {
@@ -26,9 +38,14 @@ if ($service) {
 $remaining = Get-Process -Name @('znetd','easytier-core') -ErrorAction SilentlyContinue |
   Where-Object { $_.Path -and $_.Path.StartsWith(($installRoot + '\'), [StringComparison]::OrdinalIgnoreCase) }
 if ($remaining) { throw "z-net managed process still running: $($remaining.Id -join ',')" }
+if ($operation -eq 'pending') {
+  & $tool --retire-service $profilePath
+  if ($LASTEXITCODE -ne 0) { throw 'Cannot retire service upgrade. Registration and backup preserved.' }
+}
 if (-not $service) { exit 0 }
 & sc.exe delete ZNetDaemon | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'Failed to remove service' }
 Remove-NetFirewallRule -DisplayName 'z-net daemon (znetd)' -ErrorAction SilentlyContinue
 Remove-NetFirewallRule -DisplayName 'z-net EasyTier (easytier-core)' -ErrorAction SilentlyContinue
 Write-Host 'ZNetDaemon removed; configuration preserved.'
+} finally { $lease.Dispose() }

@@ -3,6 +3,17 @@
 set -euo pipefail
 if [[ $EUID -ne 0 ]]; then echo 'Run with sudo.' >&2; exit 1; fi
 plist=/Library/LaunchDaemons/com.znet.daemon.plist
+tool="${1:-$(dirname "$0")/znetd}"
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+lock=/usr/local/libexec/.znet-install.lock
+/usr/bin/shlock -p "$$" -f "$lock" || { echo '另一个后台维护操作仍在运行' >&2; exit 1; }
+trap 'rm -f "$lock"' EXIT
+profile='/Library/Application Support/z-net/znet.toml'
+operation=idle
+if [[ -e "$profile.handoff-v1.json" || -e "$profile.service-upgrade.json" ]]; then
+  operation=$("$tool" --record-service-stop "$profile")
+  [[ "$operation" == pending || "$operation" == idle ]] || exit 1
+fi
 # Only the root helper installed by z-net is in scope. A missing launchd
 # label alone cannot prove that an earlier generation has stopped.
 managed_pids() {
@@ -46,5 +57,6 @@ if [[ -n "$live$core" ]] || helper_loaded; then
   echo "z-net shutdown incomplete (daemon: $live, core: $core); refusing to replace the helper" >&2
   exit 1
 fi
+if [[ "$operation" == pending ]]; then "$tool" --retire-service "$profile"; fi
 rm -f "$plist"
 echo 'z-net helper removed; configuration preserved.'

@@ -35,6 +35,7 @@ const NETWORK_MONITOR_INTERVAL: Duration = Duration::from_secs(1);
 #[derive(Default)]
 struct NotifyRecovery {
     owner: std::sync::Weak<DaemonState>,
+    trial: std::sync::Mutex<Option<(Option<PhysicalEndpoint>, tokio::time::Instant)>>,
     wake_pending: AtomicBool,
     interface_changed: AtomicBool,
     network_generation: Arc<AtomicU64>,
@@ -44,6 +45,26 @@ struct NotifyRecovery {
 }
 
 impl NotifyRecovery {
+    // A route reapply on the same link must not renew the verification budget.
+    fn trial_start(
+        &self,
+        physical: &Option<PhysicalEndpoint>,
+        now: tokio::time::Instant,
+    ) -> tokio::time::Instant {
+        let mut current = self.trial.lock().unwrap();
+        if let Some((previous, start)) = current.as_ref() {
+            let key = |ep: &PhysicalEndpoint| (ep.name.clone(), ep.index, ep.gateway);
+            if previous.as_ref().map(key) == physical.as_ref().map(key) {
+                return *start;
+            }
+        }
+        *current = Some((physical.clone(), now));
+        now
+    }
+    fn reset_trial(&self) {
+        *self.trial.lock().unwrap() = None;
+    }
+
     fn invalidate_dns(&self) {
         self.network_generation.fetch_add(1, Ordering::AcqRel);
         self.dns_invalidate.notify_one();
@@ -129,6 +150,7 @@ enum RecoveryOutcome {
         interface_changed: bool,
     },
     Checked {
+        problem: Option<String>,
         reapply: bool,
         reset_default: bool,
         physical_refreshed: bool,
@@ -181,7 +203,7 @@ pub(super) trait PlatformBackend: Send + Sync {
     /// 平台标识（用于日志前缀）。
     fn label(&self) -> &'static str;
 
-    /// 守护进程启动初始化：清理上次异常退出残留的 DNS/NRPT，并可选打开常驻 TUN 读通道。
+    /// 接管前检查设备，按需打开常驻 TUN 读通道。
     fn prepare_startup(&self, state: &DaemonState) -> Result<Option<PacketReceiver>, String>;
 
     /// Replace a stopped persistent reader before the next takeover.
@@ -258,12 +280,13 @@ pub(super) async fn real_mode(
     server: BoundControlServer,
     overlay_reprobe_notify: Arc<Notify>,
 ) -> Result<(), String> {
-    let mut persistent_rx = if state.restore_error().is_none() {
-        backend.prepare_startup(&state)?
-    } else {
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let mut persistent_rx = backend.prepare_startup(&state)?;
+    #[cfg(any(windows, target_os = "macos"))]
+    let mut persistent_rx = None;
+    if state.restore_error().is_some() {
         state.set_phase(Phase::RestoreFailed);
-        None
-    };
+    }
     let recovery = Arc::new(NotifyRecovery {
         owner: Arc::downgrade(&state),
         overlay_reprobe_notify,
@@ -425,6 +448,25 @@ async fn takeover_cycle(
         recovery,
     )
     .await;
+    if result.is_err()
+        || !state.takeover_requested()
+        || state.waiting_network()
+        || state.phase() == Phase::Stopping
+    {
+        recovery.reset_trial();
+    }
+    if result.is_ok()
+        && (!state.takeover_requested()
+            || state.waiting_network()
+            || state.phase() == Phase::Stopping)
+    {
+        if let Err(err) = state.end_network_trial() {
+            logging::warn(
+                "takeover",
+                format!("cannot clear pending verification: {err}"),
+            );
+        }
+    }
     if state.phase() == Phase::Starting && state.restore_error().is_none() {
         state.set_phase(Phase::Paused);
     }
@@ -433,11 +475,10 @@ async fn takeover_cycle(
             "takeover",
             format!("{} takeover failed: {err}", backend.label()),
         );
-        if state.restore_error().is_none() {
-            state.pause_takeover();
+        if let Err(save) = state.fail_network_trial(err) {
+            logging::error("takeover", format!("cannot persist fault pause: {save}"));
         }
         state.set_takeover_active(false);
-        state.set_takeover_error(Some(err.clone()));
         if persistent_rx.is_none() {
             state.clear_tun();
         }
@@ -494,12 +535,25 @@ async fn run_takeover_cycle(
     if !state.takeover_requested() || state.phase() == Phase::Stopping {
         return Ok(());
     }
+    state.begin_network_trial().map_err(|e| e.to_string())?;
+    let trial_started = recovery.trial_start(&physical, tokio::time::Instant::now());
+    if matches!(state.launch_mode, "service" | "standalone")
+        && trial_started.elapsed() >= Duration::from_secs(15)
+    {
+        return Err("同一物理出口反复重建，接管核验超时（15 秒）".into());
+    }
+    let initialize = cfg!(any(windows, target_os = "macos")) && persistent_rx.is_none();
     let reader_backend = Arc::clone(&backend);
     let reader_state = Arc::clone(&state);
-    if let Some(rx) =
-        tokio::task::spawn_blocking(move || reader_backend.refresh_persistent_reader(&reader_state))
-            .await
-            .map_err(|err| format!("TUN reader setup failed: {err}"))??
+    if let Some(rx) = tokio::task::spawn_blocking(move || {
+        if initialize {
+            reader_backend.prepare_startup(&reader_state)
+        } else {
+            reader_backend.refresh_persistent_reader(&reader_state)
+        }
+    })
+    .await
+    .map_err(|err| format!("TUN reader setup failed: {err}"))??
     {
         *persistent_rx = Some(rx);
     }
@@ -553,6 +607,11 @@ async fn run_takeover_cycle(
     let mut recovery_jobs = JoinSet::new();
     let health_stop = Arc::new(AtomicBool::new(false));
     let cycle = match cycle_rx.as_mut().or(persistent_rx.as_mut()) {
+        _ if matches!(state.launch_mode, "service" | "standalone")
+            && trial_started.elapsed() >= Duration::from_secs(15) =>
+        {
+            Err("接管初始化超时（15 秒）".into())
+        }
         Some(rx) => {
             data_loop(
                 backend,
@@ -565,6 +624,7 @@ async fn run_takeover_cycle(
                 writer,
                 rx,
                 active_physical,
+                trial_started,
                 &mut recovery_jobs,
                 health_stop.clone(),
                 recovery,
@@ -574,6 +634,16 @@ async fn run_takeover_cycle(
         None => Err("platform backend provided no TUN packet receiver".into()),
     };
 
+    // Persist before draining blocking jobs or touching routes. A crash in
+    // restoration must not restart a previously verified but now broken link.
+    if let Err(reason) = &cycle {
+        if let Err(e) = state.fail_network_trial(reason) {
+            logging::error(
+                "takeover",
+                format!("cannot persist fault before restore: {e}"),
+            );
+        }
+    }
     health_stop.store(true, Ordering::Release);
     if state.phase() != Phase::Stopping {
         state.set_phase(Phase::Restoring);
@@ -618,6 +688,7 @@ async fn data_loop(
     writer: Arc<dyn PacketWriter>,
     rx: &mut PacketReceiver,
     initial_physical: Option<PhysicalEndpoint>,
+    trial_started: tokio::time::Instant,
     recovery_jobs: &mut JoinSet<RecoveryOutcome>,
     health_stop: Arc<AtomicBool>,
     recovery: &NotifyRecovery,
@@ -650,6 +721,9 @@ async fn data_loop(
     let mut publish_network_observer = false;
     let mut tick = tokio::time::interval(Duration::from_millis(10));
 
+    let mut last_verified = trial_started;
+    let mut last_retry = last_verified;
+    let mut problem = None;
     let recovery_interval = config.daemon.recovery_poll().max(Duration::from_secs(2));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let shutdown = shutdown_signal();
@@ -818,6 +892,11 @@ async fn data_loop(
                     if let Some(probe) = probe {
                         observer.record(Observation::Health { scope, probe });
                     }
+                    let problem = match &health {
+                        HealthCheck::Mismatch(msg) | HealthCheck::Unverified(msg) => Some(msg.clone()),
+                        HealthCheck::RepairNeeded => Some("路由修复尚未完成".to_string()),
+                        _ => None,
+                    };
                     let (reapply, endpoint) = match health {
                         HealthCheck::Healthy | HealthCheck::RepairNeeded => (false, None),
                         HealthCheck::Mismatch(msg) | HealthCheck::Unverified(msg) => {
@@ -850,6 +929,7 @@ async fn data_loop(
                     if !valid() { return superseded; }
                     state.set_network_verified(verified);
                     RecoveryOutcome::Checked {
+                        problem,
                         reapply,
                         reset_default: is_wake || link_changed,
                         physical_refreshed: physical_refreshed || interface_changed,
@@ -867,7 +947,10 @@ async fn data_loop(
                         if interface_changed { recovery.interface_changed.store(true, Ordering::Release); }
                         recovery.recovery_notify.notify_one();
                     }
-                    Some(Ok(RecoveryOutcome::Checked { reapply, reset_default, physical_refreshed })) => {
+                    Some(Ok(RecoveryOutcome::Checked { problem: cause, reapply, reset_default, physical_refreshed })) => {
+                        problem = cause;
+                        state.complete_network_trial().map_err(|e|e.to_string())?;
+                        if state.network_verified() { recovery.reset_trial(); }
                         if physical_refreshed {
                             recovery.invalidate_dns();
                         }
@@ -907,6 +990,26 @@ async fn data_loop(
                     routed_udp.clear();
                     direct_dns_udp.clear();
                     return Ok(());
+                }
+                if matches!(state.launch_mode, "service" | "standalone") {
+                    if os_transport.bound_route_unreachable() {
+                        let probe = backend.clone();
+                        let current = tokio::task::spawn_blocking(move || probe.probe_physical()).await
+                            .map_err(|e|e.to_string())?;
+                        if current.is_none() || current != *tracked_physical.read().unwrap() {
+                            // Link loss / change: restore, then re-probe without dropping intent.
+                            return Ok(());
+                        }
+                        return Err("物理出口绑定后访问多个网段均无可用路由，请检查默认网关".into());
+                    }
+                    if state.network_verified() {
+                        last_verified = tokio::time::Instant::now();
+                    } else if last_verified.elapsed() >= Duration::from_secs(15) {
+                        return Err(format!("接管核验超时（15 秒）：{}",problem.as_deref().unwrap_or("未确认物理出口、路由或 DNS")));
+                    } else if last_retry.elapsed() >= Duration::from_secs(2) && recovery_jobs.is_empty() {
+                        last_retry = tokio::time::Instant::now();
+                        recovery.recovery_notify.notify_one();
+                    }
                 }
                 let now = znet_daemon::pipeline::now_millis();
                 for packet in tcp.pump(now).await.map_err(|err| err.to_string())? {
@@ -1005,6 +1108,30 @@ async fn data_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repeated_reapply_shares_budget_until_verified_or_link_changes() {
+        let recovery = NotifyRecovery::default();
+        let now = tokio::time::Instant::now();
+        let mut link = Some(PhysicalEndpoint {
+            name: "en0".into(),
+            index: None,
+            service: None,
+            address: None,
+            gateway: None,
+            dns_upstreams: vec![],
+        });
+        assert_eq!(recovery.trial_start(&link, now), now);
+        let later = now + Duration::from_secs(16);
+        assert_eq!(recovery.trial_start(&link, later), now);
+        link.as_mut().unwrap().name = "en8".into();
+        assert_eq!(recovery.trial_start(&link, later), later);
+        recovery.reset_trial();
+        assert_eq!(
+            recovery.trial_start(&link, later + Duration::from_secs(1)),
+            later + Duration::from_secs(1)
+        );
+    }
+
     use std::sync::{atomic::AtomicUsize, Mutex};
     use znet_daemon::conns::{ConnectionRecord, RecordingDnsPurge};
     use znet_platform::{InterfaceKind, MockNetworkMonitor, NetworkEvent};
@@ -1023,7 +1150,7 @@ mod tests {
         }
 
         fn prepare_startup(&self, _state: &DaemonState) -> Result<Option<PacketReceiver>, String> {
-            unreachable!()
+            Ok(None)
         }
 
         fn probe_physical(&self) -> Option<PhysicalEndpoint> {

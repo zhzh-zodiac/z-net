@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -111,7 +112,9 @@ void main() {
     expect(script, contains('ProgramW6432'));
     expect(script, contains('New-NetFirewallRule'));
     expect(script, contains(r'[IO.File]::Move($tokenStage, $tokenPath)'));
-    expect(script, isNot(contains('File]::Replace')));
+    // Only private operation metadata uses Replace, never the service token.
+    expect(script, isNot(contains(r'File]::Replace($token')));
+    expect(script, contains(r'File]::Replace("$file.new",$file,'));
     expect(
       script,
       contains(r'Set-Acl -LiteralPath $path -AclObject $security'),
@@ -179,13 +182,18 @@ void main() {
         script.indexOf('migrate_profile() {'),
         script.indexOf(r'if [[ ! -f "$target_cfg"'),
       );
-      Future<ProcessResult> migrate() => Process.run('/bin/bash', [
+      Future<ProcessResult> migrate({
+        bool cut = false,
+      }) => Process.run('/bin/bash', [
         '-c',
-        'set -eu\nstage="\$3/stage"\n$copy\nmigrate_profile "\$1" "\$2" "\$3/dest"',
+        'set -eu\nstage="\$3/stage"\ncut=\$4\n$copy\n'
+            r'mv() { command mv "$@" || exit 1; if [[ "$cut" == cut && "$1" == */subscriptions ]]; then exit 91; fi; }'
+            '\nmigrate_profile "\$1" "\$2" "\$3/dest"',
         'migrate',
         source.path,
         target.path,
         temp.path,
+        cut ? 'cut' : 'retry',
       ]);
       await Directory('${temp.path}/dest').create();
       expect((await migrate()).exitCode, 0);
@@ -197,6 +205,36 @@ void main() {
       expect(await target.exists(), isFalse);
       await bad.delete();
       await File('${cache.path}/public.json').writeAsString('{"version":1}');
+      // v0.0.45 could leave only the final cache, without .pending-import.
+      final orphan = File('${temp.path}/dest/subscriptions/public.json');
+      await orphan.parent.create();
+      await orphan.writeAsString('foreign');
+      expect((await migrate()).exitCode, isNot(0));
+      expect(await orphan.readAsString(), 'foreign');
+      expect(
+        await Directory('${temp.path}/dest/.pending-import').exists(),
+        isFalse,
+      );
+      await orphan.writeAsString('{"version":1}');
+      final link = await Link(
+        '${orphan.parent.path}/extra',
+      ).create(source.path);
+      expect((await migrate()).exitCode, isNot(0));
+      await link.delete();
+      expect((await migrate()).exitCode, 0);
+      expect(await target.readAsString(), 'auto_takeover = false');
+      expect(await orphan.readAsString(), '{"version":1}');
+      await target.delete();
+      await orphan.parent.delete(recursive: true);
+      expect((await migrate(cut: true)).exitCode, 91);
+      expect(await target.exists(), isFalse);
+      await source.writeAsString('auto_takeover = true');
+      final imported = File('${temp.path}/dest/subscriptions/public.json');
+      await imported.writeAsString('foreign');
+      expect((await migrate()).exitCode, isNot(0));
+      expect(await target.exists(), isFalse);
+      expect(await imported.readAsString(), 'foreign');
+      await imported.writeAsString('{"version":1}');
       final result = await migrate();
       expect(result.exitCode, 0, reason: result.stderr.toString());
       expect(await target.readAsString(), 'auto_takeover = false');
@@ -261,6 +299,60 @@ void main() {
     expect(script, isNot(contains("'config'")));
     expect(script, isNot(contains(r'Remove-Item -LiteralPath $installRoot')));
   });
+
+  test(
+    'stop and uninstall serialize with install and retire before deletion',
+    () {
+      for (final windows in [false, true]) {
+        final stop = windows
+            ? DaemonLauncher.windowsServiceStopScript()
+            : DaemonLauncher.macosHelperStopScript();
+        final uninstall = windows
+            ? DaemonLauncher.windowsServiceUninstallScript()
+            : DaemonLauncher.macosHelperUninstallScript();
+        final filename = windows ? 'windows-service.ps1' : 'macos-helper.sh';
+        final standalone = File(
+          '../../scripts/uninstall-$filename',
+        ).readAsStringSync();
+        expect(stop, isNot(contains('--retire-service')));
+        for (final script in [stop, uninstall, standalone]) {
+          final lock = script.indexOf(
+            windows ? 'service.lock' : '.znet-install.lock',
+          );
+          final record = script.indexOf('--record-service-stop');
+          final shutdown = script.indexOf(
+            windows ? r'$registered =' : 'old_pids=',
+          );
+          expect(lock, greaterThanOrEqualTo(0));
+          expect(record, greaterThan(lock));
+          expect(shutdown, greaterThan(record));
+          if (script == stop) continue;
+          final retire = script.indexOf('--retire-service');
+          expect(
+            retire,
+            greaterThan(
+              script.indexOf(
+                windows
+                    ? 'managed process still running'
+                    : 'shutdown incomplete',
+              ),
+            ),
+          );
+          expect(
+            script.indexOf(
+              windows
+                  ? (script == standalone
+                        ? 'sc.exe delete'
+                        : "Invoke-Sc @('delete'")
+                  : 'rm -f ',
+              retire,
+            ),
+            greaterThan(retire),
+          );
+        }
+      }
+    },
+  );
 
   test('standalone installers keep the same shutdown checks as the app', () {
     String read(String name) =>
@@ -353,9 +445,11 @@ void main() {
         'orphan',
         'clean',
       ]) {
-        final mock = stop
+        final body = stop
+            .substring(stop.indexOf('# Only the root'))
             .replaceAll('/bin/ps ', 'test_ps ')
             .replaceAll('/usr/bin/awk ', 'awk ');
+        final mock = 'set -euo pipefail\n$body';
         final result = await Process.run(
           '/bin/bash',
           [
@@ -394,7 +488,7 @@ sleep() { :; }
       contains('rm -f /Library/LaunchDaemons/com.znet.daemon.plist'),
     );
     expect(script, contains('rm -rf /usr/local/libexec/znet'));
-    expect(script, isNot(contains('Application Support')));
+    expect(script, isNot(contains('rm -rf /Library/Application Support')));
   });
 
   test(
@@ -724,7 +818,7 @@ esac
       expect(shutdown, isNot(contains('/bin/launchctl')));
       final recovery = source.substring(
         source.indexOf('recover_service() {'),
-        source.indexOf('trap recover_service ERR'),
+        source.indexOf(r'repair_bin="$stage/new/znetd"'),
       );
       for (final mode in ['clean', 'unresolved', 'external']) {
         final root = await Directory.systemTemp.createTemp(
@@ -737,18 +831,22 @@ esac
             '-c',
             r'''
 set -Eeuo pipefail
-stage=stage
+stage="$PWD/stage"
 helper_dir=helper
 helper=helper/znetd
 plist=service.plist
-prepared=0 stopped=1 new_started=1 moved=0 loaded=0 verified_network=1
+prepared=1 stopped=1 loaded=0 verified_network=1
+op=demo target_cfg=profile repair_bin="$stage/repair"
 mkdir stage helper
 echo expected > stage/service.plist
 cp stage/service.plist service.plist
 if [[ $1 == external ]]; then echo another > service.plist; fi
 echo unchanged > profile
-printf '%s\n' '#!/bin/bash' 'echo "$1" >> events' '[[ "$test_mode" != unresolved ]]' > "$helper"
+printf '%s\n' '#!/bin/bash' 'echo "$1" >> events' > "$helper"
 chmod +x "$helper"
+(cd helper && /usr/bin/shasum -a 256 znetd) > stage/candidate.sha
+printf '%s\n' '#!/bin/bash' 'if [[ $1 == --service-receipt ]]; then exit 1; fi' 'echo "$1" >> events' '[[ "$test_mode" != unresolved ]]' > "$repair_bin"
+chmod +x "$repair_bin"
 job=1
 : > events
 managed_pids() { :; }
@@ -769,11 +867,15 @@ write_phase() { echo "$1" > phase; }
         expect(await read('profile'), 'unchanged\n');
         expect(
           await read('events'),
-          mode == 'external' ? '' : 'stopped\n--recover-network\n',
+          mode == 'external'
+              ? ''
+              : mode == 'clean'
+              ? 'stopped\n--rollback-service\n--end-rollback\n'
+              : 'stopped\n--rollback-service\n',
         );
         expect(
           await read('phase'),
-          mode == 'clean' ? 'first-install-stopped\n' : 'repair-required\n',
+          mode == 'clean' ? 'rolled-back\n' : 'repair-required\n',
         );
         expect(
           await File('${root.path}/helper/znetd').exists(),
@@ -781,7 +883,7 @@ write_phase() { echo "$1" > phase; }
         );
         expect(
           await File('${root.path}/service.plist').exists(),
-          mode == 'external',
+          mode != 'clean',
         );
         if (mode == 'external') {
           expect(await read('service.plist'), 'another\n');
@@ -827,7 +929,7 @@ write_phase() { echo "$1" > phase; }
         .replaceAll(r'/bin/launchctl bootstrap system "$plist"', 'bootstrap');
     expect(trap, isNot(contains('launchctl')));
     const setup =
-        'set -eu\nauto_start=manual\nsame_plist() { :; }\n'
+        'set -eu\nauto_start=manual\nmanual_marker=\$(mktemp)\nsame_plist() { :; }\n'
         'allow() { :; }\nbootstrap() { :; }\n';
     final preflight = await Process.run('/bin/bash', [
       '-c',
@@ -945,15 +1047,16 @@ write_phase() { echo "$1" > phase; }
             client,
             timeout: Duration.zero,
           ),
-          state != 1 && state != 1060,
+          state != 1060,
         );
+        expect(launcher.serviceStopped, state == 1);
         expect(client.calls, 0);
       }
     },
   );
 
   test(
-    'localized Windows service output confirms stopped before launching another daemon',
+    'localized Windows service output reserves endpoint even when stopped',
     () async {
       for (final state in ['1', '3', '4', 'unknown']) {
         final launcher = DaemonLauncher(
@@ -975,7 +1078,8 @@ write_phase() { echo "$1" > phase; }
         if (state == 'unknown') {
           await expectLater(result, throwsA(isA<DaemonException>()));
         } else {
-          expect(await result, state != '1');
+          expect(await result, isTrue);
+          expect(launcher.serviceStopped, state == '1');
         }
       }
     },
@@ -1014,6 +1118,7 @@ write_phase() { echo "$1" > phase; }
         Object before, {
         int job = 1060,
         String state = '1',
+        String? after,
         bool allow = false,
         int port = 17777,
         bool custom = false,
@@ -1030,10 +1135,19 @@ write_phase() { echo "$1" > phase; }
           commandRunner: (command, args) async {
             if (command.endsWith('sc.exe')) {
               expect(args, ['query', 'ZNetDaemon']);
-              return ProcessResult(1, job, 'STATE : $state', '');
+              final observed = elevated ? after ?? state : state;
+              return ProcessResult(1, job, 'STATE : $observed', '');
             }
             expect(command, endsWith('powershell.exe'));
             expect(args.last, contains('RunAs'));
+            final encoded = RegExp(
+              "FromBase64String\\('([^']+)'",
+            ).firstMatch(args.last)![1]!;
+            final body = utf8.decode(base64Decode(encoded));
+            expect(
+              body.contains(' -RepairOnly'),
+              job == 0 && state == '4' && before is Exception,
+            );
             elevated = true;
             return ProcessResult(1, 0, '', '');
           },
@@ -1044,6 +1158,10 @@ write_phase() { echo "$1" > phase; }
         );
         if (allow) {
           expect(await attempt, isTrue);
+          expect(
+            app.verificationPendingStart,
+            job == 0 && (after ?? state) == '1',
+          );
         } else {
           await expectLater(
             attempt,
@@ -1057,7 +1175,16 @@ write_phase() { echo "$1" > phase; }
       await check({'launch_mode': 'service'}, allow: true);
       await check(refused, allow: true);
       await check(refused, job: 0, allow: true);
-      for (final state in ['2', '3', '4', '5', '6', '7']) {
+      await check(refused, job: 0, allow: true, after: '4');
+      await check(old, job: 0, allow: true, state: '4', after: '1');
+      await check(refused, job: 0, state: '4', allow: true);
+      await check(TimeoutException('silent'), job: 0, state: '4', allow: true);
+      await check(
+        const DaemonException('authentication failed'),
+        job: 0,
+        state: '4',
+      );
+      for (final state in ['2', '3', '5', '6', '7']) {
         await check(refused, job: 0, state: state);
       }
       await check(refused, job: 5);
@@ -1134,6 +1261,10 @@ write_phase() { echo "$1" > phase; }
             if (cmd == '/usr/bin/id') return ProcessResult(1, 0, '501', '');
             expect(cmd, '/usr/bin/osascript');
             expect(args.last, contains('--print-service-installer'));
+            expect(
+              args.last.contains('install repair'),
+              job == 0 && before is Exception,
+            );
             return ProcessResult(1, 0, '', '');
           },
         );
@@ -1143,7 +1274,7 @@ write_phase() { echo "$1" > phase; }
           expect(await attempt, isTrue);
           expect(client.path, socket);
           expect(calls.last, '/usr/bin/osascript');
-          expect(calls.contains('/bin/launchctl'), before is SocketException);
+          expect(calls.contains('/bin/launchctl'), before is Exception);
         } else {
           await expectLater(
             attempt,
@@ -1157,7 +1288,10 @@ write_phase() { echo "$1" > phase; }
       await check(refused, allow: true);
       await check(missing, allow: true);
       await check({'launch_mode': 'service'}, allow: true);
-      await check(refused, job: 0);
+      await check(refused, job: 0, allow: true);
+      await check(missing, job: 0, allow: true);
+      await check(TimeoutException('silent'), job: 0, allow: true);
+      await check(const DaemonException('authentication failed'), job: 0);
       await check(refused, job: 5);
       await check(refused, endpoint: '/tmp/other.sock');
       await check(
@@ -1208,14 +1342,15 @@ write_phase() { echo "$1" > phase; }
       );
       final client = _ProbeClient();
       final app = launcher();
-      expect(await app.waitForServiceReadyIfExpected(client), false);
+      expect(await app.waitForServiceReadyIfExpected(client), true);
+      expect(app.serviceStopped, isTrue);
       loaded = true;
       expect(
         await launcher(custom: true).waitForServiceReadyIfExpected(client),
         false,
       );
       expect(queries, 1);
-      expect(client.path, 'initial');
+      expect(client.path, DaemonLauncher.macosHelperSocket);
       expect(
         await app.waitForServiceReadyIfExpected(client, timeout: Duration.zero),
         true,

@@ -306,7 +306,7 @@ impl PlatformBackend for WindowsBackend {
             .read()
             .unwrap_or_else(|e| e.into_inner())
         else {
-            return HealthCheck::Healthy;
+            return HealthCheck::Unverified("Wintun 接口索引不可用".into());
         };
         match restore::inspect(wintun_index, stop) {
             Ok(missing) if missing.is_empty() => HealthCheck::Healthy,

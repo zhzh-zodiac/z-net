@@ -22,10 +22,10 @@ use znet_daemon::config::ZnetConfig;
 use znet_daemon::logging;
 use znet_daemon::state::DaemonState;
 use znet_platform::macos::{
-    check_missing_takeover_routes, dns::cleanup_stale_fake_dns_for, has_ifscope_default_route,
-    macos_gateway_bypass_pair, macos_ifscope_default_pair, parse_netstat_ipv4_prefixes,
-    probe_default_gateway, resolve_dns_service, snapshot_service_dns, utun_address_pair, DnsPlan,
-    RoutePlan, RouteSpec, TakeoverPlan, TunDevice,
+    check_missing_takeover_routes, dns::cleanup_stale_fake_dns_for, macos_gateway_bypass_pair,
+    macos_ifscope_default_pair, parse_netstat_ipv4_prefixes, probe_default_gateway,
+    resolve_dns_service, snapshot_service_dns, utun_address_pair, DnsPlan, RoutePlan, RouteSpec,
+    TakeoverPlan, TunDevice,
 };
 use znet_platform::{
     CommandPair, CommandRunner, MacNetworkMonitor, NetworkMonitor, PlatformError, SystemRunner,
@@ -344,13 +344,10 @@ impl PlatformBackend for MacosBackend {
         )];
         if config.daemon.capture_internet {
             if let (Some(dev), Some(gw)) = (active_dev.as_deref(), active_gw) {
-                if !has_ifscope_default_route(dev) {
-                    pairs.push(macos_ifscope_default_pair(gw, dev));
-                    logging::info(
-                        "macos-takeover",
-                        format!("adding ifscope default route: default via {gw} -ifscope {dev}"),
-                    );
-                }
+                // A scoped host cache entry can satisfy a lookup for one IP.
+                // Let apply check the exact default, interface and gateway;
+                // matching existing routes stay outside our undo journal.
+                pairs.push(macos_ifscope_default_pair(gw, dev));
             }
             if let Some(gw) = active_gw {
                 let output = znet_platform::macos::route::run_network_command(
@@ -462,11 +459,18 @@ impl PlatformBackend for MacosBackend {
             Ok(missing) => missing,
             Err(err) => return HealthCheck::Unverified(err.to_string()),
         };
-        if !missing.is_empty()
-            || (config.daemon.capture_internet
-                && active_physical
-                    .is_some_and(|ep| ep.gateway.is_some() && !has_ifscope_default_route(&ep.name)))
-        {
+        if config.daemon.capture_internet {
+            if let Some(ep) = active_physical {
+                if let Some(gateway) = ep.gateway {
+                    match restore::scoped_default_health(&ep.name, gateway) {
+                        Ok(HealthCheck::Healthy) => {}
+                        Ok(check) => return check,
+                        Err(reason) => return HealthCheck::Unverified(reason),
+                    }
+                }
+            }
+        }
+        if !missing.is_empty() {
             return HealthCheck::RepairNeeded;
         }
         HealthCheck::Healthy

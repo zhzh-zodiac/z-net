@@ -761,11 +761,34 @@ impl DaemonState {
     /// free runtime build and before any connection, DNS or epoch change.
     pub(crate) fn apply_with_writer(
         &self,
-        mut config: crate::config::ZnetConfig,
+        config: crate::config::ZnetConfig,
         scene: Option<&str>,
         writer: impl FnOnce(&crate::config::ZnetConfig) -> NetResult<()>,
     ) -> NetResult<ReloadOutcome> {
         self.ensure_writable()?;
+        self.apply_validated_change(config, scene, writer)
+    }
+
+    // The sole maintenance exception only switches off the two network flags.
+    pub(crate) fn reset_during_rollback(&self) -> NetResult<()> {
+        let _mutation = self.mutation.lock().unwrap();
+        let runtime = self
+            .runtime()
+            .ok_or_else(|| NetError::Config("未加载配置".into()))?;
+        let mut config = self.effective_config(&runtime);
+        config.daemon.auto_takeover = false;
+        config.network.enabled = false;
+        self.apply_validated_change(config, None, |c| self.persist_rollback_reset(c))?;
+        self.inner.lock().unwrap().auto_takeover_override = None;
+        Ok(())
+    }
+
+    fn apply_validated_change(
+        &self,
+        mut config: crate::config::ZnetConfig,
+        scene: Option<&str>,
+        writer: impl FnOnce(&crate::config::ZnetConfig) -> NetResult<()>,
+    ) -> NetResult<ReloadOutcome> {
         if let Some(path) = &self.config_path {
             config.source_path = Some(path.clone());
         }
@@ -1110,12 +1133,20 @@ impl DaemonState {
             config.daemon.auto_takeover = enabled;
             lock.save_checked(&config, Some(&bytes))?;
         }
+        // Once the saved preference is off it must also stop the live cycle,
+        // even if cleanup of a previous diagnostic receipt fails.
+        let clear_fault = if enabled {
+            Ok(())
+        } else {
+            self.set_service_fault(None)
+        };
         let mut inner = self.inner.lock().unwrap();
         inner.auto_takeover_override = Some(enabled);
         self.invalidate_sync_transport();
         Self::set_takeover_intent(&mut inner, enabled);
         inner.takeover_error = None;
         inner.restore_retry_pending = inner.restore_error.is_some();
+        clear_fault?;
         Ok(inner.phase)
     }
 

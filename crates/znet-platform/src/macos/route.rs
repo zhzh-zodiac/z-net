@@ -308,9 +308,14 @@ pub fn parse_route_get_gateway(output: &str) -> Option<Ipv4Addr> {
     None
 }
 
-/// 判断 `route -n get -ifscope <dev> 1.1.1.1` 是否已命中带 `IFSCOPE` 标志的路由。
+/// 只接受作用域默认路由，忽略特定目标的主机路由和缓存。
 pub fn parse_route_has_ifscope(output: &str, dev: &str) -> bool {
     parse_route_get_interface(output).as_deref() == Some(dev)
+        && output.lines().any(|line| {
+            line.trim()
+                .strip_prefix("destination:")
+                .is_some_and(|v| v.trim() == "default")
+        })
         && output
             .lines()
             .any(|line| line.trim().starts_with("flags:") && line.contains("IFSCOPE"))
@@ -332,7 +337,9 @@ pub fn macos_gateway_bypass_pair(cidr: Ipv4Net, gateway: Ipv4Addr) -> CommandPai
 /// Read exact prefixes from numeric IPv4 netstat output. Darwin omits trailing
 /// zero octets and may omit the prefix length on octet-aligned destinations.
 pub fn parse_netstat_ipv4_prefixes(output: &str) -> std::collections::HashSet<Ipv4Net> {
-    netstat_ipv4_routes(output).map(|(prefix, _)| prefix).collect()
+    netstat_ipv4_routes(output)
+        .map(|(prefix, _)| prefix)
+        .collect()
 }
 
 fn netstat_ipv4_routes(output: &str) -> impl Iterator<Item = (Ipv4Net, &str)> {
@@ -397,7 +404,7 @@ pub fn probe_default_gateway(expected_dev: &str) -> Option<Ipv4Addr> {
 
 /// 检查指定物理网卡是否已存在 `-ifscope <dev>` 默认路由。
 pub fn has_ifscope_default_route(dev: &str) -> bool {
-    run_network_command("route", &["-n", "get", "-ifscope", dev, "1.1.1.1"])
+    run_network_command("route", &["-n", "get", "-ifscope", dev, "default"])
         .is_ok_and(|output| parse_route_has_ifscope(&output, dev))
 }
 
@@ -629,6 +636,10 @@ destination: default
         );
         assert!(parse_route_has_ifscope(sample, "en8"));
         assert!(!parse_route_has_ifscope(sample, "en0"));
+        assert!(!parse_route_has_ifscope(
+            &sample.replace("destination: default", "destination: 1.1.1.1"),
+            "en8"
+        ));
         assert!(!parse_route_has_ifscope(
             sample.replace("IFSCOPE,", "").as_str(),
             "en8"

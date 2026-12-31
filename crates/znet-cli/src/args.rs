@@ -54,6 +54,7 @@ pub enum Command {
     Status,
     UpgradeStatus,
     PauseTakeover,
+    DisableTakeover,
     UpgradePrepare {
         id: String,
         mode: String,
@@ -270,6 +271,7 @@ znet-cli - z-net 控制与压测工具
                  [--channel stable|beta] [--feed-url HTTPS_URL]
                                         在线检查、下载和 Linux 回滚更新
   znet-cli status                       查看守护进程状态
+  znet-cli disable-takeover             持久关闭自动接管并暂停
   znet-cli pause-takeover               临时暂停系统接管，保留启动时的接管偏好
   znet-cli diagnostics [--limit N] [--alert-id ID]  查看预警详情
   znet-cli net join --network <名称> --ip <虚拟IP/CIDR> [--peer <uri>]...
@@ -398,6 +400,7 @@ fn parse_command(positional: &[String]) -> Result<Command, UsageError> {
     match head.as_str() {
         "update" => parse_update(&positional[1..]),
         "sub" => parse_sub(&positional[1..]),
+        "disable-takeover" if positional.len() == 1 => Ok(Command::DisableTakeover),
         "pause-takeover" if positional.len() == 1 => Ok(Command::PauseTakeover),
         "upgrade-status" if positional.len() == 1 => Ok(Command::UpgradeStatus),
         "upgrade-prepare" if positional.len() == 4 => Ok(Command::UpgradePrepare {

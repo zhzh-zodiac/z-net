@@ -145,6 +145,68 @@ fn main() {
         #[cfg(any(windows, target_os = "macos"))]
         return;
     }
+    #[cfg(any(target_os = "macos", windows))]
+    if std::env::args().len() == 3
+        && matches!(
+            std::env::args().nth(1).as_deref(),
+            Some("--record-service-stop" | "--retire-service")
+        )
+    {
+        let args: Vec<_> = std::env::args().collect();
+        let result = if args[1] == "--record-service-stop" {
+            znet_daemon::handoff::record_service_stop(std::path::Path::new(&args[2]))
+                .map(|pending| println!("{}", if pending { "pending" } else { "idle" }))
+                .map_err(|e| e.to_string())
+        } else {
+            recover_offline(Some((&args[1], &args[2], "")))
+        };
+        if let Err(err) = result {
+            eprintln!("znetd: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(any(target_os = "macos", windows))]
+    if std::env::args().len() == 4
+        && matches!(
+            std::env::args().nth(1).as_deref(),
+            Some(
+                "--stage-service"
+                    | "--verify-service"
+                    | "--rollback-service"
+                    | "--service-receipt"
+                    | "--end-rollback"
+            )
+        )
+    {
+        let args: Vec<_> = std::env::args().collect();
+        if args[1] == "--service-receipt" {
+            match znet_daemon::handoff::service_committed(std::path::Path::new(&args[2]), &args[3])
+            {
+                Ok(true) => return,
+                Ok(false) => std::process::exit(1),
+                Err(e) => {
+                    eprintln!("Cannot read service receipt: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        // The restored process is already running when rollback is acknowledged.
+        if args[1] == "--end-rollback" {
+            if let Err(e) =
+                znet_daemon::handoff::end_rollback(std::path::Path::new(&args[2]), &args[3])
+            {
+                eprintln!("znetd: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        if let Err(err) = recover_offline(Some((&args[1], &args[2], &args[3]))) {
+            eprintln!("znetd: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if std::env::args().len() == 3 && std::env::args().nth(1).as_deref() == Some("--check-config") {
         let path = PathBuf::from(std::env::args_os().nth(2).unwrap());
         match znet_daemon::handoff::check_file(&path) {
@@ -162,7 +224,7 @@ fn main() {
             v == "--recover-network" || (cfg!(target_os = "macos") && v == "--restore-macos-dns")
         })
     {
-        if let Err(err) = recover_offline() {
+        if let Err(err) = recover_offline(None) {
             eprintln!("znetd: {err}");
             std::process::exit(1);
         }
@@ -197,7 +259,7 @@ fn main() {
 }
 
 #[cfg(any(target_os = "macos", windows))]
-fn recover_offline() -> Result<(), String> {
+fn recover_offline(operation: Option<(&str, &str, &str)>) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let _owner = znet_daemon::server::exclusive_file_lock(std::path::Path::new(
         "/var/run/znetd.instance.lock",
@@ -208,6 +270,10 @@ fn recover_offline() -> Result<(), String> {
     recovery::recover()?;
     #[cfg(target_os = "macos")]
     znet_platform::macos::reset::restore_and_verify_dns()?;
+    if let Some((action, path, id)) = operation {
+        znet_daemon::handoff::offline_service(std::path::Path::new(path), id, action)
+            .map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
