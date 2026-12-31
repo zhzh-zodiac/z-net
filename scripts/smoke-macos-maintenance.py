@@ -79,9 +79,11 @@ for path in /Library '/Library/Application Support' /Library/LaunchDaemons; do
 done
 # Claim a clean root atomically. Only remove this run's fixed artifacts.
 mkdir -m 755 "$maintenance_root"
+phase=staging
 cleanup() {
   rc=$?
   trap - EXIT
+  if [[ "$rc" != 0 ]]; then echo "maintenance smoke failed at $phase (exit $rc)" >&2; fi
   if [[ -f "$maintenance_plist" ]]; then
     cmp -s "$stage/maintenance.plist" "$maintenance_plist" || exit 14
     if ! absent "$service"; then /bin/launchctl bootout "$service" || exit 15; fi
@@ -97,7 +99,9 @@ mkdir -m 700 "$maintenance_root/private" "$stage"
 install -o root -g wheel -m 755 "$1" "$stage/znet-maintainer"
 cmp -s "$1" "$stage/znet-maintainer"
 ''' + field + "\n" + template + "\n" + register + r'''
+phase=initial-registration
 register_maintenance
+phase=initial-probe
 job_pid() { /bin/launchctl print "$service" | awk '$1 == "pid" && $2 == "=" {print $3}'; }
 probe() {
   local result
@@ -124,8 +128,10 @@ first=$(job_pid)
 [[ "$first" =~ ^[1-9][0-9]*$ && "$(ps -p "$first" -o uid= | tr -d ' ')" == 0 ]] || exit 19
 # Reconcile an already registered service using real launchctl output,
 # including the path containing spaces. An identical install must not restart.
+phase=repeat-registration
 register_maintenance
 [[ "$(job_pid)" == "$first" ]] || exit 24
+phase=peer-denial
 # Root bypasses the socket's file permissions. The server must still reject
 # its kernel UID rather than accepting it as the registered desktop user.
 /usr/bin/python3 -I -S - "$maintenance_root/control.sock" <<'PROBE'
@@ -141,15 +147,18 @@ with socket.socket(socket.AF_UNIX) as conn:
     except (BrokenPipeError, ConnectionResetError):
         pass
 PROBE
+phase=idle-shutdown
 # Idle shutdown should leave the socket and launchd registration intact.
 for ((i=0; i<35; i++)); do
   if [[ -z "$(job_pid)" ]]; then break; fi
   sleep 1
 done
 [[ -z "$(job_pid)" && -S "$maintenance_root/control.sock" ]] || exit 20
+phase=reactivation
 probe
 second=$(job_pid)
 [[ "$second" =~ ^[1-9][0-9]*$ && "$first" != "$second" ]] || exit 21
+phase=removal
 cmp -s "$stage/maintenance.plist" "$maintenance_plist" || exit 22
 ''' + remove + r'''
 absent "$service" && [[ ! -e "$maintenance_plist" && ! -e "$exe" ]] || exit 23

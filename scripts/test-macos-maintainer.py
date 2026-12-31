@@ -60,8 +60,22 @@ launchctl() {
   case "$1" in
     print)
       [[ "$old_present" == yes ]] || return 113
-      echo "path = $maintenance_plist"
-      echo "program = $maintenance_root/znet-maintainer"
+      echo "system/com.znet.maintainer = {"
+      echo "  active count = 1"
+      if [[ "$defect" != nested-only ]]; then echo "  path = $maintenance_plist"; fi
+      if [[ "$defect" == duplicate ]]; then echo "  path = $maintenance_plist"; fi
+      if [[ "$defect" == foreign ]]; then echo "  program = unrelated"
+      else echo "  program = $maintenance_root/znet-maintainer"; fi
+      echo "  sockets = {"
+      echo "    Control = {"
+      echo "      path = $maintenance_root/control.sock"
+      echo "    }"
+      echo "  }"
+      echo "  nested = {"
+      echo "    path = $maintenance_plist"
+      echo "    program = $maintenance_root/znet-maintainer"
+      echo "  }"
+      echo "}"
       ;;
     bootout) echo stop >> events ;;
     bootstrap)
@@ -81,6 +95,9 @@ launchctl() {
         ("yes", "bootstrap", ["stop", "launch-new", "launch-old"]),
         ("yes", "owner", ["stop", "launch-new", "stop", "launch-old"]),
         ("yes", "same", []),
+        ("yes", "nested-only", []),
+        ("yes", "duplicate", []),
+        ("yes", "foreign", []),
     ):
         directory = root / (prior + "-" + defect)
         stage = directory / "stage"

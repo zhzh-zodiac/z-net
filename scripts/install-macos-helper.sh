@@ -564,15 +564,39 @@ register_maintenance() (
   [[ "$(stat -f '%u:%Lp' "$maintenance_root/private")" == 0:700 ]] || exit 1
   if [[ -f "$maintenance_plist" ]]; then
     [[ "$(field Label < "$maintenance_plist")" == com.znet.maintainer &&
-       "$(field ProgramArguments.0 < "$maintenance_plist")" == "$exe" ]] || exit 1
+       "$(field ProgramArguments.0 < "$maintenance_plist")" == "$exe" ]] || {
+      echo '维护程序登记失败，原有登记信息不匹配。' >&2
+      exit 1
+    }
     cp -p "$maintenance_plist" "$stage/old-maintenance.plist"
   fi
   if [[ -f "$exe" ]]; then cp -p "$exe" "$stage/old-maintainer"; fi
   old=$(launchctl print system/com.znet.maintainer 2>/dev/null) || job=$?
   case "$job" in
     0)
-      [[ -f "$maintenance_plist" && "$(awk -F ' = ' '$1 ~ /^[[:space:]]*path$/ {print $2}' <<< "$old")" == "$maintenance_plist" &&
-         "$(awk -F ' = ' '$1 ~ /^[[:space:]]*program$/ {print $2}' <<< "$old")" == "$exe" ]] || exit 1
+      # launchctl also prints a nested path for each Unix socket. Match
+      # the job's direct properties only, retaining spaces in program paths.
+      [[ -f "$maintenance_plist" ]] || { echo '维护程序登记失败，缺少系统登记文件。' >&2; exit 1; }
+      awk -v expected_plist="$maintenance_plist" -v expected_exe="$exe" '
+        /^[[:space:]]+[^[:space:]]/ {
+          match($0, /^[[:space:]]+/)
+          if (!top) top = RLENGTH
+          if (RLENGTH != top) next
+          if ($1 == "path" && $2 == "=") {
+            ++paths
+            sub(/^[[:space:]]*path[[:space:]]*=[[:space:]]*/, "")
+            if ($0 == expected_plist) ++matched_path
+          } else if ($1 == "program" && $2 == "=") {
+            ++programs
+            sub(/^[[:space:]]*program[[:space:]]*=[[:space:]]*/, "")
+            if ($0 == expected_exe) ++matched_exe
+          }
+        }
+        END {
+          if (paths == 1 && programs == 1 && matched_path == 1 && matched_exe == 1) exit 0
+          printf "maintenance identity mismatch (plist %d/%d, program %d/%d)\n", matched_path, paths, matched_exe, programs
+          exit 1
+        }' <<< "$old" >&2 || { echo '维护程序登记失败，系统服务归属不符。' >&2; exit 1; }
       if [[ -S "$maintenance_root/control.sock" && ! -L "$maintenance_root/control.sock" &&
             "$(stat -f '%u:%Lp' "$maintenance_root/control.sock")" == "$control_uid:600" ]] && cmp -s "$exe" "$stage/znet-maintainer" &&
          cmp -s "$maintenance_plist" "$stage/maintenance.plist"; then exit 0; fi
