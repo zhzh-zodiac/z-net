@@ -1,0 +1,36 @@
+name: Desktop maintenance checks
+on:
+  push:
+    branches: [codex/desktop-maintenance-phase2]
+permissions:
+  contents: read
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    env:
+      ZNET_VERSION: 0.0.47
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Migrate released service state
+        shell: bash
+        run: python3 scripts/test-service-migration.py
+      - name: Check Windows service recovery
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\test-windows-service.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh -NoProfile -NonInteractive -File scripts\test-windows-service.ps1
+      - name: Rust tests
+        shell: bash
+        run: cargo test --locked --workspace
