@@ -4,8 +4,8 @@
   Build a portable z-net bundle for Windows x64.
 
 .DESCRIPTION
-  Builds znetd.exe, znet-cli.exe and z-net.exe in release mode and
-  stages the Flutter Release directory plus the two CLIs and wintun.dll into
+  Builds znetd.exe, znet-cli.exe, znet-maintainer.exe and z-net.exe in release mode and
+  stages the Flutter Release directory plus the service tools and wintun.dll into
   a single folder that can be zipped and shipped.
 
 .PARAMETER WintunDll
@@ -115,8 +115,8 @@ function Start-ZNetAndWait {
 Push-Location $RepoRoot
 try {
   if (-not $SkipBuild) {
-    Write-Host '==> cargo build --release (znetd, znet-cli)'
-    cargo build --release -p znet-daemon -p znet-cli
+    Write-Host '==> cargo build --release (znetd, znet-cli, znet-maintainer)'
+    cargo build --release -p znet-daemon -p znet-cli -p znet-maintainer
     if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
 
     Write-Host '==> flutter build windows --release'
@@ -133,7 +133,8 @@ try {
   }
   $daemonExe = Join-Path $RepoRoot 'target\release\znetd.exe'
   $cliExe = Join-Path $RepoRoot 'target\release\znet-cli.exe'
-  foreach ($requiredFile in @($daemonExe, $cliExe, (Join-Path $FlutterRelease 'z-net.exe'))) {
+  $maintainerExe = Join-Path $RepoRoot 'target\release\znet-maintainer.exe'
+  foreach ($requiredFile in @($daemonExe, $cliExe, $maintainerExe, (Join-Path $FlutterRelease 'z-net.exe'))) {
     if (-not (Test-Path -LiteralPath $requiredFile -PathType Leaf)) {
       throw "Build output not found: $requiredFile"
     }
@@ -200,7 +201,7 @@ try {
   try {
     Get-ChildItem -LiteralPath $FlutterRelease -Force |
       Copy-Item -Destination $staging -Recurse -Force
-    Copy-Item -LiteralPath $daemonExe, $cliExe -Destination $staging -Force
+    Copy-Item -LiteralPath $daemonExe, $cliExe, $maintainerExe -Destination $staging -Force
     foreach ($scriptName in @('reset-network-windows.ps1', 'reset-network-windows.bat',
         'install-windows-service.ps1', 'uninstall-windows-service.ps1', 'repair-windows-service.bat')) {
       Copy-Item -LiteralPath (Join-Path $PSScriptRoot $scriptName) -Destination $staging -Force
@@ -226,7 +227,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $RepoRoot 'patches/easytier') -Destination (Join-Path $staging 'easytier-source') -Recurse
     Copy-Item -LiteralPath $WintunDll -Destination (Join-Path $staging 'wintun.dll') -Force
     Write-Host "==> wintun.dll <- $WintunDll"
-    foreach ($file in @('znetd.exe', 'znet-cli.exe', 'z-net.exe', 'wintun.dll')) {
+    foreach ($file in @('znetd.exe', 'znet-cli.exe', 'znet-maintainer.exe', 'z-net.exe', 'wintun.dll')) {
       if (-not (Test-Path -LiteralPath (Join-Path $staging $file) -PathType Leaf)) {
         throw "Staged build output not found: $file"
       }

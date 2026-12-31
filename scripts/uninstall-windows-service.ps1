@@ -15,6 +15,15 @@ if ((Test-Path -LiteralPath "$profilePath.handoff-v1.json") -or (Test-Path -Lite
   if ($LASTEXITCODE -ne 0 -or $operation -notin @('pending','idle')) { throw 'Cannot record service stop' }
 }
 $registered = Get-CimInstance Win32_Service -Filter "Name='ZNetDaemon'" -ErrorAction Stop
+$maintenance = Get-CimInstance Win32_Service -Filter "Name='ZNetMaintenance'" -ErrorAction Stop
+if ($maintenance) {
+  $expected = '"{0}\maintenance\znet-maintainer.exe" --serve' -f $installRoot
+  if ($maintenance.PathName -cne $expected -or $maintenance.StartName -notin @('LocalSystem','NT AUTHORITY\SYSTEM')) {
+    throw 'Unrecognized maintenance service'
+  }
+  & sc.exe delete ZNetMaintenance | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw 'Failed to revoke maintenance service' }
+}
 $service = if ($registered) { Get-Service -Name ZNetDaemon -ErrorAction Stop }
 if ($service) {
   $service.Refresh()

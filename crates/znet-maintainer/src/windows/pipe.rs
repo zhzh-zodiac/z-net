@@ -316,5 +316,33 @@ mod tests {
         );
         let anonymous = Local(other);
         assert!(!server.authenticate(anonymous.0));
+        client.write_all(&[HELLO]).unwrap();
+        let mut token = null_mut();
+        let mut size = 0;
+        let mut user = [0u64; 128];
+        // SAFETY: retrieve the calling process SID into an aligned buffer,
+        // which remains live while the server checks the actual client.
+        unsafe {
+            assert_ne!(
+                OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token),
+                0
+            );
+            let token = OwnedHandle::from_raw_handle(token);
+            assert_ne!(
+                GetTokenInformation(
+                    token.as_raw_handle(),
+                    TokenUser,
+                    user.as_mut_ptr().cast(),
+                    size_of_val(&user) as u32,
+                    &mut size
+                ),
+                0
+            );
+            assert!(server.authenticate((*user.as_ptr().cast::<TOKEN_USER>()).User.Sid));
+        }
+        server.write_all(b"ok").unwrap();
+        let mut reply = [0u8; 2];
+        client.read_exact(&mut reply).unwrap();
+        assert_eq!(reply, *b"ok");
     }
 }

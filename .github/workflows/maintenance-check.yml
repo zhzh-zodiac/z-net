@@ -24,3 +24,33 @@ jobs:
       - name: Maintenance protocol and updater
         shell: bash
         run: cargo test --locked -p znet-maintainer -p znet-updater -p znet-cli
+      - name: Windows installer fixtures
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          foreach ($script in @('scripts/test-windows-service.ps1','scripts/test-windows-maintenance.ps1')) {
+            foreach ($hostExe in @('powershell','pwsh')) {
+              & $hostExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script
+              if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            }
+          }
+      - name: Mac installer fixtures
+        if: runner.os == 'macOS'
+        run: python3 scripts/test-macos-maintainer.py
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.44.8'
+          channel: stable
+          cache: true
+      - name: Desktop client checks
+        shell: bash
+        working-directory: apps/flutter
+        run: |
+          flutter pub get
+          flutter analyze --no-fatal-infos
+          flutter test
+  release-metadata:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/generate-update-manifest.py --self-test

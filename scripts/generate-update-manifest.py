@@ -8,13 +8,17 @@ import argparse
 import base64
 import datetime
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
+import tarfile
 import tempfile
 import urllib.parse
+import zipfile
 
 DEFAULT_REPOSITORY = 'zhzh-zodiac/z-net'
 
@@ -25,6 +29,55 @@ SUFFIXES = {
     'windows-x64-portable': '-windows-x64.zip',
     'linux-x86_64': '-linux-x86_64.tar.gz',
 }
+
+
+MAC_PROGRAMS = ('znetd', 'znet-cli', 'easytier-core', 'easytier-cli')
+WINDOWS_PROGRAMS = tuple(name + '.exe' for name in MAC_PROGRAMS) + ('wintun.dll', 'Packet.dll')
+MAC_PREFIX = 'z-net.app/Contents/MacOS/'
+WINDOWS_PREFIX = 'z-net-windows-x64/'
+MAX_SERVICE_FILE = 256 * 1024**2
+
+
+def service_files(path, *, windows):
+    """Read only the final packaged copies. Do not extract or execute them."""
+    prefix, names, maintainer = ((WINDOWS_PREFIX, WINDOWS_PROGRAMS, 'znet-maintainer.exe')
+                                 if windows else (MAC_PREFIX, MAC_PROGRAMS, 'znet-maintainer'))
+    expected = {prefix + name for name in (*names, maintainer)}
+    expected_folded = {name.casefold() for name in expected}
+    seen = set()
+    files = []
+    package = zipfile.ZipFile(path) if windows else tarfile.open(path, 'r:gz')
+    with package:
+        for entry in package.infolist() if windows else package:
+            name = entry.filename.replace(chr(92), '/') if windows else entry.name
+            if name.casefold() not in expected_folded:
+                continue
+            if name in seen or name not in expected:
+                raise ValueError(f'duplicate or non-canonical service file: {name}')
+            seen.add(name)
+            if windows:
+                regular = stat.S_IFMT(entry.external_attr >> 16) in (0, stat.S_IFREG)
+                size = entry.file_size
+            else:
+                regular = entry.isfile() and bool(entry.mode & 0o111)
+                size = entry.size
+            if not regular or not 0 < size <= MAX_SERVICE_FILE:
+                raise ValueError(f'invalid service file: {name}')
+            if name == prefix + maintainer:
+                # Required for the one-time admin install, never self-updated.
+                continue
+            digest = hashlib.sha256()
+            length = 0
+            with (package.open(entry) if windows else package.extractfile(entry)) as source:
+                for chunk in iter(lambda: source.read(65536), b''):
+                    digest.update(chunk)
+                    length += len(chunk)
+            if length != size:
+                raise ValueError(f'truncated service file: {name}')
+            files.append({'name': name[len(prefix):], 'size': size, 'sha256': digest.hexdigest()})
+    if seen != expected:
+        raise ValueError(f'missing service files: {sorted(expected - seen)}')
+    return sorted(files, key=lambda item: item['name'])
 
 
 def normalize(version):
@@ -104,6 +157,14 @@ def generate(assets, version, channel=None, repository=DEFAULT_REPOSITORY, notes
         if not 0 < size <= 2 * 1024**3:
             raise ValueError(f'invalid asset size: {name}')
         platforms[platform] = {'url': f'https://github.com/{repository}/releases/download/{urllib.parse.quote(tag, safe="")}/{urllib.parse.quote(name, safe="")}', 'sha256': digest, 'size': size}
+    if channel == 'stable':
+        mac = assets / f'z-net-{tag}{SUFFIXES["macos-arm64"]}'
+        archive = assets / f'z-net-{tag}{SUFFIXES["windows-x64-portable"]}'
+        platforms['macos-arm64']['service_files'] = service_files(mac, windows=False)
+        # release.yml verifies the installed files against this final ZIP.
+        windows = service_files(archive, windows=True)
+        for platform in ('windows-x64-installer', 'windows-x64-portable'):
+            platforms[platform]['service_files'] = windows
     manifest = {'schema_version': 1, 'version': normalized, 'tag': tag, 'channel': channel,
                 'pub_date': datetime.datetime.now(datetime.timezone.utc).isoformat().replace('+00:00', 'Z'),
                 'notes': notes, 'platforms': platforms}
@@ -123,10 +184,22 @@ def self_test():
         root = Path(tmp)
         for version in ('v1.2.3', 'v1.2.4-beta.1'):
             lines = []
-            for suffix in SUFFIXES.values():
+            for platform, suffix in SUFFIXES.items():
                 name = f'z-net-{version}{suffix}'
-                (root / name).write_bytes(b'fixture')
-                lines.append(f'{hashlib.sha256(b"fixture").hexdigest()}  {name}')
+                asset = root / name
+                if platform == 'macos-arm64':
+                    with tarfile.open(asset, 'w:gz') as mac:
+                        for file in (*MAC_PROGRAMS, 'znet-maintainer'):
+                            info = tarfile.TarInfo(MAC_PREFIX + file)
+                            info.size, info.mode = len(file), 0o755
+                            mac.addfile(info, io.BytesIO(file.encode()))
+                elif platform == 'windows-x64-portable':
+                    with zipfile.ZipFile(asset, 'w') as package:
+                        for file in (*WINDOWS_PROGRAMS, 'znet-maintainer.exe'):
+                            package.writestr(WINDOWS_PREFIX + file, file)
+                else:
+                    asset.write_bytes(b'fixture')
+                lines.append(f'{hashlib.sha256(asset.read_bytes()).hexdigest()}  {name}')
             (root / 'SHA256SUMS.txt').write_text('\n'.join(lines))
             target = generate(root, version)
             value = json.loads(target.read_bytes())
@@ -135,6 +208,15 @@ def self_test():
             for platform, suffix in SUFFIXES.items():
                 expected = f'https://github.com/zhzh-zodiac/z-net/releases/download/{version}/z-net-{version}{suffix}'
                 assert value['platforms'][platform]['url'] == expected
+                entry = value['platforms'][platform]
+                if platform == 'linux-x86_64' or '-beta' in version:
+                    assert 'service_files' not in entry
+                else:
+                    required = WINDOWS_PROGRAMS if platform.startswith('windows-') else MAC_PROGRAMS
+                    assert entry['service_files'] == [
+                        {'name': name, 'size': len(name), 'sha256': hashlib.sha256(name.encode()).hexdigest()}
+                        for name in sorted(required)
+                    ]
             (root / f'z-net-{version}-macos-arm64.tar.gz').write_bytes(b'tampered')
             try:
                 generate(root, version)
@@ -142,6 +224,30 @@ def self_test():
                 pass
             else:
                 raise AssertionError('tampered checksum accepted')
+        for fault in ('missing', 'empty', 'duplicate', 'link'):
+            asset = root / 'invalid.zip'
+            with zipfile.ZipFile(asset, 'w') as package:
+                for file in (*WINDOWS_PROGRAMS, 'znet-maintainer.exe'):
+                    if file == 'znetd.exe':
+                        if fault == 'missing':
+                            continue
+                        if fault == 'duplicate':
+                            package.writestr(WINDOWS_PREFIX + 'ZNETD.EXE', file)
+                        if fault == 'link':
+                            link = zipfile.ZipInfo(WINDOWS_PREFIX + file)
+                            link.external_attr = (stat.S_IFLNK | 0o777) << 16
+                            package.writestr(link, 'other')
+                            continue
+                        if fault == 'empty':
+                            package.writestr(WINDOWS_PREFIX + file, b'')
+                            continue
+                    package.writestr(WINDOWS_PREFIX + file, file)
+            try:
+                service_files(asset, windows=True)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f'accepted {fault} service file')
         configured_key = os.environ.pop('ZNET_UPDATER_PUBLIC_KEY', None)
         try:
             signature = sign(b'fixture', '07' * 32)
@@ -149,7 +255,7 @@ def self_test():
             if configured_key is not None:
                 os.environ['ZNET_UPDATER_PUBLIC_KEY'] = configured_key
         assert len(base64.b64decode(signature)) == 64
-    print('manifest self-test: passed (stable, beta, checksums, Ed25519 signing)')
+    print('manifest self-test: passed (stable, beta, packaged service files, checksums, Ed25519 signing)')
 
 
 def main():

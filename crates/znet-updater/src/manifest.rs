@@ -105,6 +105,19 @@ pub fn platform(os: &str, arch: &str, installer: bool) -> Result<&'static str> {
 mod tests {
     use super::*;
     #[test]
+    fn duplicate_platform_is_ambiguous() {
+        let asset = format!(
+            r#"{{"url":"https://github.com/a","size":1,"sha256":"{}"}}"#,
+            "a".repeat(64)
+        );
+        let raw = format!(
+            r#"{{"schema_version":1,"version":"1.0.0","tag":"v1.0.0","channel":"stable","pub_date":"","notes":"","platforms":{{"macos-arm64":{asset},"macos-arm64":{asset}}}}}"#
+        );
+        assert!(Manifest::parse(raw.as_bytes())
+            .unwrap_err()
+            .contains("duplicate update platform"));
+    }
+    #[test]
     fn platforms_and_manifest_validation() {
         for (os, arch, installer, key) in [
             ("macos", "aarch64", false, "macos-arm64"),

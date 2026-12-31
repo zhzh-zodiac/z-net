@@ -116,11 +116,24 @@ fn stage(dir: &Path, pkg: &Package, r: &mut impl Read) -> Result<TempDir, String
 fn version_check(dir: &Path, target: &str) -> Result<(), String> {
     // All files including Windows DLLs have been verified before this point.
     let bin = dir.join(if cfg!(windows) { "znetd.exe" } else { "znetd" });
-    let output = std::process::Command::new(bin)
+    let mut child = std::process::Command::new(bin)
         .current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
         .arg("--version")
-        .output()
+        .spawn()
         .map_err(err)?;
+    let start = std::time::Instant::now();
+    while child.try_wait().map_err(err)?.is_none() {
+        if start.elapsed() > std::time::Duration::from_secs(10) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("candidate version check timed out".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let output = child.wait_with_output().map_err(err)?;
     if !output.status.success()
         || String::from_utf8_lossy(&output.stdout)
             .split_whitespace()
@@ -194,11 +207,29 @@ fn available(dir: &Path) -> Result<u64, String> {
     }
 }
 
-fn done(status: Status, op: Option<&Receipt>) -> Reply {
+// A version match alone cannot confirm an interrupted installation. The
+// service manager must still point to this operation's exact signed bytes.
+fn confirm(dir: &Path, receipt: &mut Receipt, status: &Status) -> Result<(), String> {
+    if receipt.target.version != status.version {
+        return Err("service version changed".into());
+    }
+    let folder = platform::installed(&receipt.target.id)?;
+    let pkg = Package::load(&receipt.target, &dir.join(&receipt.stage).join("release"))?;
+    if digest(&pkg) != receipt.digest {
+        return Err("service manifest changed".into());
+    }
+    for entry in &pkg.files {
+        check(&folder, entry)?;
+    }
+    if !status.pending_start && !receipt.complete {
+        receipt.complete = true;
+        receipt.save(dir)?;
+    }
+    Ok(())
+}
+fn done(status: Status, receipt: Option<&Receipt>) -> Reply {
     Reply::Done {
-        operation: op
-            .filter(|r| r.target.version == status.version)
-            .map(|r| r.target.id.clone()),
+        operation: receipt.map(|r| r.target.id.clone()),
         status,
     }
 }
@@ -207,13 +238,14 @@ fn apply(
     dir: &Path,
     stream: &mut (impl Read + Write),
     target: Target,
-    prior: Option<Receipt>,
+    mut prior: Option<Receipt>,
 ) -> Result<Reply, String> {
     let pkg = Package::verify(&target, recv(stream, 1024 * 1024)?, recv(stream, 4096)?)?;
     let hash = digest(&pkg);
     let before = platform::perform(Action::Status, None, "")?;
-    if let Some(old) = &prior {
+    if let Some(old) = &mut prior {
         if old.matches(&target, &hash) && before.version == target.version {
+            confirm(dir, old, &before)?;
             return Ok(done(before, Some(old)));
         }
         if !old.matches(&target, &hash)
@@ -259,13 +291,12 @@ fn apply(
     if after.version != receipt.target.version {
         return Err("service update not confirmed".into());
     }
-    receipt.complete = true;
-    receipt.save(dir)?;
+    confirm(dir, &mut receipt, &after)?;
     Ok(done(after, Some(&receipt)))
 }
 
 fn dispatch(req: Request, dir: &Path, stream: &mut (impl Read + Write)) -> Result<Reply, String> {
-    let prior = Receipt::load(dir)?;
+    let mut prior = Receipt::load(dir)?;
     if let Some(target) = req.target {
         return apply(dir, stream, target, prior);
     }
@@ -280,7 +311,12 @@ fn dispatch(req: Request, dir: &Path, stream: &mut (impl Read + Write)) -> Resul
     };
     let id = prior.as_ref().map_or("", |r| r.target.id.as_str());
     let result = platform::perform(req.action, source.as_deref(), id)?;
-    Ok(done(result, prior.as_ref()))
+    // A manual admin repair may have superseded this record. Expose the
+    // actual status without claiming a receipt for another installation.
+    let confirmed = prior
+        .as_mut()
+        .is_some_and(|op| confirm(dir, op, &result).is_ok());
+    Ok(done(result, prior.as_ref().filter(|_| confirmed)))
 }
 
 pub(super) fn run(stream: &mut (impl Read + Write)) -> Result<Reply, String> {

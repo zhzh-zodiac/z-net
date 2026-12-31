@@ -2,7 +2,7 @@
 //! Neither application paths nor commands are accepted over this connection.
 use crate::{Action, Status};
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::{
     fs::{FileTypeExt, MetadataExt},
@@ -47,6 +47,30 @@ pub(crate) fn root() -> Result<PathBuf, String> {
         }
     }
     Ok(root)
+}
+
+fn same_operation(path: &Path, operation: &str) -> bool {
+    operation.len() == 32
+        && operation
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        && fs::read(path).is_ok_and(|bytes| bytes == operation.as_bytes())
+}
+
+pub(crate) fn installed(operation: &str) -> Result<PathBuf, String> {
+    let dir = Path::new(HELPER).parent().ok_or(RECOVERY)?;
+    for ancestor in dir.ancestors() {
+        protected(ancestor, true)?;
+    }
+    let marker = dir.join(".maintenance-operation");
+    let metadata = protected(&marker, false)?;
+    if metadata.mode() & 0o777 != 0o400
+        || metadata.len() != 32
+        || !same_operation(&marker, operation)
+    {
+        return Err("安装目录与后台更新操作不匹配".into());
+    }
+    Ok(dir.to_path_buf())
 }
 
 fn registration() -> Result<u32, String> {
@@ -110,7 +134,7 @@ pub(crate) fn connect() -> Result<impl Read + Write, String> {
         return Err("无法核实维护服务的身份".into());
     }
     connection
-        .set_read_timeout(Some(Duration::from_secs(360)))
+        .set_read_timeout(Some(Duration::from_secs(460)))
         .map_err(error)?;
     connection
         .set_write_timeout(Some(Duration::from_secs(30)))
@@ -204,7 +228,12 @@ fn run(
     previous: &str,
     target: &str,
 ) -> Result<String, String> {
-    let result = Command::new("/bin/bash")
+    // Redirect to anonymous private files, so a blocked child cannot deadlock
+    // us on a full pipe. Never return daemon output or recovery paths to UI.
+    let private = root()?;
+    let mut stdout = tempfile::tempfile_in(&private).map_err(error)?;
+    let mut stderr = tempfile::tempfile_in(&private).map_err(error)?;
+    let mut child = Command::new("/bin/bash")
         .env_clear()
         .current_dir("/")
         .args(["-c", INSTALLER, "znet-maintenance"])
@@ -220,14 +249,37 @@ fn run(
             target,
         ])
         .stdin(Stdio::null())
-        .output()
+        .stdout(stdout.try_clone().map_err(error)?)
+        .stderr(stderr.try_clone().map_err(error)?)
+        .spawn()
         .map_err(error)?;
-    if !result.status.success() {
-        if result.status.code() == Some(75) {
+    let timeout = Duration::from_secs(if script_action == "status" { 25 } else { 360 });
+    let started = Instant::now();
+    let exit = loop {
+        if let Some(exit) = child.try_wait().map_err(error)? {
+            break exit;
+        }
+        if started.elapsed() >= timeout {
+            // Only terminate this installer. The launchd service is never
+            // signalled here. The journal and shlock survive an interruption.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("后台维护超时，请核实服务及升级恢复状态".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let read = |file: &mut fs::File| -> Result<String, String> {
+        file.rewind().map_err(error)?;
+        let mut data = Vec::new();
+        file.take(8192).read_to_end(&mut data).map_err(error)?;
+        Ok(String::from_utf8_lossy(&data).into_owned())
+    };
+    if !exit.success() {
+        if exit.code() == Some(75) {
             return Err(RECOVERY.into());
         }
         // Never echo a failing child's diagnostic to a less privileged client.
-        let diagnostic = String::from_utf8_lossy(&result.stderr);
+        let diagnostic = read(&mut stderr)?;
         let message = diagnostic
             .lines()
             .find_map(|s| s.strip_prefix("znet-maintenance: "));
@@ -235,7 +287,7 @@ fn run(
             .unwrap_or("后台维护未完成，请检查服务登记、交接和网络还原状态")
             .to_string());
     }
-    Ok(String::from_utf8_lossy(&result.stdout).into_owned())
+    read(&mut stdout)
 }
 
 fn status() -> Result<Status, String> {
@@ -341,6 +393,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn macos_installation_binds_exact_operation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".maintenance-operation");
+        let id = "a".repeat(32);
+        assert!(!same_operation(&path, &id));
+        fs::write(&path, &id).unwrap();
+        assert!(same_operation(&path, &id));
+        assert!(!same_operation(&path, &"b".repeat(32)));
+        fs::write(&path, format!("{id}\n")).unwrap();
+        assert!(!same_operation(&path, &id));
+        fs::write(&path, id.to_uppercase()).unwrap();
+        assert!(!same_operation(&path, &id.to_uppercase()));
+    }
+
+    #[test]
     fn macos_maintenance_only_advances() {
         assert!(check_advance("0.0.45", "0.0.46").is_ok());
         for target in [
@@ -356,7 +423,11 @@ mod tests {
 
     #[test]
     fn macos_maintenance_uses_kernel_credentials() {
-        let (sender, receiver) = UnixStream::pair().unwrap();
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let path = tmp.path().join("control.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let sender = UnixStream::connect(&path).unwrap();
+        let receiver = listener.accept().unwrap().0;
         // SAFETY: geteuid has no preconditions.
         let expected = unsafe { libc::geteuid() };
         assert_eq!(peer_uid(&sender), Ok(expected));

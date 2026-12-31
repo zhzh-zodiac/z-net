@@ -1,10 +1,6 @@
 //! Local SCM registration is the client's trust anchor for the pipe server.
 use super::{install_dir, pipe, wide};
-use std::{
-    ffi::c_void,
-    io,
-    ptr::{null, null_mut},
-};
+use std::{ffi::c_void, io, ptr::null};
 use windows_sys::Win32::{Foundation::*, System::Services::*};
 
 pub(super) struct Service(SC_HANDLE);
@@ -21,7 +17,7 @@ impl Drop for Service {
 const NAME: &str = "ZNetMaintenance";
 
 impl Service {
-    pub(super) fn open() -> Result<Self, String> {
+    fn for_name(name: &str, access: u32) -> Result<Self, String> {
         // SAFETY: opened on local SCM only; pointers live throughout each call.
         unsafe {
             let manager = OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT);
@@ -31,8 +27,8 @@ impl Service {
             let manager = Service(manager);
             let handle = OpenServiceW(
                 manager.0,
-                wide(NAME).as_ptr(),
-                SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS | SERVICE_START,
+                wide(name).as_ptr(),
+                SERVICE_QUERY_CONFIG | access,
             );
             if handle.is_null() {
                 let err = io::Error::last_os_error();
@@ -44,36 +40,59 @@ impl Service {
                     },
                 );
             }
-            let service = Service(handle);
-            // QueryServiceConfigW has an 8 KiB maximum. Keep the backing buffer
-            // aligned and bounds-check the strings against the actual buffer.
+            Ok(Service(handle))
+        }
+    }
+
+    fn config(&self) -> Result<(String, u32), String> {
+        // SAFETY: QueryServiceConfigW has an 8 KiB maximum. Keep the backing
+        // buffer aligned and bound both string reads to the returned storage.
+        unsafe {
             let mut data = [0u64; 1024];
             let config = data.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
             let mut needed = 0;
-            if QueryServiceConfigW(handle, config, size_of_val(&data) as u32, &mut needed) == 0 {
+            if QueryServiceConfigW(self.0, config, size_of_val(&data) as u32, &mut needed) == 0 {
                 return Err(io::Error::last_os_error().to_string());
             }
-            let equals = |p: *const u16, expected: &str| {
-                let expected = wide(expected);
+            let field = |p: *const u16| -> Result<String, String> {
                 let start = data.as_ptr() as usize;
                 let end = start + size_of_val(&data);
-                p.is_aligned()
-                    && (p as usize) >= start
-                    && (p as usize) <= end
-                    && expected.len() <= (end - p as usize) / 2
-                    && std::slice::from_raw_parts(p, expected.len()) == expected
+                if !p.is_aligned() || !(start..end).contains(&(p as usize)) {
+                    return Err("Invalid SCM field".into());
+                }
+                let buf = std::slice::from_raw_parts(p, (end - p as usize) / 2);
+                let len = buf
+                    .iter()
+                    .position(|&c| c == 0)
+                    .ok_or("Unterminated SCM field")?;
+                String::from_utf16(&buf[..len]).map_err(|e| e.to_string())
             };
-            let exe = install_dir()?.join(r"maintenance\znet-maintainer.exe");
-            let expected = format!("\"{}\" --serve", exe.display());
             if (*config).dwServiceType != SERVICE_WIN32_OWN_PROCESS
-                || (*config).dwStartType != SERVICE_DEMAND_START
-                || !equals((*config).lpBinaryPathName, &expected)
-                || !equals((*config).lpServiceStartName, "LocalSystem")
+                || field((*config).lpServiceStartName)? != "LocalSystem"
             {
-                return Err("Unexpected Windows maintenance registration or service policy".into());
+                return Err("Unexpected Windows service account or service type".into());
             }
-            Ok(service)
+            Ok((field((*config).lpBinaryPathName)?, (*config).dwStartType))
         }
+    }
+
+    pub(super) fn daemon_path() -> Result<String, String> {
+        let (image, start) = Self::for_name("ZNetDaemon", 0)?.config()?;
+        if !matches!(start, SERVICE_DEMAND_START | SERVICE_AUTO_START) {
+            return Err("Windows daemon startup policy changed".into());
+        }
+        Ok(image)
+    }
+
+    pub(super) fn open() -> Result<Self, String> {
+        let service = Self::for_name(NAME, SERVICE_QUERY_STATUS | SERVICE_START)?;
+        let (image, start) = service.config()?;
+        let exe = install_dir()?.join(r"maintenance\znet-maintainer.exe");
+        let expected = format!("\"{}\" --serve", exe.display());
+        if start != SERVICE_DEMAND_START || image != expected {
+            return Err("Unexpected Windows maintenance registration or service policy".into());
+        }
+        Ok(service)
     }
 
     pub(super) fn status(&self) -> Result<SERVICE_STATUS_PROCESS, String> {

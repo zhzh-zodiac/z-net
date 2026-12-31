@@ -8,6 +8,8 @@ param(
   [ValidateSet('Automatic','Manual','Preserve')][string]$AutoStart='Preserve',
   [switch]$StartOnly,
   [switch]$RepairOnly,
+  [ValidateSet('Status','Start','Stop','Restart','Enable','Disable','Apply','Recover')][string]$Maintenance,
+  [ValidatePattern('^(none|[0-9a-f]{32})$')][string]$ParentOperation='none',
   [string]$ControlUserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 )
 $ErrorActionPreference = 'Stop'
@@ -70,9 +72,10 @@ function Read-FileDigest($file) {
   }
   return $digest
 }
-Open-ProtectedDirectory $installRoot $installAcl -VerifyOnly:$RepairOnly
+$verifyInstall=$RepairOnly -or [bool]$Maintenance
+Open-ProtectedDirectory $installRoot $installAcl -VerifyOnly:$verifyInstall
 $configDir = Join-Path $installRoot 'config'
-Open-ProtectedDirectory $configDir $installAcl -VerifyOnly:$RepairOnly
+Open-ProtectedDirectory $configDir $installAcl -VerifyOnly:$verifyInstall
 # Held until the elevated script exits, including recovery. Process exit releases it.
 $lease = [IO.File]::Open((Join-Path $installRoot 'service.lock'),'OpenOrCreate','ReadWrite','None')
 $target = Join-Path $configDir 'znet.toml'
@@ -98,26 +101,6 @@ trap {
   if ($scratchBin) { Remove-PreflightCopies $scratchBin $scratchStage }
   break
 }
-Open-ProtectedDirectory $binDir $installAcl
-if ($RepairOnly) { $scratchBin=$binDir }
-foreach ($name in @('znetd.exe', 'znet-cli.exe', 'wintun.dll', 'easytier-core.exe', 'easytier-cli.exe', 'Packet.dll')) {
-  $inputFile = Join-Path $DistDir $name
-  if (Test-Path -LiteralPath $inputFile -PathType Leaf) {
-    if ((Get-Item -LiteralPath $inputFile -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected package link' }
-    # Copy bytes into a newly created file so the destination inherits its ACL.
-    [IO.File]::WriteAllBytes((Join-Path $binDir $name), [IO.File]::ReadAllBytes($inputFile))
-    if ((Read-FileDigest $inputFile) -ne (Read-FileDigest (Join-Path $binDir $name))) { throw "Copy failed for $name" }
-  } else {
-    throw "Missing $inputFile"
-  }
-}
-$daemon = Join-Path $binDir 'znetd.exe'
-$cli = Join-Path $binDir 'znet-cli.exe'
-
-$op = [Guid]::NewGuid().ToString('N')
-$stage = Join-Path $installRoot ("restore-" + $op)
-Open-ProtectedDirectory $stage $privateAcl
-if ($RepairOnly) { $scratchStage=$stage }
 function Save-Record($name,$value) {
   $file = Join-Path $stage $name
   [IO.File]::WriteAllText("$file.new",$value,[Text.Encoding]::UTF8)
@@ -126,6 +109,7 @@ function Save-Record($name,$value) {
 }
 function Save-Switch {
   Save-Record 'switch.json' (@{path=$binPath;firewall=$firewall;wasRunning=$wasRunning
+    parent=$ParentOperation;files=$serviceDigests
     original=[bool]$registered;config=$candidate.config;version=$candidate.version
     oldVersion=$previous.version;oldDigest=$previousDigest;digest=$candidateDigest;legacy=$legacy;legacyHash=$legacyHash} | ConvertTo-Json -Depth 4)
 }
@@ -178,6 +162,9 @@ if ($service) {
   }
   $service.Dispose()
 }
+Assert-NoManagedProcess
+}
+function Assert-NoManagedProcess {
 # Refuse to overlap an orphan in our protected installation. Do not
 # terminate a portable copy or an independent EasyTier by image name.
 $remaining = Get-Process -Name @('znetd','easytier-core') -ErrorAction SilentlyContinue |
@@ -279,6 +266,8 @@ function Start-Verified($expected,$finish,$alreadyRunning=$false) {
         throw 'Wrong owner, version or failed restoration'
       }
       if ($live.config -ne $candidate.config) { throw 'Running profile changed' }
+      if ($finish -eq 'ordinary-start' -and $live.service_protocol -eq 2 -and
+          $live.service_ready -eq $true -and $live.instance_id -and !$live.handoff) { return }
       if ($live.state -in @('paused','running','offline')) {
         if ($live.state -eq 'offline') { $script:receiptState='pending' }
         if ($candidate.service_protocol -eq 2 -and $finish -eq 'upgrade-finish') {
@@ -365,61 +354,6 @@ function Import-FirstProfile {
   Publish-Profile $new
   [IO.File]::Delete($manifest)
   [IO.Directory]::Delete($pending)
-}
-Save-Stage 'preflight'
-& (Join-Path $binDir 'easytier-core.exe') --znet-underlay-index 1 --znet-owner-stdin --version
-if ($LASTEXITCODE -ne 0) { throw 'Incompatible EasyTier' }
-if ($RepairOnly) {
-  if (!(Test-Path -LiteralPath $target -PathType Leaf)) { throw 'Missing system profile' }
-} else { Import-FirstProfile }
-$candidate = Test-Config $daemon $target
-$cliVersion = & $cli --version
-if ($LASTEXITCODE -ne 0 -or ($cliVersion -split ' ')[1] -ne $candidate.version) { throw 'Mismatched znet-cli' }
-$registered = Get-CimInstance Win32_Service -Filter "Name='ZNetDaemon'" -ErrorAction Stop
-$script:receiptState='verified'
-$wasRunning = $registered -and $registered.State -ne 'Stopped'
-$legacy=$false
-$legacyPaused=$false
-$prepared=$false
-$stopped=$false
-$started=$false
-$firewall=@()
-$recovering = $candidate.handoff_present -or $candidate.rollback_id
-$candidateDigest=Read-FileDigest $daemon
-$previousDigest=$null
-$tokenPath = Join-Path $installRoot 'control.token'
-$binPath = '"{0}" --service --config "{1}" --socket tcp://127.0.0.1:17777' -f $daemon, $target
-if ($registered) {
-  if ($registered.StartName -notin @('LocalSystem','NT AUTHORITY\SYSTEM') -or $registered.StartMode -notin @('Auto','Manual') -or
-      $registered.PathName -notmatch '^"([^"]+\\znetd\.exe)" --service --config "([^"]+)" --socket tcp://127\.0\.0\.1:17777$') { throw 'Unexpected service registration' }
-  $previousDaemon = [IO.Path]::GetFullPath($Matches[1])
-  if ($Matches[2] -ne $target -or -not $previousDaemon.StartsWith(($installRoot+'\bin-'),[StringComparison]::OrdinalIgnoreCase)) { throw 'Unrecognized service owner' }
-  $oldBin = Split-Path -Parent $previousDaemon
-  $registered | Select-Object -Property @('PathName','StartMode','StartName') | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $stage 'service.json') -Encoding UTF8
-  if (!(Test-Path -LiteralPath $tokenPath -PathType Leaf) -or [IO.File]::ReadAllText($tokenPath).Trim() -notmatch '^[0-9a-fA-F]{64}$') { throw 'Missing service credential, repair required' }
-  if ((Split-Path -Leaf $oldBin) -notmatch '^bin-[0-9a-f]{32}$' -or (Split-Path -Parent $oldBin) -ne $installRoot) {
-    throw 'Untrusted service executable'
-  }
-  if ($RepairOnly) {
-    Open-ProtectedDirectory $oldBin $installAcl -VerifyOnly
-    Assert-RepairJob $registered $previousDaemon
-  }
-  if (!$recovering) {
-    if (Test-Path -LiteralPath $previousDaemon -PathType Leaf) { $previousDigest=Read-FileDigest $previousDaemon }
-    $legacy = Test-LegacyDaemon $previousDaemon $oldBin $wasRunning
-    if ($legacy) {
-      if ($candidate.strict) { throw '0.0.38 cannot roll back this binding configuration' }
-      $previous = @{version='0.0.38'}
-      $backup = Join-Path $stage 'legacy.toml'
-      Copy-ProfileFile $target $backup
-      $legacyHash = Read-FileDigest $backup
-    } elseif ($wasRunning) {
-      $old = Read-Status
-      if ($old.pid -ne $registered.ProcessId -or $old.launch_mode -ne 'service') { throw 'Old service PID mismatch' }
-      $previous = Test-Config $previousDaemon $target
-      if ($previous.version -ne $old.version -or $previous.strict -ne $candidate.strict) { throw 'Unsafe rollback version' }
-    }
-  }
 }
 # Resume only the registered bin directory from a protected operation.
 function Restore-Firewall($changes) {
@@ -587,6 +521,9 @@ function Resume-ServiceUpgrade {
   $phase=[IO.File]::ReadAllText((Join-Path $stage 'phase'))
   $saved=Get-Content -LiteralPath (Join-Path $stage 'switch.json') -Raw | ConvertFrom-Json
   if ($candidate.handoff_present -and $saved.version -ne $marker.target) { throw 'Unexpected backup profile or version' }
+  if ($Maintenance -and $saved.parent -and $saved.parent -cne 'none' -and $saved.parent -cne $ParentOperation) {
+    throw 'Maintenance operation mismatch'
+  }
   $binPath=$saved.path
   $live=$registered
   if ($candidate.stop_requested -and !$StartOnly -and $live.ProcessId) {
@@ -642,6 +579,12 @@ function Resume-ServiceUpgrade {
     Undo-ServiceUpgrade
     throw 'Interrupted upgrade rolled back. Retry the upgrade.'
   }
+  if ($Maintenance) {
+    $installed=Get-ServiceDigests $oldBin
+    foreach ($name in $installed.Keys) {
+      if ($installed[$name] -cne $saved.files.$name) { throw 'Pending service files do not match the protected operation' }
+    }
+  }
   foreach ($name in @('znetd.exe','znet-cli.exe','wintun.dll','easytier-core.exe','easytier-cli.exe','Packet.dll')) {
     if ((Read-FileDigest (Join-Path $oldBin $name)) -ne (Read-FileDigest (Join-Path $binDir $name))) {
       throw 'Staged service files differ from this package'
@@ -656,14 +599,322 @@ function Resume-ServiceUpgrade {
   try {
     Start-Verified $candidate.version 'upgrade-finish' ([bool]$live.ProcessId)
   } catch {
-    if (Test-Committed) { Save-Stage 'verified'; return }
+    if (Test-Committed) { Save-Stage 'verified'; if ($Maintenance) { Write-MaintenanceResult }; return }
     Save-Stage 'repair-required'
     Undo-ServiceUpgrade
     throw
   }
   Save-Stage $script:receiptState
 }
+
+# The elevated, administrator-approved installation is the only place that
+# can enroll the local operator and publish the maintenance binary. Normal
+# signed updates contain neither a script nor a replacement maintainer.
+$maintenanceDir=Join-Path $installRoot 'maintenance'
+$maintainer=Join-Path $maintenanceDir 'znet-maintainer.exe'
+$sidFile=Join-Path $maintenanceDir 'control.sid'
+$maintenancePath='"{0}" --serve' -f $maintainer
+function Read-MaintenanceRegistration {
+  $reg=Get-CimInstance Win32_Service -Filter "Name='ZNetMaintenance'" -ErrorAction Stop
+  if ($reg -and ($reg.PathName -cne $maintenancePath -or $reg.StartName -notin @('LocalSystem','NT AUTHORITY\SYSTEM') -or
+      $reg.StartMode -ne 'Manual' -or $reg.ServiceType -ne 'Own Process')) { throw 'Unexpected maintenance registration or policy' }
+  return $reg
+}
+function Register-Maintenance {
+  $source=Join-Path $DistDir 'znet-maintainer.exe'
+  if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw 'Missing znet-maintainer in installation package' }
+  $prior=Read-MaintenanceRegistration
+  Open-ProtectedDirectory $maintenanceDir $privateAcl -VerifyOnly:(Test-Path -LiteralPath $maintenanceDir)
+  if ($prior -and (!(Test-Path -LiteralPath $sidFile) -or [IO.File]::ReadAllText($sidFile) -cne $userSid.Value)) {
+    throw 'Different maintenance owner. Remove the existing registration first.'
+  }
+  $probe=Join-Path $maintenanceDir ("candidate-$op.exe")
+  $backup=Join-Path $maintenanceDir ("previous-$op.exe")
+  $created=$false
+  $replaced=$false
+  $oldSid=$null
+  if ([IO.File]::Exists($sidFile)) { $oldSid=[IO.File]::ReadAllText($sidFile) }
+  try {
+    Copy-ProfileFile $source $probe
+    $signature=& $probe --version
+    if ($LASTEXITCODE -ne 0 -or $signature -cne "znet-maintainer $($candidate.version)") {
+      throw 'Incompatible maintenance component'
+    }
+    if (![IO.File]::Exists($maintainer)) {
+      [IO.File]::Move($probe,$maintainer)
+      $replaced=$true
+    } elseif ((Read-FileDigest $maintainer) -ne (Read-FileDigest $probe)) {
+      if ($prior -and $prior.State -ne 'Stopped') { throw 'Maintenance still running. Retry after it exits.' }
+      [IO.File]::Replace($probe,$maintainer,$backup)
+      $replaced=$true
+    }
+    if ($oldSid -cne $userSid.Value) {
+      [IO.File]::WriteAllText($sidFile,$userSid.Value,[Text.UTF8Encoding]::new($false))
+    }
+    if (!$prior) {
+      New-Service -Name ZNetMaintenance -BinaryPathName $maintenancePath -DisplayName 'z-net maintenance' -StartupType Manual | Out-Null
+      $created=$true
+    }
+    if (!(Read-MaintenanceRegistration)) { throw 'Maintenance registration was not saved' }
+    # CC query configuration, LC query status, RP start. No stop, config
+    # writes, DACL edits or access to ZNetDaemon itself.
+    $rights="D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;CCLCRP;;;$($userSid.Value))"
+    & "$env:SystemRoot\System32\sc.exe" sdset ZNetMaintenance $rights | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Could not grant maintenance start and query access' }
+  } catch {
+    if ($created -and (Read-MaintenanceRegistration)) {
+      & "$env:SystemRoot\System32\sc.exe" delete ZNetMaintenance | Out-Null
+      if ($LASTEXITCODE) { throw 'Cannot revoke incomplete maintenance registration' }
+    }
+    if ($replaced) {
+      if ([IO.File]::Exists($backup)) { [IO.File]::Replace($backup,$maintainer,$null) }
+      else { [IO.File]::Delete($maintainer) }
+    }
+    if ($null -eq $oldSid) { [IO.File]::Delete($sidFile) }
+    else { [IO.File]::WriteAllText($sidFile,$oldSid,[Text.UTF8Encoding]::new($false)) }
+    throw
+  } finally { [IO.File]::Delete($probe) }
+}
+
+function Get-ServiceDigests($directory) {
+  $digests=@{}
+  foreach ($name in @('znetd.exe','znet-cli.exe','wintun.dll','easytier-core.exe','easytier-cli.exe','Packet.dll')) {
+    $file=Join-Path $directory $name
+    if ((Get-Item -LiteralPath $file -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked service file' }
+    $digests[$name]=Read-FileDigest $file
+  }
+  return $digests
+}
+function Assert-NewerService([string]$installed,[string]$proposed) {
+  # The release channel accepts only stable three-part versions.
+  if ($installed -cnotmatch '^\d+\.\d+\.\d+$' -or $proposed -cnotmatch '^\d+\.\d+\.\d+$' -or
+      [version]$proposed -le [version]$installed) { throw 'ZNET_VERSION_REJECTED' }
+}
+function Read-ManagedDaemon {
+  $live=Get-CimInstance Win32_Service -Filter "Name='ZNetDaemon'" -ErrorAction Stop
+  if (!$live -or $live.StartName -notin @('LocalSystem','NT AUTHORITY\SYSTEM') -or
+      $live.State -notin @('Running','Stopped') -or $live.StartMode -notin @('Auto','Manual') -or
+      $live.PathName -cnotmatch '^"([^"]+\\znetd\.exe)" --service --config "([^"]+)" --socket tcp://127\.0\.0\.1:17777$' -or
+      $Matches[2] -cne $target) { throw 'Unexpected managed service or system policy' }
+  $exe=$Matches[1]
+  $folder=Split-Path -Parent $exe
+  if ([IO.Path]::GetFullPath($exe) -cne $exe -or (Split-Path -Parent $folder) -cne $installRoot -or
+      (Split-Path -Leaf $folder) -cnotmatch '^bin-[0-9a-f]{32}$') { throw 'Unexpected managed service path' }
+  Open-ProtectedDirectory $folder $installAcl -VerifyOnly
+  if ((Get-Item -LiteralPath $exe -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked service executable' }
+  if ($live.State -eq 'Running') {
+    if (!$live.ProcessId -or (Get-Process -Id $live.ProcessId -ErrorAction Stop).Path -ne $exe) { throw 'Unverified managed service PID' }
+  } else {
+    if ($live.ProcessId) { throw 'Unexpected process in stopped service' }
+    Assert-ControlPortFree
+    $null=Read-Registration $live.PathName 0
+    Assert-NoManagedProcess
+  }
+  $info=Test-Config $exe $target
+  if ($info.service_protocol -ne 2 -or !$info.version) { throw 'Migration required before local maintenance' }
+  $pending=$false
+  $interrupted=$info.handoff_present -or $info.rollback_id
+  if ($info.handoff_present -and !$info.rollback_id -and !$live.ProcessId) {
+    $marker=Get-Content -LiteralPath "$target.handoff-v1.json" -Raw | ConvertFrom-Json
+    if ($marker.id -cnotmatch '^[0-9a-f]{32}$' -or $marker.mode -ne 'service') { throw 'Invalid active service operation' }
+    $journal=Join-Path $installRoot ("restore-"+$marker.id)
+    Open-ProtectedDirectory $journal $privateAcl -VerifyOnly
+    $saved=Get-Content -LiteralPath (Join-Path $journal 'switch.json') -Raw | ConvertFrom-Json
+    $phase=[IO.File]::ReadAllText((Join-Path $journal 'phase'))
+    # An explicit stop can interrupt first-start verification. Keep it
+    # stopped through recovery, then allow only an explicit Start to resume.
+    $pending=(($phase -eq 'pending-start' -or ($phase -eq 'starting' -and $info.stop_requested)) -and
+      $saved.path -ceq $live.PathName -and $saved.version -ceq $info.version -and
+      $saved.digest -ceq (Read-FileDigest $exe) -and $marker.target -ceq $info.version)
+  }
+  return @{live=$live;exe=$exe;folder=$folder;info=$info;pending=$pending;interrupted=$interrupted}
+}
+function Write-MaintenanceResult {
+  $state=Read-ManagedDaemon
+  if ($state.interrupted -and !$state.pending) { throw 'ZNET_RECOVERY_REQUIRED' }
+  if ($state.live.ProcessId) {
+    $control=Get-NetTCPConnection -State Listen -LocalAddress 127.0.0.1 -LocalPort 17777 -ErrorAction Stop
+    if (@($control).Count -ne 1 -or $control.OwningProcess -ne $state.live.ProcessId) { throw 'Unverified managed listener' }
+    $cli=Join-Path $state.folder 'znet-cli.exe'
+    $active=Read-Status
+    if ($active.pid -ne $state.live.ProcessId -or $active.version -cne $state.info.version -or
+        $active.launch_mode -cne 'service' -or $active.config -cne $state.info.config -or !$active.instance_id -or
+        $active.service_protocol -ne 2 -or $active.service_ready -ne $true -or $active.handoff) {
+      throw 'Unverified managed service control endpoint'
+    }
+    $null=Read-Registration $state.live.PathName $state.live.ProcessId
+  }
+  $reply=@{version=$state.info.version;running=($state.live.State -eq 'Running')
+    auto_start=($state.live.StartMode -eq 'Auto');pending_start=[bool]$state.pending}
+  Write-Output ('ZNET_STATUS='+($reply | ConvertTo-Json -Compress))
+}
+function Invoke-ManagedAction($current) {
+  $registered=$current.live
+  $candidate=$current.info
+  $daemon=$previousDaemon=$current.exe
+  $binDir=$oldBin=$current.folder
+  $cli=Join-Path $binDir 'znet-cli.exe'
+  $prepared=$legacy=$false
+  $script:receiptState='verified'
+  $null=Read-Registration $registered.PathName $registered.ProcessId
+  if ($Maintenance -eq 'Stop') {
+    $decision=& $daemon --record-service-stop $target
+    if ($LASTEXITCODE -or $decision -notin @('pending','idle')) { throw 'Cannot record service stop' }
+    Stop-Owned (Read-Registration $registered.PathName $registered.ProcessId)
+    Assert-ControlPortFree
+    & $daemon --recover-network
+    if ($LASTEXITCODE) { throw 'Network restoration pending after service stop' }
+    return
+  }
+  if ($Maintenance -in @('Enable','Disable')) {
+    $mode=if ($Maintenance -eq 'Enable') { 'Automatic' } else { 'Manual' }
+    $expected=if ($Maintenance -eq 'Enable') { 'Auto' } else { 'Manual' }
+    Set-Service -Name ZNetDaemon -StartupType $mode -ErrorAction Stop
+    $after=Read-Registration $registered.PathName $registered.ProcessId
+    if ($after.StartMode -ne $expected) { throw 'Startup preference not applied' }
+    return
+  }
+  if ($current.interrupted) {
+    if ($Maintenance -eq 'Start' -and $current.pending) { $StartOnly=$true }
+    elseif ($Maintenance -ne 'Recover') { throw 'ZNET_RECOVERY_REQUIRED' }
+    if ($DistDir -cne $maintenanceDir) {
+      # A signed source is optional during recovery and always local.
+      $binDir=$DistDir
+      $daemon=Join-Path $binDir 'znetd.exe'
+      $cli=Join-Path $binDir 'znet-cli.exe'
+      $candidate=Test-Config $daemon $target
+    }
+    Resume-ServiceUpgrade
+    return
+  }
+  if ($Maintenance -eq 'Recover' -or ($Maintenance -eq 'Start' -and $registered.ProcessId)) { return }
+  if ($Maintenance -notin @('Start','Restart')) { throw 'Unsupported maintenance action' }
+  if ($Maintenance -eq 'Restart' -and $registered.ProcessId) {
+    Stop-Owned (Read-Registration $registered.PathName $registered.ProcessId)
+  }
+  Assert-ControlPortFree
+  & $daemon --recover-network
+  if ($LASTEXITCODE) { throw 'Pending network restoration' }
+  Start-Verified $candidate.version 'ordinary-start'
+}
+
+if ($Maintenance) {
+  # This branch is called by the registered LocalSystem process only. Verify
+  # the fixed machine binding again *inside* service.lock (including uninstall).
+  Open-ProtectedDirectory $maintenanceDir $privateAcl -VerifyOnly
+  $maint=Read-MaintenanceRegistration
+  if (!$maint -or $maint.State -ne 'Running' -or !$maint.ProcessId -or
+      (Get-Process -Id $maint.ProcessId -ErrorAction Stop).Path -ne $maintainer -or
+      [IO.File]::ReadAllText($sidFile) -cne $userSid.Value) { throw 'Maintenance registration changed' }
+  if ($DistDir -cne $maintenanceDir -and ((Split-Path -Parent $DistDir) -cne $maintenanceDir -or
+      (Split-Path -Leaf $DistDir) -cnotmatch '^payload-[A-Za-z0-9-]+$' -or
+      ((Get-Item -LiteralPath $DistDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint))) {
+    throw 'Unknown maintenance stage'
+  }
+  if ($Maintenance -eq 'Status') { Write-MaintenanceResult; return }
+  $current=Read-ManagedDaemon
+  if ($Maintenance -ne 'Apply') {
+    Invoke-ManagedAction $current
+    Write-MaintenanceResult
+    return
+  }
+  if ($current.interrupted) { throw 'ZNET_RECOVERY_REQUIRED' }
+  if ($DistDir -ceq $maintenanceDir -or $ParentOperation -ceq 'none') { throw 'Missing signed service request' }
+  $null=Get-ServiceDigests $current.folder
+  if ($current.live.ProcessId) {
+    $control=Get-NetTCPConnection -State Listen -LocalAddress 127.0.0.1 -LocalPort 17777 -ErrorAction Stop
+    if (@($control).Count -ne 1 -or $control.OwningProcess -ne $current.live.ProcessId) { throw 'Unverified previous control endpoint' }
+  }
+}
+
+Open-ProtectedDirectory $binDir $installAcl
+if ($RepairOnly) { $scratchBin=$binDir }
+foreach ($name in @('znetd.exe', 'znet-cli.exe', 'wintun.dll', 'easytier-core.exe', 'easytier-cli.exe', 'Packet.dll')) {
+  $inputFile = Join-Path $DistDir $name
+  if (Test-Path -LiteralPath $inputFile -PathType Leaf) {
+    if ((Get-Item -LiteralPath $inputFile -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected package link' }
+    # Copy bytes into a newly created file so the destination inherits its ACL.
+    [IO.File]::WriteAllBytes((Join-Path $binDir $name), [IO.File]::ReadAllBytes($inputFile))
+    if ((Read-FileDigest $inputFile) -ne (Read-FileDigest (Join-Path $binDir $name))) { throw "Copy failed for $name" }
+  } else {
+    throw "Missing $inputFile"
+  }
+}
+$daemon = Join-Path $binDir 'znetd.exe'
+$cli = Join-Path $binDir 'znet-cli.exe'
+
+$op = [Guid]::NewGuid().ToString('N')
+$stage = Join-Path $installRoot ("restore-" + $op)
+Open-ProtectedDirectory $stage $privateAcl
+if ($RepairOnly) { $scratchStage=$stage }
+Save-Stage 'preflight'
+& (Join-Path $binDir 'easytier-core.exe') --znet-underlay-index 1 --znet-owner-stdin --version
+if ($LASTEXITCODE -ne 0) { throw 'Incompatible EasyTier' }
+if ($verifyInstall) {
+  if (!(Test-Path -LiteralPath $target -PathType Leaf)) { throw 'Missing system profile' }
+} else { Import-FirstProfile }
+$candidate = Test-Config $daemon $target
+$cliVersion = & $cli --version
+if ($LASTEXITCODE -ne 0 -or ($cliVersion -split ' ')[1] -ne $candidate.version) { throw 'Mismatched znet-cli' }
+$registered = Get-CimInstance Win32_Service -Filter "Name='ZNetDaemon'" -ErrorAction Stop
+$script:receiptState='verified'
+$wasRunning = $registered -and $registered.State -ne 'Stopped'
+$legacy=$false
+$legacyPaused=$false
+$prepared=$false
+$stopped=$false
+$started=$false
+$firewall=@()
+$recovering = $candidate.handoff_present -or $candidate.rollback_id
+$candidateDigest=Read-FileDigest $daemon
+$previousDigest=$null
+$tokenPath = Join-Path $installRoot 'control.token'
+$binPath = '"{0}" --service --config "{1}" --socket tcp://127.0.0.1:17777' -f $daemon, $target
+if ($registered) {
+  if ($registered.StartName -notin @('LocalSystem','NT AUTHORITY\SYSTEM') -or $registered.StartMode -notin @('Auto','Manual') -or
+      $registered.PathName -notmatch '^"([^"]+\\znetd\.exe)" --service --config "([^"]+)" --socket tcp://127\.0\.0\.1:17777$') { throw 'Unexpected service registration' }
+  $previousDaemon = [IO.Path]::GetFullPath($Matches[1])
+  if ($Matches[2] -ne $target -or -not $previousDaemon.StartsWith(($installRoot+'\bin-'),[StringComparison]::OrdinalIgnoreCase)) { throw 'Unrecognized service owner' }
+  $oldBin = Split-Path -Parent $previousDaemon
+  $registered | Select-Object -Property @('PathName','StartMode','StartName') | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $stage 'service.json') -Encoding UTF8
+  if (!(Test-Path -LiteralPath $tokenPath -PathType Leaf) -or [IO.File]::ReadAllText($tokenPath).Trim() -notmatch '^[0-9a-fA-F]{64}$') { throw 'Missing service credential, repair required' }
+  if ((Split-Path -Leaf $oldBin) -notmatch '^bin-[0-9a-f]{32}$' -or (Split-Path -Parent $oldBin) -ne $installRoot) {
+    throw 'Untrusted service executable'
+  }
+  if ($RepairOnly) {
+    Open-ProtectedDirectory $oldBin $installAcl -VerifyOnly
+    Assert-RepairJob $registered $previousDaemon
+  }
+  if (!$recovering) {
+    if (Test-Path -LiteralPath $previousDaemon -PathType Leaf) { $previousDigest=Read-FileDigest $previousDaemon }
+    $legacy = Test-LegacyDaemon $previousDaemon $oldBin $wasRunning
+    if ($legacy) {
+      if ($candidate.strict) { throw '0.0.38 cannot roll back this binding configuration' }
+      $previous = @{version='0.0.38'}
+      $backup = Join-Path $stage 'legacy.toml'
+      Copy-ProfileFile $target $backup
+      $legacyHash = Read-FileDigest $backup
+    } elseif ($wasRunning) {
+      $old = Read-Status
+      if ($old.pid -ne $registered.ProcessId -or $old.launch_mode -ne 'service') { throw 'Old service PID mismatch' }
+      $previous = Test-Config $previousDaemon $target
+      if ($previous.version -ne $old.version -or $previous.strict -ne $candidate.strict) { throw 'Unsafe rollback version' }
+    }
+  }
+}
 if ($candidate.service_protocol -ne 2) { throw 'Missing service upgrade protocol' }
+if ($Maintenance -eq 'Apply') {
+  if ($recovering) { throw 'ZNET_RECOVERY_REQUIRED' }
+  if (!$registered -or $registered.PathName -cne $current.live.PathName -or $registered.ProcessId -ne $current.live.ProcessId) {
+    throw 'Service changed during preflight'
+  }
+  Assert-NewerService $current.info.version $candidate.version
+  # Bind this bin directory to its parent operation across client restarts.
+  # Rollback selects the old bin and therefore its previous identity as well.
+  $identity=Join-Path $binDir '.maintenance-operation'
+  [IO.File]::WriteAllText($identity,$ParentOperation,[Text.Encoding]::ASCII)
+  [IO.File]::SetAttributes($identity,[IO.FileAttributes]::ReadOnly)
+}
 if ($RepairOnly -and (!$registered -or !$recovering)) { throw 'No interrupted service upgrade' }
 if ($recovering) {
   $scratchBin=$binDir
@@ -684,8 +935,10 @@ if ($StartOnly) {
   $lease.Dispose()
   return
 }
+$serviceDigests=Get-ServiceDigests $binDir
 Save-Stage 'preflight'
 Save-Switch
+if (!$Maintenance) { Register-Maintenance }
 try {
   if ($legacy -and $wasRunning) {
     Assert-LegacyProfile
@@ -810,7 +1063,7 @@ try {
   }
 } catch {
   if ($candidate.service_protocol -eq 2 -and $started) {
-    if (Test-Committed) { Save-Stage 'verified'; return }
+    if (Test-Committed) { Save-Stage 'verified'; if ($Maintenance) { Write-MaintenanceResult }; return }
   }
   # A failed stage write must not prevent rollback of a stopped service.
   try { Save-Stage 'repair-required' } catch { Write-Warning "Could not record failure in $stage" }
@@ -838,5 +1091,6 @@ try {
 # Acknowledgement closes the handoff. A logging failure after this point
 # cannot safely be treated as a failed service replacement.
 Save-Stage $script:receiptState
+if ($Maintenance) { Write-MaintenanceResult; return }
 if ($lease) { $lease.Dispose() }
 Write-Host "ZNetDaemon $($candidate.version) $script:receiptState. Retained backup: $stage"

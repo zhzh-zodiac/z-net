@@ -13,6 +13,7 @@ import 'browser_tabs.dart';
 import 'daemon_client.dart';
 import 'daemon_launcher.dart';
 import 'desktop_upgrade.dart';
+import 'desktop_maintenance.dart';
 import 'latency.dart';
 import 'mesh_topology.dart';
 import 'metrics_widgets.dart';
@@ -281,6 +282,88 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
   Timer? _updateStartup;
   Map<String, dynamic> _update = {};
   bool _updatePolling = false;
+  LocalDesktopUpdate? _localDownload;
+  bool get _systemUpdating => !_demo && DesktopUpgrade.serviceBusy.value;
+  DesktopUpgrade? get _retryServiceUpdate {
+    final op = DesktopUpgrade.retryService.value;
+    return !_demo && op != null && identical(op.client, _client) ? op : null;
+  }
+
+  void _maintenanceChanged() {
+    if (!mounted || _demo) return;
+    setState(() {});
+    if (!_systemUpdating && !_busy) unawaited(_refresh(silent: true));
+  }
+
+  Future<void> _loadMaintenance() async {
+    final launcher = widget.launcher;
+    if (launcher?.maintenance == null || _demo || _systemUpdating) return;
+    try {
+      await launcher!.maintenanceStatus();
+      if (mounted) setState(() {});
+    } on RecoveryRequired {
+      launcher!.maintenanceRegistered = true;
+      if (mounted) setState(() => launcher.serviceProblem = '上次维护中断，请继续修复后台。');
+    } catch (e) {
+      if (mounted) setState(() => _serviceFailure = '无法确认维护登记。$e');
+    }
+  }
+
+  Future<void> _localUpdate({required bool download}) async {
+    final launcher = widget.launcher;
+    if (launcher == null ||
+        launcher.maintenance == null ||
+        _demo ||
+        _systemUpdating ||
+        _localDownload != null ||
+        _busy ||
+        _installingUpdate) {
+      return;
+    }
+    final client = _client;
+    final old = _update;
+    final job = LocalDesktopUpdate();
+    _localDownload = job;
+    setState(() => _update = {'state': download ? 'downloading' : 'checking'});
+    try {
+      final registered = await launcher.maintenanceStatus();
+      if (registered == null) throw StateError('尚未登记维护程序，请从可信完整安装包迁移');
+      if (registered['pending_start'] == true) {
+        throw StateError('请先启动后台，验证上次更新');
+      }
+      final info = old['local'] == true && download
+          ? old
+          : await job.fetch(_appVersion);
+      final platform = info['platform'];
+      final version = info['manifest']['version'];
+      if (download && version != old['manifest']?['version']) {
+        throw StateError('更新版本已变化，请重新检查');
+      }
+      if (download && info['service_update_ready'] != true) {
+        throw StateError('此版本缺少已签名的后台文件清单，请使用可信完整安装包迁移');
+      }
+      final data = download
+          ? await job.fetch(
+              _appVersion,
+              digest:
+                  info['manifest']['platforms'][platform]['sha256'] as String,
+            )
+          : info;
+      if (!mounted || client != _client) return;
+      _acceptUpdateStatus(client, {
+        ...data,
+        if (old['config'] != null) 'config': old['config'],
+      });
+    } catch (e) {
+      if (mounted && client == _client) {
+        setState(() => _update = {...old, 'error': e.toString()});
+        _toast('更新未完成。$e');
+      }
+    } finally {
+      _localDownload = null;
+    }
+  }
+
   int _lastAutoCheckAttemptSec = 0;
   String get _appVersion {
     const version = String.fromEnvironment('ZNET_VERSION');
@@ -298,6 +381,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
               data,
               _appVersion,
               canDownload:
+                  data['local'] == true ||
                   widget.launcher == null ||
                   (!widget.launcher!.isCustomEndpoint &&
                       _supportsDesktop('client-update') &&
@@ -313,12 +397,27 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
   }
 
   Future<void> _pollUpdate({bool startup = false, bool manual = false}) async {
-    if (_updatePolling) return;
+    if (_updatePolling ||
+        _localDownload != null ||
+        _systemUpdating ||
+        _installingUpdate) {
+      return;
+    }
+    if (!_demo &&
+        widget.launcher?.maintenance != null &&
+        (_serviceStopped || _update['local'] == true)) {
+      if (manual) await _localUpdate(download: false);
+      return;
+    }
     _updatePolling = true;
     final client = _client;
     try {
       final data = await client.updateStatus();
-      if (!_acceptUpdateStatus(client, data)) return;
+      if (_localDownload != null ||
+          _update['local'] == true ||
+          !_acceptUpdateStatus(client, data)) {
+        return;
+      }
       final config = data['config'] as Map? ?? {};
       final last = (data['last_check'] as num?)?.toInt() ?? 0;
       final hours = (config['check_interval_hours'] as num?)?.toInt() ?? 24;
@@ -335,7 +434,10 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
           attemptCooldownOk;
       if (!busy && (manual || auto)) {
         _lastAutoCheckAttemptSec = nowSec;
-        _acceptUpdateStatus(client, await client.updateCheck());
+        final checked = await client.updateCheck();
+        if (_localDownload == null && _update['local'] != true) {
+          _acceptUpdateStatus(client, checked);
+        }
       }
     } catch (e) {
       if (manual && mounted && client == _client) _toast('检查更新失败：$e');
@@ -354,6 +456,24 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
   }
 
   Future<void> _downloadUpdate() async {
+    if (_busy ||
+        _systemUpdating ||
+        _installingUpdate ||
+        _localDownload != null) {
+      return;
+    }
+    if (!_demo && _serviceRegistered && widget.launcher?.maintenance != null) {
+      try {
+        if (await widget.launcher!.maintenanceStatus() != null) {
+          await _localUpdate(download: true);
+          if (mounted && _update['state'] == 'ready') await _installUpdate();
+          return;
+        }
+      } catch (e) {
+        _toast('无法确认后台状态。$e');
+        return;
+      }
+    }
     final client = _client;
     String? platform;
     if (Platform.isWindows) {
@@ -382,14 +502,24 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
   }
 
   Future<void> _installUpdate() async {
-    if (_busy || _installingUpdate) return;
+    if (_busy ||
+        _installingUpdate ||
+        _systemUpdating ||
+        _localDownload != null) {
+      return;
+    }
     final client = _client;
+    final selection = _update;
+    final managed = selection['local'] == true && !_demo;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (c) => AlertDialog(
         title: const Text('重启并安装更新'),
         content: Text(
-          widget.launcher?.ownsProcess == true
+          managed
+              ? '将更新客户端和后台至 ${selection['manifest']['version']}。'
+                    '${_serviceStopped ? '后台将保持停止，首次启动时验证。' : '更新后台时网络连接会短暂中断。'}应用目录不可写时系统可能要求授权。'
+              : widget.launcher?.ownsProcess == true
               ? '将同时更新客户端和自管后台。先暂停接管并还原网络，连接会中断。'
               : '仅更新客户端，独立后台服务继续运行。',
         ),
@@ -405,11 +535,25 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
         ],
       ),
     );
-    if (!mounted || confirmed != true || _busy || _installingUpdate) return;
+    if (!mounted ||
+        confirmed != true ||
+        _busy ||
+        _installingUpdate ||
+        _systemUpdating ||
+        client != _client) {
+      return;
+    }
     setState(() => _installingUpdate = true);
     try {
       await _updateAction(() async {
-        final latest = await client.updateStatus();
+        final latest = managed ? selection : await client.updateStatus();
+        if (latest['manifest']?['version'] !=
+                selection['manifest']?['version'] ||
+            (managed &&
+                (!identical(selection, _update) ||
+                    latest['service_update_ready'] != true))) {
+          throw StateError('更新选择已变化，请重新确认');
+        }
         if (!_acceptUpdateStatus(client, latest)) return;
         if (latest['state'] != 'ready' || latest['path'] is! String) {
           throw StateError('更新包尚未就绪');
@@ -420,7 +564,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
         if (launcher == null ||
             latest['signature_verified'] != true ||
             _update['state'] != 'ready' ||
-            !_supportsDesktop('upgrade-handoff')) {
+            (!managed && !_supportsDesktop('upgrade-handoff'))) {
           throw StateError('无法确认签名、版本或交接能力，请使用正式安装包并先核对后台');
         }
         final operation = await DesktopUpgrade.create(
@@ -429,6 +573,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
           _appVersion,
           latest['manifest']['version'] as String,
           latest['platform'] as String,
+          serviceArchive: managed ? latest['path'] as String : null,
         );
         await UpdaterApplier.apply(
           latest['path'] as String,
@@ -463,14 +608,21 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
 
   Widget _softwareUpdateCard() => SoftwareUpdateCard(
     appVersion: _appVersion,
-    daemonVersion: '${_status['version'] ?? '未知'}',
+    daemonVersion:
+        '${_status['version'] ?? widget.launcher?.serviceVersion ?? '未连接'}',
     status: _update,
     onCheck: () => _pollUpdate(manual: true),
     onConfig: (config) => _updateAction(() => _client.updateConfigSet(config)),
     onDownload: _downloadUpdate,
     onInstall: _installUpdate,
     installing: _installingUpdate,
-    onCancel: () => _updateAction(() => _client.updateCancel()),
+    onCancel: () {
+      if (_localDownload != null) {
+        _localDownload!.cancel();
+        return;
+      }
+      unawaited(_updateAction(() => _client.updateCancel()));
+    },
   );
 
   static const _titles = ['主控台', '组网与设备', '监控与连接', '同步与设置'];
@@ -504,6 +656,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
       controller.start();
       return;
     }
+    DesktopUpgrade.serviceBusy.addListener(_maintenanceChanged);
     if (_hasMacMenu) {
       _macChannel.setMethodCallHandler(_menuCommand);
       _publishMenu();
@@ -521,10 +674,10 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
     );
     _helperOutdated = widget.launcher?.isMacosHelperOutdated() ?? false;
     _refresh();
-    _updateStartup = Timer(
-      const Duration(seconds: 5),
-      () => _pollUpdate(startup: true),
-    );
+    _updateStartup = Timer(const Duration(seconds: 5), () {
+      unawaited(_loadMaintenance());
+      unawaited(_pollUpdate(startup: true));
+    });
     _poll = Timer.periodic(const Duration(seconds: 5), (_) {
       unawaited(_pollUpdate());
       if (!_busy && !_loading) _refresh(silent: true);
@@ -567,6 +720,8 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
     _resumeListener?.dispose();
     _poll?.cancel();
     _updateStartup?.cancel();
+    DesktopUpgrade.serviceBusy.removeListener(_maintenanceChanged);
+    _localDownload?.cancel();
     _ruleInput.dispose();
     _connSearchController.dispose();
     _latency.dispose();
@@ -1246,6 +1401,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
                   false);
       if (!mounted) return;
       if (shouldInstallService && widget.onInstallService != null) {
+        if (!await _confirmTrustedInstall() || !mounted) return;
         _toast('安装后台服务需要系统授权');
         final installed = await _changeService(widget.onInstallService!);
         if (!mounted) return;
@@ -1343,15 +1499,63 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
     }
   }
 
-  Future<void> _installService({bool startOnly = false}) async {
+  Future<bool> _confirmTrustedInstall() async {
+    if (widget.launcher?.maintenance == null) return true;
+    return await showDialog<bool>(
+          context: context,
+          builder: (c) => AlertDialog(
+            title: const Text('安装或修复系统服务'),
+            content: const Text(
+              '将以管理员权限安装后台和维护程序，并登记当前用户。请先独立核对官方完整安装包的来源和校验值。旧版迁移后接管可能保持暂停。',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(c, false),
+                child: const Text('暂不安装'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(c, true),
+                child: const Text('已核对，继续授权'),
+              ),
+            ],
+          ),
+        ) ==
+        true;
+  }
+
+  Future<void> _installService({
+    bool startOnly = false,
+    bool restart = false,
+    bool repair = false,
+  }) async {
     if (_busy ||
         _installingUpdate ||
         widget.onInstallService == null ||
         _serviceDisabled) {
       return;
     }
-    final action = startOnly
-        ? () => widget.launcher!.startBackgroundService(_client)
+    if (_systemUpdating) return;
+    final launcher = widget.launcher;
+    final retry = _retryServiceUpdate;
+    if (!startOnly && !restart && !repair && retry != null) {
+      await retry.continueService(retry: true);
+      return;
+    }
+    final recover =
+        !startOnly &&
+        !restart &&
+        !repair &&
+        launcher?.maintenanceRegistered == true &&
+        (_servicePending || launcher?.serviceProblem != null);
+    final admin = !recover && !startOnly && !restart;
+    if (admin && !await _confirmTrustedInstall()) return;
+    if (!mounted || _busy || _systemUpdating) return;
+    final action = restart
+        ? () => launcher!.restartBackgroundService(_client)
+        : recover
+        ? () => launcher!.recoverBackgroundService(_client)
+        : startOnly
+        ? () => launcher!.startBackgroundService(_client)
         : widget.onInstallService!;
     setState(() {
       _busy = _installingService = true;
@@ -1367,6 +1571,11 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
       if (!installed) {
         _toast('已取消授权');
         return;
+      }
+      if (admin &&
+          launcher?.maintenance != null &&
+          await launcher!.maintenanceStatus() == null) {
+        throw StateError('后台已处理，维护程序尚未登记。请使用可信完整安装包修复');
       }
       if (_serviceStopped) {
         _toast('后台文件已更新，服务保持停止，启动后验证');
@@ -1590,7 +1799,28 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
                             ),
                           ),
                         ),
-                      if ((_helperOutdated ||
+                      if (!_demo &&
+                          (_systemUpdating || _retryServiceUpdate != null))
+                        ValueListenableBuilder<String?>(
+                          valueListenable: DesktopUpgrade.notice,
+                          builder: (_, message, _) => Row(
+                            children: [
+                              Expanded(child: Text(message ?? '正在核验后台…')),
+                              if (!_systemUpdating)
+                                TextButton(
+                                  key: const Key('retry-service-update'),
+                                  onPressed: _busy
+                                      ? null
+                                      : () => _retryServiceUpdate
+                                            ?.continueService(retry: true),
+                                  child: const Text('重试后台更新'),
+                                ),
+                            ],
+                          ),
+                        ),
+                      if (!_systemUpdating &&
+                          _retryServiceUpdate == null &&
+                          (_helperOutdated ||
                               _installingService ||
                               _servicePending ||
                               _serviceFault ||

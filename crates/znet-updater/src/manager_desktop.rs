@@ -178,3 +178,116 @@ impl Manager {
         self.download_inner(Some(key), current).await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use sha2::{Digest, Sha256};
+
+    #[tokio::test]
+    async fn signed_cache_survives_process_exit_and_rejects_torn_or_swapped_pairs() {
+        // Always exercise signed cache I/O, including on Linux CI. On a
+        // desktop runner use a completely new manager for the offline resume.
+        let (platform, suffix, files) = if cfg!(windows) {
+            (
+                "windows-x64-installer",
+                "windows-x64-setup.exe",
+                vec![
+                    "Packet.dll",
+                    "easytier-cli.exe",
+                    "easytier-core.exe",
+                    "wintun.dll",
+                    "znet-cli.exe",
+                    "znetd.exe",
+                ],
+            )
+        } else {
+            (
+                "macos-arm64",
+                "macos-arm64.tar.gz",
+                vec!["znetd", "znet-cli", "easytier-core", "easytier-cli"],
+            )
+        };
+        let key = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+        let public = hex::encode(key.public_key().as_ref());
+        let digest = hex::encode(Sha256::digest(b"fixture"));
+        let config = UpdateConfig::default();
+        let version = "1.2.3";
+        let services = files
+            .iter()
+            .map(|name| serde_json::json!({"name":name,"size":7,"sha256":digest}))
+            .collect::<Vec<_>>();
+        let mut raw = serde_json::to_vec_pretty(&serde_json::json!({
+            "schema_version": 1,"channel":"stable","tag":"v1.2.3","version":version,
+            "pub_date":"","notes":"note","platforms":{(platform):{
+                "size":7,"sha256":digest,"url":format!("https://github.com/zhzh-zodiac/z-net/releases/download/v1.2.3/z-net-v1.2.3-{suffix}"),
+                "service_files": services
+            }}
+        })).unwrap();
+        raw.push(b'\n');
+        let signature = format!("{}\n", hex::encode(key.sign(&raw).as_ref()));
+        let dir = default_staging();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = archive(&dir, platform, &digest);
+        std::fs::write(&path, b"fixture").unwrap();
+        let verified = VerifiedManifest::verify(
+            &raw,
+            Some(&signature),
+            &public,
+            verify::feed_url(DEFAULT_FEED).unwrap(),
+            "stable",
+        )
+        .unwrap();
+        verified.persist(&path).unwrap();
+        drop(verified);
+        let cached = VerifiedManifest::cached(&path, &config, &public).unwrap();
+        assert_eq!(cached.raw, raw);
+        assert_eq!(cached.signature, signature);
+        assert!(verify::service_metadata(&cached.manifest, platform).is_ok());
+        if cfg!(any(
+            windows,
+            all(target_os = "macos", target_arch = "aarch64")
+        )) {
+            let manager = || {
+                let mut manager = Manager::new(dir.clone());
+                manager.public_key = public.clone().into();
+                manager
+            };
+            let ready = manager()
+                .desktop_update(&config, platform, "1.0.0", true, Some(&digest))
+                .await
+                .unwrap();
+            assert_eq!(ready.state, "ready");
+            assert_eq!(ready.path.as_ref(), Some(&path));
+            assert_eq!(ready.current_version, "1.0.0");
+            assert_eq!(ready.platform.as_deref(), Some(platform));
+            assert!(ready.service_update_ready);
+            let same = manager()
+                .desktop_update(&config, platform, version, true, Some(&digest))
+                .await
+                .unwrap();
+            assert_eq!(same.state, "up-to-date");
+            assert!(same.path.is_none());
+            let swapped = "a".repeat(64);
+            cached.persist(&archive(&dir, platform, &swapped)).unwrap();
+            assert!(manager()
+                .desktop_update(&config, platform, "1.0.0", true, Some(&swapped))
+                .await
+                .unwrap_err()
+                .contains("does not match"));
+        }
+        let meta = sidecar(&path, ".json");
+        let sig = sidecar(&path, ".json.sig");
+        for bytes in [b"{}".as_slice(), &raw[..raw.len() - 1]] {
+            write_atomic(&meta, bytes).unwrap();
+            assert!(VerifiedManifest::cached(&path, &config, &public).is_err());
+        }
+        cached.persist(&path).unwrap();
+        std::fs::remove_file(&sig).unwrap();
+        assert!(VerifiedManifest::cached(&path, &config, &public).is_err());
+        write_atomic(&sig, &vec![b'0'; 4097]).unwrap();
+        assert!(VerifiedManifest::cached(&path, &config, &public).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

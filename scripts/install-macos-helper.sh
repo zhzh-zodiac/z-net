@@ -18,6 +18,34 @@ target_cfg="$target_dir/znet.toml"
 plist=/Library/LaunchDaemons/com.znet.daemon.plist
 log_dir='/Library/Logs/z-net'
 repair_only=${6:-normal}
+# Maintenance is only invoked by the installed program using its embedded
+# installer. Validate every writable ancestor before creating the shared lock.
+trusted_directory() {
+  local mode
+  [[ -d "$1" && ! -L "$1" && "$(stat -f '%u' "$1")" == 0 ]] || return 1
+  mode=$(stat -f '%Lp' "$1") || return 1
+  (( (8#$mode & 0022) == 0 )) || return 1
+  # A permissive ACL must not silently override the POSIX mode.
+  /bin/ls -lde "$1" | awk 'END {exit NR != 1}' || return 1
+}
+trusted_file() {
+  local mode
+  [[ -f "$1" && ! -L "$1" && "$(stat -f '%u' "$1")" == 0 ]] || return 1
+  # znetd can also be hard-linked inside its root-only repair directory.
+  [[ "$1" == "$helper" || "$(stat -f '%l' "$1")" == 1 ]] || return 1
+  mode=$(stat -f '%Lp' "$1") || return 1
+  (( (8#$mode & 0022) == 0 )) || return 1
+  /bin/ls -lde "$1" | awk 'END {exit NR != 1}' || return 1
+}
+maintenance_root='/Library/Application Support/z-net-maintenance'
+maintenance_plist=/Library/LaunchDaemons/com.znet.maintainer.plist
+if [[ "$repair_only" == maintenance ]]; then
+  for path in /usr/local /usr/local/libexec /Library '/Library/Application Support' /Library/LaunchDaemons "$maintenance_root" "$maintenance_root/private" "$target_dir" "$log_dir"; do
+    trusted_directory "$path" || exit 1
+  done
+  trusted_file "$target_cfg" && trusted_file "$plist" && trusted_file "$maintenance_plist" || exit 1
+  [[ "$(/usr/bin/plutil -extract EnvironmentVariables.ZNET_CONTROL_UID raw -o - "$maintenance_plist")" == "$control_uid" ]] || exit 1
+fi
 if [[ "$repair_only" == repair ]]; then
   [[ -f "$target_cfg" && -f "$plist" && -x "$helper" ]] || exit 1
   auto_start=preserve
@@ -52,24 +80,63 @@ cleanup_preflight() {
 }
 trap cleanup_preflight EXIT
 action_mode=${5:-install}
+# The on-demand service supplies a registered UID, fixed verb and, only for
+# apply/recovery, a previously verified private directory. Never pick an
+# executable from the caller's home directory or system PATH.
+fast=0
+if [[ "$repair_only" == maintenance ]]; then
+  parent=${7:-}
+  [[ -z "$parent" || "$parent" =~ ^[a-f0-9]{32}$ ]] || exit 1
+  [[ "$(/usr/bin/plutil -extract EnvironmentVariables.ZNET_CONTROL_UID raw -o - "$plist")" == "$control_uid" ]] || exit 1
+  if [[ -d "$helper_dir" ]]; then
+    trusted_directory "$helper_dir" || exit 1
+    for name in znetd znet-cli easytier-core easytier-cli; do
+      trusted_file "$helper_dir/$name" || exit 1
+    done
+  elif [[ "$action_mode" != recover ]]; then
+    exit 75
+  fi
+  case "$action_mode" in
+    apply)
+      [[ -n "$parent" && -n "${8:-}" && -n "${9:-}" && "$source_bin" != "$helper" ]] || exit 1
+      ;;
+    recover) ;;
+    status|stop|start|restart|enable|disable)
+      [[ "$source_bin" == "$helper" ]] || exit 1
+      fast=1
+      if [[ "$action_mode" == start && -f "$target_cfg.handoff-v1.json" ]]; then fast=0; fi
+      ;;
+    *) exit 1 ;;
+  esac
+  if [[ "$source_bin" != "$helper" ]]; then
+    [[ "$source_bin_dir" == "$maintenance_root/private/"* &&
+       "$(cd "$source_bin_dir" && pwd -P)" == "$source_bin_dir" ]] || exit 1
+    trusted_directory "$source_bin_dir" || exit 1
+    for name in znetd znet-cli easytier-core easytier-cli; do trusted_file "$source_bin_dir/$name" || exit 1; done
+  fi
+fi
 op=$(/usr/bin/uuidgen | tr -d '-')
 stage=$(mktemp -d "/usr/local/libexec/.znet-restore.$op.XXXXXX")
-if [[ "$repair_only" == repair ]]; then scratch=$stage; fi
-install -d -m 755 "$stage/new"
-for name in znetd znet-cli easytier-core easytier-cli; do
-  src="$source_bin_dir/$name"
-  if [[ "$name" == znetd ]]; then src="$source_bin"; fi
-  [[ -f "$src" && -x "$src" && ! -L "$src" ]] || { echo "Missing $name" >&2; exit 1; }
-  install -m 755 "$src" "$stage/new/$name"
-  cmp -s "$src" "$stage/new/$name"
-  xattr -d com.apple.quarantine "$stage/new/$name" 2>/dev/null || true
-done
-# Keep an independent control client outside both replaceable directories.
-install -m 755 "$stage/new/znet-cli" "$stage/cli"
-"$stage/new/easytier-core" --znet-underlay-index 1 --znet-owner-stdin --version >/dev/null
-version=$("$stage/new/znetd" --version | awk '{print $2}')
-[[ -n "$version" && "$("$stage/cli" --version | awk '{print $2}')" == "$version" ]] || exit 1
-control_cli="$stage/cli"
+if [[ "$repair_only" == repair || $fast == 1 || "$action_mode" == recover || ( "$action_mode" == start && "$repair_only" == maintenance ) ]]; then scratch=$stage; fi
+if [[ $fast == 1 ]]; then
+  control_cli="$helper_dir/znet-cli"
+else
+  install -d -m 755 "$stage/new"
+  for name in znetd znet-cli easytier-core easytier-cli; do
+    src="$source_bin_dir/$name"
+    if [[ "$name" == znetd ]]; then src="$source_bin"; fi
+    [[ -f "$src" && -x "$src" && ! -L "$src" ]] || { echo "Missing $name" >&2; exit 1; }
+    install -m 755 "$src" "$stage/new/$name"
+    cmp -s "$src" "$stage/new/$name"
+    xattr -d com.apple.quarantine "$stage/new/$name" 2>/dev/null || true
+  done
+  # Keep an independent control client outside both replaceable directories.
+  install -m 755 "$stage/new/znet-cli" "$stage/cli"
+  "$stage/new/easytier-core" --znet-underlay-index 1 --znet-owner-stdin --version >/dev/null
+  version=$("$stage/new/znetd" --version | awk '{print $2}')
+  [[ -n "$version" && "$("$stage/cli" --version | awk '{print $2}')" == "$version" ]] || exit 1
+  control_cli="$stage/cli"
+fi
 rpc() { "$control_cli" --socket /var/run/znetd.sock "$@"; }
 field() { /usr/bin/plutil -extract "$1" raw -o - -; }
 write_phase() { printf '%s\n' "$1" > "$stage/phase.new"; mv -f "$stage/phase.new" "$stage/phase"; }
@@ -135,8 +202,12 @@ if [[ ! -f "$target_cfg" && -z "$source_cfg" && ! -d "$target_dir/.pending-impor
   home="$(dscl . -read "/Users/$user" NFSHomeDirectory | sed 's/^NFSHomeDirectory: //')"
   source_cfg="$home/Library/Application Support/z-net/znet.toml"
 fi
-migrate_profile "$source_cfg" "$target_cfg" "$target_dir"
-"$stage/new/znetd" --check-config "$target_cfg" > "$stage/candidate"
+if [[ $fast == 1 ]]; then
+  "$helper" --check-config "$target_cfg" > "$stage/candidate" || exit 75
+else
+  migrate_profile "$source_cfg" "$target_cfg" "$target_dir"
+  "$stage/new/znetd" --check-config "$target_cfg" > "$stage/candidate"
+fi
 check_idle_handoff() {
   local remaining
   remaining=$(field handoff_remaining_secs < "$1") || return 1
@@ -319,6 +390,209 @@ if [[ -n "$original_plist" ]]; then
      "$(field ProgramArguments.1 < "$plist")" == --service &&
      "$(field ProgramArguments.3 < "$plist")" == "$target_cfg" ]] || { echo '服务路径或配置不符，请先核对登记信息。' >&2; exit 1; }
 fi
+# Run only after acquiring shlock and checking both the on-disk and live
+# registrations. A PID-less loaded job can be restarting, never call it stopped.
+maintenance_action() {
+  local pid job registered_pid old current auto=1 live=0 pending=0 handoff prior
+  [[ -n "$original_plist" && "$(field ProgramArguments.2 < "$plist")" == --config &&
+     "$(field ProgramArguments.4 < "$plist")" == --socket &&
+     "$(field ProgramArguments.5 < "$plist")" == /var/run/znetd.sock ]] || exit 1
+  if field ProgramArguments.6 < "$plist" >/dev/null 2>&1; then exit 1; fi
+  same_plist "$original_plist" || exit 1
+  pid=$(managed_pids znetd)
+  if helper_loaded; then
+    job=$(launchctl print system/com.znet.daemon) || exit 1
+    registered_pid=$(awk '$1 == "pid" && $2 == "=" {print $3}' <<< "$job")
+    [[ "$(awk '$1 == "path" && $2 == "=" {print $3}' <<< "$job")" == "$plist" &&
+       "$(awk '$1 == "program" && $2 == "=" {print $3}' <<< "$job")" == "$helper" &&
+       "$registered_pid" == "$pid" ]] || exit 1
+    if [[ ! "$pid" =~ ^[1-9][0-9]*$ ]]; then
+      [[ -z "$pid" && ( "$action_mode" == recover || "$action_mode" == stop ) ]] || exit 75
+    fi
+    live=1
+  else
+    [[ -z "$pid" && -z "$(managed_pids easytier-core)" ]] || exit 1
+    if [[ -S /var/run/znetd.sock ]] && rpc upgrade-status >/dev/null 2>&1; then
+      echo 'znet-maintenance: 控制端点已有其他实例，未更改服务。' >&2
+      exit 1
+    fi
+  fi
+  handoff=$(field handoff_present < "$stage/candidate")
+  prior=$(field rollback_id < "$stage/candidate")
+  if [[ "$action_mode" == recover ]]; then
+    if [[ "$handoff" == false && -z "$prior" ]]; then
+      if [[ $live == 0 ]]; then "$stage/new/znetd" --recover-network; fi
+      exit 0
+    fi
+    return 0
+  fi
+  if [[ "$action_mode" == stop ]]; then
+    "$helper" --record-service-stop "$target_cfg" >/dev/null
+    if [[ $live == 1 ]]; then
+      if [[ -n "$pid" ]]; then stop_owned "$original_plist" "$pid"; else stop_owned "$original_plist"; fi
+    fi
+    "$helper" --recover-network
+    exit 0
+  fi
+  if [[ -n "$prior" ]]; then exit 75; fi
+  if [[ "$handoff" == true ]]; then
+    local id backups phase
+    id=$(field id < "$target_cfg.handoff-v1.json")
+    [[ "$id" =~ ^[a-fA-F0-9]{32}$ ]] || exit 75
+    backups=(/usr/local/libexec/.znet-restore."$id".*)
+    [[ ${#backups[@]} == 1 && ! -L "${backups[0]}" && "$(stat -f '%u:%Lp' "${backups[0]}")" == 0:700 ]] || exit 75
+    phase=$(cat "${backups[0]}/phase")
+    [[ "$phase" == pending-start || ( "$phase" == starting && "$(field stop_requested < "$stage/candidate")" == true ) ]] || exit 75
+    [[ "$action_mode" == start ]] && return 0
+    [[ "$action_mode" == status && $live == 0 ]] || exit 75
+    pending=1
+  fi
+  if [[ "$action_mode" == apply ]]; then
+    old=$("$helper" --version | awk '{print $2}')
+    [[ "$old" == "$1" && "$version" == "$2" ]] || exit 1
+    printf '%s\n' "$parent" > "$stage/operation"
+    # This witness is local metadata, never read from a caller's package.
+    # Moving the directory during rollback restores its previous witness too.
+    printf '%s' "$parent" > "$stage/new/.maintenance-operation"
+    chmod 400 "$stage/new/.maintenance-operation"
+    trusted_file "$stage/new/.maintenance-operation" || exit 1
+    return 0
+  fi
+  case "$action_mode" in
+    status)
+      current=$(field version < "$stage/candidate")
+      if [[ $live == 1 ]]; then
+        local reply
+        reply=$(rpc upgrade-status) || exit 75
+        [[ "$(field pid <<< "$reply")" == "$pid" && "$(field launch_mode <<< "$reply")" == service &&
+           "$(field version <<< "$reply")" == "${current#v}" && "$(field service_protocol <<< "$reply")" == 2 &&
+           "$(field service_ready <<< "$reply")" == true ]] || exit 75
+      fi
+      if [[ "$auto_start" == manual ]]; then auto=0; fi
+      printf '%s %s %s %s\n' "$current" "$live" "$auto" "$pending"
+      ;;
+    enable|disable) /bin/launchctl "$action_mode" system/com.znet.daemon ;;
+    start|restart)
+      if [[ $live == 1 ]]; then
+        if [[ "$action_mode" == start ]]; then exit 0; fi
+        stop_owned "$original_plist" "$pid"
+      fi
+      "$helper" --recover-network
+      start_owned "$original_plist"
+      local i reply
+      for ((i=0;i<45;i++)); do
+        if reply=$(rpc upgrade-status 2>/dev/null) &&
+           [[ "$(field service_ready <<< "$reply")" == true && "$(field pid <<< "$reply")" == "$(managed_pids znetd)" ]]; then
+          exit 0
+        fi
+        sleep 1
+      done
+      echo 'znet-maintenance: 后台启动超时，请检查控制接口。' >&2
+      exit 1
+      ;;
+    *) exit 1 ;;
+  esac
+  exit 0
+}
+if [[ "$repair_only" == maintenance ]]; then maintenance_action "${8:-}" "${9:-}"; fi
+# Only the explicit administrator install may add or replace this component.
+# The administrator must have independently verified the complete distribution.
+# An ad-hoc signature alone is not proof of the publisher.
+prepare_maintenance() {
+  local src="$source_bin_dir/znet-maintainer" dest="$stage/znet-maintainer" path
+  [[ "$control_uid" =~ ^[1-9][0-9]{0,9}$ && "$control_uid" -lt 4294967295 &&
+     -x "$src" && -f "$src" && ! -L "$src" ]] || { echo '请使用可信完整安装包，并指定本机管理用户。' >&2; exit 1; }
+  for path in /usr/local /usr/local/libexec /Library '/Library/Application Support' /Library/LaunchDaemons "$target_dir" "$log_dir"; do
+    trusted_directory "$path" || exit 1
+  done
+  for path in "$maintenance_root" "$maintenance_root/private"; do
+    if [[ -e "$path" || -L "$path" ]]; then trusted_directory "$path" || exit 1; fi
+  done
+  for path in "$maintenance_plist" "$maintenance_root/znet-maintainer"; do
+    if [[ -e "$path" || -L "$path" ]]; then trusted_file "$path" || exit 1; fi
+  done
+  install -o root -g wheel -m 755 "$src" "$dest"
+  cmp -s "$src" "$dest"
+  xattr -d com.apple.quarantine "$dest" 2>/dev/null || true
+  /usr/bin/codesign --verify --strict "$dest"
+  [[ "$("$dest" --version)" == "znet-maintainer $version" ]] || { echo '维护程序版本不匹配' >&2; exit 1; }
+  cat > "$stage/maintenance.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.znet.maintainer</string>
+  <key>ProgramArguments</key><array>
+    <string>$maintenance_root/znet-maintainer</string><string>--serve</string>
+  </array>
+  <key>EnvironmentVariables</key><dict><key>ZNET_CONTROL_UID</key><string>$control_uid</string></dict>
+  <key>Sockets</key><dict><key>Control</key><dict>
+    <key>SockPathName</key><string>$maintenance_root/control.sock</string>
+    <key>SockPathOwner</key><integer>$control_uid</integer>
+    <key>SockPathMode</key><integer>384</integer>
+    <key>SockType</key><string>stream</string>
+  </dict></dict>
+  <key>Umask</key><integer>63</integer>
+</dict></plist>
+PLIST
+  /usr/bin/plutil -lint "$stage/maintenance.plist" >/dev/null
+}
+# Failure here must not roll back an independently verified daemon. Publish
+# the executable and plist by same-volume rename, restoring only our own files.
+register_maintenance() (
+  trap - ERR INT TERM HUP EXIT
+  local exe="$maintenance_root/znet-maintainer" job=0 replaced=0 bootstrapped=0 old
+  if [[ ! -d "$maintenance_root" ]]; then install -d -o root -g wheel -m 755 "$maintenance_root"; fi
+  if [[ ! -d "$maintenance_root/private" ]]; then install -d -o root -g wheel -m 700 "$maintenance_root/private"; fi
+  [[ "$(stat -f '%u:%Lp' "$maintenance_root/private")" == 0:700 ]] || exit 1
+  if [[ -f "$maintenance_plist" ]]; then
+    [[ "$(field Label < "$maintenance_plist")" == com.znet.maintainer &&
+       "$(field ProgramArguments.0 < "$maintenance_plist")" == "$exe" ]] || exit 1
+    cp -p "$maintenance_plist" "$stage/old-maintenance.plist"
+  fi
+  if [[ -f "$exe" ]]; then cp -p "$exe" "$stage/old-maintainer"; fi
+  old=$(launchctl print system/com.znet.maintainer 2>/dev/null) || job=$?
+  case "$job" in
+    0)
+      [[ -f "$maintenance_plist" && "$(awk -F ' = ' '$1 ~ /^[[:space:]]*path$/ {print $2}' <<< "$old")" == "$maintenance_plist" &&
+         "$(awk -F ' = ' '$1 ~ /^[[:space:]]*program$/ {print $2}' <<< "$old")" == "$exe" ]] || exit 1
+      if [[ -S "$maintenance_root/control.sock" && ! -L "$maintenance_root/control.sock" &&
+            "$(stat -f '%u:%Lp' "$maintenance_root/control.sock")" == "$control_uid:600" ]] && cmp -s "$exe" "$stage/znet-maintainer" &&
+         cmp -s "$maintenance_plist" "$stage/maintenance.plist"; then exit 0; fi
+      ;;
+    113) ;;
+    *) exit 1 ;;
+  esac
+  restore_registration() {
+    trap - EXIT
+    set +e
+    if [[ $bootstrapped == 1 ]]; then launchctl bootout system/com.znet.maintainer; fi
+    if [[ $replaced == 1 ]]; then
+      if [[ -f "$stage/old-maintainer" ]]; then
+        install -o root -g wheel -m 755 "$stage/old-maintainer" "$exe.$op" && mv -f "$exe.$op" "$exe"
+      else rm -f "$exe"; fi
+      if [[ -f "$stage/old-maintenance.plist" ]]; then
+        install -o root -g wheel -m 644 "$stage/old-maintenance.plist" "$maintenance_plist.$op" && mv -f "$maintenance_plist.$op" "$maintenance_plist"
+      else rm -f "$maintenance_plist"; fi
+      if [[ $job == 0 ]]; then launchctl bootstrap system "$maintenance_plist"; fi
+    fi
+    rm -f "$exe.$op" "$maintenance_plist.$op"
+    echo '后台已安装，但维护程序登记失败，请用可信完整安装包修复。' >&2
+    exit 1
+  }
+  trap restore_registration EXIT
+  install -o root -g wheel -m 755 "$stage/znet-maintainer" "$exe.$op"
+  install -o root -g wheel -m 644 "$stage/maintenance.plist" "$maintenance_plist.$op"
+  if [[ $job == 0 ]]; then launchctl bootout system/com.znet.maintainer; fi
+  replaced=1
+  mv -f "$exe.$op" "$exe"
+  mv -f "$maintenance_plist.$op" "$maintenance_plist"
+  launchctl bootstrap system "$maintenance_plist"
+  bootstrapped=1
+  [[ -S "$maintenance_root/control.sock" && ! -L "$maintenance_root/control.sock" &&
+     "$(stat -f '%u:%Lp' "$maintenance_root/control.sock")" == "$control_uid:600" ]]
+  trap - EXIT
+)
+if [[ "$action_mode" == install && "$repair_only" == normal ]]; then prepare_maintenance; fi
 # 0.0.38 has no upgrade-status, PID in status, or --check-config. Pin the
 # job to launchd, the root process, the installed binary and the system profile.
 legacy_status() {
@@ -603,6 +877,7 @@ stop_interrupted_original() {
       fi
       rpc upgrade-cancel "$op" >/dev/null
       write_phase cancelled
+      if [[ "${action_mode:-}" == recover ]]; then exit 0; fi
       exit 1
     fi
     [[ "$proto" == 1 ]] || exit 1
@@ -705,6 +980,10 @@ if [[ "$(field handoff_present < "$stage/candidate")" == true || -n "$prior" ]];
   backup=${backups[0]}
   [[ ${#backups[@]} == 1 && -d "$backup" && ! -L "$backup" &&
      "$(stat -f '%u:%Lp' "$backup")" == 0:700 ]] || exit 1
+  if [[ -n "${parent:-}" && -f "$backup/operation" && "$(cat "$backup/operation")" != "$parent" ]]; then
+    echo 'znet-maintenance: 待恢复的后台操作号不匹配。' >&2
+    exit 1
+  fi
   user_stopped=$(field stop_requested < "$stage/candidate" 2>/dev/null) || user_stopped=false
   # A reboot can reload a stopped job. Do not acknowledge the candidate
   # (which can resume takeover) just because launchd brought it back.
@@ -738,6 +1017,7 @@ if [[ "$(field handoff_present < "$stage/candidate")" == true || -n "$prior" ]];
     fi
     write_phase rolled-back
     "$repair_bin" --end-rollback "$target_cfg" "$op"
+    if [[ "$action_mode" == recover ]]; then exit 0; fi
     echo '已核验回退后的旧服务，请重新执行安装。' >&2
     exit 1
   fi
@@ -765,6 +1045,7 @@ if [[ "$(field handoff_present < "$stage/candidate")" == true || -n "$prior" ]];
   if [[ $rolling == 1 || "$phase" != pending-start && "$phase" != starting ]] ||
      [[ "$(field target < "$marker")" != "$version" ]]; then
     rollback_transaction
+    if [[ "$action_mode" == recover ]]; then exit 0; fi
     echo '已恢复上次操作，请重新执行安装。' >&2
     exit 1
   fi
@@ -774,7 +1055,16 @@ if [[ "$(field handoff_present < "$stage/candidate")" == true || -n "$prior" ]];
   stopped=1
   trap recover_service ERR
   if ! helper_loaded; then
-    if [[ ( "$phase" == pending-start || "$user_stopped" == true ) && "$action_mode" != start ]]; then echo '文件已更新，启动后验证'; exit 0; fi
+    if [[ ( "$phase" == pending-start || "$user_stopped" == true ) && "$action_mode" != start ]]; then
+      trap - ERR
+      if [[ "$action_mode" == install && "${repair_only:-}" == normal ]]; then
+        # The first administrator install may have been interrupted after
+        # publishing the stopped job but before registering maintenance.
+        (stage=$scratch; register_maintenance)
+      fi
+      echo '文件已更新，启动后验证'
+      exit 0
+    fi
     [[ -z "$(managed_pids znetd)" ]] || exit 1
     "$repair_bin" --verify-service "$target_cfg" "$op"
     start_owned "$stage/service.plist"
@@ -782,6 +1072,7 @@ if [[ "$(field handoff_present < "$stage/candidate")" == true || -n "$prior" ]];
   verify_service "$version" upgrade-finish
   trap - ERR
   write_phase "$receipt"
+  if [[ "$action_mode" == install && "${repair_only:-}" == normal ]]; then (stage=$scratch; register_maintenance); fi
   exit 0
 fi
 check_idle_handoff "$stage/candidate"
@@ -858,7 +1149,8 @@ install -o root -g wheel -m 644 "$stage/service.plist" "$plist.$op"
 mv -f "$plist.$op" "$plist"
 if [[ $loaded == 0 && -n "$original_plist" ]]; then
   write_phase pending-start
-  trap - ERR
+  trap - ERR INT TERM HUP
+  if [[ "$action_mode" == install && "$repair_only" == normal ]]; then register_maintenance; fi
   echo '文件已更新，启动后验证'
   exit 0
 fi
@@ -867,4 +1159,5 @@ start_owned "$stage/service.plist"
 verify_service "$version" upgrade-finish
 trap - ERR INT TERM HUP
 write_phase "$receipt"
+if [[ "$action_mode" == install && "$repair_only" == normal ]]; then register_maintenance; fi
 echo "z-net helper $version $receipt. Recovery directory: $stage"

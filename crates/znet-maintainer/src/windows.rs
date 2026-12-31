@@ -44,6 +44,39 @@ pub(crate) fn root() -> Result<PathBuf, String> {
     Ok(private)
 }
 
+fn registered_dir(base: &Path, image: &str) -> Result<PathBuf, String> {
+    let prefix = format!(r#""{}\bin-"#, base.display());
+    let suffix = format!(
+        r#"\znetd.exe" --service --config "{}\config\znet.toml" --socket tcp://127.0.0.1:17777"#,
+        base.display()
+    );
+    let id = image
+        .strip_prefix(&prefix)
+        .and_then(|tail| tail.strip_suffix(&suffix))
+        .filter(|id| {
+            id.len() == 32
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        })
+        .ok_or("Unexpected registered daemon path")?;
+    Ok(base.join(format!("bin-{id}")))
+}
+
+pub(crate) fn installed(operation: &str) -> Result<PathBuf, String> {
+    let dir = registered_dir(&install_dir()?, &scm::Service::daemon_path()?)?;
+    protection::verify_dir(&dir, false)?;
+    let mut id = String::new();
+    crate::regular(&dir.join(".maintenance-operation"))?
+        .take(33)
+        .read_to_string(&mut id)
+        .map_err(|e| e.to_string())?;
+    if id.len() != 32 || id != operation {
+        return Err("The installed service does not match this operation".into());
+    }
+    Ok(dir)
+}
+
 fn owner(dir: &Path) -> Result<String, String> {
     let sid = fs::read_to_string(dir.join("control.sid")).map_err(|e| e.to_string())?;
     if !sid.starts_with("S-1-")
@@ -186,6 +219,26 @@ fn parse_result(success: bool, stdout: &str, stderr: &str) -> Result<Status, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn daemon_registration_must_match_fixed_system_profile() {
+        let base = Path::new(r"C:\Program Files\z-net");
+        let id = "a".repeat(32);
+        let path = format!(
+            r#""C:\Program Files\z-net\bin-{id}\znetd.exe" --service --config "C:\Program Files\z-net\config\znet.toml" --socket tcp://127.0.0.1:17777"#
+        );
+        assert_eq!(
+            registered_dir(base, &path).unwrap(),
+            base.join(format!("bin-{id}"))
+        );
+        for other in [
+            path.replace(&id, r"..\other"),
+            path.replace("znet.toml", "user.toml"),
+            format!("{path} --other"),
+        ] {
+            assert!(registered_dir(base, &other).is_err());
+        }
+    }
+
     #[test]
     fn result_must_be_terminal_and_successful() {
         let line = "done\r\nZNET_STATUS={\"version\":\"1.2.3\",\"running\":false,\"auto_start\":true,\"pending_start\":true}\r\n";

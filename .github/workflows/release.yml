@@ -111,8 +111,9 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --workspace
-          cargo build --locked -p znet-daemon -p znet-cli
+          cargo build --locked -p znet-daemon -p znet-cli -p znet-maintainer
           python3 scripts/test-desktop-handoff.py target/debug
+          python3 scripts/test-macos-maintainer.py
           # Run the isolated Windows installer scripts on macOS with pwsh.
           # The fixtures use POSIX executables and never run a real installer.
           pwsh_path="$(command -v pwsh)"
@@ -288,6 +289,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pwsh -NoProfile -NonInteractive -File scripts\test-windows-service.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\test-windows-maintenance.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh -NoProfile -NonInteractive -File scripts\test-windows-maintenance.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run Rust & Flutter tests
         if: ${{ !inputs.skip_tests }}
@@ -322,7 +327,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $bundleDir = 'dist\z-net-windows-x64'
-          foreach ($req in @('z-net.exe', 'znetd.exe', 'znet-cli.exe', 'wintun.dll', 'easytier-core.exe', 'easytier-cli.exe', 'Packet.dll')) {
+          foreach ($req in @('z-net.exe', 'znetd.exe', 'znet-cli.exe', 'znet-maintainer.exe', 'wintun.dll', 'easytier-core.exe', 'easytier-cli.exe', 'Packet.dll')) {
             if (-not (Test-Path -LiteralPath (Join-Path $bundleDir $req))) {
               throw "Missing required file in Windows bundle: $req"
             }
@@ -355,6 +360,20 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path -LiteralPath $setupPath)) { throw "Missing installer output: $setupPath" }
 
+          # Both assets must ship the very same bytes. Verify the installed
+          # copy too, so the signer can use the final ZIP as the shared source.
+          $verifyRoot = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString('N'))
+          $installed = Join-Path $verifyRoot 'installed'
+          $portable = Join-Path $verifyRoot 'portable'
+          New-Item -ItemType Directory -Path $verifyRoot | Out-Null
+          Expand-Archive -LiteralPath $zipPath -DestinationPath $portable
+          $install = Start-Process -FilePath (Resolve-Path $setupPath).Path -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-','/NOICONS',('/DIR="{0}"' -f $installed)) -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "CI installer check failed: $($install.ExitCode)" }
+          foreach ($file in @('znetd.exe','znet-cli.exe','znet-maintainer.exe','wintun.dll','easytier-core.exe','easytier-cli.exe','Packet.dll')) {
+            $digest = (Get-FileHash -LiteralPath (Join-Path $installed $file) -Algorithm SHA256).Hash
+            $portableDigest = (Get-FileHash -LiteralPath (Join-Path $portable "z-net-windows-x64\$file") -Algorithm SHA256).Hash
+            if (-not $digest -or $digest -cne $portableDigest) { throw "Installer/ZIP mismatch: $file" }
+          }
           Get-Item $zipPath, $setupPath | Format-Table Name,Length
           "zip=$zipPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "setup=$setupPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
@@ -429,6 +448,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --workspace
+          python3 scripts/generate-update-manifest.py --self-test
 
       - name: Package Linux headless bundle
         id: pkg
@@ -451,7 +471,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: ${{ !inputs.macos_only }}
+    if: ${{ !inputs.macos_only && startsWith(github.ref, 'refs/tags/v') }}
     name: Publish GitHub Release
     needs: [build-macos, build-windows, build-linux]
     runs-on: ubuntu-latest

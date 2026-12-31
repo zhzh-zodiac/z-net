@@ -4,6 +4,7 @@ import 'dart:math';
 import 'dart:io';
 
 import 'daemon_client.dart';
+import 'desktop_maintenance.dart';
 import 'update_widgets.dart' show isVersionNewer;
 
 typedef DaemonCommandRunner =
@@ -15,18 +16,65 @@ class DaemonLauncher {
   DaemonLauncher({
     required this.endpoint,
     this.isCustomEndpoint = false,
+    DesktopMaintenance? maintenance,
     DaemonCommandRunner? commandRunner,
     bool? isMacOS,
     bool? isWindows,
     Map<String, String>? environment,
     this.macosDaemonPlistPath = '/Library/LaunchDaemons/com.znet.daemon.plist',
-  }) : commandRunner = commandRunner ?? Process.run,
+  }) : maintenance = isCustomEndpoint
+           ? null
+           : maintenance ??
+                 (commandRunner == null ? DesktopMaintenance.bundled() : null),
+       commandRunner = commandRunner ?? Process.run,
        isMacOS = isMacOS ?? (isWindows != true && Platform.isMacOS),
        isWindows = isWindows ?? (isMacOS != true && Platform.isWindows),
        environment = environment ?? Platform.environment;
 
   String endpoint;
+  final DesktopMaintenance? maintenance;
+  String? serviceVersion;
+  bool? maintenanceRegistered;
   bool serviceStopped = false;
+
+  Future<MaintenanceMap?> maintenanceStatus() async {
+    final status = await maintenance?.request('status');
+    maintenanceRegistered = status != null;
+    if (status != null) acceptServiceStatus(status);
+    return status;
+  }
+
+  void acceptServiceStatus(MaintenanceMap status) {
+    maintenanceRegistered = true;
+    serviceVersion = status['version'] as String;
+    serviceStopped = status['running'] == false;
+    verificationPendingStart = status['pending_start'] == true;
+    serviceProblem = null;
+  }
+
+  Future<bool> _manage(String verb) async {
+    final status = await maintenance?.request(verb);
+    if (status == null) return false;
+    acceptServiceStatus(status);
+    if ((verb == 'stop' && !serviceStopped) ||
+        ((verb == 'start' || verb == 'restart') && serviceStopped) ||
+        (verb == 'enable' && status['auto_start'] != true) ||
+        (verb == 'disable' && status['auto_start'] != false)) {
+      throw const DaemonException('维护后的服务状态与请求不一致');
+    }
+    return true;
+  }
+
+  Future<bool> restartBackgroundService(DaemonClient client) async {
+    if (!await _manage('restart')) throw const DaemonException('请先登记维护服务');
+    return _confirmService(client, true);
+  }
+
+  Future<bool> recoverBackgroundService(DaemonClient client) async {
+    if (!await _manage('recover')) throw const DaemonException('请先登记维护服务');
+    return serviceStopped || await _confirmService(client, true);
+  }
+
   bool verificationPendingStart = false;
   String? serviceProblem;
   final bool isCustomEndpoint, isMacOS, isWindows;
@@ -65,6 +113,7 @@ try {
 
   Future<bool> setDaemonAutoStart({required bool enabled}) async {
     try {
+      if (await _manage(enabled ? 'enable' : 'disable')) return true;
       final ProcessResult result;
       if (isMacOS) {
         final command = macosHelperSetAutoStartCommand(enabled: enabled);
@@ -586,9 +635,17 @@ exec /bin/bash -c "\$installer" znet-install "\$daemon" ${_shQuote(configPath)} 
     return false;
   }
 
-  Future<bool> startBackgroundService(DaemonClient client) => isWindows
-      ? installWindowsService(client, startOnly: true)
-      : installMacosHelper(client, startOnly: true);
+  Future<bool> startBackgroundService(DaemonClient client) async {
+    if (await _manage('start')) {
+      if (isMacOS && client is UdsDaemonClient) {
+        client.path = endpoint = macosHelperSocket;
+      }
+      return _confirmService(client, true);
+    }
+    return isWindows
+        ? installWindowsService(client, startOnly: true)
+        : installMacosHelper(client, startOnly: true);
+  }
 
   Future<bool> _confirmService(DaemonClient client, bool startOnly) async {
     // Authorization may outlive a service transition or an interrupted
@@ -840,6 +897,12 @@ if ($operation -eq 'pending') {
   & $tool --retire-service $profilePath
   if ($LASTEXITCODE -ne 0) { throw 'Cannot retire service upgrade. Registration and backup preserved.' }
 }
+$maintenance = Get-CimInstance Win32_Service -Filter "Name='ZNetMaintenance'" -ErrorAction Stop
+if ($maintenance) {
+  $expected = '"{0}\maintenance\znet-maintainer.exe" --serve' -f $installRoot
+  if ($maintenance.PathName -cne $expected -or $maintenance.StartName -notin @('LocalSystem','NT AUTHORITY\SYSTEM')) { throw 'Unrecognized maintenance service' }
+  Invoke-Sc @('delete', 'ZNetMaintenance')
+}
 if ($service) {
   Invoke-Sc @('delete', 'ZNetDaemon')
   $deadline = [DateTime]::UtcNow.AddSeconds(30)
@@ -943,12 +1006,21 @@ fi
       macosHelperStopScript() +
       r'''
 if [[ "$operation" == pending ]]; then "$tool" --retire-service "$profile"; fi
+m=/Library/LaunchDaemons/com.znet.maintainer.plist
+if [[ -f "$m" ]]; then
+  result=0
+  /bin/launchctl print system/com.znet.maintainer >/dev/null 2>&1 || result=$?
+  case "$result" in 0) /bin/launchctl bootout system/com.znet.maintainer ;; 113) ;; *) exit 1 ;; esac
+  rm -f "$m" '/Library/Application Support/z-net-maintenance/znet-maintainer'
+fi
 rm -f /Library/LaunchDaemons/com.znet.daemon.plist
 rm -rf /usr/local/libexec/znet
 ''';
 
-  Future<bool> stopBackgroundService(DaemonClient client) =>
-      _removeBackgroundService(client, uninstall: false);
+  Future<bool> stopBackgroundService(DaemonClient client) async {
+    if (await _manage('stop')) return true;
+    return _removeBackgroundService(client, uninstall: false);
+  }
 
   Future<bool> uninstallBackgroundService(DaemonClient client) =>
       _removeBackgroundService(client, uninstall: true);
@@ -973,6 +1045,10 @@ rm -rf /usr/local/libexec/znet
             uninstall ? macosHelperUninstallScript() : macosHelperStopScript(),
           );
     if (success) {
+      if (uninstall) {
+        maintenanceRegistered = false;
+        serviceVersion = null;
+      }
       serviceStopped = !uninstall;
       verificationPendingStart = false;
     }

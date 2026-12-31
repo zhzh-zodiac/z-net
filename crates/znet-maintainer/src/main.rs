@@ -26,6 +26,9 @@ mod platform {
     pub fn serve() -> Result<(), String> {
         Err(ERROR.into())
     }
+    pub fn installed(_: &str) -> Result<PathBuf, String> {
+        Err(ERROR.into())
+    }
     pub fn root() -> Result<PathBuf, String> {
         Err(ERROR.into())
     }

@@ -3,7 +3,7 @@ import 'dart:io';
 import 'desktop_upgrade.dart';
 import 'package:crypto/crypto.dart';
 
-/// Applies only a package already verified and staged by znetd.
+/// Applies only a package already verified by the shared updater.
 class UpdaterApplier {
   static const installerArguments = [
     '/VERYSILENT',
@@ -112,6 +112,7 @@ class UpdaterApplier {
     required String sha256,
     required bool installed,
     required bool owned,
+    bool managed = false,
   }) {
     return '''
 \$ErrorActionPreference = 'Stop'
@@ -124,6 +125,7 @@ class UpdaterApplier {
 \$hash = ${psQuote(sha256)}
 \$installed = ${installed ? r'$true' : r'$false'}
 \$owned = ${owned ? r'$true' : r'$false'}
+\$managed = ${managed ? r'$true' : r'$false'}
 \$oldPid = $processId
 '''
         r'''
@@ -138,7 +140,9 @@ function Check-Files($path) {
   foreach ($name in @('z-net.exe','znetd.exe','znet-cli.exe','wintun.dll','easytier-core.exe','easytier-cli.exe','Packet.dll')) {
     if (-not (Test-Path -LiteralPath (Join-Path $path $name) -PathType Leaf)) { throw "Missing $name" }
   }
-  foreach ($name in @('znetd.exe','znet-cli.exe')) {
+  $tools = @('znetd.exe','znet-cli.exe')
+  if ($managed) { $tools += 'znet-maintainer.exe' }
+  foreach ($name in $tools) {
     $actual = & (Join-Path $path $name) --version
     if ($LASTEXITCODE -ne 0 -or ($actual -split ' ')[1] -ne $version) { throw "Version mismatch $name" }
   }
@@ -362,6 +366,7 @@ try {
     String? cleanupDir,
     String? expectedTeamId,
     String writer = '',
+    bool managed = false,
   }) {
     final verify = macVerifyArguments(
       expectedTeamId: expectedTeamId,
@@ -379,6 +384,7 @@ previous=${shellQuote(previousVersion)}
 note() { printf '%s\\n' "\$2" | $writer /usr/bin/tee "\$prefix.\$1" >/dev/null || return 1; }
 verify_app() { /usr/bin/codesign $verify "\$1"; }
 launch_app() { $launchCommand; }
+maintainer=${managed ? "znet-maintainer" : ""}
 run_probe() { $writer "\$@"; }
 '''
         r'''
@@ -426,7 +432,7 @@ verify_app "$incoming" || recover
 for name in z-net znetd znet-cli easytier-core easytier-cli; do
   test -x "$incoming/Contents/MacOS/$name"
 done
-for name in znetd znet-cli; do
+for name in znetd znet-cli $maintainer; do
   actual=$(run_probe "$incoming/Contents/MacOS/$name" --version | /usr/bin/awk '{print $2}')
   [[ "$actual" == "$version" ]]
 done
@@ -617,6 +623,7 @@ Start-Process -FilePath (Join-Path $target 'z-net.exe') -WorkingDirectory $targe
         sha256: sha256,
         installed: installed,
         owned: upgrade.owned,
+        managed: upgrade.managed,
       );
       await script.writeAsString('\ufeff$body', flush: true);
       launchUpdate = () => launchWindows(upgrade, script);
@@ -715,6 +722,7 @@ Start-Process -FilePath (Join-Path $target 'z-net.exe') -WorkingDirectory $targe
         targetVersion: upgrade.target,
         previousVersion: upgrade.previous,
         writer: writer,
+        managed: upgrade.managed,
         stagedApp: app.path,
         targetApp: target,
         processId: pid,

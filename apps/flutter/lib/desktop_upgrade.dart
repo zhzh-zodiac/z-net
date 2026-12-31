@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 
 import 'daemon_client.dart';
 import 'daemon_launcher.dart';
+import 'desktop_maintenance.dart';
 import 'update_widgets.dart' show isUpdateVersion, isVersionNewer;
 
 typedef UpgradeSnapshot = Map<String, dynamic>;
@@ -21,10 +22,125 @@ class DesktopUpgrade {
   String get id => record['id'];
   String get target => record['target'];
   String get previous => record['client'];
+  bool get managed => record['managed'] == true;
   bool get owned => record['owned'];
   String get prefix => '${dir.path}/$id';
   static final notice = ValueNotifier<String?>(null);
   static DesktopUpgrade? _pending;
+  static final serviceBusy = ValueNotifier<bool>(false);
+  static final retryService = ValueNotifier<DesktopUpgrade?>(null);
+
+  static Future<UpgradeSnapshot> _before(
+    DaemonClient client,
+    DaemonLauncher launcher,
+    bool managed,
+  ) async {
+    if (!managed) return _status(client);
+    final state = await launcher.maintenanceStatus();
+    if (state == null || state['pending_start'] == true) {
+      throw StateError('请先登记维护程序或完成上次启动验证');
+    }
+    if (state['running'] == false) {
+      return {
+        'launch_mode': 'service',
+        'state': 'stopped',
+        'version': state['version'],
+        'requested': false,
+        'auto_takeover': false,
+      };
+    }
+    final live = await _status(client);
+    if (live['version'] != state['version'] ||
+        live['launch_mode'] != 'service' ||
+        live['service_protocol'] != 2 ||
+        live['service_ready'] != true) {
+      throw StateError('无法确认已登记后台，需用可信安装包迁移');
+    }
+    return live;
+  }
+
+  // An application receipt belongs to the UI executor only. It must have
+  // committed the new application before the first service mutation.
+  Future<void> continueService({bool retry = false}) async {
+    if (serviceBusy.value || !managed || owned || launcher.isCustomEndpoint) {
+      return;
+    }
+    serviceBusy.value = true;
+    retryService.value = null;
+    final clock = Stopwatch()..start();
+    final timer = Timer.periodic(const Duration(seconds: 1), (_) {
+      notice.value =
+          '客户端 $target 已就绪，正在核验并更新后台，已用时 ${clock.elapsed.inSeconds} 秒。';
+    });
+    try {
+      Future<void> checkCurrent() async {
+        if ((await File('${dir.path}/current').readAsString()).trim() != id ||
+            await readMarker('stage') != 'verified' ||
+            await readMarker('go') != id ||
+            await readMarker('ack') != '$id $target verified') {
+          throw StateError('客户端交接未确认');
+        }
+      }
+
+      await checkCurrent();
+      final maintenance = launcher.maintenance;
+      if (maintenance == null) throw StateError('缺少维护程序，请使用可信安装包修复');
+      UpgradeSnapshot? status;
+      try {
+        status = await launcher.maintenanceStatus();
+      } on RecoveryRequired {
+        status = await maintenance.request('recover');
+      }
+      if (status == null) throw StateError('维护程序未登记，请先迁移');
+      if (status['operation'] != id || status['version'] != target) {
+        if (!retry && await readMarker('service') != null) {
+          throw StateError('上次切换未确认，请核对后台后重试');
+        }
+        final before = record['before'] as UpgradeSnapshot;
+        if (status['version'] != before['version']) {
+          throw StateError('后台版本已变化，已停止自动替换');
+        }
+        await checkCurrent();
+        await _write('$prefix.service', 'switching');
+        status = await maintenance.apply(
+          id,
+          target,
+          record['platform'] as String,
+          '$prefix.payload',
+        );
+      }
+      launcher.acceptServiceStatus(status);
+      await _write(
+        '$prefix.service',
+        status['pending_start'] == true ? 'pending-start' : 'complete',
+      );
+      notice.value = status['pending_start'] == true
+          ? '客户端和后台文件已更新至 $target，服务保持停止，启动后验证。'
+          : status['running'] == false
+          ? '客户端和后台已更新至 $target，后台已停止。'
+          : '客户端和后台已更新至 $target。接管和组网状态请查看主控台。';
+    } catch (error) {
+      notice.value = '客户端 $target 已安装，后台更新未确认。$error';
+      retryService.value = this;
+    } finally {
+      timer.cancel();
+      serviceBusy.value = false;
+    }
+  }
+
+  Future<void> _afterClientAck() async {
+    for (var i = 0; i < 60; i++) {
+      final stage = await readMarker('stage');
+      if (stage == 'verified') {
+        await continueService();
+        return;
+      }
+      if (stage != 'launched' && stage != '') break;
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+    }
+    notice.value = '客户端执行器尚未确认安装，后台未更改。请保留备份并重新打开应用。';
+  }
+
   static bool _checking = false;
   static final _sinceCheck = Stopwatch();
 
@@ -117,13 +233,16 @@ class DesktopUpgrade {
     String next,
     String platform, {
     Directory? root,
+    String? serviceArchive,
   }) async {
     if (launcher.isCustomEndpoint || !isVersionNewer(next, current)) {
       throw StateError('无法确认本机版本与后台归属，禁止自动替换');
     }
-    final status = await _status(client);
+    final managed = serviceArchive != null;
+    final status = await _before(client, launcher, managed);
     final owned = launcher.ownsDaemon(status);
-    if (!_stable(status) ||
+    if ((!_stable(status) && !(managed && status['state'] == 'stopped')) ||
+        (managed && (owned || !isVersionNewer(next, status['version']))) ||
         !isUpdateVersion(status['version']) ||
         status['handoff'] != null ||
         (!owned && status['launch_mode'] != 'service') ||
@@ -155,8 +274,28 @@ class DesktopUpgrade {
       'platform': platform,
       'owned': owned,
       'before': status,
+      if (managed) 'managed': true,
     };
-    return DesktopUpgrade._(client, launcher, dir, record);
+    final op = DesktopUpgrade._(client, launcher, dir, record);
+    if (serviceArchive != null) {
+      for (final suffix in ['.json', '.json.sig']) {
+        final src = File('$serviceArchive$suffix');
+        final limit = suffix == '.json' ? 1024 * 1024 : 4096;
+        if (await FileSystemEntity.type(src.path, followLinks: false) !=
+                FileSystemEntityType.file ||
+            await src.length() > limit) {
+          throw StateError('缺少已验签的后台文件清单');
+        }
+        final bytes = await src
+            .openRead(0, limit + 1)
+            .fold<List<int>>([], (all, part) => all..addAll(part));
+        if (bytes.isEmpty || bytes.length > limit) throw StateError('清单长度异常');
+        await (await File(
+          '${op.prefix}.payload$suffix',
+        ).create(exclusive: true)).writeAsBytes(bytes, flush: true);
+      }
+    }
+    return op;
   }
 
   Future<String?> readMarker(String name) async {
@@ -223,8 +362,11 @@ class DesktopUpgrade {
         throw StateError('安装执行器已退出，后台保持原状');
       }
       final before = record['before'] as UpgradeSnapshot;
-      final current = await _status(client);
-      if (!_stable(current) ||
+      final current = await _before(client, launcher, managed);
+      if ((!_stable(current) && !(managed && current['state'] == 'stopped')) ||
+          (managed &&
+              (before['state'] == 'stopped') !=
+                  (current['state'] == 'stopped')) ||
           owned != launcher.ownsDaemon(current) ||
           current['instance_id'] != before['instance_id'] ||
           current['version'] != before['version'] ||
@@ -300,6 +442,9 @@ class DesktopUpgrade {
         live['state'] == 'restore-failed') {
       return 'mismatch';
     }
+    if (record['managed'] == true && !owned && old['state'] == 'stopped') {
+      return live['state'] == 'stopped' ? 'verified' : 'mismatch';
+    }
     if (!_stable(live)) {
       return 'waiting';
     }
@@ -361,6 +506,16 @@ class DesktopUpgrade {
         throw const FormatException();
       }
       final stage = await op.readMarker('stage');
+      if (stage == 'verified' &&
+          op.managed &&
+          !op.owned &&
+          version(app) == op.target &&
+          !launcher.isCustomEndpoint &&
+          await op.readMarker('service') != 'complete') {
+        await startup;
+        await op.continueService();
+        return;
+      }
       if (stage == 'verified' ||
           stage == 'cancelled' ||
           stage == 'rolled-back') {
@@ -404,7 +559,7 @@ class DesktopUpgrade {
       while (watch.elapsed < const Duration(seconds: 60)) {
         UpgradeSnapshot live;
         try {
-          live = await _status(client);
+          live = await _before(client, launcher, op.managed);
         } catch (_) {
           await Future<void>.delayed(const Duration(seconds: 1));
           continue;
@@ -439,8 +594,13 @@ class DesktopUpgrade {
           if (!await stillCurrent()) return;
           if (accepted['state'] == 'pending') ack = 'pending';
         }
+        if (op.managed && !rollback) ack = 'verified';
         if (ack == 'pending') _pending = op;
         await _write('${op.prefix}.ack', '$id ${version(app)} $ack');
+        if (op.managed && !rollback) {
+          await op._afterClientAck();
+          return;
+        }
         notice.value = rollback
             ? (ack == 'pending' ? '已恢复原版本，联网待验证。' : '更新未完成，已恢复原版本')
             : ack == 'pending'

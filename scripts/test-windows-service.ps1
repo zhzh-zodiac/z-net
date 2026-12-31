@@ -396,7 +396,7 @@ function Test-ResumeScenarios {
     function Open-ProtectedDirectory {}
     function Read-Status {
         if ($case -eq 'dual-timeout') { throw 'Previous status request timed out' }
-        if ($case -notin @('expired','foreign-owner','dual','dual-foreign','dual-expired')) { throw 'Unexpected authentication attempt' }
+        if ($case -notin @('expired','foreign-owner','dual','dual-foreign','dual-expired','dual-reset','dual-reset-stale')) { throw 'Unexpected authentication attempt' }
         return $oldLive
     }
     function Get-NetTCPConnection {
@@ -472,7 +472,7 @@ function Test-ResumeScenarios {
     $id='a'*32
     $cases=@('user-stop-reloaded','user-stop-starting','user-stop-repair','auto-changed','disabled','starting','running','stopped','cross-version','first-pre','first-post',
                         'cut-marker','cut-switch','cut-firewall','cut-end','foreign','unknown','tampered')
-    $dual=@('dual-reset','dual','dual-foreign','dual-expired','dual-silent','dual-timeout')
+    $dual=@('dual-reset','dual-reset-stale','dual','dual-foreign','dual-expired','dual-silent','dual-timeout')
     $historical=@('historical','v1-restart','v1-end','v1-firewall','v1-mismatch')
     $cases+=$dual
     if ($env:ZNET_V1_DIR) { $cases+=$historical; $cases+=@('expired','foreign-owner') }
@@ -565,10 +565,12 @@ function Test-ResumeScenarios {
                   oldDigest=(Read-FileDigest $oldProgram);firewall=@($rule)} |
                     ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $stage 'switch.json') -Encoding UTF8
             }
-            if ($case -eq 'dual-reset') {
+            if ($case -in @('dual-reset','dual-reset-stale')) {
+                # The trusted journal still names A. A restarted process must
+                # authenticate with the current reset profile, not the old A.
                 $candidate.config='reset'
                 $candidate.rollback_config='A'
-                $oldLive.config='reset'
+                if ($case -eq 'dual-reset') { $oldLive.config='reset' }
             }
             if ($case -eq 'tampered') { [IO.File]::WriteAllText($newProgram,'changed') }
             if ($first) { Save-Stage 'registering' }
@@ -626,7 +628,7 @@ function Test-ResumeScenarios {
                     $script:restarts -ne 1) { throw "Unsafe v1 completion $reason" }
                 continue
             }
-            $negative=@{'user-stop-reloaded'='A stopped service was reloaded. Stop it before explicitly starting verification.';disabled='Unexpected backup registration';'dual-expired'='Previous handoff changed';'dual-foreign'='Previous handoff changed';foreign='Unexpected backup registration';unknown='Cannot read commit receipt. Preserve the service and backup.'
+            $negative=@{'user-stop-reloaded'='A stopped service was reloaded. Stop it before explicitly starting verification.';disabled='Unexpected backup registration';'dual-reset-stale'='Previous service changed';'dual-expired'='Previous handoff changed';'dual-foreign'='Previous handoff changed';foreign='Unexpected backup registration';unknown='Cannot read commit receipt. Preserve the service and backup.'
                 tampered='Candidate executable changed';'foreign-owner'='Previous handoff changed'}
             if ($negative.ContainsKey($case)) {
                 if ($reason.Exception.Message -ne $negative[$case]) { throw "Wrong failure $case $reason" }
@@ -637,7 +639,7 @@ function Test-ResumeScenarios {
                 } else { 'Candidate refused to start' }
                 if ($reason.Exception.Message -ne $expectedError) { throw "Wrong recovery result $case $reason" }
                 if ($script:program -ne $oldProgram) { throw "Firewall not restored $case" }
-                if ($case -in @('expired','dual') -and $script:stopCount -ne 1) { throw 'Expired original not stopped exactly once' }
+                if ($case -in @('expired','dual','dual-reset') -and $script:stopCount -ne 1) { throw 'Expired original not stopped exactly once' }
                 if ($candidate.handoff_present -or $candidate.rollback_id) { throw "Incomplete $case $reason" }
                 if ($first -and $script:reg) { throw 'New registration remained' }
                 if (!$first -and $script:reg.PathName -cne $oldPath) { throw 'Old registration missing' }

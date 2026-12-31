@@ -97,7 +97,8 @@ extension _SettingsPageExt on _DashboardState {
     final restore =
         _status['restore_error'] != null ||
         _status['phase'] == 'restore-failed';
-    final version = '客户端 $_appVersion · 后台 ${_status['version'] ?? '未连接'}';
+    final version =
+        '客户端 $_appVersion · 后台 ${_status['version'] ?? widget.launcher?.serviceVersion ?? '未连接'}';
     final problem = _serviceFailure ?? widget.launcher?.serviceProblem;
     final String message;
     final String label;
@@ -114,6 +115,8 @@ extension _SettingsPageExt on _DashboardState {
           problem ??
           (widget.launcher?.verificationPendingStart == true
               ? '后台文件已更新，启动后验证。'
+              : widget.launcher?.maintenanceRegistered == true
+              ? '后台已停止。'
               : '后台已停止。启动可能需要系统授权。');
       label = '启动后台';
       action = () => _installService(startOnly: true);
@@ -973,19 +976,34 @@ extension _SettingsPageExt on _DashboardState {
                       if (widget.onInstallService != null)
                         OutlinedButton.icon(
                           key: const Key('install-windows-service'),
-                          onPressed: _busy || _serviceDisabled
+                          onPressed:
+                              _busy || _serviceDisabled || _systemUpdating
                               ? null
-                              : _installService,
+                              : () => _installService(repair: true),
                           icon: const Icon(Icons.security_rounded, size: 16),
                           label: Text(
                             _installingService
                                 ? '正在安装并核验…'
+                                : widget.launcher?.maintenanceRegistered == true
+                                ? '修复后台（需授权）'
                                 : _serviceStopped || _helperOutdated
                                 ? '更新后台服务'
                                 : _serviceRegistered
                                 ? '修复后台'
                                 : '安装后台服务',
                           ),
+                        ),
+                      if (!_demo &&
+                          !_serviceStopped &&
+                          widget.launcher?.maintenanceRegistered == true &&
+                          !_serviceDisabled)
+                        OutlinedButton.icon(
+                          key: const Key('restart-background-service'),
+                          onPressed: _busy || _systemUpdating
+                              ? null
+                              : () => _installService(restart: true),
+                          icon: const Icon(Icons.restart_alt, size: 15),
+                          label: const Text('重启后台'),
                         ),
                       if (_serviceStopped && !_serviceDisabled)
                         OutlinedButton.icon(

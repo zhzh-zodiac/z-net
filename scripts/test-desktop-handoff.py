@@ -334,7 +334,8 @@ def verify_uninstall_pending(work):
     header = src[src.index("lock="):src.index("# Only the root")]
     header = header.replace("/usr/local/libexec/", '"$root"/').replace("/usr/bin/shlock", "mock_lock")
     header = header.replace("'/Library/Application Support/z-net/znet.toml'", '"$root/config"')
-    finish = src[src.index('if [[ "$operation" == pending'):src.index("echo 'z-net helper removed")]
+    finish = src[src.index('if [[ "$operation" == pending'):src.index('m=/Library/LaunchDaemons/')]
+    finish += src[src.index('rm -f "$plist"'):src.index("echo 'z-net helper removed")]
     assert "/Library/" not in header + finish and "launchctl" not in header + finish
     fixture = r'''
 root=$1
@@ -632,7 +633,7 @@ mv() {
     released = (*historical, "expired", "foreign-owner") if os.environ.get("ZNET_V1_DIR") else ()
     dual = ("dual-reset", "dual", "dual-expired", "dual-foreign", "dual-silent")
     for case in (*released, *dual, "user-stop-starting", "user-stop-repair", "user-stop-reloaded", "legacy-end", "legacy-edited", "moving-old", "moving-new", "starting", "pending-start", "other-version",
-                 "first-pre", "first-post", "cut-move", "cut-end", "changed", "unknown"):
+                 "first-pre", "first-post", "cut-move", "cut-pending-move", "cut-end", "changed", "unknown"):
         root = work / case
         fresh = root / "fresh/new"
         fresh.mkdir(parents=True)
@@ -651,7 +652,10 @@ mv() {
         if not first:
             (stage / "previous.plist").write_text("old")
             (stage / "old-version").write_text("1")
-            if case != "pending-start":
+            if case == "cut-pending-move":
+                (stage / "phase").write_text("pending-start")
+                (stage / "operation").write_text("b" * 32)
+            elif case != "pending-start":
                 (stage / "was-running").touch()
             old = active if case in (*dual, "moving-old", "expired", "foreign-owner") else stage / "previous"
             old.mkdir()
@@ -748,14 +752,17 @@ esac
                 (root / "job").write_text("42")
             if case == "user-stop-repair":
                 (stage / "phase").write_text("repair-required")
-        def invoke(cut, action="start"):
+        if case == "cut-pending-move":
+            (old / ".maintenance-operation").write_text("c" * 32)
+            (active / ".maintenance-operation").write_text("b" * 32)
+        def invoke(cut, action="start", parent=""):
             meta["handoff_present"] = (root / "config.handoff-v1.json").exists()
             meta["rollback_id"] = op if (root / "config.rolling").exists() else ""
             (root / "fresh/candidate").write_text(json.dumps(meta))
             return subprocess.run(
                 ["/bin/bash", "-Eeu", "-c", harness, "resume", root,
                  "3" if case == "other-version" else "2", action],
-                env=dict(os.environ, CUT=cut), text=True, capture_output=True, timeout=45)
+                env=dict(os.environ, CUT=cut, parent=parent), text=True, capture_output=True, timeout=45)
         cut = "end" if case == "v1-wrong-profile" or case.startswith("legacy-") else case.split("-")[-1]
         result = invoke(cut, "install" if case.startswith("user-stop-") else "start")
         if case == "user-stop-reloaded":
@@ -805,7 +812,22 @@ esac
             continue
         if case.startswith("cut-"):
             assert result.returncode in (91, 92) and (root / "config.rolling").exists(), (case, result)
-            result = invoke("retry")
+            if case == "cut-pending-move":
+                # First explicit start failed. The second process has only the
+                # verified source and backup, no active program or live job.
+                assert result.returncode == 91 and not active.exists()
+                assert (stage / "failed/.maintenance-operation").read_text() == "b" * 32
+                assert (old / ".maintenance-operation").read_text() == "c" * 32
+                assert not (root / "job").exists() and not (root / "events").exists()
+                wrong = invoke("retry", "recover", "d" * 32)
+                assert wrong.returncode and "操作号不匹配" in wrong.stderr, wrong
+                assert not active.exists() and (root / "config.rolling").exists()
+                result = invoke("retry", "recover", "b" * 32)
+                assert result.returncode == 0, result
+                assert (active / ".maintenance-operation").read_text() == "c" * 32
+                assert not (root / "job").exists()
+            else:
+                result = invoke("retry")
         if case == "foreign-owner":
             assert result.returncode and "Previous handoff changed" in result.stderr, result
             assert (root / "job").exists() and not (root / "events").exists()
@@ -831,7 +853,7 @@ esac
                 assert (active / "znetd").read_text() == "old"
             assert (root / "service.plist").read_text() == "old"
             events = (root / "events").read_text().splitlines() if (root / "events").exists() else []
-            expected = [] if case == "pending-start" or case.startswith("user-stop-") else ["restart"]
+            expected = [] if case in ("pending-start", "cut-pending-move") or case.startswith("user-stop-") else ["restart"]
             if case in ("expired", "dual", "dual-reset"):
                 expected.insert(0, "stop")
             assert events == expected, (case, events)

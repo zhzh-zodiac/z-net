@@ -8,6 +8,7 @@ use windows_sys::Win32::{
     Security::{Authorization::*, *},
     Storage::FileSystem::{
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, READ_CONTROL,
+        SYNCHRONIZE,
     },
 };
 
@@ -77,7 +78,8 @@ pub(super) fn verify_dir(path: &Path, private: bool) -> Result<(), String> {
             let sid = std::ptr::addr_of!(ace.SidStart).cast_mut().cast();
             if IsWellKnownSid(sid, WinLocalSystemSid) != 0
                 || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
-                || (IsWellKnownSid(sid, WinCreatorOwnerRightsSid) != 0 && ace.Mask == READ_CONTROL)
+                || (IsWellKnownSid(sid, WinCreatorOwnerRightsSid) != 0
+                    && ace.Mask & !SYNCHRONIZE == READ_CONTROL)
                 || (!private && ace.Mask & !(FILE_GENERIC_READ | FILE_GENERIC_EXECUTE) == 0)
             {
                 continue;

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build a portable z-net bundle for macOS (z-net.app + bundled znetd/znet-cli).
+# Build a portable z-net bundle for macOS (z-net.app + bundled znetd/znet-cli/znet-maintainer).
 #
 # Usage:
 #   ./scripts/package-macos.sh [--out-dir <dir>] [--dmg] [--tar] [--skip-build]
@@ -62,16 +62,17 @@ fi
 
 znetd_src="$repo_root/target/release/znetd"
 cli_src="$repo_root/target/release/znet-cli"
+maintainer_src="$repo_root/target/release/znet-maintainer"
 
 if [[ $skip_build -eq 0 ]]; then
-  echo "==> cargo build --release (znetd, znet-cli)"
-  (cd "$repo_root" && cargo build --release -p znet-daemon -p znet-cli)
+  echo "==> cargo build --release (znetd, znet-cli, znet-maintainer)"
+  (cd "$repo_root" && cargo build --release -p znet-daemon -p znet-cli -p znet-maintainer)
 
   echo "==> flutter build macos --release"
   (cd "$repo_root/apps/flutter" && flutter build macos --release --dart-define="ZNET_VERSION=${ZNET_VERSION:-}")
 fi
 
-for f in "$znetd_src" "$cli_src"; do
+for f in "$znetd_src" "$cli_src" "$maintainer_src"; do
   [[ -f "$f" ]] || { echo "Missing binary: $f" >&2; exit 1; }
 done
 [[ -d "$app_src" ]] || { echo "Missing Flutter app bundle: $app_src" >&2; exit 1; }
@@ -82,6 +83,7 @@ package_stage
 cp -R "$app_src" "$out/z-net.app"
 install -m 755 "$znetd_src" "$out/z-net.app/Contents/MacOS/znetd"
 install -m 755 "$cli_src" "$out/z-net.app/Contents/MacOS/znet-cli"
+install -m 755 "$maintainer_src" "$out/z-net.app/Contents/MacOS/znet-maintainer"
 for et_bin in easytier-core easytier-cli; do
   et_src=""
   for cand in "$repo_root/easytier/$et_bin" "$repo_root/$et_bin" "$(command -v "$et_bin" 2>/dev/null || true)"; do
@@ -113,6 +115,7 @@ codesign --force --deep --sign - "$out/z-net.app"
 # Also expose CLI/daemon and helper scripts alongside the .app for local testing.
 install -m 755 "$znetd_src" "$out/znetd"
 install -m 755 "$cli_src" "$out/znet-cli"
+install -m 755 "$maintainer_src" "$out/znet-maintainer"
 install -m 755 "$repo_root/scripts/install-macos-helper.sh" "$out/install-macos-helper.sh"
 install -m 755 "$repo_root/scripts/uninstall-macos-helper.sh" "$out/uninstall-macos-helper.sh"
 

@@ -58,5 +58,12 @@ if [[ -n "$live$core" ]] || helper_loaded; then
   exit 1
 fi
 if [[ "$operation" == pending ]]; then "$tool" --retire-service "$profile"; fi
+m=/Library/LaunchDaemons/com.znet.maintainer.plist
+if [[ -f "$m" ]]; then
+  result=0
+  /bin/launchctl print system/com.znet.maintainer >/dev/null 2>&1 || result=$?
+  case "$result" in 0) /bin/launchctl bootout system/com.znet.maintainer ;; 113) ;; *) exit 1 ;; esac
+  rm -f "$m" '/Library/Application Support/z-net-maintenance/znet-maintainer'
+fi
 rm -f "$plist"
 echo 'z-net helper removed; configuration preserved.'
