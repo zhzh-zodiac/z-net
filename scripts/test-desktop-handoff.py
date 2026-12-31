@@ -857,7 +857,9 @@ esac
             if case in ("expired", "dual", "dual-reset"):
                 expected.insert(0, "stop")
             assert events == expected, (case, events)
-            assert result.returncode == 1, (case, result)
+            # Explicit recovery confirms a completed rollback. A failed
+            # installation or first start must still report failure.
+            assert result.returncode == (0 if case == "cut-pending-move" else 1), (case, result)
     print("PASS  macOS interrupted switch, failed start, first install and repeated rollback")
 
 

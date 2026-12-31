@@ -205,7 +205,9 @@ class DesktopUpgrade {
   }
 
   static Future<void> _write(String path, String value) async {
-    final file = await File('$path.new').create(exclusive: true);
+    // An interrupted writer must not reserve the next attempt's filename.
+    final nonce = Random.secure().nextInt(1 << 32).toRadixString(16);
+    final file = await File('$path.$pid.$nonce.new').create(exclusive: true);
     try {
       if (!Platform.isWindows &&
           (await Process.run('/bin/chmod', ['600', file.path])).exitCode != 0) {
@@ -310,7 +312,7 @@ class DesktopUpgrade {
   bool _executorClosed = false;
   void executorClosed() => _executorClosed = true;
 
-  Future<void> run(Future<void> Function() launch) async {
+  Future<void> _publishCurrent() async {
     final marker = File('${dir.path}/current');
     if (await marker.exists()) {
       final old = (await marker.readAsString()).trim();
@@ -328,11 +330,21 @@ class DesktopUpgrade {
           ].contains((await step.readAsString()).trim())) {
         throw StateError('上次升级尚未确认，请先检查 ${dir.path} 中的修复说明');
       }
-      await marker.delete();
     }
     await _write('$prefix.json', jsonEncode(record));
-    await marker.create(exclusive: true);
-    await marker.writeAsString(id, flush: true);
+    await _write(marker.path, id);
+  }
+
+  Future<void> run(Future<void> Function() launch) async {
+    final lock = await File(
+      '${dir.path}/current.lock',
+    ).open(mode: FileMode.append);
+    try {
+      await lock.lock();
+      await _publishCurrent();
+    } finally {
+      await lock.close();
+    }
     bool prepared = false;
     launcher.updatingClient = true;
     try {

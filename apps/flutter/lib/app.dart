@@ -510,7 +510,32 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
     }
     final client = _client;
     final selection = _update;
-    final managed = selection['local'] == true && !_demo;
+    final local = selection['local'] == true && !_demo;
+    var managed = false;
+    if (!_demo &&
+        widget.launcher?.maintenance != null &&
+        !widget.launcher!.ownsProcess) {
+      try {
+        final status = await widget.launcher!.maintenanceStatus();
+        if (status == null && local) throw StateError('维护程序已取消登记');
+        if (status != null) {
+          final target = selection['manifest']['version'] as String;
+          final installed = status['version'] as String;
+          if (isVersionNewer(installed, target) ||
+              status['pending_start'] == true) {
+            throw StateError('请先核对已安装后台的版本和启动验证状态');
+          }
+          managed = isVersionNewer(target, installed);
+          if (managed && selection['service_update_ready'] != true) {
+            throw StateError('此安装包缺少签名后台清单，请使用可信完整安装包迁移');
+          }
+        }
+      } catch (e) {
+        _toast('无法确认本机升级条件。$e');
+        return;
+      }
+    }
+    if (!mounted || _busy || client != _client) return;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (c) => AlertDialog(
@@ -546,12 +571,15 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
     setState(() => _installingUpdate = true);
     try {
       await _updateAction(() async {
-        final latest = managed ? selection : await client.updateStatus();
+        final latest = local ? selection : await client.updateStatus();
         if (latest['manifest']?['version'] !=
                 selection['manifest']?['version'] ||
+            (local && !identical(selection, _update)) ||
             (managed &&
-                (!identical(selection, _update) ||
-                    latest['service_update_ready'] != true))) {
+                (latest['service_update_ready'] != true ||
+                    latest['platform'] != selection['platform'] ||
+                    latest['manifest']?['platforms']?[latest['platform']]?['sha256'] !=
+                        selection['manifest']?['platforms']?[selection['platform']]?['sha256']))) {
           throw StateError('更新选择已变化，请重新确认');
         }
         if (!_acceptUpdateStatus(client, latest)) return;
@@ -1546,7 +1574,9 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
         !restart &&
         !repair &&
         launcher?.maintenanceRegistered == true &&
-        (_servicePending || launcher?.serviceProblem != null);
+        (_servicePending ||
+            launcher?.maintenanceNeedsRecovery == true ||
+            launcher?.serviceProblem != null);
     final admin = !recover && !startOnly && !restart;
     if (admin && !await _confirmTrustedInstall()) return;
     if (!mounted || _busy || _systemUpdating) return;
@@ -1618,7 +1648,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
   Future<void> _stopService() => _runServiceRemoval(widget.onStopService, '停止');
 
   Future<void> _uninstallService() async {
-    if (_busy || widget.onUninstallService == null) return;
+    if (_busy || _systemUpdating || widget.onUninstallService == null) return;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
@@ -1645,7 +1675,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
     Future<bool> Function()? action,
     String verb,
   ) async {
-    if (_busy || action == null) return;
+    if (_busy || action == null || (_systemUpdating && verb == '卸载')) return;
     setState(() => _busy = true);
     try {
       final succeeded = await _changeService(action);
@@ -1825,6 +1855,8 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
                               _servicePending ||
                               _serviceFault ||
                               _serviceFailure != null ||
+                              widget.launcher?.maintenanceNeedsRecovery ==
+                                  true ||
                               _serviceStopped ||
                               _serviceDisabled ||
                               widget.launcher?.serviceProblem != null) &&

@@ -35,16 +35,25 @@ class DaemonLauncher {
   final DesktopMaintenance? maintenance;
   String? serviceVersion;
   bool? maintenanceRegistered;
+  bool maintenanceNeedsRecovery = false;
   bool serviceStopped = false;
 
   Future<MaintenanceMap?> maintenanceStatus() async {
-    final status = await maintenance?.request('status');
+    MaintenanceMap? status;
+    try {
+      status = await maintenance?.request('status');
+    } on RecoveryRequired {
+      maintenanceRegistered = true;
+      maintenanceNeedsRecovery = true;
+      rethrow;
+    }
     maintenanceRegistered = status != null;
     if (status != null) acceptServiceStatus(status);
     return status;
   }
 
   void acceptServiceStatus(MaintenanceMap status) {
+    maintenanceNeedsRecovery = false;
     maintenanceRegistered = true;
     serviceVersion = status['version'] as String;
     serviceStopped = status['running'] == false;
@@ -54,7 +63,12 @@ class DaemonLauncher {
 
   Future<bool> _manage(String verb) async {
     final status = await maintenance?.request(verb);
-    if (status == null) return false;
+    if (status == null) {
+      if (maintenanceRegistered == true) {
+        throw const DaemonException('维护登记已变化，请先检查系统设置');
+      }
+      return false;
+    }
     acceptServiceStatus(status);
     if ((verb == 'stop' && !serviceStopped) ||
         ((verb == 'start' || verb == 'restart') && serviceStopped) ||
@@ -545,6 +559,16 @@ exec /bin/bash -c "\$installer" znet-install "\$daemon" ${_shQuote(configPath)} 
   ) async {
     if (isCustomEndpoint) {
       throw const DaemonException('自定义后台请使用独立安装脚本');
+    }
+    if (maintenance != null) {
+      final suffix = isWindows ? '.exe' : '';
+      final file = File(
+        '${File(executable).parent.path}/znet-maintainer$suffix',
+      );
+      if (await FileSystemEntity.type(file.path, followLinks: false) !=
+          FileSystemEntityType.file) {
+        throw const DaemonException('缺少配套维护程序，请使用完整安装包');
+      }
     }
     final owned = _ownedProcess != null;
     final macService =
@@ -1047,6 +1071,7 @@ rm -rf /usr/local/libexec/znet
     if (success) {
       if (uninstall) {
         maintenanceRegistered = false;
+        maintenanceNeedsRecovery = false;
         serviceVersion = null;
       }
       serviceStopped = !uninstall;
@@ -1524,6 +1549,7 @@ auto_takeover = false
         throw DaemonException('无法查询系统服务（launchctl ${result.exitCode}）');
       }
       if (stopService) {
+        if (await _manage('stop')) return true;
         // Authorize before changing any live state. The stop script waits for
         // both the helper and its managed EasyTier process to exit.
         return await _runMacosElevated(macosHelperStopScript());

@@ -320,7 +320,12 @@ fn dispatch(req: Request, dir: &Path, stream: &mut (impl Read + Write)) -> Resul
 }
 
 pub(super) fn run(stream: &mut (impl Read + Write)) -> Result<Reply, String> {
-    let req: Request = serde_json::from_slice(&recv(stream, 4096)?).map_err(err)?;
+    let header = recv(stream, 4096)?;
+    if header == PROBE {
+        platform::root()?;
+        return Ok(Reply::Available { protocol: 1 });
+    }
+    let req: Request = serde_json::from_slice(&header).map_err(err)?;
     req.validate()?;
     let dir = platform::root()?;
     let _lease = lease(&dir)?;

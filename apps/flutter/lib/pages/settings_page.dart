@@ -110,6 +110,9 @@ extension _SettingsPageExt on _DashboardState {
       message = '系统已禁用后台服务，请先在 Windows 服务管理器中启用。';
       label = '已禁用';
       action = null;
+    } else if (widget.launcher?.maintenanceNeedsRecovery == true) {
+      message = '检测到中断的后台维护操作。将核对当前版本、启动状态和备份。';
+      label = '继续修复后台';
     } else if (_serviceStopped) {
       message =
           problem ??
@@ -192,7 +195,7 @@ extension _SettingsPageExt on _DashboardState {
   }
 
   Future<void> _confirmResetNetwork() async {
-    if (_busy) return;
+    if (_busy || _systemUpdating) return;
     final palette = ZnetColors.of(context);
     final confirmed = await showDialog<bool>(
       context: context,
@@ -1027,13 +1030,17 @@ extension _SettingsPageExt on _DashboardState {
                       if (widget.onUninstallService != null)
                         OutlinedButton.icon(
                           key: const Key('uninstall-background-service'),
-                          onPressed: _busy ? null : _uninstallService,
+                          onPressed: _busy || _systemUpdating
+                              ? null
+                              : _uninstallService,
                           icon: const Icon(Icons.delete_outline, size: 16),
                           label: const Text('卸载后台服务'),
                         ),
                       OutlinedButton.icon(
                         key: const Key('reset-network-button'),
-                        onPressed: _busy ? null : _confirmResetNetwork,
+                        onPressed: _busy || _systemUpdating
+                            ? null
+                            : _confirmResetNetwork,
                         style: OutlinedButton.styleFrom(
                           foregroundColor: palette.amber,
                           side: BorderSide(

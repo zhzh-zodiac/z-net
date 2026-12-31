@@ -192,7 +192,7 @@ void main() {
       op.run(() async {
         await File('${op.prefix}.ready').writeAsString(op.id);
         for (final name in ['go', 'stop']) {
-          await File('${op.prefix}.$name.new').create();
+          await Directory('${op.prefix}.$name').create();
         }
       }),
       throwsA(isA<FileSystemException>()),
@@ -379,7 +379,7 @@ void main() {
       );
       await op.run(() => File('${op.prefix}.ready').writeAsString(op.id));
       await File('${op.prefix}.stage').writeAsString('launched');
-      await File('${op.prefix}.ack.new').create();
+      await Directory('${op.prefix}.ack').create();
       final next = _Owner();
       client.live['config'] = 'changed';
       await DesktopUpgrade.afterFirstFrame(client, next, '2.0.0', root: root);

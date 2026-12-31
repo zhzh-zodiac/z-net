@@ -38,6 +38,24 @@ fn protected(path: &Path, dir: bool) -> Result<fs::Metadata, String> {
     Ok(meta)
 }
 
+// A POSIX mode check alone does not account for additional macOS ACL grants.
+// These are fixed paths, never request data. BSD ls -e emits an extra line
+// per access control entry. Refuse both unexpected entries and query failure.
+fn no_acl(paths: &[&Path]) -> Result<(), String> {
+    let result = Command::new("/bin/ls")
+        .env_clear()
+        .arg("-lde")
+        .args(paths)
+        .output()
+        .map_err(error)?;
+    if !result.status.success()
+        || result.stdout.iter().filter(|&&b| b == b'\n').count() != paths.len()
+    {
+        return Err("维护路径权限无法确认，请检查系统访问控制列表".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn root() -> Result<PathBuf, String> {
     let root = Path::new(BASE).join("private");
     for dir in root.ancestors() {
@@ -46,6 +64,7 @@ pub(crate) fn root() -> Result<PathBuf, String> {
             return Err("维护暂存目录权限异常".into());
         }
     }
+    no_acl(&root.ancestors().collect::<Vec<_>>())?;
     Ok(root)
 }
 
@@ -76,7 +95,11 @@ pub(crate) fn installed(operation: &str) -> Result<PathBuf, String> {
 fn registration() -> Result<u32, String> {
     let plist = Path::new(PLIST);
     let exe = Path::new(BASE).join("znet-maintainer");
-    if !plist.try_exists().map_err(error)? && !exe.try_exists().map_err(error)? {
+    let missing = |path: &Path| {
+        path.symlink_metadata()
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    };
+    if missing(plist) && missing(&exe) {
         return Err("not_registered".into());
     }
     for dir in [
@@ -89,29 +112,54 @@ fn registration() -> Result<u32, String> {
     }
     protected(plist, false)?;
     protected(&exe, false)?;
+    no_acl(&[
+        Path::new("/Library"),
+        Path::new("/Library/LaunchDaemons"),
+        Path::new("/Library/Application Support"),
+        Path::new(BASE),
+        plist,
+        &exe,
+    ])?;
     let result = Command::new("/usr/bin/plutil")
         .env_clear()
-        .args([
-            "-extract",
-            "EnvironmentVariables.ZNET_CONTROL_UID",
-            "raw",
-            "-o",
-            "-",
-            PLIST,
-        ])
+        .args(["-convert", "json", "-o", "-", PLIST])
         .output()
         .map_err(error)?;
-    let uid = String::from_utf8_lossy(&result.stdout)
-        .trim()
-        .parse::<u32>()
-        .ok();
-    if let Some(uid) = uid.filter(|uid| result.status.success() && *uid != 0 && *uid != u32::MAX) {
+    let uid = result
+        .status
+        .success()
+        .then(|| registered_uid(&result.stdout))
+        .flatten();
+    if let Some(uid) = uid {
         let socket = fs::symlink_metadata(SOCKET).map_err(error)?;
         if socket.file_type().is_socket() && socket.uid() == uid && socket.mode() & 0o777 == 0o600 {
             return Ok(uid);
         }
     }
     Err("维护程序登记或本机套接字不匹配，请修复后台".into())
+}
+
+fn registered_uid(data: &[u8]) -> Option<u32> {
+    let job: serde_json::Value = serde_json::from_slice(data).ok()?;
+    let uid = job["EnvironmentVariables"]["ZNET_CONTROL_UID"]
+        .as_str()?
+        .parse::<u32>()
+        .ok()?;
+    let socket = &job["Sockets"]["Control"];
+    let args = job["ProgramArguments"].as_array()?;
+    (uid != 0
+        && uid != u32::MAX
+        && job["Label"] == "com.znet.maintainer"
+        && job.get("Program").is_none()
+        && job.get("UserName").is_none()
+        && args.len() == 2
+        && args[0] == format!("{BASE}/znet-maintainer")
+        && args[1] == "--serve"
+        && socket["SockPathName"] == SOCKET
+        && socket["SockPathMode"] == 0o600u32
+        && socket["SockPathOwner"] == uid
+        && socket["SockType"] == "stream")
+        .then_some(uid)
 }
 
 fn peer_uid(connection: &UnixStream) -> Result<u32, String> {
@@ -194,6 +242,9 @@ pub(crate) fn serve() -> Result<(), String> {
     root()?;
     let listener = listener()?;
     let uid = registration()?;
+    if std::env::var("ZNET_CONTROL_UID").ok().as_deref() != Some(uid.to_string().as_str()) {
+        return Err("维护服务登记用户已变更".into());
+    }
     let mut idle = Instant::now();
     while idle.elapsed() < Duration::from_secs(15) {
         let mut stream = match listener.accept() {
@@ -391,6 +442,25 @@ pub(crate) fn perform(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_registration_rejects_changed_job_or_owner() {
+        let mut job = serde_json::json!({
+            "Label": "com.znet.maintainer",
+            "ProgramArguments": [format!("{BASE}/znet-maintainer"), "--serve"],
+            "EnvironmentVariables": {"ZNET_CONTROL_UID": "501"},
+            "Sockets": {"Control": {"SockType":"stream", "SockPathName":SOCKET,
+                "SockPathMode":384, "SockPathOwner":501}}
+        });
+        let uid = |job: &serde_json::Value| registered_uid(&serde_json::to_vec(job).unwrap());
+        assert_eq!(uid(&job), Some(501));
+        job["Sockets"]["Control"]["SockPathOwner"] = 502.into();
+        assert_eq!(uid(&job), None);
+        job["Sockets"]["Control"]["SockPathOwner"] = 501.into();
+        job["Program"] = "/tmp/other".into();
+        assert_eq!(uid(&job), None);
+        assert_eq!(registered_uid(b"not a plist"), None);
+    }
 
     #[test]
     fn macos_installation_binds_exact_operation() {

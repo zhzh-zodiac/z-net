@@ -540,7 +540,9 @@ PLIST
 # the executable and plist by same-volume rename, restoring only our own files.
 register_maintenance() (
   trap - ERR INT TERM HUP EXIT
-  local exe="$maintenance_root/znet-maintainer" job=0 replaced=0 bootstrapped=0 old
+  # This subshell owns all state. In macOS Bash 3.2 function-local values
+  # can be unwound before EXIT. Roll back synchronously on every failure.
+  exe="$maintenance_root/znet-maintainer" job=0 replaced=0 bootstrapped=0
   if [[ ! -d "$maintenance_root" ]]; then install -d -o root -g wheel -m 755 "$maintenance_root"; fi
   if [[ ! -d "$maintenance_root/private" ]]; then install -d -o root -g wheel -m 700 "$maintenance_root/private"; fi
   [[ "$(stat -f '%u:%Lp' "$maintenance_root/private")" == 0:700 ]] || exit 1
@@ -563,7 +565,7 @@ register_maintenance() (
     *) exit 1 ;;
   esac
   restore_registration() {
-    trap - EXIT
+    trap - EXIT HUP INT TERM
     set +e
     if [[ $bootstrapped == 1 ]]; then launchctl bootout system/com.znet.maintainer; fi
     if [[ $replaced == 1 ]]; then
@@ -579,18 +581,18 @@ register_maintenance() (
     echo '后台已安装，但维护程序登记失败，请用可信完整安装包修复。' >&2
     exit 1
   }
-  trap restore_registration EXIT
-  install -o root -g wheel -m 755 "$stage/znet-maintainer" "$exe.$op"
-  install -o root -g wheel -m 644 "$stage/maintenance.plist" "$maintenance_plist.$op"
-  if [[ $job == 0 ]]; then launchctl bootout system/com.znet.maintainer; fi
+  trap restore_registration EXIT HUP INT TERM
+  install -o root -g wheel -m 755 "$stage/znet-maintainer" "$exe.$op" || restore_registration
+  install -o root -g wheel -m 644 "$stage/maintenance.plist" "$maintenance_plist.$op" || restore_registration
+  if [[ $job == 0 ]]; then launchctl bootout system/com.znet.maintainer || restore_registration; fi
   replaced=1
-  mv -f "$exe.$op" "$exe"
-  mv -f "$maintenance_plist.$op" "$maintenance_plist"
-  launchctl bootstrap system "$maintenance_plist"
+  mv -f "$exe.$op" "$exe" || restore_registration
+  mv -f "$maintenance_plist.$op" "$maintenance_plist" || restore_registration
+  launchctl bootstrap system "$maintenance_plist" || restore_registration
   bootstrapped=1
   [[ -S "$maintenance_root/control.sock" && ! -L "$maintenance_root/control.sock" &&
-     "$(stat -f '%u:%Lp' "$maintenance_root/control.sock")" == "$control_uid:600" ]]
-  trap - EXIT
+     "$(stat -f '%u:%Lp' "$maintenance_root/control.sock")" == "$control_uid:600" ]] || restore_registration
+  trap - EXIT HUP INT TERM
 )
 if [[ "$action_mode" == install && "$repair_only" == normal ]]; then prepare_maintenance; fi
 # 0.0.38 has no upgrade-status, PID in status, or --check-config. Pin the

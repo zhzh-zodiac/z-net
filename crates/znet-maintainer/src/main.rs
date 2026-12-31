@@ -97,6 +97,9 @@ impl Request {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "lowercase")]
 enum Reply {
+    Available {
+        protocol: u8,
+    },
     Send,
     Done {
         #[serde(flatten)]
@@ -188,7 +191,13 @@ fn regular(path: &Path) -> Result<File, String> {
     File::open(path).map_err(err)
 }
 
+const PROBE: &[u8] = b"znet-maintenance/1";
 fn client(args: &[String]) -> Result<Reply, String> {
+    if args == ["--probe"] {
+        let mut stream = platform::connect()?;
+        send(&mut stream, PROBE)?;
+        return response(&mut stream);
+    }
     let (action, target, package) = match args {
         [action, id, platform, path] if action == "apply" => {
             let t = Target {
@@ -253,7 +262,7 @@ fn main() {
         "{}",
         serde_json::to_string(&reply).expect("serialize maintenance response")
     );
-    if !matches!(reply, Reply::Done { .. }) {
+    if !matches!(reply, Reply::Done { .. } | Reply::Available { protocol: 1 }) {
         std::process::exit(1)
     }
 }

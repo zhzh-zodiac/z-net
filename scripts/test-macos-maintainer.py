@@ -75,6 +75,7 @@ launchctl() {
     for prior, defect, events in (
         ("no", "none", ["launch-new"]),
         ("no", "bootstrap", ["launch-new"]),
+        ("no", "owner", ["launch-new", "stop"]),
         ("yes", "none", ["stop", "launch-new"]),
         ("yes", "bootstrap", ["stop", "launch-new", "launch-old"]),
         ("yes", "owner", ["stop", "launch-new", "stop", "launch-old"]),
@@ -100,12 +101,14 @@ launchctl() {
         success = defect in ("none", "same")
         assert (result.returncode == 0) == success, (prior, defect, result)
         assert (directory / "events").read_text().splitlines() == events, (prior, defect, result)
+        if not success:
+            assert "维护程序登记失败" in result.stderr, result
         if success:
             assert installed.read_text() == "new" and registered.read_bytes() == encoded
         elif prior == "yes":
             assert installed.read_text() == "old" and plistlib.loads(registered.read_bytes())["Old"]
         else:
-            assert not registered.exists() and not installed.exists()
+            assert not registered.exists() and not installed.exists(), result
 
 
 def actions(root):
