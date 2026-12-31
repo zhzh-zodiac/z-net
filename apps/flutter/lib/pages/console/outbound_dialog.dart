@@ -15,6 +15,7 @@ Future<void> showOutboundDialog(
   Future<List<Map<String, dynamic>>> Function()? listInterfaces,
   required List<Map<String, dynamic>> peers,
   required Future<Map<String, dynamic>> Function(String vip) discoverPeerExits,
+  bool Function(String name)? nameExists,
   required ValueChanged<String> onError,
   required Future<void> Function(Map<String, dynamic> outbound) onSave,
 }) async {
@@ -38,6 +39,7 @@ Future<void> showOutboundDialog(
   final portController = TextEditingController(
     text: peer?['suggested_port']?.toString(),
   );
+  String? nameError;
   var username = '';
   var password = '';
   var sni = '';
@@ -297,7 +299,13 @@ Future<void> showOutboundDialog(
                     key: const Key('outbound-name'),
                     controller: nameController,
                     readOnly: editing != null,
-                    decoration: const InputDecoration(labelText: '名称'),
+                    decoration: InputDecoration(
+                      labelText: '名称',
+                      errorText: nameError,
+                    ),
+                    onChanged: (_) {
+                      if (nameError != null) update(() => nameError = null);
+                    },
                   ),
                   const SizedBox(height: 10),
                   if (type == 'direct-interface') ...[
@@ -472,10 +480,13 @@ Future<void> showOutboundDialog(
             FilledButton(
               key: const Key('save-outbound'),
               onPressed: () async {
-                final name = nameController.text;
+                final name = nameController.text.trim();
+                if (editing == null && nameExists?.call(name) == true) {
+                  update(() => nameError = '线路名称已存在，请更换名称');
+                  return;
+                }
                 if (type == 'direct' || type == 'direct-interface') {
-                  final trimmed = name.trim();
-                  if (trimmed.isEmpty || trimmed.toLowerCase() == 'direct') {
+                  if (name.isEmpty || name.toLowerCase() == 'direct') {
                     onError('请为新线路起一个独立名称，direct 保留为自动直连');
                     return;
                   }
@@ -497,7 +508,7 @@ Future<void> showOutboundDialog(
                   Navigator.pop(dialogContext);
                   await onSave({
                     'type': type,
-                    'name': trimmed,
+                    'name': name,
                     if (type == 'direct-interface') 'interface_id': selectedId,
                   });
                   return;
@@ -507,7 +518,7 @@ Future<void> showOutboundDialog(
                 final parsedPort = type == 'peer-exit' && port.isEmpty
                     ? _defaultPeerExitPort
                     : int.tryParse(port);
-                if (name.trim().isEmpty ||
+                if (name.isEmpty ||
                     host.trim().isEmpty ||
                     parsedPort == null ||
                     parsedPort < 1 ||
@@ -516,10 +527,7 @@ Future<void> showOutboundDialog(
                   onError('请填写有效的名称、地址、端口及必需密码');
                   return;
                 }
-                final outbound = <String, dynamic>{
-                  'type': type,
-                  'name': name.trim(),
-                };
+                final outbound = <String, dynamic>{'type': type, 'name': name};
                 if (type == 'peer-exit') {
                   outbound['peer'] = host.trim();
                   outbound['port'] = parsedPort;

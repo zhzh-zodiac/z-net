@@ -157,7 +157,8 @@ fn handle_scoped(state: &DaemonState, request: &Request, scope: ControlScope) ->
         Request::SharedExitUpsert { exit } => routing::upsert_shared_exit(state, exit, scope),
         Request::SharedExitDelete { id } => routing::delete_shared_exit(state, id),
         Request::PeerExitsDiscover { peer } => Response::ok(json!({"peer": peer, "exits": []})),
-        Request::UpsertOutbound { outbound } => routing::upsert_outbound(state, outbound),
+        Request::CreateOutbound { outbound } => routing::save_outbound(state, outbound, true),
+        Request::UpsertOutbound { outbound } => routing::save_outbound(state, outbound, false),
         Request::DeleteOutbound { name } => routing::delete_outbound(state, name),
         Request::UpsertScene { scene } => routing::upsert_scene(state, scene),
         Request::DeleteScene { id } => routing::delete_scene(state, id),
@@ -756,6 +757,7 @@ fn audit_request(request: &Request) -> Option<(&'static str, Option<AuditParamet
         Request::UpsertScene { .. } => Some(("upsert-scene", None)),
         Request::DeleteScene { .. } => Some(("delete-scene", None)),
         Request::AddFakeIpFilter { .. } => Some(("add-fake-ip-filter", None)),
+        Request::CreateOutbound { .. } => Some(("create-outbound", None)),
         Request::UpsertOutbound { .. } => Some(("upsert-outbound", None)),
         Request::DeleteOutbound { .. } => Some(("delete-outbound", None)),
         Request::SharingAclSet { keep_password, .. } => {

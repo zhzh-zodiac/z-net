@@ -110,11 +110,11 @@ class PeerExitClient extends MockDaemonClient {
   };
 
   @override
-  Future<Map<String, dynamic>> upsertOutbound(
+  Future<Map<String, dynamic>> createOutbound(
     Map<String, dynamic> outbound,
   ) async {
     submittedOutbound = Map<String, dynamic>.from(outbound);
-    return super.upsertOutbound(outbound);
+    return super.createOutbound(outbound);
   }
 }
 
@@ -1340,6 +1340,35 @@ void main() {
     expect(client.submittedOutbound, containsPair('type', 'peer-exit'));
     expect(client.submittedOutbound, containsPair('peer', '10.144.144.11'));
     expect(client.submittedOutbound, containsPair('port', 10801));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('duplicate SOCKS name keeps the form open until renamed', (
+    tester,
+  ) async {
+    size(tester);
+    final client = PeerExitClient([]);
+    await tester.pumpWidget(ZnetApp(client: client));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('add-outbound')));
+    await tester.pumpAndSettle();
+    final name = find.byKey(const Key('outbound-name'));
+    await tester.enterText(name, ' docker-atrust ');
+    await tester.enterText(find.byKey(const Key('outbound-host')), '127.0.0.1');
+    await tester.enterText(find.byKey(const Key('outbound-port')), '1081');
+    await tester.tap(find.byKey(const Key('save-outbound')));
+    await tester.pumpAndSettle();
+    expect(find.text('线路名称已存在，请更换名称'), findsOneWidget);
+    expect(client.submittedOutbound, isNull);
+    await tester.enterText(name, ' office ');
+    await tester.tap(find.byKey(const Key('save-outbound')));
+    await tester.pumpAndSettle();
+    expect(client.submittedOutbound, containsPair('name', 'office'));
+    expect(client.submittedOutbound, containsPair('server', '127.0.0.1:1081'));
+    final original = (await client.outboundList()).singleWhere(
+      (row) => row['name'] == 'docker-atrust',
+    );
+    expect(original['server'], '127.0.0.1:1080');
     expect(tester.takeException(), isNull);
   });
 

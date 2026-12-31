@@ -501,7 +501,17 @@ void main() {
         'password': 'secret',
         'skip_cert_verify': false,
       };
-      await client.upsertOutbound(socks);
+      await client.createOutbound(socks);
+      await expectLater(
+        client.createOutbound({...socks, 'server': '127.0.0.1:1081'}),
+        throwsA(isA<DaemonException>()),
+      );
+      expect(
+        (await client.outboundList()).singleWhere(
+          (row) => row['name'] == 'test-socks',
+        )['server'],
+        '127.0.0.1:1080',
+      );
       await client.upsertOutbound(anytls);
       expect(
         (await client.outboundList()).map((line) => line['name']),
@@ -534,6 +544,37 @@ void main() {
       );
     },
   );
+
+  test('old daemon cannot fall back to overwriting an outbound', () async {
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(server.close);
+    final commands = <String>[];
+    final subscription = server.listen((socket) async {
+      final line = await utf8.decoder
+          .bind(socket)
+          .transform(const LineSplitter())
+          .first;
+      commands.add(DaemonProtocol.object(jsonDecode(line))['cmd'] as String);
+      socket.writeln(
+        jsonEncode({'ok': false, 'error': 'unknown variant create-outbound'}),
+      );
+      await socket.flush();
+      socket.destroy();
+    });
+    addTearDown(subscription.cancel);
+    final client = TcpDaemonClient('127.0.0.1', server.port);
+    await expectLater(
+      client.createOutbound({'name': 'office', 'type': 'direct'}),
+      throwsA(
+        isA<DaemonException>().having(
+          (e) => e.message,
+          'message',
+          contains('升级后台'),
+        ),
+      ),
+    );
+    expect(commands, ['create-outbound']);
+  });
 
   test('socket client sends new command payloads exactly', () async {
     final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
@@ -574,12 +615,14 @@ void main() {
         'rules': ['IP-CIDR,10.0.0.0/8'],
       };
       await client.outboundList();
+      await client.createOutbound(outbound);
       await client.upsertOutbound(outbound);
       await client.deleteOutbound('tls');
       await client.upsertScene(scene);
       await client.deleteScene('s');
       expect(requests, [
         {'cmd': 'outbound-list'},
+        {'cmd': 'create-outbound', 'outbound': outbound},
         {'cmd': 'upsert-outbound', 'outbound': outbound},
         {'cmd': 'delete-outbound', 'name': 'tls'},
         {'cmd': 'upsert-scene', 'scene': scene},

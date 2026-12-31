@@ -292,6 +292,7 @@ abstract class DaemonClient {
   Future<void> addFakeIpFilter(String pattern);
   Future<List<Map<String, dynamic>>> sceneList();
   Future<List<Map<String, dynamic>>> outboundList();
+  Future<Map<String, dynamic>> createOutbound(Map<String, dynamic> outbound);
   Future<Map<String, dynamic>> upsertOutbound(Map<String, dynamic> outbound);
   Future<Map<String, dynamic>> deleteOutbound(String name);
   Future<Map<String, dynamic>> sharingAclSet(
@@ -586,6 +587,26 @@ mixin DaemonCommands implements DaemonClient {
           'peer': peerVip,
         }, const Duration(seconds: 10)),
       );
+
+  @override
+  Future<Map<String, dynamic>> createOutbound(
+    Map<String, dynamic> outbound,
+  ) async {
+    try {
+      return DaemonProtocol.object(
+        await request('create-outbound', {'outbound': outbound}),
+      );
+    } on DaemonException catch (error) {
+      final message = error.message.toLowerCase();
+      if (message.contains('unknown command') ||
+          (message.contains('unknown variant') &&
+              message.contains('create-outbound'))) {
+        // An old daemon's upsert could silently replace a line created by another client.
+        throw const DaemonException('当前后台不支持安全新增线路，请先升级后台服务');
+      }
+      rethrow;
+    }
+  }
 
   @override
   Future<Map<String, dynamic>> upsertOutbound(

@@ -213,6 +213,10 @@ pub enum Request {
     PeerExitsDiscover {
         peer: IpAddr,
     },
+    /// 新增必须使用独立命令，旧后台不能忽略参数后退化为覆盖写入。
+    CreateOutbound {
+        outbound: OutboundConfig,
+    },
     UpsertOutbound {
         outbound: OutboundConfig,
     },

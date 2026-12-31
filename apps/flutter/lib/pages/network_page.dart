@@ -527,7 +527,7 @@ extension _NetworkPageExt on _DashboardState {
             return;
           }
           await _action(
-            () => client.upsertOutbound({
+            () => client.createOutbound({
               'type': 'peer-exit',
               'peer': key.$3,
               'port': exit['port'],

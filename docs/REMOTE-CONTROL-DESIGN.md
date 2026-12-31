@@ -20,7 +20,7 @@ Linux / NAS 节点以 **Headless Exit Node** 形态运行 `znetd`，具备完整
 - **本次完整实现**：安全登录、脱敏状态/连接/流量/诊断/只读日志查询、完整订阅管理与节点选择、`URLTest`、共享出口管理、受控共享 ACL 管理、更新检查/预下载、以及 **Linux 节点远程一键升级重启（带独立会话健康检查与自动回滚）**。
 - **安全边界（不做项）**：
   - 不做浏览器可编辑 Web 后台（`web_metrics.rs` 保持只读监控）；
-  - 不开放远程 `UpsertOutbound` / `DeleteOutbound`、`ExitSet`、`NetSpeedtest`、`PeerExitsDiscover`、场景规则编辑、`AddFakeIpFilter`、`SetLogging`、`MetricsReset`、`MetricsConfigSet`；
+  - 不开放远程 `CreateOutbound` / `UpsertOutbound` / `DeleteOutbound`、`ExitSet`、`NetSpeedtest`、`PeerExitsDiscover`、场景规则编辑、`AddFakeIpFilter`、`SetLogging`、`MetricsReset`、`MetricsConfigSet`；
   - 不开放系统接管（`SetTakeover` / `PauseTakeover`）、基础组网变更（`NetJoin` / `SetOverlay` / `enable_exit_node` / `subnets`）、`Reload`、`ImportSnapshot` / `ExportSnapshot`、`Shutdown`、`ResetNetwork`；
   - 不开放远程 `UpdateConfigSet`、`UpdateIgnore`（禁止远程篡改更新源）；
   - 不做 `znet-cli --remote` 通用远程 CLI。
@@ -279,7 +279,7 @@ ZnetApp
 
 **本机联动体验（显式确认，不静默改本机配置）**：
 - 在远程管理页新增/修改共享出口后返回本机，自动刷新对该对端的 `PeerExitsDiscover`；
-- 如有新发现的可用出口，在界面展示提示条与 **「一键添加为本机线路」** 快捷按钮，由用户确认后调用本机 `upsertOutbound()`。
+- 如有新发现的可用出口，在界面展示提示条与 **「一键添加为本机线路」** 快捷按钮，由用户确认后调用本机 `createOutbound()`。后台在写入前检查重名，冲突时保留原线路。旧后台不支持此命令时提示升级。
 
 ---
 

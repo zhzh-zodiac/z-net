@@ -312,8 +312,20 @@ pub(super) fn delete_shared_exit(state: &DaemonState, id: &str) -> Response {
     }))
 }
 
-pub(super) fn upsert_outbound(state: &DaemonState, outbound: &OutboundConfig) -> Response {
+pub(super) fn save_outbound(
+    state: &DaemonState,
+    outbound: &OutboundConfig,
+    create_only: bool,
+) -> Response {
     mutation_response(state.update_config(None, |config| {
+        // 在配置写锁内检查，避免两个客户端拿到同一份旧清单后互相覆盖。
+        let name = outbound.name().trim();
+        if create_only
+            && (config.outbounds.iter().any(|line| line.name().trim() == name)
+                || config.urltest.iter().any(|group| group.name.trim() == name))
+        {
+            return Err(NetError::Config(format!("线路名称已存在，请更换名称「{name}」")));
+        }
         if let OutboundConfig::PeerExit { peer, .. } = outbound {
             let local_vip = config.network.virtual_ipv4.addr();
             if *peer == local_vip {

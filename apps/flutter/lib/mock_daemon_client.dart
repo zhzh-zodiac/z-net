@@ -918,12 +918,30 @@ class MockDaemonClient implements DaemonClient {
   };
 
   @override
+  Future<Map<String, dynamic>> createOutbound(
+    Map<String, dynamic> outbound,
+  ) async {
+    final name = outbound['name']?.toString().trim();
+    if (_outbounds.any((line) => line['name'].toString().trim() == name)) {
+      throw const DaemonException('线路名称已存在，请更换名称');
+    }
+    return upsertOutbound(outbound);
+  }
+
+  @override
   Future<Map<String, dynamic>> upsertOutbound(
     Map<String, dynamic> outbound,
   ) async {
     final type = outbound['type'];
     final name = outbound['name'];
-    if (!['direct', 'socks5', 'http', 'anytls', 'peer-exit'].contains(type) ||
+    if (![
+          'direct',
+          'direct-interface',
+          'socks5',
+          'http',
+          'anytls',
+          'peer-exit',
+        ].contains(type) ||
         name is! String ||
         name.trim().isEmpty) {
       throw DaemonException('invalid outbound');

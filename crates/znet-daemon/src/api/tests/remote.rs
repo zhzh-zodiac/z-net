@@ -12,7 +12,7 @@ fn fixture(name: &str) -> (Arc<DaemonState>, std::path::PathBuf) {
 fn authorization_matrix() {
     let state = state();
     let permitted="ping status net-routes conns closed-conns diagnostics metrics-overview metrics-breakdown metrics-history logs subscription-list subscription-upsert subscription-delete subscription-refresh subscription-select subscription-import-text outbound-list url-test shared-exit-upsert shared-exit-delete sharing-acl-set update-status update-check update-download update-cancel";
-    let denied="remote-control-init remote-control-set remote-control-exchange update-ignore update-config-set subscription-set-import-rules add_fake_ip_filter net-speedtest scene-list peer-exits-discover upsert-outbound delete-outbound upsert-scene delete-scene net-join exit-set scene-toggle scene-group-list scene-group-toggle scene-group-sub-toggle scene-group-sub-update upsert-scene-group delete-scene-group bench reload export-snapshot import-snapshot shutdown pause-takeover set-takeover set-overlay set-sym-hole-punching set-latency-first set-kcp-proxy set-logging reset-network metrics-reset metrics-config-set discover-active";
+    let denied="remote-control-init remote-control-set remote-control-exchange update-ignore update-config-set subscription-set-import-rules add_fake_ip_filter net-speedtest scene-list peer-exits-discover create-outbound upsert-outbound delete-outbound upsert-scene delete-scene net-join exit-set scene-toggle scene-group-list scene-group-toggle scene-group-sub-toggle scene-group-sub-update upsert-scene-group delete-scene-group bench reload export-snapshot import-snapshot shutdown pause-takeover set-takeover set-overlay set-sym-hole-punching set-latency-first set-kcp-proxy set-logging reset-network metrics-reset metrics-config-set discover-active";
     let mut variants = std::collections::HashSet::new();
     for (commands, ok) in [
         (permitted, true),
@@ -30,7 +30,9 @@ fn authorization_matrix() {
                 "scene-toggle" | "scene-group-toggle" => {
                     data.as_object_mut().unwrap().remove("name");
                 }
-                "upsert-outbound" => data["outbound"] = json!({"type":"direct","name":"direct"}),
+                "create-outbound" | "upsert-outbound" => {
+                    data["outbound"] = json!({"type":"direct","name":"direct"})
+                }
                 "import-snapshot" => {
                     data["snapshot"] = json!(crate::snapshot::ConfigSnapshot::export(
                         &ZnetConfig::parse(include_str!(
@@ -47,7 +49,7 @@ fn authorization_matrix() {
             assert_eq!(authorize(Remote, &req, &state), ok, "{cmd}");
         }
     }
-    assert_eq!(variants.len(), 65);
+    assert_eq!(variants.len(), 66);
     for r in [
         Request::Logs {
             clear: true,

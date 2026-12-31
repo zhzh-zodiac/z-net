@@ -196,6 +196,36 @@ async fn peer_discovery_without_overlay_returns_empty_catalog() {
 }
 
 #[test]
+fn create_outbound_rejects_collisions_without_reloading_or_writing() {
+    let path =
+        std::env::temp_dir().join(format!("znet-create-outbound-{}.toml", std::process::id()));
+    let state = configured_state(path.clone());
+    let create = |name: &str, port: u16| {
+        let request = decode_request(
+            &json!({
+                "cmd": "create-outbound",
+                "outbound": {"type":"socks5","name":name,"server":format!("127.0.0.1:{port}")}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        handle(&state, &request)
+    };
+    assert!(create("office", 1080).is_ok());
+    let original = std::fs::read(&path).unwrap();
+    let epoch = state.epoch();
+    let runtime = state.runtime().unwrap();
+    for name in ["office", " office ", "proxy", "direct", "auto"] {
+        let response = create(name, 1081);
+        assert!(response.error.unwrap().contains("线路名称已存在"));
+        assert_eq!(state.epoch(), epoch);
+        assert!(Arc::ptr_eq(&runtime, &state.runtime().unwrap()));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn outbound_and_scene_commands_persist_and_protect_references() {
     let path = std::env::temp_dir().join(format!(
         "znet-api-{}-{}.toml",

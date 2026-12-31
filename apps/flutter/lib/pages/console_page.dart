@@ -718,19 +718,15 @@ extension _ConsolePageExt on _DashboardState {
     peers: DaemonProtocol.objects(_status['peers'] ?? const []),
     discoverPeerExits: (vip) => _client.discoverPeerExits(vip),
     onError: _toast,
-    onSave: (outbound) {
-      final name = outbound['name'];
-      if (editing == null &&
-          (_routeRows.any((r) => r['name'] == name)) &&
-          (outbound['type'] == 'direct' ||
-              outbound['type'] == 'direct-interface')) {
-        _toast('线路名称已存在，请从原线路的菜单调整绑定');
-        return Future<void>.value();
-      }
-      return _action(
-        () => _client.upsertOutbound(outbound),
-        (_) => '已新增线路「$name」',
-      );
-    },
+    nameExists: (name) =>
+        _routeRows.any((row) => '${row['name']}'.trim() == name),
+    onSave: (outbound) => _action(
+      () => editing == null
+          ? _client.createOutbound(outbound)
+          : _client.upsertOutbound(outbound),
+      (_) => editing == null
+          ? '已新增线路「${outbound['name']}」'
+          : '已更新线路「${outbound['name']}」',
+    ),
   );
 }
