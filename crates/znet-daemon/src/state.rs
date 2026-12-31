@@ -174,6 +174,16 @@ pub struct RemoteControlStatus {
     pub error: Option<String>,
 }
 
+/// 自动直连当前实际使用的物理网口，仅供本机展示，不写入线路配置。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectInterfaceInfo {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<IpAddr>,
+}
+
 /// `status` 报告。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatusReport {
@@ -200,6 +210,8 @@ pub struct StatusReport {
     pub tun_available: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_interface: Option<DirectInterfaceInfo>,
     /// Configured policies in display order, independent of probe history.
     #[serde(default)]
     pub urltest_groups: Vec<String>,
@@ -311,6 +323,7 @@ struct Inner {
     routes: Vec<SubnetRoute>,
     outbounds: Vec<Outbound>,
     exit: Option<String>,
+    direct_interface: Option<DirectInterfaceInfo>,
     scenes: Vec<SceneRuleGroup>,
     epoch: u64,
     tun_available: bool,
@@ -545,6 +558,7 @@ impl DaemonState {
                 routes: Vec::new(),
                 outbounds: Vec::new(),
                 exit: None,
+                direct_interface: None,
                 scenes: Vec::new(),
                 epoch: 0,
                 tun_available: znet_platform::tun_available(),
@@ -683,6 +697,10 @@ impl DaemonState {
 
     pub fn overlay_transport(&self) -> Option<Arc<dyn znet_transport::Transport>> {
         self.overlay_transport.read().unwrap().clone()
+    }
+
+    pub fn set_direct_interface(&self, interface: Option<DirectInterfaceInfo>) {
+        self.inner.lock().unwrap().direct_interface = interface;
     }
 
     /// Serialize physical DNS updates with config rebuild and publication.
@@ -2220,6 +2238,15 @@ impl DaemonState {
             platform: Self::platform().to_owned(),
             tun_available: inner.tun_available,
             exit: inner.exit.clone(),
+            direct_interface: if inner.phase == Phase::Running
+                && inner.takeover_active
+                && inner.takeover_desired
+                && self.network_verified()
+            {
+                inner.direct_interface.clone()
+            } else {
+                None
+            },
             urltest_groups: runtime
                 .iter()
                 .flat_map(|r| r.config().urltest.iter().map(|g| g.name.clone()))

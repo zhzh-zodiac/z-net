@@ -78,12 +78,23 @@ class _Route {
     'subscription' => 'SUB · ${sub?['node_count'] ?? 0} 节点',
     _ => type.toUpperCase(),
   };
+  String get directEndpoint {
+    final info = data['direct_interface'];
+    final legacy = data['legacy_interface'] != null;
+    if (info == null) {
+      return legacy ? '自动直连 · 旧网卡设置未启用，请重新选择' : '自动直连 · 不经过代理';
+    }
+    return [
+      info['name'],
+      if (info['address'] != null) info['address'],
+      if (info['service'] != null) info['service'],
+      if (legacy) '旧网卡设置未启用，请重新选择',
+    ].join(' · ');
+  }
+
   String get endpoint => switch (type) {
     'peer-exit' => '$peer:${data['port']}',
-    'direct' =>
-      data['legacy_interface'] != null
-          ? '自动直连 · 旧网卡设置未启用，请重新选择'
-          : '自动直连 · 不经过代理',
+    'direct' => directEndpoint,
     'direct-interface' =>
       data['binding_error'] ??
           '${data['interface']?['label'] ?? '指定网卡'} · DNS ${(data['interface']?['dns'] as List?)?.join('、') ?? '待检测'}',
@@ -359,9 +370,14 @@ class _OutboundPanelState extends State<OutboundPanel> {
         ),
         const SizedBox(width: 7),
         Expanded(
-          child: label(
-            '${widget.paused ? '已配置默认' : '当前默认'}：${current.isEmpty ? '未设置' : widget.targetTitle(current)}',
-            strong: true,
+          child: Tooltip(
+            message: r?.data['direct_interface'] == null
+                ? ''
+                : r!.directEndpoint,
+            child: label(
+              '${widget.paused ? '已配置默认' : '当前默认'}：${current.isEmpty ? '未设置' : widget.targetTitle(current)}',
+              strong: true,
+            ),
           ),
         ),
         if (r != null) ...[
@@ -610,7 +626,12 @@ class _OutboundPanelState extends State<OutboundPanel> {
                       ),
                     ),
                     if (sub == null && w >= 565)
-                      Expanded(child: label(endpoint, mono: true)),
+                      Expanded(
+                        child: Tooltip(
+                          message: endpoint,
+                          child: label(endpoint, mono: true),
+                        ),
+                      ),
                     if (w >= (sub == null ? 455 : 525)) rate(r),
                     if (w >= 170 || widget.readOnly) delay(r, w),
                     if (!widget.readOnly) ...[

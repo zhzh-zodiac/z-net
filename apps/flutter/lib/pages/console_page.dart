@@ -51,7 +51,7 @@ extension _ConsolePageExt on _DashboardState {
           connectionCount: _mobile
               ? (_status['connections'] as int? ?? _conns.length)
               : _conns.length,
-          targetTitle: _targetTitle,
+          targetTitle: _exitTitle,
           pending: _effectiveTakeoverPending,
           takeoverOn: _takeoverOn,
           waitingNetwork: _waitingForNetwork,
@@ -479,6 +479,33 @@ extension _ConsolePageExt on _DashboardState {
     );
   }
 
+  // 接管切换期间不沿用上一次的物理网口，也不从旧连接推断新出口。
+  Map<String, dynamic>? get _directInterface {
+    final info = _status['direct_interface'];
+    if (_status['phase'] != 'running' ||
+        _status['takeover'] != true ||
+        _status['network_verified'] != true ||
+        _effectiveTakeoverPending != null ||
+        info is! Map<String, dynamic> ||
+        info['name'] is! String ||
+        (info['name'] as String).trim().isEmpty) {
+      return null;
+    }
+    return info;
+  }
+
+  String _exitTitle(String target) {
+    final title = _targetTitle(target);
+    final info = _directInterface;
+    if (info == null ||
+        !_lines.any(
+          (line) => line['name'] == target && line['type'] == 'direct',
+        )) {
+      return title;
+    }
+    return '$title · ${info['name']}';
+  }
+
   /// 一体化「默认出口与线路」的固定顺序行：配置里的 outbound 在前，
   /// 场景 / 默认出口引用的 URLTest 组补在末尾；永远不因选中而跳位。
   List<Map<String, dynamic>> get _routeRows {
@@ -486,6 +513,12 @@ extension _ConsolePageExt on _DashboardState {
         .where((l) => l['type'] != 'subscription')
         .map(Map<String, dynamic>.from)
         .toList();
+    final info = _directInterface;
+    if (info != null) {
+      for (final row in rows.where((row) => row['type'] == 'direct')) {
+        row['direct_interface'] = info;
+      }
+    }
     final seen = rows.map((row) => '${row['name']}').toSet();
     final referenced = <String>{
       if (_status['urltest_groups'] is List)
@@ -616,7 +649,7 @@ extension _ConsolePageExt on _DashboardState {
       scenes: _scenes,
       outboundMetrics: _outboundMetrics,
       busy: _busy,
-      targetTitle: _targetTitle,
+      targetTitle: _exitTitle,
       onSetDefault: _setDefaultTarget,
       onEditDirect: _supportsDesktop('direct-interface')
           ? (row) => _openOutboundDialog(editing: row)

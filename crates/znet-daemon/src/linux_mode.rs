@@ -27,6 +27,7 @@ pub(super) fn probe_physical_endpoint() -> Option<PhysicalEndpoint> {
     let (name, index, gateway) = znet_platform::probe_linux_default_interface()?;
     let dns_upstreams = znet_platform::probe_linux_dns_upstreams();
     Some(PhysicalEndpoint {
+        service: None,
         address: None,
         name,
         index,

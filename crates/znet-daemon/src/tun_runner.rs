@@ -85,6 +85,7 @@ impl RecoveryHook for NotifyRecovery {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PhysicalEndpoint {
     pub name: String,
+    pub service: Option<String>,
     pub address: Option<IpAddr>,
     pub index: Option<NonZeroU32>,
     pub gateway: Option<Ipv4Addr>,
@@ -365,6 +366,11 @@ fn apply_physical_endpoint(
     runtime: &Arc<Runtime>,
 ) {
     os_transport.update_interface(Some(ep.interface_binding()));
+    state.set_direct_interface(Some(znet_daemon::state::DirectInterfaceInfo {
+        name: ep.name.clone(),
+        service: ep.service.clone(),
+        address: ep.address,
+    }));
     state.refresh_physical_dns(runtime, ep.dns_upstreams.clone());
     logging::info(
         "physical",
@@ -460,6 +466,7 @@ async fn run_takeover_cycle(
         return Ok(());
     }
     state.set_phase(Phase::Starting);
+    state.set_direct_interface(None);
 
     // 每轮接管前现场探测物理出口，放到 blocking 池避免 PowerShell / networksetup 阻塞 Tokio worker。
     let probe_backend = Arc::clone(&backend);
@@ -1157,6 +1164,7 @@ mod tests {
             monitor: Arc::new(MockNetworkMonitor::default()),
             checks,
             physical: Some(PhysicalEndpoint {
+                service: None,
                 address: None,
                 name: "test0".into(),
                 index: NonZeroU32::new(1),
@@ -1263,6 +1271,7 @@ mod tests {
             monitor: monitor.clone(),
             checks,
             physical: Some(PhysicalEndpoint {
+                service: None,
                 address: None,
                 name: "test0".to_owned(),
                 index: NonZeroU32::new(1),
@@ -1376,6 +1385,7 @@ mod tests {
                 tokio::task::yield_now().await;
             }
             assert!(state.network_verified());
+            assert_eq!(state.status().direct_interface.unwrap().name, "test0");
 
             assert_eq!(monitor.emit(NetworkEvent::Wake), 1);
             assert_eq!(started.recv().await, Some(()));

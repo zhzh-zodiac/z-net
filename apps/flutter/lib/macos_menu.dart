@@ -25,7 +25,7 @@ extension _MacMenu on _DashboardState {
       if (name is! String || name.isEmpty || name.startsWith('sub:')) continue;
       routes[name] = row['type'] == 'direct' && name != 'direct'
           ? '直连 · $name'
-          : _targetTitle(name);
+          : _exitTitle(name);
     }
     for (final sub in _subscriptions) {
       if (sub['enabled'] != true) continue;
@@ -78,7 +78,7 @@ extension _MacMenu on _DashboardState {
         'canToggle': _canToggleMenu,
         'canSelect': _menuIdle,
         'exit': current,
-        'current': routes[current] ?? _targetTitle(current),
+        'current': routes[current] ?? _exitTitle(current),
         'routes': [
           for (final r in routes.entries) {'id': r.key, 'label': r.value},
         ],

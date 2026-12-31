@@ -238,15 +238,18 @@ impl PlatformBackend for MacosBackend {
     fn probe_physical(&self) -> Option<PhysicalEndpoint> {
         let iface = probe_physical_interface()?;
         let gateway = probe_default_gateway(&iface.name);
-        let dns_upstreams = znet_platform::macos::route::run_network_command(
+        let service = znet_platform::macos::route::run_network_command(
             "networksetup",
             &["-listnetworkserviceorder"],
         )
         .ok()
-        .and_then(|s| znet_platform::parse_network_service_for_device(&s, &iface.name))
-        .and_then(|s| znet_platform::macos::dns::interface_dns(&iface.name, &s).ok())
-        .unwrap_or_default();
+        .and_then(|s| znet_platform::parse_network_service_for_device(&s, &iface.name));
+        let dns_upstreams = service
+            .as_deref()
+            .and_then(|s| znet_platform::macos::dns::interface_dns(&iface.name, s).ok())
+            .unwrap_or_default();
         Some(PhysicalEndpoint {
+            service,
             address: iface.address,
             name: iface.name,
             index: NonZeroU32::new(iface.index),
@@ -384,6 +387,7 @@ impl PlatformBackend for MacosBackend {
 
         let active_physical = physical.cloned().or_else(|| {
             active_dev.map(|name| PhysicalEndpoint {
+                service: None,
                 address: None,
                 name,
                 index: None,
@@ -493,6 +497,7 @@ mod tests {
         config.dns.enabled = false;
         assert!(!backend.requires_physical(&config));
         let ep = PhysicalEndpoint {
+            service: None,
             address: None,
             name: "en0".into(),
             index: None,

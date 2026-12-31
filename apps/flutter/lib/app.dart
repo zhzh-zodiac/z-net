@@ -758,6 +758,9 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
       if (!mounted || version != _version) return;
       _menuOnline = false;
       if (silent) _publishMenu();
+      if (!statusReceived && _status.containsKey('direct_interface')) {
+        setState(() => _status = {..._status}..remove('direct_interface'));
+      }
       if (!statusReceived && _diagnostics != null) setState(_resetDiagnostics);
       if (_mobile && !statusReceived) {
         _probes.clear();

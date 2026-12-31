@@ -32,6 +32,24 @@ class TransitionalTakeoverClient extends MockDaemonClient {
   };
 }
 
+class _DirectClient extends MockDaemonClient {
+  bool verified = true;
+  String current = 'Direct';
+  Map<String, dynamic>? interface = {
+    'name': 'en8',
+    'service': 'USB LAN',
+    'address': '192.0.2.8',
+  };
+
+  @override
+  Future<Map<String, dynamic>> status() async => {
+    ...await super.status(),
+    'exit': current,
+    'network_verified': verified,
+    if (interface != null) 'direct_interface': interface,
+  };
+}
+
 class _ProtectionClient extends MockDaemonClient {
   bool legacy = false;
   bool reject = false;
@@ -123,6 +141,43 @@ void main() {
       expect(find.textContaining('本机 NAT 类型'), findsNothing);
       expect(find.textContaining('已启用防扫描保护'), findsNothing);
       expect(find.text('中继转发'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'default direct shows the verified device and follows network changes',
+    (tester) async {
+      size(tester, 1200, 960);
+      final client = _DirectClient();
+      await tester.pumpWidget(ZnetApp(client: client));
+      await tester.pumpAndSettle();
+      Future<void> refresh() async {
+        await tester.pump(const Duration(seconds: 5));
+        await tester.pumpAndSettle();
+      }
+
+      expect(find.textContaining('默认出口 直连 · en8'), findsOneWidget);
+      expect(find.text('当前默认：直连 · en8'), findsOneWidget);
+      expect(find.text('en8 · 192.0.2.8 · USB LAN'), findsOneWidget);
+
+      client.verified = false;
+      await refresh();
+      expect(find.textContaining('en8'), findsNothing);
+      client.verified = true;
+      client.interface = {'name': 'en0', 'service': 'Wi-Fi'};
+      await refresh();
+      expect(find.text('当前默认：直连 · en0'), findsOneWidget);
+      expect(find.text('en0 · Wi-Fi'), findsOneWidget);
+      client.current = 'docker-atrust';
+      await refresh();
+      expect(find.text('当前默认：docker-atrust'), findsOneWidget);
+      expect(find.textContaining('默认出口 docker-atrust · en0'), findsNothing);
+      client.current = 'Direct';
+      client.interface = null;
+      await refresh();
+      expect(find.text('当前默认：直连'), findsOneWidget);
+      expect(find.textContaining('en0'), findsNothing);
+      expect(tester.takeException(), isNull);
     },
   );
 

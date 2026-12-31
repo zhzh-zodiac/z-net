@@ -102,6 +102,7 @@ impl PlatformBackend for WindowsBackend {
         let index = NonZeroU32::new(physical.index)?;
         let dns_upstreams = physical_dns_upstreams(index.get());
         Some(PhysicalEndpoint {
+            service: None,
             address: znet_platform::windows::probe_adapter_snapshot(index.get())
                 .ok()
                 .and_then(|s| s.address)

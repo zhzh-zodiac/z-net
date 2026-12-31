@@ -515,6 +515,48 @@ fn unknown_command_is_rejected() {
 }
 
 #[test]
+fn only_local_verified_takeover_reports_the_current_direct_interface() {
+    use crate::state::{DirectInterfaceInfo, Phase};
+
+    let state = state();
+    let local = || handle(&state, &Request::Status).data.unwrap();
+    state.set_phase(Phase::Running);
+    state.set_takeover_active(true);
+    state.set_direct_interface(Some(DirectInterfaceInfo {
+        name: "en8".into(),
+        service: Some("USB LAN".into()),
+        address: Some("192.0.2.8".parse().unwrap()),
+    }));
+    assert!(local().get("direct_interface").is_none());
+    state.set_network_verified(true);
+    assert_eq!(
+        local()["direct_interface"],
+        json!({
+            "name": "en8", "service": "USB LAN", "address": "192.0.2.8"
+        })
+    );
+    assert!(state.remote_status().get("direct_interface").is_none());
+
+    state.physical_event(false);
+    assert!(local().get("direct_interface").is_none());
+    state.set_direct_interface(Some(DirectInterfaceInfo {
+        name: "en0".into(),
+        service: Some("Wi-Fi".into()),
+        address: None,
+    }));
+    state.set_network_verified(true);
+    assert_eq!(
+        local()["direct_interface"],
+        json!({"name": "en0", "service": "Wi-Fi"})
+    );
+    state.set_phase(Phase::Restoring);
+    assert!(local().get("direct_interface").is_none());
+    state.set_takeover_active(false);
+    state.set_phase(Phase::Paused);
+    assert!(local().get("direct_interface").is_none());
+}
+
+#[test]
 fn status_reports_daemon_shape() {
     let state = state();
     state.set_tun("utun7");
