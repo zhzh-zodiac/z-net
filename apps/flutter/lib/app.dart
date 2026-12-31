@@ -408,6 +408,12 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
     return supported;
   }
 
+  // Keep an explicit local selection until it is used, but resume the
+  // daemon's scheduled checks after a stopped service comes back online.
+  bool get _hasLocalSelection =>
+      _update['local'] == true &&
+      const ['available', 'ready'].contains(_update['state']);
+
   Future<void> _pollUpdate({bool startup = false, bool manual = false}) async {
     if (_confirmingUpdate ||
         _updatePolling ||
@@ -418,7 +424,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
     }
     if (!_demo &&
         widget.launcher?.maintenance != null &&
-        (_serviceStopped || _update['local'] == true)) {
+        (_serviceStopped || _hasLocalSelection)) {
       if (manual) await _localUpdate(download: false);
       return;
     }
@@ -427,7 +433,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
     try {
       final data = await client.updateStatus();
       if (_localDownload != null ||
-          _update['local'] == true ||
+          _hasLocalSelection ||
           !_acceptUpdateStatus(client, data)) {
         return;
       }
@@ -448,7 +454,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
       if (!busy && (manual || auto)) {
         _lastAutoCheckAttemptSec = nowSec;
         final checked = await client.updateCheck();
-        if (_localDownload == null && _update['local'] != true) {
+        if (_localDownload == null && !_hasLocalSelection) {
           _acceptUpdateStatus(client, checked);
         }
       }
@@ -1264,6 +1270,22 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
     if (index == 3) unawaited(_refreshAutoStart(silent: true));
   }
 
+  Future<bool> _authorizedInstall() async {
+    final installed = await widget.onInstallService!();
+    final launcher = widget.launcher;
+    if (!installed || launcher == null || launcher.maintenance == null) {
+      return installed;
+    }
+    final status = await launcher.maintenanceStatus();
+    if (status == null) {
+      throw StateError('后台已处理，维护程序尚未登记。请使用可信完整安装包修复');
+    }
+    if (mounted) {
+      await _retryServiceUpdate?.supersedeAfterRepair(status, _appVersion);
+    }
+    return true;
+  }
+
   Future<bool> _changeService(Future<bool> Function() action) async {
     try {
       return await action();
@@ -1334,7 +1356,12 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
   }
 
   Future<void> _switchDemo(bool value) async {
-    if (_busy || _installingUpdate) return;
+    if (_busy ||
+        _installingUpdate ||
+        _systemUpdating ||
+        _localDownload != null) {
+      return;
+    }
     if (value && widget.demoClient == null) return;
     ++_version;
     ++_metricsGeneration;
@@ -1475,7 +1502,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
           return;
         }
         _toast('安装后台服务需要系统授权');
-        final installed = await _changeService(widget.onInstallService!);
+        final installed = await _changeService(_authorizedInstall);
         if (!mounted) return;
         if (!installed) {
           failed = true;
@@ -1630,7 +1657,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
         ? () => launcher!.recoverBackgroundService(_client)
         : startOnly
         ? () => launcher!.startBackgroundService(_client)
-        : widget.onInstallService!;
+        : _authorizedInstall;
     setState(() {
       _busy = _installingService = true;
       _serviceSeconds = 0;
@@ -1645,11 +1672,6 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
       if (!installed) {
         _toast('已取消授权');
         return;
-      }
-      if (admin &&
-          launcher?.maintenance != null &&
-          await launcher!.maintenanceStatus() == null) {
-        throw StateError('后台已处理，维护程序尚未登记。请使用可信完整安装包修复');
       }
       if (_serviceStopped) {
         _toast('后台文件已更新，服务保持停止，启动后验证');
@@ -1689,7 +1711,15 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
     }
   }
 
-  Future<void> _stopService() => _runServiceRemoval(widget.onStopService, '停止');
+  Future<void> _stopService() async {
+    if (!_systemUpdating) return _runServiceRemoval(widget.onStopService, '停止');
+    try {
+      await DesktopUpgrade.queueStop(_client);
+      if (mounted) _toast('已记录停止请求，切换结束后核实停服结果。');
+    } catch (e) {
+      if (mounted) _toast('停止请求未确认。$e');
+    }
+  }
 
   Future<void> _uninstallService() async {
     if (_busy || _systemUpdating || widget.onUninstallService == null) return;

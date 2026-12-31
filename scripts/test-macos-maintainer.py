@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import runpy
 import socket
 import subprocess
 import sys
@@ -307,6 +308,8 @@ cat report
     action("status", rc=75)
     (directory / "report").write_text(json.dumps(dict(live, service_ready=False)))
     action("status", rc=75)
+    (directory / "report").write_text(json.dumps(dict(live, config="other")))
+    action("status", rc=75)
     (directory / "running").unlink()
     action("status", "0.0.47 0 0 0")
 
@@ -318,4 +321,12 @@ if __name__ == "__main__":
         registration(Path(work))
         actions(Path(work))
         status_lifecycle(Path(work))
+        # The isolated maintenance job does not compile the daemon. Exercise
+        # the actual interruption dispatcher against synthetic, offline files.
+        # Full release CI already exercises it with historical binaries.
+        if not os.getenv("ZNET_V1_DIR"):
+            tests = runpy.run_path(str(Path(__file__).with_name("test-desktop-handoff.py")))
+            resume = Path(work) / "rollback"
+            resume.mkdir()
+            tests["verify_interrupted_installer"](SOURCE.encode(), resume)
     print("PASS  macOS on-demand registration rollback, maintenance verbs, stopped and interrupted handoff")

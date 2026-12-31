@@ -17,7 +17,10 @@ class DesktopMaintenance {
   static DesktopMaintenance? bundled() {
     if (!Platform.isWindows && !Platform.isMacOS) return null;
     final path = tool('znet-maintainer');
-    if (!File(path).existsSync()) return null;
+    if (const String.fromEnvironment('ZNET_VERSION').isEmpty &&
+        !File(path).existsSync()) {
+      return null;
+    }
     return DesktopMaintenance(
       path,
       (path, args) =>

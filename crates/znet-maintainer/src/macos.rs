@@ -341,6 +341,32 @@ fn run(
     read(&mut stdout)
 }
 
+// A refused connection to an owned socket may be stale after a crash.
+// Any listener (even one that fails the znetd protocol) precludes claiming
+// that the service is stopped. Do not send it a command or unlink its path.
+fn stopped_endpoint(path: &Path, uid: u32) -> Result<(), String> {
+    let metadata = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(error(e)),
+    };
+    if !metadata.file_type().is_socket() || (metadata.uid() != 0 && metadata.uid() != uid) {
+        return Err("后台控制端点类型或归属异常".into());
+    }
+    match UnixStream::connect(path) {
+        Ok(_) => Err("后台控制端点仍在使用，无法确认服务已停止".into()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+            ) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(error(e)),
+    }
+}
+
 fn status() -> Result<Status, String> {
     let reply = run("status", Path::new(HELPER), "", "", "")?;
     let mut fields = reply.split_ascii_whitespace();
@@ -359,6 +385,9 @@ fn status() -> Result<Status, String> {
     };
     if fields.next().is_some() {
         return Err("后台状态响应无效".into());
+    }
+    if !snapshot.running {
+        stopped_endpoint(Path::new("/var/run/znetd.sock"), registration()?)?;
     }
     Ok(snapshot)
 }
@@ -489,6 +518,24 @@ mod tests {
         ] {
             assert!(check_advance("0.0.45", target).is_err());
         }
+    }
+
+    #[test]
+    fn macos_stopped_endpoint_requires_no_listener() {
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let path = tmp.path().join("control.sock");
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        stopped_endpoint(&path, uid).unwrap();
+        let listener = UnixListener::bind(&path).unwrap();
+        assert!(stopped_endpoint(&path, uid).is_err());
+        drop(listener);
+        stopped_endpoint(&path, uid).unwrap();
+        assert!(path.exists());
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, "unrelated").unwrap();
+        assert!(stopped_endpoint(&path, uid).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), "unrelated");
     }
 
     #[test]

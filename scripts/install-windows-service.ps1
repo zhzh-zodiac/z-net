@@ -692,9 +692,19 @@ function Get-ServiceDigests($directory) {
   return $digests
 }
 function Assert-NewerService([string]$installed,[string]$proposed) {
-  # The release channel accepts only stable three-part versions.
-  if ($installed -cnotmatch '^\d+\.\d+\.\d+$' -or $proposed -cnotmatch '^\d+\.\d+\.\d+$' -or
-      [version]$proposed -le [version]$installed) { throw 'ZNET_VERSION_REJECTED' }
+  # Validate both stable SemVer strings before discarding build metadata.
+  # Compare as decimal strings like znet-updater, without System.Version's Int32 limit.
+  $stable='\A(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}(?:\+[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?\z'
+  if ($installed -cnotmatch $stable -or $proposed -cnotmatch $stable) { throw 'ZNET_VERSION_REJECTED' }
+  $oldParts=$installed.Split('+')[0].Split('.')
+  $newParts=$proposed.Split('+')[0].Split('.')
+  for ($part=0;$part -lt 3;$part++) {
+    $order=$newParts[$part].Length.CompareTo($oldParts[$part].Length)
+    if (!$order) { $order=[string]::CompareOrdinal($newParts[$part],$oldParts[$part]) }
+    if ($order -gt 0) { return }
+    if ($order -lt 0) { break }
+  }
+  throw 'ZNET_VERSION_REJECTED'
 }
 function Read-ManagedDaemon {
   $live=Get-CimInstance Win32_Service -Filter "Name='ZNetDaemon'" -ErrorAction Stop

@@ -273,8 +273,9 @@ if [[ "$auto_start" == preserve ]]; then
     exit 1
   fi
   policy=$(awk '/"com\.znet\.daemon"/ {
-      if (++seen > 1 || NF != 3 || $1 != "\"com.znet.daemon\"" || $2 != "=>") exit 1
-      print $3
+      gsub(/[[:space:]]/, "")
+      if (++seen > 1 || !sub(/^"com\.znet\.daemon"=>/, "") || !length($0)) exit 1
+      print $0
     }' <<< "$entries")
   case "$policy" in
     disabled|true) auto_start=manual ;;
@@ -424,7 +425,8 @@ maintenance_action() {
     live=1
   else
     [[ -z "$pid" && -z "$(managed_pids easytier-core)" ]] || exit 1
-    if [[ -S /var/run/znetd.sock ]] && rpc upgrade-status >/dev/null 2>&1; then
+    # The Rust status path checks any listener without sending it a request.
+    if [[ "$action_mode" != status && -S /var/run/znetd.sock ]] && rpc upgrade-status >/dev/null 2>&1; then
       echo 'znet-maintenance: 控制端点已有其他实例，未更改服务。' >&2
       exit 1
     fi
@@ -474,10 +476,11 @@ maintenance_action() {
     status)
       current=$(field version < "$stage/candidate")
       if [[ $live == 1 ]]; then
-        local reply
+        local reply profile
+        profile=$(field config < "$stage/candidate") || exit 75
         reply=$(rpc upgrade-status) || exit 75
         [[ "$(field pid <<< "$reply")" == "$pid" && "$(field launch_mode <<< "$reply")" == service &&
-           "$(field config <<< "$reply")" == "$(field config < "$stage/candidate")" &&
+           -n "$profile" && "$(field config <<< "$reply")" == "$profile" &&
            "$(field version <<< "$reply")" == "${current#v}" && "$(field service_protocol <<< "$reply")" == 2 &&
            "$(field service_ready <<< "$reply")" == true ]] || exit 75
       fi

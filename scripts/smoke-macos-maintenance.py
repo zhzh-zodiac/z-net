@@ -88,7 +88,7 @@ cleanup() {
     rm -f "$maintenance_plist"
   fi
   rm -f "$exe" "$exe.$op" "$maintenance_plist.$op" "$maintenance_root/control.sock"
-  rm -f "$stage/znet-maintainer" "$stage/maintenance.plist"
+  rm -f "$stage/znet-maintainer" "$stage/maintenance.plist" "$stage/old-maintainer" "$stage/old-maintenance.plist"
   rmdir "$stage" "$maintenance_root/private" "$maintenance_root" || exit 16
   exit "$rc"
 }
@@ -122,6 +122,10 @@ CLIENT
 probe
 first=$(job_pid)
 [[ "$first" =~ ^[1-9][0-9]*$ && "$(ps -p "$first" -o uid= | tr -d ' ')" == 0 ]] || exit 19
+# Reconcile an already registered service using real launchctl output,
+# including the path containing spaces. An identical install must not restart.
+register_maintenance
+[[ "$(job_pid)" == "$first" ]] || exit 24
 # Root bypasses the socket's file permissions. The server must still reject
 # its kernel UID rather than accepting it as the registered desktop user.
 /usr/bin/python3 -I -S - "$maintenance_root/control.sock" <<'PROBE'

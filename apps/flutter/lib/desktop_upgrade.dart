@@ -60,30 +60,61 @@ class DesktopUpgrade {
     return live;
   }
 
+  static DesktopUpgrade? _active;
+  Future<void>? _writingStop;
+
+  // The OS worker serializes requests. Record the user's intent locally
+  // before acknowledging it, including while the worker is switching files.
+  static Future<void> queueStop(DaemonClient client) async {
+    final op = _active;
+    if (op == null || !identical(client, op.client)) {
+      throw StateError('正在核对维护结果，请稍后重新停止后台');
+    }
+    await (op._writingStop ??= _write('${op.prefix}.stop-service', op.id));
+  }
+
+  Future<void> _checkCurrent() async {
+    if ((await File('${dir.path}/current').readAsString()).trim() != id ||
+        await readMarker('stage') != 'verified' ||
+        await readMarker('go') != id ||
+        await readMarker('ack') != '$id $target verified') {
+      throw StateError('客户端交接未确认');
+    }
+  }
+
+  Future<void> _finishStop() async {
+    if (await readMarker('stop-service') != id) return;
+    await _checkCurrent();
+    final result = await launcher.maintenance?.request('stop');
+    if (result == null || result['running'] != false) {
+      throw StateError('系统尚未确认停止后台');
+    }
+    launcher.acceptServiceStatus(result);
+    await _write('$prefix.stop-service', 'stopped');
+    notice.value = retryService.value == null
+        ? '后台已停止。'
+        : '${notice.value} 后台已停止。';
+  }
+
   // An application receipt belongs to the UI executor only. It must have
   // committed the new application before the first service mutation.
   Future<void> continueService({bool retry = false}) async {
     if (serviceBusy.value || !managed || owned || launcher.isCustomEndpoint) {
       return;
     }
+    _active = this;
     serviceBusy.value = true;
     retryService.value = null;
     final clock = Stopwatch()..start();
     final timer = Timer.periodic(const Duration(seconds: 1), (_) {
-      notice.value =
-          '客户端 $target 已就绪，正在核验并更新后台，已用时 ${clock.elapsed.inSeconds} 秒。';
+      notice.value = _writingStop != null
+          ? '已请求停止后台，等待本次切换结束。'
+          : '客户端 $target 已就绪，正在核验并更新后台，已用时 ${clock.elapsed.inSeconds} 秒。';
     });
     try {
-      Future<void> checkCurrent() async {
-        if ((await File('${dir.path}/current').readAsString()).trim() != id ||
-            await readMarker('stage') != 'verified' ||
-            await readMarker('go') != id ||
-            await readMarker('ack') != '$id $target verified') {
-          throw StateError('客户端交接未确认');
-        }
-      }
-
-      await checkCurrent();
+      await _checkCurrent();
+      // Resume an interrupted stop before any new replacement.
+      await _finishStop();
       final maintenance = launcher.maintenance;
       if (maintenance == null) throw StateError('缺少维护程序，请使用可信安装包修复');
       UpgradeSnapshot? status;
@@ -101,7 +132,7 @@ class DesktopUpgrade {
         if (status['version'] != before['version']) {
           throw StateError('后台版本已变化，已停止自动替换');
         }
-        await checkCurrent();
+        await _checkCurrent();
         await _write('$prefix.service', 'switching');
         status = await maintenance.apply(
           id,
@@ -125,7 +156,39 @@ class DesktopUpgrade {
       retryService.value = this;
     } finally {
       timer.cancel();
-      serviceBusy.value = false;
+      _active = null;
+      try {
+        await _writingStop;
+        await _finishStop();
+      } catch (error) {
+        notice.value = '停止后台未确认，请重试。$error';
+        retryService.value = this;
+      } finally {
+        _writingStop = null;
+        serviceBusy.value = false;
+      }
+    }
+  }
+
+  // An explicit admin repair can replace a failed operation without its
+  // installation witness. Retire only the UI retry, never forge a receipt.
+  Future<void> supersedeAfterRepair(UpgradeSnapshot status, String app) async {
+    if (!managed ||
+        owned ||
+        !identical(retryService.value, this) ||
+        version(app) != target ||
+        status['version'] != target ||
+        (await File('${dir.path}/current').readAsString()).trim() != id ||
+        await readMarker('stage') != 'verified' ||
+        await readMarker('ack') != '$id $target verified') {
+      return;
+    }
+    await _write('$prefix.service', 'superseded');
+    if (identical(retryService.value, this)) {
+      retryService.value = null;
+      notice.value = status['pending_start'] == true
+          ? '后台已由管理员修复至 $target，启动后验证。'
+          : '后台已由管理员修复至 $target，已结束上次更新的重试。';
     }
   }
 
@@ -284,6 +347,7 @@ class DesktopUpgrade {
       'owned': owned,
       'before': status,
       if (managed) 'managed': true,
+      if (!owned) 'lockedPreflight': true,
       if (serviceCurrent) 'serviceCurrent': true,
     };
     final op = DesktopUpgrade._(client, launcher, dir, record);
@@ -327,32 +391,77 @@ class DesktopUpgrade {
       if (!RegExp(r'^[a-f0-9]{32}$').hasMatch(old)) {
         throw StateError('上次升级记录需要核对');
       }
+      final stop = File('${dir.path}/$old.stop-service');
+      if (await stop.exists() && (await stop.readAsString()).trim() == old) {
+        throw StateError('请先核对上次停止后台的结果');
+      }
       final step = File('${dir.path}/$old.stage');
-      if (!await step.exists() ||
-          ![
-            'verified',
-            'pending',
-            'rollback-pending',
-            'rolled-back',
-            'cancelled',
-          ].contains((await step.readAsString()).trim())) {
-        throw StateError('上次升级尚未确认，请先检查 ${dir.path} 中的修复说明');
+      final stage = await step.exists()
+          ? (await step.readAsString()).trim()
+          : null;
+      if (!const [
+        'verified',
+        'pending',
+        'rollback-pending',
+        'rolled-back',
+        'cancelled',
+      ].contains(stage)) {
+        // The old UI held this same OS lock until it published go. A crash
+        // before that point leaves an executor that cannot replace anything.
+        // Never infer this for older clients or an owned daemon handoff.
+        final prior = DesktopUpgrade._(
+          client,
+          launcher,
+          dir,
+          DaemonProtocol.object(
+            jsonDecode(await File('${dir.path}/$old.json').readAsString()),
+          ),
+        );
+        if (prior.id != old ||
+            prior.previous != previous ||
+            !await prior._canAbandon(stage)) {
+          throw StateError('上次升级尚未确认，请先检查 ${dir.path} 中的修复说明');
+        }
+        await _write('${prior.prefix}.stop', old);
+        await _write(step.path, 'cancelled');
       }
     }
     await _write('$prefix.json', jsonEncode(record));
     await _write(marker.path, id);
   }
 
+  Future<bool> _canAbandon(String? stage) async =>
+      record['lockedPreflight'] == true &&
+      !owned &&
+      (stage == null || stage == 'staging' || stage == 'failed') &&
+      await FileSystemEntity.type('$prefix.go', followLinks: false) ==
+          FileSystemEntityType.notFound;
+
+  static bool _preparing = false;
   Future<void> run(Future<void> Function() launch) async {
+    if (_preparing) throw StateError('已有客户端正在准备更新');
+    _preparing = true;
+    try {
+      await _runLocked(launch);
+    } finally {
+      _preparing = false;
+    }
+  }
+
+  Future<void> _runLocked(Future<void> Function() launch) async {
     final lock = await File(
       '${dir.path}/current.lock',
     ).open(mode: FileMode.append);
     try {
       await lock.lock();
       await _publishCurrent();
+      await _prepareExecutor(launch);
     } finally {
       await lock.close();
     }
+  }
+
+  Future<void> _prepareExecutor(Future<void> Function() launch) async {
     bool prepared = false;
     launcher.updatingClient = true;
     try {
@@ -529,12 +638,20 @@ class DesktopUpgrade {
         throw const FormatException();
       }
       final stage = await op.readMarker('stage');
+      if (version(app) == op.previous && await op._canAbandon(stage)) {
+        notice.value = '上次更新预检尚未完成，后台保持原状。可重新发起更新。';
+        return;
+      }
       if (stage == 'verified' &&
           op.managed &&
           !op.owned &&
           version(app) == op.target &&
           !launcher.isCustomEndpoint &&
-          await op.readMarker('service') != 'complete') {
+          (await op.readMarker('stop-service') == id ||
+              !const [
+                'complete',
+                'superseded',
+              ].contains(await op.readMarker('service')))) {
         await startup;
         await op.continueService();
         return;

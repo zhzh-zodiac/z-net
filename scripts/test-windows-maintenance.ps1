@@ -168,8 +168,18 @@ try {
     $userSid.Value='S-1-5-21-10-11-12-1002'
     Expect-Rejection { Register-Maintenance } 'Different maintenance owner. Remove the existing registration first.'
     Assert-NewerService '0.0.47' '0.0.100'
-    foreach ($invalid in @('0.0.46','0.0.47','0.0.48-beta','not-a-version')) {
+    Assert-NewerService '0.0.47' '0.0.48+build.009.win-x64'
+    Assert-NewerService '0.0.47+local' '0.1.0'
+    Assert-NewerService '0.99.99+ZZZ' '1.0.0+a.1'
+    Assert-NewerService '1.2.2147483647' '1.2.2147483648+build'
+    foreach ($older in @('0.0.46','0.0.47','0.0.46+999','0.0.47+newer')) {
+        Expect-Rejection { Assert-NewerService '0.0.47+base' $older } 'ZNET_VERSION_REJECTED'
+        Expect-Rejection { Assert-NewerService '0.0.47' $older } 'ZNET_VERSION_REJECTED'
+    }
+    foreach ($invalid in @('0.0.48-beta','0.0.48-beta+build','not-a-version','0.0.048+build',
+        '0.0.48+','0.0.48+.first','0.0.48+last.','0.0.48+a..b','0.0.48+a+b','0.0.48+bad_id')) {
         Expect-Rejection { Assert-NewerService '0.0.47' $invalid } 'ZNET_VERSION_REJECTED'
+        Expect-Rejection { Assert-NewerService $invalid '1.0.0' } 'ZNET_VERSION_REJECTED'
     }
     Write-Host 'PASS maintenance enrollment rollback, binding, DACL and stable version gate'
 
