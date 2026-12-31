@@ -40,6 +40,7 @@ pub enum Command {
         force: bool,
         channel: Option<String>,
         feed_url: Option<String>,
+        local: Option<crate::update::DesktopUpdate>,
     },
     Sub {
         request: String,
@@ -269,6 +270,8 @@ znet-cli - z-net 控制与压测工具
   znet-cli --version | -V               查看构建版本
   znet-cli update <check|status|download|apply> [--yes] [--force]
                  [--channel stable|beta] [--feed-url HTTPS_URL]
+  znet-cli update <check|download> --local --platform <平台> --client-version <版本>
+                 [--channel stable|beta] [--sha256 <已确认的安装包摘要>] [--json]
                                         在线检查、下载和 Linux 回滚更新
   znet-cli status                       查看守护进程状态
   znet-cli disable-takeover             持久关闭自动接管并暂停
@@ -1843,11 +1846,47 @@ fn parse_update(args: &[String]) -> Result<Command, UsageError> {
     let mut force = false;
     let mut channel = None;
     let mut feed_url = None;
+    let mut local = false;
+    let mut platform = None;
+    let mut current = None;
+    let mut digest = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--yes" if action == "apply" && !yes => yes = true,
             "--force" if action == "apply" && !force => force = true,
+            "--local" if !local && matches!(action.as_str(), "check" | "download") => local = true,
+            "--platform" | "--client-version" | "--sha256" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| UsageError::new("missing local update option"))?
+                    .clone();
+                match args[i].as_str() {
+                    "--platform"
+                        if platform.is_none()
+                            && matches!(
+                                value.as_str(),
+                                "macos-arm64" | "windows-x64-installer" | "windows-x64-portable"
+                            ) =>
+                    {
+                        platform = Some(value)
+                    }
+                    "--client-version"
+                        if current.is_none() && value.parse::<znet_updater::Version>().is_ok() =>
+                    {
+                        current = Some(value)
+                    }
+                    "--sha256"
+                        if action == "download"
+                            && digest.is_none()
+                            && znet_updater::manifest::valid_digest(&value) =>
+                    {
+                        digest = Some(value)
+                    }
+                    _ => return Err(UsageError::new("invalid or duplicate local update option")),
+                }
+                i += 1;
+            }
             "--channel" | "--feed-url" => {
                 let value = args
                     .get(i + 1)
@@ -1875,7 +1914,13 @@ fn parse_update(args: &[String]) -> Result<Command, UsageError> {
         }
         i += 1;
     }
+    let local = match (local,platform,current,digest) {
+        (false,None,None,None) => None,
+        (true,Some(platform),Some(current),digest) if feed_url.is_none() => Some(crate::update::DesktopUpdate{platform,current,digest}),
+        _ => return Err(UsageError::new("local check/download requires --local --platform and --client-version without --feed-url")),
+    };
     Ok(Command::Update {
+        local,
         action,
         yes,
         force,

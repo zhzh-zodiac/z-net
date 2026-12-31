@@ -2,10 +2,20 @@ use crate::{Result, Version};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceFile {
+    pub name: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Asset {
     pub url: String,
     pub sha256: String,
     pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_files: Option<Vec<ServiceFile>>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
@@ -15,8 +25,43 @@ pub struct Manifest {
     pub channel: String,
     pub pub_date: String,
     pub notes: String,
+    #[serde(deserialize_with = "unique_platforms")]
     pub platforms: BTreeMap<String, Asset>,
 }
+// A map deserializer normally lets a later duplicate silently shadow the
+// same platform. A signed update must have a single unambiguous selection.
+fn unique_platforms<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<BTreeMap<String, Asset>, D::Error> {
+    struct Platforms;
+    impl<'de> serde::de::Visitor<'de> for Platforms {
+        type Value = BTreeMap<String, Asset>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("unique update platforms")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            mut input: M,
+        ) -> std::result::Result<Self::Value, M::Error> {
+            let mut map = BTreeMap::new();
+            while let Some((key, asset)) = input.next_entry()? {
+                if map.insert(key, asset).is_some() {
+                    return Err(serde::de::Error::custom("duplicate update platform"));
+                }
+            }
+            Ok(map)
+        }
+    }
+    d.deserialize_map(Platforms)
+}
+
+pub fn valid_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 impl Manifest {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         let manifest: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
@@ -39,11 +84,7 @@ impl Manifest {
         for asset in manifest.platforms.values() {
             if asset.size == 0
                 || asset.size > 2 * 1024 * 1024 * 1024
-                || asset.sha256.len() != 64
-                || !asset
-                    .sha256
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                || !valid_digest(&asset.sha256)
             {
                 return Err("invalid asset size/SHA-256".into());
             }

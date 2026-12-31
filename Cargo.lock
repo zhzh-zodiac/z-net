@@ -2414,6 +2414,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "znet-maintainer"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "windows-sys 0.61.2",
+ "znet-updater",
+]
+
+[[package]]
 name = "znet-metrics"
 version = "0.1.0"
 dependencies = [

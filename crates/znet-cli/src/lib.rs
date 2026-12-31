@@ -363,41 +363,24 @@ pub fn run(parsed: &Parsed) -> NetResult<Outcome> {
         force,
         channel,
         feed_url,
-    } = &parsed.command
+        local,
+    } = command
     {
-        return update::run(
-            parsed,
-            action,
-            *yes,
-            *force,
-            channel.as_deref(),
-            feed_url.as_deref(),
-            false,
-        )
-        .map(Outcome::ok)
-        .map_err(znet_core::NetError::Config);
-    }
-    if let Command::Json(inner) = &parsed.command {
-        if let Command::Update {
-            action,
-            yes,
-            force,
-            channel,
-            feed_url,
-        } = inner.as_ref()
-        {
-            return update::run(
+        let json = matches!(&parsed.command, Command::Json(_));
+        return match local {
+            Some(options) => options.run(action, channel.as_deref(), json),
+            None => update::run(
                 parsed,
                 action,
                 *yes,
                 *force,
                 channel.as_deref(),
                 feed_url.as_deref(),
-                true,
-            )
-            .map(Outcome::ok)
-            .map_err(znet_core::NetError::Config);
+                json,
+            ),
         }
+        .map(Outcome::ok)
+        .map_err(znet_core::NetError::Config);
     }
     if let Command::Json(command) = &parsed.command {
         if matches!(

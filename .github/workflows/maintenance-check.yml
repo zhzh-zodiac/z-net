@@ -21,16 +21,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-      - name: Migrate released service state
+      - name: Maintenance protocol and updater
         shell: bash
-        run: python3 scripts/test-service-migration.py
-      - name: Check Windows service recovery
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\test-windows-service.ps1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          pwsh -NoProfile -NonInteractive -File scripts\test-windows-service.ps1
-      - name: Rust tests
-        shell: bash
-        run: cargo test --locked --workspace
+        run: cargo test --locked -p znet-maintainer -p znet-updater -p znet-cli

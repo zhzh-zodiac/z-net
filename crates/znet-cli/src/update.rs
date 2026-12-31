@@ -64,6 +64,35 @@ fn format_output(data: &Value, as_json: bool) -> Result<String> {
         Ok(render(data))
     }
 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopUpdate {
+    pub platform: String,
+    pub current: String,
+    pub digest: Option<String>,
+}
+impl DesktopUpdate {
+    // No socket discovery, status probe, automatic daemon launch or installer.
+    pub(crate) fn run(&self, action: &str, channel: Option<&str>, json: bool) -> Result<String> {
+        let config = UpdateConfig {
+            channel: channel.unwrap_or("stable").into(),
+            ..Default::default()
+        };
+        let manager = Manager::new(znet_updater::manager::desktop_staging()?);
+        let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+        let snapshot = runtime.block_on(manager.desktop_update(
+            &config,
+            &self.platform,
+            &self.current,
+            action == "download",
+            self.digest.as_deref(),
+        ))?;
+        format_output(
+            &serde_json::to_value(snapshot).map_err(|e| e.to_string())?,
+            json,
+        )
+    }
+}
+
 pub fn run(
     parsed: &Parsed,
     action: &str,
@@ -261,6 +290,59 @@ mod tests {
         assert!(
             crate::parse_args(["update", "apply", "--feed-url", "http://mirror.test"]).is_err()
         );
+    }
+    #[test]
+    fn desktop_options_are_local_only() {
+        let digest = "a".repeat(64);
+        let args = [
+            "update",
+            "download",
+            "--local",
+            "--platform",
+            "windows-x64-installer",
+            "--client-version",
+            "1.2.3",
+            "--sha256",
+            &digest,
+            "--json",
+        ];
+        let parsed = crate::parse_args(args).unwrap();
+        let crate::Command::Json(command) = parsed.command else {
+            panic!()
+        };
+        let crate::Command::Update {
+            local: Some(local), ..
+        } = *command
+        else {
+            panic!()
+        };
+        assert_eq!(local.platform, "windows-x64-installer");
+        assert_eq!(local.current, "1.2.3");
+        assert_eq!(local.digest.as_deref(), Some(digest.as_str()));
+        for (index, replacement) in [
+            (1, "apply"),
+            (1, "status"),
+            (1, "check"),
+            (2, "--json"),
+            (4, "linux-x86_64"),
+            (6, "1.2"),
+            (8, "../cache"),
+        ] {
+            let mut invalid = args;
+            invalid[index] = replacement;
+            assert!(crate::parse_args(invalid).is_err());
+        }
+        assert!(crate::parse_args(["update", "check", "--local"]).is_err());
+        assert!(crate::parse_args([
+            "update",
+            "check",
+            "--local",
+            "--platform",
+            "macos-arm64",
+            "--client-version",
+            "0.0.46"
+        ])
+        .is_ok());
     }
     #[test]
     fn output() {

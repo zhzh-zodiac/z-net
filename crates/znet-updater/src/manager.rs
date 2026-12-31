@@ -13,6 +13,11 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use url::Url;
+
+#[path = "manager_desktop.rs"]
+mod desktop;
+pub use desktop::desktop_staging;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct UpdateConfig {
@@ -131,6 +136,8 @@ pub struct Snapshot {
     pub signature_verified: bool,
     #[serde(default)]
     pub signature_present: bool,
+    #[serde(default)]
+    pub service_update_ready: bool,
     pub last_check: u64,
 }
 impl Default for Snapshot {
@@ -146,6 +153,7 @@ impl Default for Snapshot {
             error: None,
             signature_verified: false,
             signature_present: false,
+            service_update_ready: false,
             last_check: 0,
         }
     }
@@ -155,6 +163,8 @@ impl Default for Snapshot {
 struct VerifiedManifest {
     manifest: Manifest,
     feed: Url,
+    raw: Vec<u8>,
+    signature: String,
 }
 
 impl VerifiedManifest {
@@ -173,7 +183,12 @@ impl VerifiedManifest {
         for asset in manifest.platforms.values() {
             verify::url(&asset.url, &feed)?;
         }
-        Ok(Self { manifest, feed })
+        Ok(Self {
+            manifest,
+            feed,
+            raw: bytes.to_vec(),
+            signature: sig.ok_or("missing signature")?.to_owned(),
+        })
     }
 }
 
@@ -183,6 +198,7 @@ pub struct Manager {
     cancel: Arc<AtomicBool>,
     busy: Arc<AtomicBool>,
     directory: PathBuf,
+    private_staging: bool,
     verified: Arc<Mutex<Option<VerifiedManifest>>>,
     public_key: Arc<str>,
     client: Option<Client>,
@@ -200,6 +216,7 @@ impl Manager {
             cancel: Arc::new(AtomicBool::new(false)),
             busy: Arc::new(AtomicBool::new(false)),
             directory,
+            private_staging: false,
             verified: Arc::new(Mutex::new(None)),
             public_key: PUBLIC_KEY.into(),
             client: None,
@@ -326,6 +343,7 @@ impl Manager {
             s.platform = None;
             s.signature_verified = false;
             s.signature_present = false;
+            s.service_update_ready = false;
             s.downloaded = 0;
             s.total = 0;
         });
@@ -367,6 +385,8 @@ impl Manager {
                 .and_then(|key| manifest.platforms.get(key))
                 .map(|a| a.size)
                 .unwrap_or(0);
+            s.service_update_ready = platform(std::env::consts::OS, std::env::consts::ARCH, false)
+                .is_ok_and(|key| verify::service_metadata(&manifest, key).is_ok());
             s.manifest = Some(manifest);
             s.signature_verified = true;
             s.signature_present = true;
@@ -384,12 +404,13 @@ impl Manager {
     }
     async fn download_inner(&self, requested: Option<&str>, current: &str) -> Result<Snapshot> {
         verify::require_key(&self.public_key)?;
-        let VerifiedManifest { manifest, feed } = self
+        let verified = self
             .verified
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .ok_or("check for updates first")?;
+        let VerifiedManifest { manifest, feed, .. } = &verified;
         if !verify::newer(&manifest.version, current)? {
             return Err("refusing same version or downgrade".into());
         }
@@ -410,6 +431,127 @@ impl Manager {
             .platforms
             .get(key)
             .ok_or("release has no asset for this platform")?;
+        self.prepare_directory()?;
+        let path = desktop::archive(&self.directory, key, &asset.sha256);
+        let service_ready = verify::service_metadata(manifest, key).is_ok();
+        self.edit(|s| s.service_update_ready = service_ready);
+        if path.is_symlink() || (path.exists() && !path.is_file()) {
+            return Err("unsafe staged archive".into());
+        }
+        self.cancelled()?;
+        if path.exists() && verify::file(&path, &asset.sha256, asset.size).is_ok() {
+            self.cancelled()?;
+            if key != "linux-x86_64" && !self.private_staging {
+                verified.persist(&path)?;
+            }
+            self.edit(|s| {
+                s.path = Some(path);
+                s.state = "ready".into();
+                s.platform = Some(key.into());
+                s.total = asset.size;
+                s.downloaded = asset.size;
+            });
+            return Ok(self.snapshot());
+        }
+        let part = desktop::temporary(&path)?;
+        self.edit(|s| {
+            s.path = None;
+            s.total = asset.size;
+            s.downloaded = 0;
+            s.platform = Some(key.into());
+        });
+        let client = self.client.clone().unwrap_or_default();
+        let result = async {
+            let mut out = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&part)
+                .map_err(|e| e.to_string())?;
+            self.cancellable(client.get(&asset.url, feed, asset.size, &mut out, |n| {
+                self.cancelled()?;
+                self.edit(|s| s.downloaded = n);
+                Ok(())
+            }))
+            .await?;
+            out.sync_all().map_err(|e| e.to_string())?;
+            drop(out);
+            self.cancelled()?;
+            self.edit(|s| s.state = "verifying".into());
+            verify::file(&part, &asset.sha256, asset.size)?;
+            self.cancelled()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o644))
+                    .map_err(|e| e.to_string())?;
+            }
+            std::fs::rename(&part, &path).map_err(|e| e.to_string())?;
+            if let Ok(entries) = std::fs::read_dir(&self.directory) {
+                for entry in entries.flatten() {
+                    let candidate = entry.path();
+                    // Keep signed pairs for interrupted cross-restart handoffs.
+                    if candidate != path
+                        && candidate.is_file()
+                        && candidate
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|name| {
+                                let Some((digest, _)) = name.split_once('-') else {
+                                    return false;
+                                };
+                                crate::manifest::valid_digest(digest)
+                                    && desktop::archive(&self.directory, key, digest) == candidate
+                            })
+                    {
+                        let _ = std::fs::remove_file(candidate);
+                    }
+                }
+            }
+            if key != "linux-x86_64" && !self.private_staging {
+                verified.persist(&path)?;
+            }
+            self.edit(|s| {
+                s.path = Some(path);
+                s.state = "ready".into();
+            });
+            Ok(self.snapshot())
+        }
+        .await;
+        if result.is_err() {
+            let _ = std::fs::remove_file(part);
+        }
+        result
+    }
+    fn prepare_directory(&self) -> Result<()> {
+        if self.private_staging {
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder
+                .recursive(true)
+                .create(&self.directory)
+                .map_err(|e| e.to_string())?;
+            if self.directory.is_symlink() || !self.directory.is_dir() {
+                return Err("unsafe private staging directory".into());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if std::fs::metadata(&self.directory)
+                    .map_err(|e| e.to_string())?
+                    .permissions()
+                    .mode()
+                    & 0o022
+                    != 0
+                {
+                    return Err("private cache is writable by other users".into());
+                }
+            }
+            return Ok(());
+        }
         if !self.directory.exists() {
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
@@ -448,79 +590,7 @@ impl Manager {
                 ));
             }
         }
-        // Names come only from fixed platform keys, never from a remote URL.
-        let ext = if key.ends_with("installer") {
-            "exe"
-        } else if key.ends_with("portable") {
-            "zip"
-        } else {
-            "tar.gz"
-        };
-        let path = self.directory.join(format!("{}-{key}.{ext}", asset.sha256));
-        self.cancelled()?;
-        if path.exists() && verify::file(&path, &asset.sha256, asset.size).is_ok() {
-            self.cancelled()?;
-            self.edit(|s| {
-                s.path = Some(path);
-                s.state = "ready".into();
-                s.platform = Some(key.into());
-                s.total = asset.size;
-                s.downloaded = asset.size;
-            });
-            return Ok(self.snapshot());
-        }
-        let part = path.with_extension("part");
-        self.edit(|s| {
-            s.path = None;
-            s.total = asset.size;
-            s.downloaded = 0;
-            s.platform = Some(key.into());
-        });
-        let client = self.client.clone().unwrap_or_default();
-        let result = async {
-            let mut out = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&part)
-                .map_err(|e| e.to_string())?;
-            self.cancellable(client.get(&asset.url, &feed, asset.size, &mut out, |n| {
-                self.cancelled()?;
-                self.edit(|s| s.downloaded = n);
-                Ok(())
-            }))
-            .await?;
-            out.sync_all().map_err(|e| e.to_string())?;
-            drop(out);
-            self.cancelled()?;
-            self.edit(|s| s.state = "verifying".into());
-            verify::file(&part, &asset.sha256, asset.size)?;
-            self.cancelled()?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o644))
-                    .map_err(|e| e.to_string())?;
-            }
-            std::fs::rename(&part, &path).map_err(|e| e.to_string())?;
-            if let Ok(entries) = std::fs::read_dir(&self.directory) {
-                for entry in entries.flatten() {
-                    let candidate = entry.path();
-                    if candidate != path && candidate.is_file() {
-                        let _ = std::fs::remove_file(candidate);
-                    }
-                }
-            }
-            self.edit(|s| {
-                s.path = Some(path);
-                s.state = "ready".into();
-            });
-            Ok(self.snapshot())
-        }
-        .await;
-        if result.is_err() {
-            let _ = std::fs::remove_file(part);
-        }
-        result
+        Ok(())
     }
 }
 fn is_windows_service_temp_dir(path: &Path) -> bool {
@@ -667,6 +737,7 @@ mod tests {
                         url: feed.join(path).unwrap().into(),
                         sha256,
                         size: 7,
+                        service_files: None,
                     },
                 )]),
             };
@@ -691,7 +762,15 @@ mod tests {
         );
         let again = manager.download(None).await.unwrap();
         assert_eq!(ready.path, again.path);
-        std::fs::remove_file(ready.path.unwrap()).unwrap();
+        let path = ready.path.unwrap();
+        if key != "linux-x86_64" {
+            let mut name = path.as_os_str().to_owned();
+            name.push(".json");
+            std::fs::remove_file(&name).unwrap();
+            name.push(".sig");
+            std::fs::remove_file(&name).unwrap();
+        }
+        std::fs::remove_file(path).unwrap();
         install("/asset", "0".repeat(64));
         assert!(manager
             .download(None)
@@ -874,7 +953,11 @@ mod feed_tests {
             user_temp.to_path_buf()
         );
         assert_eq!(
-            staging_base(Path::new("/tmp"), Some(Path::new("/usr/local/libexec/znet")), false),
+            staging_base(
+                Path::new("/tmp"),
+                Some(Path::new("/usr/local/libexec/znet")),
+                false
+            ),
             PathBuf::from("/tmp")
         );
         let shared = shared_unix_temp_dir();
@@ -900,9 +983,7 @@ mod feed_tests {
     fn unique_test_dir(tag: &str) -> PathBuf {
         use ring::rand::SecureRandom;
         let mut nonce = [0u8; 8];
-        ring::rand::SystemRandom::new()
-            .fill(&mut nonce)
-            .unwrap();
+        ring::rand::SystemRandom::new().fill(&mut nonce).unwrap();
         shared_unix_temp_dir().join(format!("znet-{tag}-{}", hex::encode(nonce)))
     }
 
