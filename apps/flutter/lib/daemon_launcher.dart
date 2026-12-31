@@ -560,7 +560,8 @@ exec /bin/bash -c "\$installer" znet-install "\$daemon" ${_shQuote(configPath)} 
     if (isCustomEndpoint) {
       throw const DaemonException('自定义后台请使用独立安装脚本');
     }
-    if (maintenance != null) {
+    if (maintenance != null ||
+        const String.fromEnvironment('ZNET_VERSION').isNotEmpty) {
       final suffix = isWindows ? '.exe' : '';
       final file = File(
         '${File(executable).parent.path}/znet-maintainer$suffix',
@@ -1589,7 +1590,10 @@ auto_takeover = false
           // would leave it paused when the new client reconnects.
           await _waitForStableNetwork(client.status, allowRunning: true);
         } else {
-          await client.setTakeover(false);
+          if (!isCustomEndpoint && !serviceStopped) {
+            await client.desktopRequest('pause-takeover');
+            await _waitForStableNetwork(client.status, allowRunning: false);
+          }
         }
       } catch (_) {
         if (forUpdate) rethrow;

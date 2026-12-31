@@ -213,7 +213,39 @@ fn parse_result(success: bool, stdout: &str, stderr: &str) -> Result<Status, Str
     if stderr.contains("ZNET_VERSION_REJECTED") {
         return Err("Windows service package must be newer than the registered version".into());
     }
-    Err("Windows service maintenance failed. Check registration, control endpoint and network recovery.".into())
+    // Restrict diagnostics to known installer failures and a numeric source
+    // location. Native command output may contain paths or profile content.
+    let message = [
+        ("Migration required", "旧后台需要先完成授权迁移"),
+        ("Unexpected backup ACL", "服务目录权限或管理用户不匹配"),
+        (
+            "Unexpected managed service",
+            "系统后台登记或启动策略不符合预期",
+        ),
+        (
+            "Maintenance registration changed",
+            "维护程序登记或管理用户已变化",
+        ),
+        ("Unverified managed", "后台进程或控制端口归属核验失败"),
+        ("control handshake timed out", "后台启动后控制接口未就绪"),
+        ("Control port 17777", "后台控制端口 17777 已被占用"),
+        ("Pending service files", "待启动的后台文件与升级备份不匹配"),
+        (
+            "Interrupted upgrade rolled back",
+            "中断的升级已回退，可以重试",
+        ),
+        ("network restoration", "系统网络还原尚未确认"),
+    ]
+    .into_iter()
+    .find_map(|(pattern, message)| stderr.contains(pattern).then_some(message))
+    .unwrap_or("Windows 后台维护失败，请检查服务登记、控制端口和网络还原状态");
+    let line = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("ZNET_SCRIPT_LINE=")?.parse::<u32>().ok());
+    Err(match line {
+        Some(n) => format!("{message}（安装脚本第 {n} 行）"),
+        None => message.to_owned(),
+    })
 }
 
 #[cfg(test)]
@@ -244,6 +276,13 @@ mod tests {
         let line = "done\r\nZNET_STATUS={\"version\":\"1.2.3\",\"running\":false,\"auto_start\":true,\"pending_start\":true}\r\n";
         assert!(parse_result(true, line, "").unwrap().pending_start);
         assert!(parse_result(false, line, "").is_err());
+        let refusal = parse_result(
+            false,
+            line,
+            "ZNET_SCRIPT_LINE=18\r\nUnexpected backup ACL at PRIVATE",
+        )
+        .unwrap_err();
+        assert!(refusal.contains("18") && refusal.contains("权限") && !refusal.contains("PRIVATE"));
         assert!(parse_result(true, &format!("{line}error"), "").is_err());
         assert!(
             matches!(parse_result(false, "", "ZNET_RECOVERY_REQUIRED"), Err(s) if s=="service recovery required")

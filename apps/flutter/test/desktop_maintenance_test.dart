@@ -164,6 +164,31 @@ Future<void> launch(DesktopUpgrade op) async {
 }
 
 void main() {
+  test(
+    'stopped service already at target permits UI-only update without a daemon or replacement',
+    () async {
+      final fixture = _Fixture(false)..version = '2.0.0';
+      final dir = await Directory.systemTemp.createTemp('znet-same-');
+      addTearDown(() => dir.delete(recursive: true));
+      final client = _Local(false);
+      final op = await DesktopUpgrade.create(
+        client,
+        fixture.launcher(),
+        '1.0.0',
+        '2.0.0',
+        'macos-arm64',
+        root: dir,
+        serviceCurrent: true,
+      );
+      await op.run(() => File('${op.prefix}.ready').writeAsString(op.id));
+      await File('${op.prefix}.stage').writeAsString('launched');
+      await launch(op);
+      expect(client.calls, 0);
+      expect(fixture.actions, everyElement('status'));
+      expect(op.launcher.serviceStopped, isTrue);
+      expect(await op.readMarker('service'), isNull);
+    },
+  );
   tearDown(() {
     DesktopUpgrade.retryService.value = null;
     DesktopUpgrade.notice.value = null;

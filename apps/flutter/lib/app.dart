@@ -98,7 +98,9 @@ class _ZnetAppState extends State<ZnetApp> {
     if (launcher != null && !Platform.isMacOS) {
       _lifecycle = AppLifecycleListener(
         onExitRequested: () async {
-          if (launcher.updatingClient) return AppExitResponse.cancel;
+          if (launcher.updatingClient || DesktopUpgrade.serviceBusy.value) {
+            return AppExitResponse.cancel;
+          }
           await launcher.shutdownGracefully();
           return AppExitResponse.exit;
         },
@@ -204,6 +206,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
   bool get _hasMacMenu =>
       Platform.isMacOS && !_mobile && widget.launcher != null;
   bool _installingUpdate = false;
+  bool _confirmingUpdate = false;
   AutoStartStatus? _autoStartStatus;
   bool _autoStartLoading = false;
   String? _autoStartError;
@@ -292,6 +295,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
   void _maintenanceChanged() {
     if (!mounted || _demo) return;
     setState(() {});
+    _publishMenu();
     if (!_systemUpdating && !_busy) unawaited(_refresh(silent: true));
   }
 
@@ -339,7 +343,9 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
       if (download && version != old['manifest']?['version']) {
         throw StateError('更新版本已变化，请重新检查');
       }
-      if (download && info['service_update_ready'] != true) {
+      if (download &&
+          registered['version'] != version &&
+          info['service_update_ready'] != true) {
         throw StateError('此版本缺少已签名的后台文件清单，请使用可信完整安装包迁移');
       }
       final data = download
@@ -356,7 +362,13 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
       });
     } catch (e) {
       if (mounted && client == _client) {
-        setState(() => _update = {...old, 'error': e.toString()});
+        setState(
+          () => _update = {
+            'state': 'error',
+            'error': e.toString(),
+            'config': old['config'],
+          },
+        );
         _toast('更新未完成。$e');
       }
     } finally {
@@ -397,7 +409,8 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
   }
 
   Future<void> _pollUpdate({bool startup = false, bool manual = false}) async {
-    if (_updatePolling ||
+    if (_confirmingUpdate ||
+        _updatePolling ||
         _localDownload != null ||
         _systemUpdating ||
         _installingUpdate) {
@@ -502,6 +515,16 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
   }
 
   Future<void> _installUpdate() async {
+    if (_confirmingUpdate) return;
+    _confirmingUpdate = true;
+    try {
+      await _confirmAndInstall();
+    } finally {
+      _confirmingUpdate = false;
+    }
+  }
+
+  Future<void> _confirmAndInstall() async {
     if (_busy ||
         _installingUpdate ||
         _systemUpdating ||
@@ -512,6 +535,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
     final selection = _update;
     final local = selection['local'] == true && !_demo;
     var managed = false;
+    var serviceCurrent = false;
     if (!_demo &&
         widget.launcher?.maintenance != null &&
         !widget.launcher!.ownsProcess) {
@@ -526,6 +550,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
             throw StateError('请先核对已安装后台的版本和启动验证状态');
           }
           managed = isVersionNewer(target, installed);
+          serviceCurrent = !managed;
           if (managed && selection['service_update_ready'] != true) {
             throw StateError('此安装包缺少签名后台清单，请使用可信完整安装包迁移');
           }
@@ -546,6 +571,8 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
                     '${_serviceStopped ? '后台将保持停止，首次启动时验证。' : '更新后台时网络连接会短暂中断。'}应用目录不可写时系统可能要求授权。'
               : widget.launcher?.ownsProcess == true
               ? '将同时更新客户端和自管后台。先暂停接管并还原网络，连接会中断。'
+              : _serviceStopped
+              ? '仅更新客户端，已安装的后台保持停止。'
               : '仅更新客户端，独立后台服务继续运行。',
         ),
         actions: [
@@ -592,7 +619,9 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
         if (launcher == null ||
             latest['signature_verified'] != true ||
             _update['state'] != 'ready' ||
-            (!managed && !_supportsDesktop('upgrade-handoff'))) {
+            (!managed &&
+                !serviceCurrent &&
+                !_supportsDesktop('upgrade-handoff'))) {
           throw StateError('无法确认签名、版本或交接能力，请使用正式安装包并先核对后台');
         }
         final operation = await DesktopUpgrade.create(
@@ -602,6 +631,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
           latest['manifest']['version'] as String,
           latest['platform'] as String,
           serviceArchive: managed ? latest['path'] as String : null,
+          serviceCurrent: serviceCurrent,
         );
         await UpdaterApplier.apply(
           latest['path'] as String,
@@ -640,7 +670,13 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
         '${_status['version'] ?? widget.launcher?.serviceVersion ?? '未连接'}',
     status: _update,
     onCheck: () => _pollUpdate(manual: true),
-    onConfig: (config) => _updateAction(() => _client.updateConfigSet(config)),
+    onConfig: (config) {
+      if (_serviceStopped) {
+        _toast('后台已停止，请启动后再修改自动检查设置');
+        return;
+      }
+      unawaited(_updateAction(() => _client.updateConfigSet(config)));
+    },
     onDownload: _downloadUpdate,
     onInstall: _installUpdate,
     installing: _installingUpdate,
@@ -1261,7 +1297,12 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
   }
 
   Future<void> _setAutoStart({bool? daemon, bool? gui}) async {
-    if (_busy || widget.onSetAutoStart == null || _installingUpdate) return;
+    if (_busy ||
+        _systemUpdating ||
+        widget.onSetAutoStart == null ||
+        _installingUpdate) {
+      return;
+    }
     setState(() => _busy = true);
     try {
       final result = await widget.onSetAutoStart!(daemon: daemon, gui: gui);
@@ -1429,7 +1470,10 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
                   false);
       if (!mounted) return;
       if (shouldInstallService && widget.onInstallService != null) {
-        if (!await _confirmTrustedInstall() || !mounted) return;
+        if (!await _confirmTrustedInstall() || !mounted) {
+          failed = true;
+          return;
+        }
         _toast('安装后台服务需要系统授权');
         final installed = await _changeService(widget.onInstallService!);
         if (!mounted) return;
@@ -1812,7 +1856,8 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       _pageHeader(palette),
-                      if (_update['state'] == 'available' &&
+                      if (!_serviceStopped &&
+                          _update['state'] == 'available' &&
                           isVersionNewer(
                             '${_update['manifest']?['version'] ?? ''}',
                             _appVersion,

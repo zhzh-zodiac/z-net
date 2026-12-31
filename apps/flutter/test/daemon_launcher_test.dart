@@ -405,8 +405,19 @@ void main() {
         expect(standalone, contains(beforeStop));
       }
       expect(
+        // The installer shares the orphan check with its stopped-state probe.
+        // Verify the exact call site and body together, including the wait.
         standalone,
-        contains(winStop.substring(winStop.indexOf(r'$service.WaitForStatus'))),
+        contains(
+          winStop
+              .substring(winStop.indexOf(r'$service.WaitForStatus'))
+              .replaceFirst(
+                '# Refuse to overlap',
+                action == 'install'
+                    ? 'Assert-NoManagedProcess\n}\nfunction Assert-NoManagedProcess {\n# Refuse to overlap'
+                    : '# Refuse to overlap',
+              ),
+        ),
       );
     }
   });
@@ -684,7 +695,8 @@ sleep() { :; }
   test('external TCP daemon receives pause request on graceful exit', () async {
     final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     final received = <String>[];
-    final serving = server.first.then((socket) async {
+    addTearDown(server.close);
+    server.listen((socket) async {
       received.add(
         await socket
             .cast<List<int>>()
@@ -692,15 +704,12 @@ sleep() { :; }
             .transform(const LineSplitter())
             .first,
       );
-      socket.write('{"ok":true,"data":{}}\n');
-      await socket.flush();
+      socket.writeln('{"ok":true,"data":{"phase":"paused","takeover":false}}');
       await socket.close();
     });
     final launcher = DaemonLauncher(endpoint: 'tcp://127.0.0.1:${server.port}');
     await launcher.shutdownGracefully();
-    await serving;
-    await server.close();
-    expect(received.single, '{"cmd":"set-takeover","enabled":false}');
+    expect(received, ['{"cmd":"pause-takeover"}', '{"cmd":"status"}']);
   });
 
   test('buildDefaultConfig uses sanitized hostname as instance_name', () {

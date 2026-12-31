@@ -4,6 +4,17 @@ param([string]$DistDir = $PSScriptRoot)
 $ErrorActionPreference = 'Stop'
 $programFiles = if ($env:ProgramW6432) { $env:ProgramW6432 } else { [Environment]::GetFolderPath('ProgramFiles') }
 $installRoot = Join-Path $programFiles 'z-net'
+function Revoke-Maintenance {
+$maintenance = Get-CimInstance Win32_Service -Filter "Name='ZNetMaintenance'" -ErrorAction Stop
+if ($maintenance) {
+  $expected = '"{0}\maintenance\znet-maintainer.exe" --serve' -f $installRoot
+  if ($maintenance.PathName -cne $expected -or $maintenance.StartName -notin @('LocalSystem','NT AUTHORITY\SYSTEM')) {
+    throw 'Unrecognized maintenance service'
+  }
+  & sc.exe delete ZNetMaintenance | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw 'Failed to revoke maintenance service' }
+}
+}
 # Scope the exclusive handle to this script even when run from a persistent shell.
 $tool = Join-Path $DistDir 'znetd.exe'
 $lease = [IO.File]::Open((Join-Path $installRoot 'service.lock'),'OpenOrCreate','ReadWrite','None')
@@ -15,15 +26,6 @@ if ((Test-Path -LiteralPath "$profilePath.handoff-v1.json") -or (Test-Path -Lite
   if ($LASTEXITCODE -ne 0 -or $operation -notin @('pending','idle')) { throw 'Cannot record service stop' }
 }
 $registered = Get-CimInstance Win32_Service -Filter "Name='ZNetDaemon'" -ErrorAction Stop
-$maintenance = Get-CimInstance Win32_Service -Filter "Name='ZNetMaintenance'" -ErrorAction Stop
-if ($maintenance) {
-  $expected = '"{0}\maintenance\znet-maintainer.exe" --serve' -f $installRoot
-  if ($maintenance.PathName -cne $expected -or $maintenance.StartName -notin @('LocalSystem','NT AUTHORITY\SYSTEM')) {
-    throw 'Unrecognized maintenance service'
-  }
-  & sc.exe delete ZNetMaintenance | Out-Null
-  if ($LASTEXITCODE -ne 0) { throw 'Failed to revoke maintenance service' }
-}
 $service = if ($registered) { Get-Service -Name ZNetDaemon -ErrorAction Stop }
 if ($service) {
   $service.Refresh()
@@ -51,7 +53,8 @@ if ($operation -eq 'pending') {
   & $tool --retire-service $profilePath
   if ($LASTEXITCODE -ne 0) { throw 'Cannot retire service upgrade. Registration and backup preserved.' }
 }
-if (-not $service) { exit 0 }
+if (-not $service) { Revoke-Maintenance; exit 0 }
+Revoke-Maintenance
 & sc.exe delete ZNetDaemon | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'Failed to remove service' }
 Remove-NetFirewallRule -DisplayName 'z-net daemon (znetd)' -ErrorAction SilentlyContinue

@@ -21,6 +21,9 @@ on:
         required: false
         default: false
 
+permissions:
+  contents: read
+
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: true
@@ -469,6 +472,33 @@ jobs:
           name: z-net-linux-x86_64
           path: ${{ steps.pkg.outputs.artifact }}
           if-no-files-found: error
+
+  check-packages:
+    name: Verify packaged service files without publishing
+    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.macos_only && startsWith(inputs.version_label, 'v') }}
+    needs: [build-macos, build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Validate artifact checksums and sign with a disposable CI key
+        env:
+          VERSION_LABEL: ${{ inputs.version_label }}
+          ZNET_UPDATER_PUBLIC_KEY: ''
+        run: |
+          (cd release-assets && sha256sum z-net-* > SHA256SUMS.txt)
+          export ZNET_UPDATER_PRIVATE_KEY="$(openssl rand -hex 32)"
+          manifest=$(python3 scripts/generate-update-manifest.py --version "$VERSION_LABEL" --assets release-assets)
+          test -s "$manifest.sig"
+          jq '.platforms | map_values(.service_files | length)' "$manifest"
+          if [[ "$manifest" == */latest.json ]]; then
+            jq -e '.platforms | (."macos-arm64".service_files | length == 4) and
+              (."windows-x64-installer".service_files | length == 6) and
+              (."windows-x64-installer".service_files == ."windows-x64-portable".service_files)' "$manifest"
+          fi
 
   release:
     if: ${{ !inputs.macos_only && startsWith(github.ref, 'refs/tags/v') }}

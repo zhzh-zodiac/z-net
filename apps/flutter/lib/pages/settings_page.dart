@@ -572,7 +572,8 @@ extension _SettingsPageExt on _DashboardState {
     final installed = status?.daemonInstalled ?? false;
     final missing =
         status?.daemonInstallState == ServiceInstallState.notInstalled;
-    final locked = _busy || _installingUpdate || _autoStartLoading;
+    final locked =
+        _busy || _systemUpdating || _installingUpdate || _autoStartLoading;
     final editable =
         !locked && _autoStartError == null && widget.onSetAutoStart != null;
     final guiEditable =
@@ -733,7 +734,9 @@ extension _SettingsPageExt on _DashboardState {
             ] else if (status.guiRegistered && !status.daemonEnabled)
               hint(
                 status.daemonInstalled
-                    ? '后台未设置自启。登录后可手动启动后台，系统可能要求授权。'
+                    ? widget.launcher?.maintenanceRegistered == true
+                          ? '后台未设置自启。登录后可手动启动后台。'
+                          : '后台未设置自启。登录后可手动启动后台，系统可能要求授权。'
                     : '尚未安装后台服务，安装时需要系统授权。',
               ),
           ],
@@ -743,7 +746,7 @@ extension _SettingsPageExt on _DashboardState {
                 ? '关闭窗口后，代理和组网继续运行。⌘Q 退出客户端并暂停本次代理，系统服务仍可维持组网。'
                       '如需断开组网，请从菜单栏选择「完全退出并停止后台服务」。退出和在线更新均保留开机自启及接管偏好。'
                 : '开机自启仅控制程序随系统启动。在线更新会保留主控台的系统接管开关。'
-                      '手动退出应用会关闭后台服务的接管，Windows 最小化到托盘不受影响。',
+                      '手动退出时暂停本次接管，保留自动接管偏好。最小化到托盘不受影响。',
             style: TextStyle(fontSize: 11, color: palette.textMuted),
           ),
         ],

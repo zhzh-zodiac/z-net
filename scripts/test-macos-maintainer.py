@@ -182,14 +182,19 @@ echo continue >> events
         directory = root / f"{action}-{live}-{scenario}"
         directory.mkdir()
         (directory / "new").mkdir()
+        # A recovery without a live handoff uses the verified offline copy,
+        # deliberately separate from the registered daemon mock.
+        repair = directory / "new/znetd"
+        repair.write_text('#!/bin/bash\n[[ "$1" == --recover-network ]] || exit 95\necho "$1" >> events\n')
+        repair.chmod(0o700)
         for file in ("job", "original"):
             (directory / file).write_text(json.dumps(dict(
                 ProgramArguments=["mock_daemon", "--service", "--config", "cfg", "--socket", "mock-control.sock"])))
         pending = scenario in ("pending-start", "moving-new")
         (directory / "candidate").write_text(json.dumps(dict(
-            handoff_present=pending, rollback_id="active" if scenario == "rolling" else "", version="0.0.46")))
+            config="stable", handoff_present=pending, rollback_id="active" if scenario == "rolling" else "", version="0.0.46")))
         (directory / "report").write_text(json.dumps(dict(
-            pid=42, launch_mode="service", version="0.0.46", service_protocol=2, service_ready=True)))
+            config="stable", pid=42, launch_mode="service", version="0.0.46", service_protocol=2, service_ready=True)))
         if pending:
             op = "a" * 32
             (directory / "config.handoff-v1.json").write_text(json.dumps(dict(id=op)))
@@ -207,10 +212,110 @@ echo continue >> events
             assert marker.read_bytes() == b"a" * 32 and marker.stat().st_mode & 0o777 == 0o400
 
 
+def status_lifecycle(root):
+    '''Keep the actual dispatcher, lock, parser, plist and cleanup in the loop.'''
+    code = SOURCE[:SOURCE.index("# Only the explicit administrator install")]
+    # No privileged shell, launchd API, processes, or host service paths. All
+    # daemon and control invocations below must hit a fixture-local executable.
+    code = code.replace("if [[ $EUID -ne 0 ]]; then", "if false; then")
+    code = code.replace("/usr/local", "./local").replace("/Library", "./Library")
+    code = code.replace("/var/run/znetd.sock", "./control.sock")
+    code = code.replace("/bin/ps ", "mock_ps ").replace("/bin/launchctl", "launchctl")
+    code = code.replace("launchctl ", "mock_launchctl ").replace("chown root:wheel", "mock_chown")
+    code = code.replace('kill -TERM "$pid"', "exit 90")
+    code = code[:code.index("migrate_profile() {")] + code[code.index('if [[ $fast == 1 ]]; then\n  "$helper"'):]
+    assert all(word not in code for word in ("sudo ", "/Users/", "dscl ", "/bin/ps", "kill -", "/bin/launchctl"))
+    # 'run' forbids even relative paths that resemble /Library/ or /usr/local/.
+    code = code.replace("./Library", "./System")
+    setup = r'''
+shift
+stat() { if [[ "$2" == %u ]]; then echo 0; else /usr/bin/stat "$@"; fi; }
+mock_chown() { [[ "$1" == */.znet-restore.*/service.plist ]]; }
+mock_ps() { if [[ -f running ]]; then echo "0 42 ./local/libexec/znet/znetd"; fi; }
+mock_launchctl() {
+  case "$1" in
+    print)
+      [[ "$2" == system/com.znet.daemon && -f running ]] || return 113
+      echo "path = ./System/LaunchDaemons/com.znet.daemon.plist"
+      echo "program = ./local/libexec/znet/znetd"
+      echo "pid = 42" ;;
+    print-disabled)
+      [[ "$2" == system ]] || exit 91
+      echo 'disabled services = {'
+      echo '  "com.other.daemon" => disabled'
+      if [[ -f preference ]]; then printf '  "com.znet.daemon" => %s\n' "$(cat preference)"; fi
+      echo '}' ;;
+    enable|disable)
+      [[ "$2" == system/com.znet.daemon ]] || exit 92
+      echo "${1}d" > preference ;;
+    *) exit 93 ;;
+  esac
+}
+'''
+    directory = root / "lifecycle"
+    program = directory / "local/libexec/znet"
+    profile = directory / "System/Application Support/z-net"
+    support = directory / "System/Application Support/z-net-maintenance"
+    jobs = directory / "System/LaunchDaemons"
+    for path in (program, profile, support / "private", jobs, directory / "System/Logs/z-net"):
+        path.mkdir(parents=True)
+    (profile / "znet.toml").touch()
+    (jobs / "com.znet.maintainer.plist").write_bytes(plistlib.dumps(plist(support)))
+    service = jobs / "com.znet.daemon.plist"
+    template = code.split('cat > "$stage/service.plist" <<PLIST\n', 1)[1].split('\nPLIST', 1)[0]
+    service.write_text(template.replace("$control_uid", "501"))
+    (directory / "candidate").write_text(json.dumps(dict(
+        version="0.0.47", config="stable", service_protocol=2, handoff_present=False, rollback_id="")))
+    live = dict(version="0.0.47", config="stable", service_protocol=2,
+                launch_mode="service", pid=42, service_ready=True, state="waiting")
+    (directory / "report").write_text(json.dumps(live))
+    (program / "znetd").write_text('''#!/bin/bash
+[[ "$1" == --check-config && "$2" == './System/Application Support/z-net/znet.toml' ]] || exit 94
+cat candidate
+''')
+    (program / "znet-cli").write_text('''#!/bin/bash
+[[ "$1" == --socket && "$2" == ./control.sock && "$3" == upgrade-status ]] || exit 95
+cat report
+''')
+    for name in ("easytier-core", "easytier-cli"):
+        (program / name).write_text("#!/bin/bash\nexit 96\n")
+    for file in directory.rglob("*"):
+        file.chmod(0o755 if file.is_dir() or file.parent == program else 0o600)
+
+    def action(verb, expected="", rc=0, uid="501"):
+        result = run(setup + code, directory, "./local/libexec/znet/znetd", "", uid,
+                     "preserve", verb, "maintenance", "", "", "")
+        assert result.returncode == rc and result.stdout.strip() == expected, (
+            verb, uid, result.returncode, result.stdout, result.stderr)
+        assert not list(program.parent.glob(".znet-*")), list(program.parent.iterdir())
+
+    action("status", "0.0.47 0 1 0")
+    action("disable")
+    action("status", "0.0.47 0 0 0")
+    action("enable")
+    action("status", "0.0.47 0 1 0")
+    action("disable")
+    action("status", "0.0.47 0 0 0")
+    action("enable", rc=1, uid="502")
+    action("status", "0.0.47 0 0 0")
+    (directory / "preference").write_text("unknown")
+    action("status", rc=1)
+    (directory / "preference").write_text("true")
+    (directory / "running").touch()
+    action("status", "0.0.47 1 0 0")
+    (directory / "report").write_text(json.dumps(dict(live, pid=888)))
+    action("status", rc=75)
+    (directory / "report").write_text(json.dumps(dict(live, service_ready=False)))
+    action("status", rc=75)
+    (directory / "running").unlink()
+    action("status", "0.0.47 0 0 0")
+
+
 if __name__ == "__main__":
     if not __debug__ or sys.platform != "darwin" or os.geteuid() == 0:
         sys.exit("Run on macOS unprivileged with assertions enabled")
     with tempfile.TemporaryDirectory(dir="/tmp") as work:
         registration(Path(work))
         actions(Path(work))
+        status_lifecycle(Path(work))
     print("PASS  macOS on-demand registration rollback, maintenance verbs, stopped and interrupted handoff")

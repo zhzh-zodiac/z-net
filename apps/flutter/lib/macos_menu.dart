@@ -12,6 +12,7 @@ extension _MacMenu on _DashboardState {
       _menuAvailable &&
       !_loading &&
       !_busy &&
+      !_systemUpdating &&
       !_installingUpdate &&
       widget.launcher?.updatingClient != true &&
       _effectiveTakeoverPending == null;
@@ -63,6 +64,7 @@ extension _MacMenu on _DashboardState {
           !_demo &&
           !widget.launcher!.isCustomEndpoint &&
           !_busy &&
+          !_systemUpdating &&
           !_installingUpdate &&
           !widget.launcher!.updatingClient,
       if (available) ...{
@@ -118,7 +120,10 @@ extension _MacMenu on _DashboardState {
   Future<bool> _quitMac({required bool stopService}) async {
     var approved = false;
     final launcher = widget.launcher!;
-    if (_busy || _installingUpdate || launcher.updatingClient) {
+    if (_busy ||
+        _systemUpdating ||
+        _installingUpdate ||
+        launcher.updatingClient) {
       _toast('正在应用更改，请稍后再退出');
       return false;
     }

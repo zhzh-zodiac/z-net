@@ -94,7 +94,7 @@ final class MacStatusMenu: NSObject, NSMenuDelegate {
   @objc private func quitAll() {
     let alert = NSAlert()
     alert.messageText = "完全退出 z-net？"
-    alert.informativeText = "停止代理和 z-net 管理的组网连接，其他设备也将无法使用本机共享的出口。停止系统服务需要管理员授权，开机自启设置会保留。"
+    alert.informativeText = "停止代理和 z-net 管理的组网连接，其他设备也将无法使用本机共享的出口。开机自启设置会保留，未登记维护程序时系统可能要求授权。"
     alert.addButton(withTitle: "取消")
     alert.addButton(withTitle: "完全退出")
     NSApp.activate(ignoringOtherApps: true)

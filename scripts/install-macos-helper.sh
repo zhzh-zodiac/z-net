@@ -74,7 +74,8 @@ scratch=
 cleanup_preflight() {
   if [[ -n "$scratch" && -d "$scratch" && ! -L "$scratch" ]]; then
     rm -f "$scratch/new/"{znetd,znet-cli,easytier-core,easytier-cli} "$scratch/"{cli,candidate,previous.plist,service.plist} || true
-    rmdir "$scratch/new" "$scratch" 2>/dev/null || true
+    if [[ -d "$scratch/new" ]]; then rmdir "$scratch/new" 2>/dev/null || true; fi
+    rmdir "$scratch" 2>/dev/null || true
   fi
   rm -f "$lock"
 }
@@ -271,7 +272,15 @@ if [[ "$auto_start" == preserve ]]; then
     echo 'Cannot verify the existing launchd startup preference.' >&2
     exit 1
   fi
-  if grep -Eq '"com\.znet\.daemon"[[:space:]]*=>[[:space:]]*(true|disabled)' <<< "$entries"; then auto_start=manual; else auto_start=automatic; fi
+  policy=$(awk '/"com\.znet\.daemon"/ {
+      if (++seen > 1 || NF != 3 || $1 != "\"com.znet.daemon\"" || $2 != "=>") exit 1
+      print $3
+    }' <<< "$entries")
+  case "$policy" in
+    disabled|true) auto_start=manual ;;
+    enabled|false|"") auto_start=automatic ;;
+    *) echo '无法确认后台自启偏好，已停止操作。' >&2; exit 1 ;;
+  esac
 fi
 cat > "$stage/service.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -397,7 +406,10 @@ maintenance_action() {
   [[ -n "$original_plist" && "$(field ProgramArguments.2 < "$plist")" == --config &&
      "$(field ProgramArguments.4 < "$plist")" == --socket &&
      "$(field ProgramArguments.5 < "$plist")" == /var/run/znetd.sock ]] || exit 1
-  if field ProgramArguments.6 < "$plist" >/dev/null 2>&1; then exit 1; fi
+  local key
+  for key in ProgramArguments.6 Program UserName RootDirectory; do
+    if field "$key" < "$plist" >/dev/null 2>&1; then exit 1; fi
+  done
   same_plist "$original_plist" || exit 1
   pid=$(managed_pids znetd)
   if helper_loaded; then
@@ -465,6 +477,7 @@ maintenance_action() {
         local reply
         reply=$(rpc upgrade-status) || exit 75
         [[ "$(field pid <<< "$reply")" == "$pid" && "$(field launch_mode <<< "$reply")" == service &&
+           "$(field config <<< "$reply")" == "$(field config < "$stage/candidate")" &&
            "$(field version <<< "$reply")" == "${current#v}" && "$(field service_protocol <<< "$reply")" == 2 &&
            "$(field service_ready <<< "$reply")" == true ]] || exit 75
       fi

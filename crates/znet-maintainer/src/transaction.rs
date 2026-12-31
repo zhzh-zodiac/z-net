@@ -252,7 +252,10 @@ fn apply(
             && (old.target.id == target.id
                 || (!old.complete
                     && before.version != old.target.version
-                    && before.version != old.previous.version))
+                    && before.version != old.previous.version
+                    // An administrator can repair a damaged installation with
+                    // a newer official package. Do not strand that new owner.
+                    && !verify::newer(&before.version,&old.target.version)?))
         {
             return Err("conflicting maintenance transaction".into());
         }

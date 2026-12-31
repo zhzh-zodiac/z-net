@@ -72,7 +72,11 @@ function Read-FileDigest($file) {
   }
   return $digest
 }
-$verifyInstall=$RepairOnly -or [bool]$Maintenance
+# A changed operator must not rewrite the existing profile ACL before
+# enrollment is checked. Only a first install or pre-maintenance migration
+# can adopt the administrator-approved desktop SID.
+$verifyInstall=$RepairOnly -or [bool]$Maintenance -or
+  [bool](Get-CimInstance Win32_Service -Filter "Name='ZNetMaintenance'" -ErrorAction Stop)
 Open-ProtectedDirectory $installRoot $installAcl -VerifyOnly:$verifyInstall
 $configDir = Join-Path $installRoot 'config'
 Open-ProtectedDirectory $configDir $installAcl -VerifyOnly:$verifyInstall
@@ -98,6 +102,8 @@ $scratchBin=$scratchStage=$null
 # Only recovery uses disposable copies. Resume-ServiceUpgrade uses a
 # different, protected $stage and must never delete the original operation.
 trap {
+  # Return a location without publishing command text, arguments or profile data.
+  if ($Maintenance) { [Console]::Error.WriteLine("ZNET_SCRIPT_LINE=" + [int]$_.InvocationInfo.ScriptLineNumber) }
   if ($scratchBin) { Remove-PreflightCopies $scratchBin $scratchStage }
   break
 }
@@ -599,7 +605,7 @@ function Resume-ServiceUpgrade {
   try {
     Start-Verified $candidate.version 'upgrade-finish' ([bool]$live.ProcessId)
   } catch {
-    if (Test-Committed) { Save-Stage 'verified'; if ($Maintenance) { Write-MaintenanceResult }; return }
+    if (Test-Committed) { Save-Stage 'verified'; return }
     Save-Stage 'repair-required'
     Undo-ServiceUpgrade
     throw
@@ -667,7 +673,7 @@ function Register-Maintenance {
       if ($LASTEXITCODE) { throw 'Cannot revoke incomplete maintenance registration' }
     }
     if ($replaced) {
-      if ([IO.File]::Exists($backup)) { [IO.File]::Replace($backup,$maintainer,$null) }
+      if ([IO.File]::Exists($backup)) { [IO.File]::Replace($backup,$maintainer,$probe) }
       else { [IO.File]::Delete($maintainer) }
     }
     if ($null -eq $oldSid) { [IO.File]::Delete($sidFile) }

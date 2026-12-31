@@ -23,6 +23,7 @@ class DesktopUpgrade {
   String get target => record['target'];
   String get previous => record['client'];
   bool get managed => record['managed'] == true;
+  bool get usesMaintenance => managed || record['serviceCurrent'] == true;
   bool get owned => record['owned'];
   String get prefix => '${dir.path}/$id';
   static final notice = ValueNotifier<String?>(null);
@@ -236,14 +237,20 @@ class DesktopUpgrade {
     String platform, {
     Directory? root,
     String? serviceArchive,
+    bool serviceCurrent = false,
   }) async {
     if (launcher.isCustomEndpoint || !isVersionNewer(next, current)) {
       throw StateError('无法确认本机版本与后台归属，禁止自动替换');
     }
     final managed = serviceArchive != null;
-    final status = await _before(client, launcher, managed);
+    final status = await _before(client, launcher, managed || serviceCurrent);
     final owned = launcher.ownsDaemon(status);
-    if ((!_stable(status) && !(managed && status['state'] == 'stopped')) ||
+    if ((!_stable(status) &&
+            !((managed || serviceCurrent) && status['state'] == 'stopped')) ||
+        (serviceCurrent &&
+            (owned ||
+                managed ||
+                version(next) != version(status['version']))) ||
         (managed && (owned || !isVersionNewer(next, status['version']))) ||
         !isUpdateVersion(status['version']) ||
         status['handoff'] != null ||
@@ -277,6 +284,7 @@ class DesktopUpgrade {
       'owned': owned,
       'before': status,
       if (managed) 'managed': true,
+      if (serviceCurrent) 'serviceCurrent': true,
     };
     final op = DesktopUpgrade._(client, launcher, dir, record);
     if (serviceArchive != null) {
@@ -374,9 +382,10 @@ class DesktopUpgrade {
         throw StateError('安装执行器已退出，后台保持原状');
       }
       final before = record['before'] as UpgradeSnapshot;
-      final current = await _before(client, launcher, managed);
-      if ((!_stable(current) && !(managed && current['state'] == 'stopped')) ||
-          (managed &&
+      final current = await _before(client, launcher, usesMaintenance);
+      if ((!_stable(current) &&
+              !(usesMaintenance && current['state'] == 'stopped')) ||
+          (usesMaintenance &&
               (before['state'] == 'stopped') !=
                   (current['state'] == 'stopped')) ||
           owned != launcher.ownsDaemon(current) ||
@@ -454,7 +463,9 @@ class DesktopUpgrade {
         live['state'] == 'restore-failed') {
       return 'mismatch';
     }
-    if (record['managed'] == true && !owned && old['state'] == 'stopped') {
+    if ((record['managed'] == true || record['serviceCurrent'] == true) &&
+        !owned &&
+        old['state'] == 'stopped') {
       return live['state'] == 'stopped' ? 'verified' : 'mismatch';
     }
     if (!_stable(live)) {
@@ -571,7 +582,7 @@ class DesktopUpgrade {
       while (watch.elapsed < const Duration(seconds: 60)) {
         UpgradeSnapshot live;
         try {
-          live = await _before(client, launcher, op.managed);
+          live = await _before(client, launcher, op.usesMaintenance);
         } catch (_) {
           await Future<void>.delayed(const Duration(seconds: 1));
           continue;
