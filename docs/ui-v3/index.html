@@ -1,0 +1,777 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>z-net · 桌面交互原型</title>
+<style>
+*{box-sizing:border-box}
+:root{--bg:#f5f7f9;--side:#fcfdfd;--paper:white;--ink:#17252e;--sub:#516370;--dim:#697985;--line:#e2e8eb;--faint:#f0f4f6;--hover:#f6f9fa;--a:#007967;--on:#009d82;--tint:#dff5ee;--blue:#4b6cd9;--warn:#a55718;--error:#bd393e;--shadow:0 2px 4px #132c3804;--gap:18px;color-scheme:light}
+.dark{--bg:#10171c;--side:#141d23;--paper:#19242b;--ink:#eff7f8;--sub:#b5c5ce;--dim:#98acb8;--line:#2c3b44;--faint:#223139;--hover:#213039;--a:#51e0bf;--on:#0eac8e;--tint:#193e37;--blue:#95aaff;--warn:#ffc48a;--error:#ff9799;color-scheme:dark}
+body{margin:0;font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;color:var(--ink);background:var(--bg);font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased}
+button,input,select{font:inherit;color:inherit;min-width:0}button{cursor:pointer;border:none;background:none;padding:0;display:inline-flex;justify-content:center;align-items:center;gap:7px;border-radius:8px;transition:background .14s}button:hover{background:var(--faint)}button:disabled{cursor:default;opacity:.55}button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #37b49ea8;outline-offset:2px}button:active:not(:disabled){transform:translateY(1px)}
+h1,h2,h3,p{margin:0}h1{font-size:23px;letter-spacing:-.6px}h2{font-size:16px;letter-spacing:-.2px}h3{font-size:14px}b,strong,h1,h2,h3{font-weight:620}
+small,.muted{font-size:12px;color:var(--dim)}small{display:block;margin-top:3px}p{font-size:13px;color:var(--sub);line-height:1.75}.num{font-family:"SF Mono",Menlo,Consolas,monospace;font-size:12px;letter-spacing:-.2px}.ico{width:18px;height:18px;flex:none;vertical-align:middle}.flex,.bar,.head,.item,.btn,.detail,header,.tools,.tabs{display:flex;align-items:center;gap:12px}.grow{min-width:0;flex:1}.wrap,.tools,.tabs{flex-wrap:wrap}.cut{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.end{margin-left:auto}.stack{display:flex;flex-direction:column;gap:var(--gap);min-width:0}.accent,.text{color:var(--a)}.bad{color:var(--error)}.warn{color:var(--warn)}.dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:currentColor;flex:none}.text{font-size:13px;font-weight:540;padding:6px 8px;gap:4px}.text:hover{background:var(--tint)}.text .ico,.sm .ico{width:15px;height:15px}.icon{width:34px;height:34px;flex:none;color:var(--sub)}
+.btn,input,select{background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:8px 12px;font-size:13px}.btn{gap:7px;font-weight:550;white-space:nowrap}.btn:hover{background:var(--faint)}.primary,.primary:hover{background:var(--a);color:var(--paper);border-color:transparent}.primary:hover{filter:brightness(1.09)}.danger{background:#b83942;color:#fff}.danger:hover{background:#9e242e}.chip,.count{display:inline-flex;align-items:center;gap:6px;border-radius:6px;font-size:12px;line-height:20px;background:var(--faint);color:var(--sub);padding:1px 7px;white-space:nowrap}.good{background:var(--tint);color:var(--a)}.chip .ico{width:14px}
+#app{display:grid;grid-template-columns:196px minmax(0,1fr);height:100dvh}aside{background:var(--side);border-right:1px solid var(--line);display:flex;flex-direction:column;padding:0 14px 18px;overflow:auto}.brand{display:flex;align-items:center;gap:10px;padding:25px 10px 26px;font-size:23px;font-weight:700;letter-spacing:-.9px}.brand svg{width:34px;height:34px}.nav{width:100%;justify-content:flex-start;gap:12px;height:42px;padding:0 13px;color:var(--sub);margin-bottom:4px;font-weight:510;flex:none}.nav.active{background:var(--tint);color:var(--a);font-weight:630}.nav .count{margin-left:auto;font-size:11px;line-height:18px}.navlabel{margin:19px 12px 10px;color:var(--dim);font-size:11px;font-weight:550}.host{margin-top:auto;padding:16px 8px 0;border-top:1px solid var(--line);font-size:13px;gap:9px}.host small{font-size:11px}
+main{overflow:auto;scrollbar-width:thin}.content{max-width:1320px;margin:auto;padding:0 30px 26px}header{min-height:82px;gap:8px;flex-wrap:wrap;padding:12px 0}header .sep{height:17px;width:1px;background:var(--line);margin:0 5px}.demo{font-size:12px;color:var(--sub);padding:6px 8px}.demo .ico{width:14px}.health{font-size:12px;color:var(--a);padding:6px 8px}
+.hero{position:relative;isolation:isolate;overflow:hidden;background:radial-gradient(ellipse at 68% 110%,#105b59,transparent 56%),linear-gradient(102deg,#10262f,#103c40 65%,#11343d);color:white;display:flex;gap:20px;justify-content:space-between;align-items:center;border-radius:17px;min-height:164px;padding:26px 32px;box-shadow:0 3px 6px #1033340d}.wave{position:absolute;z-index:-1;height:100%;width:100%;inset:0;pointer-events:none}.hero.off{background:#263844}.off .wave{opacity:.16}.hero h2{font-size:25px;font-weight:600;letter-spacing:.1px}.hero p{color:#c0d2d6;margin-top:10px}.hero .flex{gap:16px}.hero .sw{background:#71818c;width:46px;height:26px}.hero .sw.yes{background:#1cd7a6}.hero .sw:after{width:20px;height:20px}.hero .sw.yes:after{transform:translateX(20px)}.exit{width:262px;max-width:45%;display:flex;justify-content:flex-start;gap:14px;padding:15px 17px;background:#112f36ae;border:1px solid #ddfffa42;border-radius:12px;text-align:left;backdrop-filter:blur(14px)}.exit:hover{background:#133a42}.exit small{color:#c1d8db;margin:0 0 2px}.exit strong{display:block;font-size:17px}.exit>.ico:first-child{width:24px;height:24px;color:#8afee2}
+.grid{display:grid;grid-template-columns:minmax(0,1.34fr) minmax(310px,1fr);gap:var(--gap)}.panel{background:var(--paper);border:1px solid var(--line);border-radius:14px;box-shadow:var(--shadow);min-width:0;overflow:hidden}.head{min-height:62px;padding:12px 20px;gap:9px}.head h2{margin-right:auto}.head h2 small{display:inline-block;margin-left:9px;font-weight:450}.head>.text{margin-right:-6px}.item{margin:0 20px;border-top:1px solid var(--line);min-height:66px;padding:10px 0;gap:12px}.detail{justify-content:flex-start;text-align:left;min-width:0;flex:1;padding:7px;margin:-7px}.detail:hover{background:var(--hover)}.detail .ico:last-child:not(:first-child){color:var(--dim);width:16px}.detail strong,.detail small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.detail small{margin-top:2px}.tile{width:36px;height:36px;display:inline-grid;place-items:center;flex:none;border-radius:10px;background:color-mix(in srgb,currentColor 10%,var(--paper));color:var(--a)}.tile .ico{width:19px;height:19px}.blue{color:var(--blue)}.violet{color:#8663d4}.gold{color:#c68024}.coral{color:#db6d55}.dark .violet{color:#b49bf1}.dark .gold{color:#efba75}.dark .coral{color:#ff9980}
+.sw{position:relative;display:block;flex:none;width:34px;height:20px;border-radius:30px;background:#c4ced5;transition:background .16s}.sw:after{display:block;content:"";border-radius:50%;background:#fff;width:14px;height:14px;margin:3px;box-shadow:0 1px 3px #14273333;transition:transform .16s}.sw:hover{background:#a6b5c0}.sw.yes{background:var(--on)}.sw.yes:after{transform:translateX(14px)}.sw:before{content:"";position:absolute;inset:-8px -5px}.sw:hover{filter:brightness(.95)}
+.shortcuts{display:flex;flex-direction:column}.shortcuts .item{flex:1}.shortcuts .item:last-child{margin-bottom:5px}.sceneMeta{font-size:12px;color:var(--dim);margin-right:6px}.traffic{padding:0 20px 14px}.speeds{display:flex;gap:12%;margin:0 0 10px}.speeds b{font-size:22px;letter-spacing:-.5px}.speeds span{font-size:12px;color:var(--sub)}.speeds .ico{width:15px;margin-right:4px}.plot{width:100%;height:87px;display:block}.axis{display:flex;justify-content:space-between;font-size:11px;color:var(--dim);margin-top:4px}.seg{display:inline-flex;padding:3px;border-radius:8px;background:var(--faint);gap:1px}.seg button{padding:4px 11px;font-size:12px;color:var(--dim);border-radius:6px}.seg button.active{color:var(--ink);background:var(--paper);box-shadow:0 1px 3px #172a3816}.mini .item{min-height:46px;font-size:13px}.mini .detail{gap:10px}.mini .detail>.ico{color:var(--dim)}.mini .item:last-child{margin-bottom:4px}
+.tabs{border-bottom:1px solid var(--line);gap:18px}.tabs button{padding:0 2px 10px;border-bottom:2px solid transparent;border-radius:0;color:var(--dim);font-weight:520}.tabs button.active{border-color:var(--a);color:var(--a)}.tabs button:hover{background:none;color:var(--a)}.tools{gap:9px}.search{position:relative;flex:1;min-width:164px}.search .ico{position:absolute;top:10px;left:12px;color:var(--dim);width:16px;height:16px}.search input{width:100%;padding-left:36px}.pad{padding:20px}.panel>.item:first-child{border:0}.empty{padding:44px 18px;text-align:center;color:var(--sub)}.notice{border:1px solid var(--line);padding:14px 17px;border-radius:11px;background:var(--paper);display:flex;align-items:center;gap:12px;font-size:13px}.notice.warn,.notice.bad{border-color:currentColor}.notice .btn{margin-left:auto}.route .detail{min-width:100px}.route .num{min-width:62px;text-align:right}.route .choice{width:94px}.route .choice .ico{width:16px}.rowlabel{font-size:12px;color:var(--dim);margin:0 0 4px}.setting{padding:18px 0}.setting .grow{overflow-wrap:anywhere}.setting .grow small{line-height:1.65}.hint{background:var(--faint);padding:14px;border-radius:10px;font-size:13px}.center{text-align:center}.wide .plot{height:180px}.wide .speeds{gap:18%}
+dialog{background:var(--paper);border:0;color:var(--ink);padding:0;max-width:100%;max-height:100dvh;width:430px;box-shadow:0 20px 80px #081a2b33;margin:0 0 0 auto;height:100dvh;overflow:auto}dialog::backdrop{background:#0b1d3044}dialog.confirm{margin:auto;height:auto;border-radius:16px;width:min(410px,94%)}dialog .head{position:sticky;top:0;z-index:2;background:var(--paper);border-bottom:1px solid var(--line)}dialog .head h2{font-size:17px;overflow-wrap:anywhere}dialog .pad{overflow-wrap:anywhere}dialog input,dialog select{display:block;width:100%;margin-top:6px}dialog label{font-size:13px}dialog .item{margin:0;border:0;border-bottom:1px solid var(--line)}dialog .tools{justify-content:flex-end}#toast{position:fixed;z-index:5;bottom:22px;left:50%;transform:translateX(-50%);color:white;background:#1c323b;padding:12px 20px;border-radius:10px;box-shadow:0 4px 14px #0002;max-width:90%;font-size:13px;pointer-events:none}#toast:empty,[hidden]{display:none!important}
+@media(min-width:1400px){.hero{min-height:188px}.shortcuts .item{min-height:74px}.mini .item{min-height:51px}.plot{height:110px}}
+@media(max-width:1100px){#app{grid-template-columns:166px minmax(0,1fr)}.content{padding:0 20px 22px}.head{padding-inline:16px}.item{margin-inline:16px}.grid{grid-template-columns:minmax(0,1.2fr) minmax(285px,1fr)}.sceneMeta{display:none}.hero{padding:24px}.nav{gap:9px}.head h2 small{display:none}.host{padding-inline:0}}
+@media(max-width:980px){#app{grid-template-columns:72px minmax(0,1fr)}aside{padding-inline:10px}.nav{justify-content:center}.nav span,.nav .count,.navlabel,.brand b,.host div{display:none}.brand,.host{justify-content:center;padding-inline:0}.host{padding-bottom:6px}.hero h2{font-size:21px}.hero .flex{gap:10px}}
+@media(max-width:810px){.grid{grid-template-columns:1fr}.hero{min-height:140px;padding:18px}.hero p{font-size:12px}.exit{padding:12px;gap:9px;width:215px}.head{min-height:52px}header{min-height:65px}.item{min-height:59px}.sceneMeta{display:block}.route .choice{width:auto}.route .choice .ico{display:none}.route .chip:not(.good){display:none}}
+@media(max-width:640px){:root{--gap:13px}#app{grid-template-columns:1fr;grid-template-rows:1fr auto}aside{grid-row:2;flex-direction:row;padding:6px;gap:3px;justify-content:space-between;border-top:1px solid var(--line)}.nav{margin:0;width:auto;flex:1;padding:4px 0;flex-direction:column;height:auto;gap:2px;font-size:10px}.nav span{display:block}.host,.brand,.sceneMeta,.health span,.sep,.route .num,.extra{display:none}.content{padding:0 13px 18px}.hero{align-items:start;flex-direction:column;gap:14px}.hero .flex{justify-content:space-between;width:100%}.hero>div{width:100%}.hero p{margin-top:4px}.exit{max-width:none;width:100%}.exit .grow{display:flex;align-items:center;gap:10px}.exit small{white-space:nowrap;margin:0}.exit strong{font-size:14px}.item{margin-inline:12px;gap:9px}.tabs{gap:10px}.tabs button{font-size:12px}.demo{padding-inline:2px}h1{font-size:19px}.head{padding:10px 13px}.tile{width:31px;height:31px}.btn{padding:7px 9px}.tools .search{flex-basis:100%}.notice{flex-wrap:wrap}header{gap:4px}.detail{gap:9px}.traffic{padding-inline:14px}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+.recent{display:none}.recent .detail{padding:11px 8px}.recent .grow:last-child{text-align:right}
+@media(min-height:900px) and (min-width:811px){.recent{display:block}}
+@media(max-height:790px) and (min-width:811px){header{min-height:74px}.hero{min-height:152px}.head{min-height:58px}}
+@media(max-width:980px){.wave{opacity:.5}.hero.off .wave{opacity:.12}}
+.hero.fault{background:#48252b}.fault .wave{opacity:.08}.fault p{color:#ffe4e4}
+/* Keep controls legible on dense lists and in compact windows. */
+body:not(.dark){--dim:#586b78;--on:#00836e;--blue:#405fc3}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--a);outline-offset:2px}
+.hero button:focus-visible{outline-color:#98ffe6}
+.panel .detail:focus-visible{outline-offset:-2px;background:var(--tint)}
+.sw:not(.yes){background:#758693}
+.nav.active{box-shadow:inset 3px 0 var(--a)}
+.tabs button,.seg button,.text{min-height:32px}
+.tabs button.active{font-weight:650}
+.chip.bad,.health.bad{color:var(--error)}.health.neutral{color:var(--sub)}
+.chip.warn,.health.warn{color:var(--warn)}
+.route.selected{background:linear-gradient(90deg,var(--tint),transparent);margin-inline:0;padding-inline:20px;box-shadow:inset 3px 0 var(--a)}
+.route .choice{min-height:34px;flex:none;justify-content:center}
+.route .num,.sceneMeta,.mini .num{white-space:nowrap}
+.item:has(>.detail:hover){background:var(--hover)}
+.route.selected .detail:hover{background:var(--paper)}
+.item:has(.sceneMeta) .extra{min-width:62px;text-align:right;font-variant-numeric:tabular-nums}
+.item:has(.sceneMeta) .sceneMeta{min-width:78px}
+.item .detail>.ico:last-child:not(:first-child){margin-left:auto}
+.item .detail .warn{font-weight:560}
+.sw:focus-visible{outline-offset:4px}
+@media(prefers-reduced-motion:reduce){button:active:not(:disabled){transform:none}}
+@media(max-height:520px){dialog .head{min-height:50px;padding-block:7px}.editorFoot{padding-block:10px}#editor{gap:12px}}
+@media(max-width:420px){.nav span{font-size:9px}.item:has(.sceneMeta) .extra{display:none}.hero .exit .grow{gap:4px}.head .seg button{padding-inline:7px}}
+.sceneMeta,.mini .num{text-align:right;min-width:52px}
+.shortcuts .detail,.mini .detail{min-height:40px}
+.shortcutCount{font-size:12px;font-weight:500;color:var(--sub)}
+.hero>div{min-width:0}.hero .exit{flex-shrink:0}
+.hero .exit strong{overflow-wrap:anywhere}
+.hero .exit .bad{color:#ffcfab}
+.notice .grow,#toast,.setting,.hint{overflow-wrap:anywhere}
+.notice.warn,.notice.bad{background:color-mix(in srgb,currentColor 5%,var(--paper))}
+.notice .btn{flex-shrink:0}
+dialog input,dialog select,.search input{border-color:color-mix(in srgb,var(--dim) 74%,var(--paper));min-height:38px}
+dialog label{font-weight:570}dialog label>*{font-weight:400}
+dialog [aria-invalid=true]{border-color:var(--error)}
+dialog [aria-invalid=true]:focus{outline-color:var(--error)}
+dialog{scroll-padding-block:78px 105px}
+dialog .route.selected{padding-inline:10px}
+#editor{min-height:calc(100dvh - 102px)}
+#editor small:empty{display:none}
+.editorFoot{position:sticky;bottom:0;margin:auto -20px -20px;padding:15px 20px;background:var(--paper);border-top:1px solid var(--line);z-index:1}
+#saveError:not(:empty){margin-bottom:10px}
+#toast{width:max-content;max-width:min(90%,520px);max-height:30vh;overflow:auto}
+.dark #toast{background:#d9f4ee;color:#10312c}
+.searchResult{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 16px;color:var(--sub);font-size:13px;background:var(--faint)}
+.searchResult:empty{display:none}
+.flow .grow + .grow{flex:.82}
+.flow .num{margin-left:auto}
+@media(max-width:1100px){.route.selected{padding-inline:16px}}
+@media(max-width:640px){.route.selected{padding-inline:12px}.nav span{white-space:nowrap}.health{padding:6px}.shortcutCount{display:none}.route .detail{min-width:0}.notice .grow{flex-basis:150px}.hero .exit .grow{flex-wrap:wrap}.hero .exit strong{white-space:normal}.head{flex-wrap:wrap}}
+@media(forced-colors:active){.sw{outline:1px solid ButtonText}.sw:after{background:ButtonText}.active,.selected{outline:2px solid Highlight}}
+
+/* Mesh sections share the sidebar on desktop and the page tabs in compact navigation. */
+.mesh-sections{position:relative;display:grid;gap:2px;margin:0 0 8px 21px;padding-left:12px}
+.mesh-sections::before{content:'';position:absolute;top:6px;bottom:6px;left:0;border-left:1px solid var(--line)}
+.mesh-sections button{min-height:34px;justify-content:start;padding:0 11px;color:var(--sub);font-size:13px}
+.mesh-sections .active{color:var(--a);background:var(--tint);font-weight:620}
+@media(min-width:981px){
+ .nav:has(+.mesh-sections){background:none;box-shadow:none;color:var(--ink)}
+.nav:has(+.mesh-sections):hover{background:var(--faint)}
+}
+.mesh-picker{display:none}
+.mesh-header{min-height:72px;flex:none;height:auto}
+.mesh-frame[hidden],.content:has(.mesh-frame:not([hidden]))>.stack:empty{display:none}
+.mesh-context{min-width:0}
+.mesh-header h1{flex:none}
+.mesh-context{display:flex;align-items:center;gap:10px;white-space:nowrap;font-size:13px}
+.mesh-context .num{color:var(--sub)}
+.mesh-context .icon{width:30px;height:30px}
+.mesh-context .ico{width:16px;height:16px}
+.mesh-context .sw{margin-left:3px}
+.mesh-context .dot{color:var(--on)}
+.mesh-context .muted{color:var(--sub)}
+.mesh-sample{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px}
+.routeSamples{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin:14px 0}.routeSamples button{border:1px solid var(--line);font-size:13px;border-radius:7px;height:34px}.routeSamples button[aria-pressed=true]{background:var(--tint);color:var(--a);border-color:var(--a)}
+.mesh-sample a{color:var(--a);font-size:13px;text-decoration:none}
+.mesh-sample a:hover{text-decoration:underline}
+.mesh-sample .seg button{min-height:30px}
+.content:has(.mesh-frame:not([hidden])){display:flex;flex-direction:column;height:100%;max-height:1120px;padding-bottom:16px}
+.content:has(.mesh-frame:not([hidden]))>.stack{flex:auto;gap:12px}
+.mesh-frame.expanded{position:fixed;inset:0;width:100vw;height:100dvh;z-index:1000;border-radius:0}
+.mesh-frame{display:block;width:100%;border:0;background:var(--paper);border-radius:12px;flex:1 0 560px}
+.peerTable .detail>div{min-width:0}
+.peerTable .rowPath{color:var(--sub);text-align:right;font-size:13px}
+.peerTable .num{min-width:70px;text-align:right}
+.peerTable .rowPath.warn{color:var(--warn)}
+@media(max-height:800px){
+ .mesh-header{min-height:60px;padding-block:8px}
+ .content:has(.mesh-frame:not([hidden])){padding-bottom:10px}
+ .mesh-frame{flex-basis:536px}
+}
+@media(max-width:980px){
+ .mesh-sections{display:none}
+ .mesh-header h1{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+ .mesh-picker{display:flex;align-items:center;position:relative}
+ .mesh-picker select{appearance:none;background:transparent;font-size:18px;font-weight:620;padding:5px 22px 5px 0;border:0;cursor:pointer}
+ .mesh-picker .ico{position:absolute;right:0;pointer-events:none;color:var(--sub)}
+ .mesh-picker select:hover{color:var(--a)}
+ .mesh-header{min-height:62px}
+}
+@media(max-width:810px){
+ .mesh-context .num{display:none}
+ .mesh-header{gap:5px}
+ .mesh-context{gap:7px}
+ .mesh-frame{flex-basis:450px}
+ .peerTable .item{gap:6px}.peerTable .num{min-width:55px}.peerTable .rowPath{font-size:11px}
+}
+@media(max-width:730px){
+ .mesh-header{row-gap:7px;padding-block:8px}
+ .mesh-picker{margin-right:auto}
+ .mesh-context{order:1;flex-basis:100%;padding-right:5px}
+ .mesh-context .num{display:inline}
+ .mesh-context .sep{display:none}
+ .mesh-context .icon{margin-left:auto}
+}
+@media(min-width:981px) and (max-width:1100px){.nav{padding-inline:9px;gap:6px}.nav span{white-space:nowrap}}
+</style>
+<div id="app"><aside></aside><main><div class="content"></div></main></div>
+<dialog aria-labelledby="sheetTitle"></dialog>
+<dialog id="discard" class="confirm" aria-labelledby="discardTitle" aria-describedby="discardText">
+ <div class="stack pad">
+  <h2 id="discardTitle">放弃未保存的修改？</h2>
+  <p id="discardText">关闭后，本次编辑的名称、线路和规则将丢失。</p>
+  <div class="tools"><button class="btn" autofocus data-act="continue">继续编辑</button><button class="btn danger" data-act="discard">放弃修改</button></div>
+ </div>
+</dialog><div id="toast" role="status"></div>
+<script src="network-data.js"></script>
+<script src="topology-art.js"></script>
+<script>
+'use strict';
+
+const paths={
+home:'M3 4h7v7H3z M14 4h7v4h-7z M3 15h7v6H3z M14 12h7v9h-7z',
+route:'M3 6h4v4H3z M17 14h4v4h-4z M7 8h9a4 4 0 0 0 4-4 M17 16H8a4 4 0 0 1-4-4 M16 5l4-2 1 4',
+layers:'m2 8 10-5 10 5-10 5z M2 12l10 5 10-5 M2 16l10 5 10-5',
+mesh:'M10 3h4v4h-4z M3 16h5v5H3z M16 16h5v5h-5z M12 7v5m-7 4v-4h14v4',
+chart:'M2 12h5l3-9 4 18 3-9h5',
+gear:'M9 2h6l.6 3 2 1.2 2.9-.8 2 4-2.3 2v2l2.1 2-2.5 4-2.6-1-2.1 1.1L14.5 22h-5l-.7-2.8-2-1-2.8 1-2.2-4 2.2-2v-2l-2.3-2 2.4-4 2.6 1 2-1.2z M16 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0',
+laptop:'M4 5h16v12H4z M2 20h20',pc:'M3 4h18v13H3z M12 17v4m-5 0h10',
+shield:'M12 2 3.5 5v6q0 7 8.5 11 8.5-4 8.5-11V5z M8 12l3 3 5-6',
+moon:'M21 14A9.4 9.4 0 0 1 10 3a9.4 9.4 0 1 0 11 11Z',
+sun:'M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0 M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M19 5l-1.5 1.5m-11 11L5 19',
+globe:'M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0 M2 12h20M12 2q-9 10 0 20 9-10 0-20',
+case:'M3 7h18v13H3z M9 7V4h6v3 M3 11q9 5 18 0 M12 12v3',
+house:'M2 11 12 3l10 8 M5 9v12h5v-7h4v7h5V9',
+code:'m7 6-6 6 6 6m10-12 6 6-6 6M14 4l-4 16',
+play:'M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0 M10 8l6 4-6 4z',
+cloud:'M7 19a5 5 0 1 1 .5-10A6.5 6.5 0 0 1 20 11a4 4 0 0 1-1 8Z',
+spark:'M10 3Q11 12 19 12 11 13 10 21 9 13 1 12 9 11 10 3Z M19 2v6m-3-3h6',
+server:'M3 4h18v6H3z M3 14h18v6H3z M7 7h.1M7 17h.1',
+phone:'M6 2h12v20H6z M11 18h2',right:'m9 6 6 6-6 6',down:'m6 9 6 6 6-6',switch:'M3 8h17l-5-5M21 16H4l5 5',plus:'M12 4v16M4 12h16',close:'M6 6l12 12M18 6 6 18',check:'m4 12 5 5L20 6',up:'M12 20V4m-6 6 6-6 6 6',dn:'M12 4v16m-6-6 6 6 6-6',bolt:'M14 2 3 14h8l-1 8 11-13h-8z',search:'M18 10a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0 M16 16l5 5',alert:'M12 3 1 21h22z M12 10v4m0 3v.1',list:'M8 6h13M8 12h13M8 18h13M3 6h.1M3 12h.1M3 18h.1',pin:'M12 22v-7 M7 3h10l-1 7 3 5H5l3-5z',refresh:'M20 10a8 8 0 1 0-1 7M20 4v6h-6'
+};
+const $=q=>document.querySelector(q), dialog=$('dialog');
+const I=k=>k?`<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${paths[k]}"/></svg>`:'';
+const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+const B=(act,label,k='',cl='btn',disabled=false,accessible='')=>`<button data-act="${act}" ${accessible?'aria-label="'+esc(accessible)+'"':''} class="${cl}" ${disabled?'disabled':''}>${I(k)}${label}</button>`;
+const link=(a,l)=>B(a,l+I('right'),'','text sm');
+const icon=(a,k,t)=>`<button class="icon" data-act="${a}" aria-label="${t}" title="${t}">${I(k)}</button>`;
+const sw=(act,on,title,disabled=false)=>`<button role="switch" aria-label="${esc(title)}" aria-checked="${on}" title="${esc(title)}" data-act="${act}" class="sw ${on?'yes':''}" ${disabled?'disabled':''}></button>`;
+const tile=(k,c='')=>`<span class="tile ${c}">${I(k)}</span>`;
+const title=(a,b='')=>`<div class="grow"><strong>${a}</strong>${b?`<small>${b}</small>`:''}</div>`;
+const line=(a,b,c='')=>`<div class="item setting">${title(a,b)}${c}</div>`;
+const panel=(h,body,extra='',cl='')=>`<section class="panel ${cl}"><div class="head"><h2>${h}</h2>${extra}</div>${body}</section>`;
+const note=(t,act='',c='')=>`<div class="notice ${c}">${I(c?'alert':'shield')}<div class="grow">${t}</div>${act}</div>`;
+const tabs=(arr,n,p='tab',cl='tabs')=>`<div class="${cl}" role="group" aria-label="${p==='metric'?'速率来源':'切换视图'}">${arr.map((s,i)=>`<button data-act="${p}:${i}" class="${i===n?'active':''}" aria-pressed="${i===n}">${s}</button>`).join('')}</div>`;
+const search=placeholder=>`<div class="search">${I('search')}<input type="search" placeholder="${placeholder}" aria-label="${placeholder}"></div>`;
+const logo=`<svg viewBox="0 0 36 36"><rect width="36" height="36" rx="10" fill="#12252d"/><path stroke="white" stroke-width="4" d="M7 10h13M16 26h13"/><g stroke="#29dab1" stroke-width="3.3" fill="#12252d"><path d="m11 25 14-14"/><circle cx="25" cy="10" r="3.4"/><circle cx="11" cy="26" r="3.4"/></g></svg>`;
+const nav=['网络概览','出口线路','场景分流','组网设备','监控与连接','网络诊断','系统设置'],navIcons=['home','route','layers','mesh','chart','shield','gear'];
+const routes=[
+['本机直连','本地','DIRECT · 使用系统网络','globe','',18],
+['办公代理','本地','SOCKS5 · 127.0.0.1:1080','case','blue',43],
+['亚洲优选','订阅','18 个节点','layers','violet',32],
+['全球加速','订阅','102 个节点','layers','blue',64],
+['家庭主机','组网','Home PC · 10.20.0.2','pc','gold',12],
+['工作室出口','组网','Studio NAS · 10.20.0.3','server','coral',52],
+['低延迟优先','自动选优','URLTest · 2 条本地线路','bolt','',18]];
+const scenes=[
+['公司内网',1,1,'case','blue','corp.example.com',12],
+['家庭网段',4,1,'house','','192.168.10.0/24',4],
+['AI 工具',2,1,'spark','violet','ai.example.com',16],
+['流媒体',3,0,'play','coral','video.example.com',8],
+['开发环境',5,0,'code','gold','dev.example.com',3],
+['云端同步',0,0,'cloud','blue','sync.example.com',1],
+['亚洲优选规则',2,0,'layers','violet','订阅组',4641,true],
+['全球加速规则',3,0,'layers','blue','订阅组',615,true]];
+const devices=[["Home PC", "pc", "P2P 直连", 12, "Windows", "10.20.0.2", "P2P 直连", false, "p2"],
+ ["Studio NAS", "server", "P2P 直连", 52, "Linux", "10.20.0.3", "P2P 直连", false, "p3"],
+ ["Mac mini", "laptop", "中继", 86, "macOS", "10.20.0.4", "Relay 01", false, "p4"],
+ ["Living Room", "pc", "P2P 直连", 7, "tvOS", "10.20.0.5", "P2P 直连", false, "p5"],
+ ["Pixel 9", "phone", "P2P 直连", 18, "Android", "10.20.0.6", "P2P 直连", false, "p6"],
+ ["Office PC", "pc", "中继", 73, "Windows", "10.20.0.7", "Relay 01", false, "p7"],
+ ["Lab Server", "server", "中继", 81, "Linux", "10.20.0.8", "Relay 01", false, "p8"],
+ ["ThinkPad", "laptop", "中继", 89, "Windows", "10.20.0.9", "Relay 01", false, "p9"],
+ ["Backup NAS", "server", "中继", 124, "Linux", "10.20.0.10", "Relay 02", false, "p10"],
+ ["Render 01", "server", "中继", 118, "Linux", "10.20.0.11", "Relay 02", false, "p11"],
+ ["Render 02", "server", "中继", 326, "Linux", "10.20.0.12", "Relay 02 · 高丢包", true, "p12"],
+ ["Design Mac", "laptop", "中继", 107, "macOS", "10.20.0.13", "Relay 02", false, "p13"],
+ ["iPad Pro", "phone", "中继", 62, "iPadOS", "10.20.0.14", "Relay 03", false, "p14"],
+ ["Nuc Server", "server", "中继", 65, "Linux", "10.20.0.15", "Relay 03", false, "p15"],
+ ["Surface Go", "laptop", "中继", 71, "Windows", "10.20.0.16", "Relay 03", false, "p16"],
+ ["Travel PC", "pc", "中继", 143, "Windows", "10.20.0.17", "下一跳未知", true, "p17"]];
+const nodes=['新加坡 01','新加坡 02','东京 01','香港 03'];
+const locks={},samples=[32,47,81,61];
+let page=0,tab=0,metric=0,exit=0,phase='run',mesh=true,testing=false,notifyTimer,transition,scope='全部地区';
+const prefs=[true,true,false,true,false,true,false];
+const phases={run:'系统接管中',pause:'接管已暂停',wait:'等待网络恢复',error:'网络还原失败',offline:'后台未连接',starting:'正在开启接管',stopping:'正在还原网络',verify:'正在核对网络'};
+const on=()=>phase==='run',busy=()=>['starting','stopping','verify'].includes(phase),offline=()=>phase==='offline',blocked=()=>busy()||offline()||phase==='error';
+const online=i=>routes[i][1]!=='组网'||mesh;
+const name=i=>routes[i][0]+(i===exit&&scope!=='全部地区'?' · '+scope:'');
+const latency=(i,asDefault=false)=>offline()||!online(i)?'—':testing?'测量中':asDefault&&exit===i&&scope!=='全部地区'?'—':`${locks[i]!==undefined?samples[locks[i]]:routes[i][5]} ms`;
+const endpoint=i=>routes[i][2]+(routes[i][1]==='订阅'?' · '+(locks[i]===undefined?'自动选优':'锁定 '+nodes[locks[i]]):'');
+const active=()=>scenes.filter(s=>s[2]).length;
+function wave(){
+ let d='';
+ for(let i=0;i<42;i++){
+ const t=i/41;
+ d+=`<path d="M195 ${154-52*t} C 334 ${155+50*t}, 358 ${-56+177*t}, 487 ${63+30*t} S 640 ${214-260*t}, 814 ${33+51*t} S 1040 115,1080 99" stroke="url(#mint)" stroke-width="${i%8===0?1.35:.86}" opacity="${.25+.57*t}"/>`
+ }
+ for(const [x,y,r] of [[366,83,3],[485,76,4],[621,111,3],[703,56,4],[556,105,2],[419,49,2]])d+=`<circle cx="${x}" cy="${y}" r="${r*5}" fill="url(#glow)"/><circle cx="${x}" cy="${y}" r="${r}" fill="#baffed"/>`;
+ return `<svg class="wave" viewBox="0 0 1000 164" preserveAspectRatio="none" fill="none" aria-hidden="true"><defs><linearGradient id="mint"><stop stop-color="#34e9bb" stop-opacity="0"/><stop offset=".29" stop-color="#23d6bc" stop-opacity=".45"/><stop offset=".52" stop-color="#64ffd7" stop-opacity=".88"/><stop offset=".8" stop-color="#14bfb4" stop-opacity=".4"/><stop offset="1" stop-color="#18a89f" stop-opacity="0"/></linearGradient><radialGradient id="glow"><stop stop-color="#4affca" stop-opacity=".7"/><stop offset="1" stop-color="#1cecc4" stop-opacity="0"/></radialGradient></defs>${d}</svg>`
+}
+function hero(){
+ const desc={run:`已启用 ${active()} 个场景 · ${online(exit)?'未匹配流量走默认出口':'未匹配流量的出口不可用'}`,pause:'系统直连，已保存的场景和出口将在接管后生效',error:'路由或 DNS 可能仍受影响，请查看诊断',offline:'无法确认网络状态，请检查后台服务',wait:'联网后自动接管，可关闭开关取消恢复',verify:'正在检查路由和 DNS',starting:'正在准备网络接口',stopping:'正在恢复系统路由和 DNS'}[phase];
+ return `<div class="hero ${on()?'':phase==='error'?'off fault':'off'}">${wave()}<div><div class="flex"><h2 aria-live="polite">${phases[phase]}</h2>${sw('power',on()||['wait','verify','stopping'].includes(phase),'系统接管',blocked())}</div><p>${desc}</p></div>${offline()||phase==='error'?B('retry',offline()?'重新连接后台':'重试还原网络','refresh','exit'):`<button class="exit" data-act="pick" ${blocked()?'disabled':''}>${I(routes[exit][3])}<div class="grow"><small>${on()?'默认出口':'已配置出口'}${online(exit)?'':' · 不可用'}</small><strong class="cut" title="${name(exit)}">${name(exit)}</strong></div>${I('switch')}</button>`}</div>`
+}
+function plot(){
+ const points=[16,17,15,24,21,37,31,35,22,18,20,30,29,51,47,53,31,36,28,37,35,52,81,74,85,57,62,46,42,54,39,32,27,19,26,24,42,40,56,42,51,36,46,44,69,57,75,90,71,74,50,51,43,36,30,41,33,48,44,61,57];
+ let g='';
+ for(let i=0;i<4;i++)g+=`<path d="M0 ${i*31+4}H360" stroke="var(--line)" stroke-dasharray="3 4"/>`;
+ for(const [j,c] of ['var(--on)','var(--blue)'].entries()){
+ const v=points.map((_,i)=>97-points[(i+metric*12+j*15)%61]*(j?.31:.96));
+ const d=v.map((y,i)=>`${i?'L':'M'}${i*6} ${y}`).join(' ');
+ g+=`<defs><linearGradient id="fill${j}" x2="0" y2="1"><stop stop-color="${c}" stop-opacity=".19"/><stop offset="1" stop-color="${c}" stop-opacity=".01"/></linearGradient></defs><path d="${d}V100H0Z" fill="url(#fill${j})"/><path d="${d}" fill="none" stroke="${c}" stroke-width="1.8" vector-effect="non-scaling-stroke" stroke-linejoin="round"/>`;
+ }
+ return `<svg role="img" class="plot" viewBox="0 0 360 100" preserveAspectRatio="none" aria-label="最近 60 秒下载与上传趋势">${g}</svg><div class="axis"><span>60 秒前</span><span>30 秒前</span><span>现在</span></div>`
+}
+function traffic(wide=false){
+ const empty=offline()||(metric===0&&!on())||(metric===2&&!mesh);
+ return panel('实时速率',`<div class="traffic"><div class="speeds">${['下载','上传'].map((s,j)=>`<div><span class="${j?'blue':'accent'}" style="color:var(--${j?'blue':'a'})">${I(j?'up':'dn')}${s}</span><div><b>${empty?'—':[['8.24','1.36'],['11.60','2.81'],['3.16','0.82']][metric][j]}</b> <span>MB/s</span></div></div>`).join('')}</div>${empty?`<div class="empty">${offline()?'后台未连接，速率未知':metric===2?'组网已关闭':'接管未就绪，可切换至整机速率'}</div>`:plot()}</div>`,tabs(['代理','整机',...(wide?['组网']:[])],metric,'metric','seg'),wide?'wide':'')
+}
+function sceneRow(s,i,full=false){
+ const [n,r,en,k,c,rule,count]=s;
+ const state=offline()?'上次配置':!en?'关闭':!online(r)?'线路不可用':on()?'启用':'待接管';
+ return `<div class="item" data-search="${esc(n+' '+routes[r][0]+' '+rule)}"> <button class="detail" data-act="scene:${i}" title="${esc(n)} · ${routes[r][0]}">${tile(k,c)}${title(esc(n),`${s[7]===true?'场景组 · ':''}${routes[r][0]}${!offline()&&!online(r)?'<span class="warn"> · 线路不可用</span>':offline()||en&&!on()?' · '+state:''}`)}</button>${full?`<span class="muted extra">${latency(r)}</span>`:''}<span class="sceneMeta">${count} 条规则</span>${sw('toggle:'+i,!!en,n+' · '+state,blocked())}</div>`
+}
+function deviceRow(d,i,mini=false){
+ if(!mini)return `<div class="item" data-search="${esc([d[0],d[2],d[5],d[6]].join(' '))}"><button class="detail" data-act="device:${i}">${tile(d[1],'blue')}${title(d[0],d[5])}</button><span class="rowPath ${d[7]?'warn':''}">${d[6]||d[2]}</span><span class="num">${d.pending?'上次 ':''}${d[3]==null?'—':d[3]+' ms'}</span>${icon('device:'+i,'right',d[0]+' 详情')}</div>`;
+
+ return `<div class="item"><button class="detail" data-act="device:${i}">${mini?I(d[1]):tile(d[1],'blue')}${title(d[0],mini?'':d[4]+' · '+d[5])}</button><span class="${d[7]||d[2]==='中继'?'warn':'accent'} muted" style="color:var(--${d[7]||d[2]==='中继'?'warn':'a'})">${d[2]}</span><span class="num">${d.pending?'上次 ':''}${d[3]} ms</span>${mini?'':icon('device:'+i,'right','设备详情')}</div>`
+}
+function recent(){
+ if(!on())return '';
+ return panel('活跃连接',flows.slice(0,3).map(([host,app,n],i)=>{
+ const scene=scenes[n],hit=scene?.[2],target=hit?routes[scene[1]][0]:name(exit);
+ return `<div class="item"><button class="detail" data-act="flow:${i}">${I('globe')}<span class="grow cut">${host}</span><span class="muted grow cut">${app}</span><span class="grow cut">${hit?esc(scene[0]):'默认'}</span><span class="grow cut">${target}${online(hit?scene[1]:exit)?'':' · 不可用'}</span>${I('right')}</button></div>`
+ }).join(''),link('go:4','查看全部'),'mini recent')
+}
+function overview(){
+ const affected=scenes.filter(s=>s[2]&&!online(s[1]));
+ let warning='';
+ if(!blocked()&&(affected.length||!online(exit))){
+  const what=[!online(exit)&&'默认出口',affected.length&&affected.length+' 个已启用场景'].filter(Boolean).join('和');
+  warning=note('组网已关闭，'+what+'依赖的线路不可用。',online(exit)?link('go:3','检查组网'):B('pick','更换出口'),'warn');
+ }
+ const visible=scenes.slice(0,6);
+ const shortcuts=visible.map((s,i)=>sceneRow(s,i)).join('')||
+  `<div class="empty">还没有场景<div class="tools" style="justify-content:center">${B('capture','捕获分流','chart','btn',blocked())}${B('scene:-1','新增场景','plus','btn',blocked())}</div></div>`;
+ return hero()+warning+`<div class="grid">${panel('快捷场景 <span class="shortcutCount">'+(scenes.length>6?' · 前 6 项':'')+'</span>',shortcuts,link('go:2','全部场景 '+scenes.length),'shortcuts')}<div class="stack">${traffic()}${panel('组网设备'+(mesh&&!offline()?`<small>${peersInView().length} 台对端</small>`:''),mesh&&!offline()?peersInView().slice(0,3).map((d,i)=>deviceRow(d,i,true)).join(''):`<div class="empty">${offline()?'设备状态未知':'组网已关闭'}</div>`,(mesh&&!offline()?B('mapOpen','查看拓扑','mesh','text'):link('go:3','查看组网')),'mini')}</div></div>`+recent()
+}
+function routeRow(r,i,pick=false){
+ const chosen=exit===i,unavailable=!online(i);
+ return `<div class="item route ${chosen?'selected':''}" data-search="${r[0]} ${r[1]} ${endpoint(i)}"><button class="detail" data-act="route:${i}">${tile(r[3],r[4])}${title(chosen?name(i):r[0],unavailable?'组网已关闭':chosen&&scope!=='全部地区'?'地区自动选优 · 暂无地区测速':endpoint(i))}</button>${pick?'':`<span class="chip">${r[1]}</span><span class="num">${latency(i,chosen)}</span>`}${chosen?`<span class="chip ${unavailable||offline()?'warn':'good'} choice">${I('check')}${offline()?'上次配置':unavailable?'默认不可用':on()?'默认出口':'已配置'}</span>`:B('exit:'+i,unavailable?'不可用':'设为默认','','btn choice',unavailable||blocked(),r[0]+(unavailable?'不可用':' · 设为默认出口'))}</div>`
+}
+function routesPage(){
+ const types=['全部','本地','订阅','组网','自动选优'];
+ return note(`${on()?'默认出口':'已配置出口'}　<strong>${name(exit)}</strong>　<span class="muted">${offline()?'上次配置 · 状态未知':!online(exit)?'组网已关闭，线路不可用':on()?'仅用于未命中场景的流量':'接管后生效'}</span>`,B('pick','切换','switch','btn',blocked()),online(exit)?'':'warn')+
+ tabs(types,tab)+`<div class="tools">${search('搜索名称、设备、IP 或协议')}${B('probe',testing?'测速中…':'全部测速','bolt','btn',testing||offline())}${B('addRoute','新增线路','plus','btn primary',blocked())}</div><div class="panel">${routes.map((r,i)=>tab===0||r[1]===types[tab]?routeRow(r,i):'').join('')}</div>`
+}
+function scenesPage(){
+ return tabs(['全部场景','普通场景','订阅场景组'],tab)+`<div class="tools">${search('搜索场景、线路或规则')}${B('lookup','查域名','search')}${B('capture','捕获分流','chart','btn',blocked())}${B('scene:-1','新增场景','plus','btn primary',blocked())}</div>`+
+ (!on()&&!blocked()?note('当前仅显示保存的配置，接管后才应用已启用的场景。'):'')+
+ panel(`全局已启用 ${active()} / ${scenes.length}`,scenes.map((s,i)=>tab===0||(tab===2)===(s[7]===true)?sceneRow(s,i,true):'').join(''))
+}
+
+for(const p of peerSnapshot.extras){
+ const path=p.via==='direct'?'P2P 直连':'Relay 0'+p.via.slice(1);
+ devices.push([p.name,({mini:'pc',home:'pc',local:'laptop',mobile:'phone',nas:'server'})[p.kind],p.via==='direct'?path:'中继',p.ms,p.os,p.ip,path,false,p.id]);
+}
+const sizes=[3,8,16,50];
+// Scenarios supply routing data only. Placement is derived by orbitPlan.
+const routeSamples=['all-direct','direct-one','direct','relay-one','','center','dual','triple'];
+const relayHashes=Object.fromEntries(routeSamples.map(k=>['#topology-'+(k||'mixed'),k]));
+Object.assign(relayHashes,{'#topology-outer':'','#topology-single':'center'});
+const mapSizes={'#topology-local50':50,'#topology-split50':16,'#topology-dual50':16,'#topology-50-40':16,'#topology-50':16,'#topology-global':16,'#topology-matrix':16,'#topology':16,'#topology-16':16,'#topology-8':8,'#topology-3':3,'#topology-classic':3};
+for(const hash of Object.keys(relayHashes))mapSizes[hash]=16;
+let sampleSize=mapSizes[location.hash]||16;
+let conflictDemo=false;
+let relayLayout=relayHashes[location.hash]||'';
+// The frame owns the current network session. Sample-only views never overwrite it.
+let livePeers=new Map(),independent=false,entry=location.hash;
+function peersInView(){
+ return baseRows().map(d=>{
+  const p=livePeers.get(d[8]);
+  if(!p)return d;
+  const row=d.slice();
+  row[0]=esc(p.name);row[5]=esc(p.ip);row[7]=!!p.issue;
+  if(p.pending){
+   row[2]='待确认';row[6]=esc(p.issue)+' · '+esc(p.path)+' 待确认';
+   row.pending=true;row.stamp=esc(p.stamp);row.down=esc(p.down);
+  }else if(p.duplicate)row[6]='地址冲突 · '+esc(p.path);
+  return row;
+ });
+}
+function routeNotice(){
+ if(!mesh||offline())return '';
+ const pending=peersInView().filter(d=>d.pending);
+ if(!pending.length)return '';
+ return note(pending[0].down+' 已离线 · '+pending.length+' 条路由待确认。延迟为上次读取值。',link('mapOpen','查看拓扑'),'warn');
+}
+function baseRows(){
+ const peers=devices.slice(0,sampleSize);
+ if(!relayLayout)return peers;
+ return peers.map(([name,kind,,ms,os,ip,path,,id])=>{
+  const issue=path.split(' · ')[1];
+  const relay=sampleRelayNumber(relayLayout,id);
+  const label=relay?'Relay 0'+relay:'P2P 直连';
+  return [name,kind,relay?'中继':label,ms,os,ip,label+(issue?' · '+issue:''),!!issue,id]
+ })
+}
+function networkMap(){
+ const hash=entry;entry='';
+ return `<iframe class="mesh-frame" allowfullscreen title="家庭网络拓扑" src="./topology-dense.html#${['#topology-global','#topology-matrix','#topology-50','#topology-50-40','#topology-dual50','#topology-split50'].includes(hash)?hash.slice(10):sampleSize===50?"local50":relayLayout||sampleSize}"></iframe>`
+}
+window.addEventListener('message',e=>{
+ const frame=$('.mesh-frame');
+ if(!frame||e.source!==frame.contentWindow)return;
+ if(e.data?.type==='mesh-detail'&&!frame.hidden){
+  const main=$('main'),bottom=frame.getBoundingClientRect().bottom-main.getBoundingClientRect().bottom;
+  if(bottom>0)main.scrollTop+=bottom;
+  return;
+ }
+ if(e.data?.type==='mesh-live'&&Array.isArray(e.data.peers)){
+  livePeers=new Map(e.data.peers.map(p=>[p.id,p]));
+  const health=$('.health');
+  if(health){
+   const focused=document.activeElement===health;
+   health.outerHTML=healthControl();
+   $('.health').setAttribute('aria-label','网络诊断 · '+$('.health').textContent);
+   if(focused)$('.health').focus({preventScroll:true});
+  }
+  return;
+ }
+ if(e.data?.type==='mesh-scope'){
+  independent=!!e.data.independent;
+  const badge=$('aside .count');
+  if(badge)badge.style.display=independent&&!frame.hidden?'none':'';
+  return;
+ }
+ if(e.data?.type!=='expand-mesh')return;
+ frame.classList.toggle('expanded',!!e.data.active);
+});
+function sendMapTheme(){
+ const frame=$('.mesh-frame');
+ frame?.contentWindow?.postMessage({type:'znet-theme',count:sampleSize,relayLayout,conflict:conflictDemo,dark:document.body.classList.contains('dark')},'*');
+}
+function healthControl(){
+ const affected=scenes.some(s=>s[2]&&!online(s[1])),ok=on()&&online(exit)&&!affected;
+ const issues=mesh&&!offline()?peersInView().filter(d=>d[7]).length:0;
+ const health=ok&&issues?'组网 · '+issues+' 台异常':ok?'网络正常':on()&&!online(exit)?'出口不可用':on()&&affected?'场景线路不可用':phases[phase];
+ const tone=ok&&issues?'warn':ok?'':phase==='error'?'bad':phase==='pause'||busy()?'neutral':'warn';
+ return B('go:5','<span>'+health+'</span>',(ok&&!issues)||tone==='neutral'?'shield':'alert','health '+tone)
+}
+function discardMap(){
+ $('.mesh-frame')?.remove();
+ livePeers.clear();independent=false;entry='';
+}
+function switchScale(n,layout=''){
+ if(!sizes.includes(n))return;
+ livePeers.clear();independent=false;entry='';
+ sampleSize=n;
+ relayLayout=n>=16?layout:'';
+ const frame=$('.mesh-frame');
+ if(!frame||frame.hidden){go(3);return}
+ $('aside .count').textContent=n;
+ $('.health').outerHTML=healthControl();
+ $('.health').setAttribute('aria-label','网络诊断 · '+$('.health').textContent);
+ sendMapTheme()
+}
+const meshSections=['网络拓扑','设备管理','共享出口','家庭子网'];
+const meshOrder=[1,0,2,3];
+function meshNav(){
+ return `<nav class="mesh-sections" aria-label="组网分区">${meshSections.map((name,i)=>
+  `<button data-act="meshTab:${i}" ${meshOrder[i]===tab?'class="active" aria-current="page"':''}>${name}</button>`
+ ).join('')}</nav>`
+}
+function meshContext(){
+ const status=offline()?'状态未知':mesh?'已加入组网':'已关闭';
+ return `<div class="mesh-picker"><select aria-label="组网分区">${meshSections.map((name,i)=>
+  `<option value="${i}" ${meshOrder[i]===tab?'selected':''}>${name}</option>`
+ ).join('')}</select>${I('down')}</div>
+ <div class="mesh-context grow">
+  <i class="sep"></i>${mesh&&!offline()?'<i class="dot" aria-hidden="true"></i>':''}
+  <strong title="${status}">家庭网络</strong>
+  ${mesh&&!offline()?'<span class="num">10.20.0.1/24</span>':`<span class="muted">${status}</span>`}
+  <button class="icon" data-act="meshConfig" title="配置组网" aria-label="配置组网" ${blocked()?'disabled':''}>${I('gear')}</button>
+  ${sw('mesh',mesh,'组网',blocked())}
+ </div>`
+}
+function meshSample(){
+ const choices=['全部直连','12 直连 · 1 中继','12 直连 · 2 中继','4 直连 · 1 中继','4 直连 · 3 中继','全经 1 个中继','全经 2 个中继','全经 3 个中继'];
+ return `<div class="mesh-sample"><strong>组网示例</strong>${tabs(sizes.map(n=>n+' 台'),sizes.indexOf(sampleSize),'layoutSample','seg')}</div>
+ ${sampleSize===16?'<div class="routeSamples" role="group" aria-label="模拟连接路径">'+choices.map((t,i)=>'<button data-act="routesDemo:'+i+'" aria-pressed="'+(relayLayout===routeSamples[i])+'">'+t+'</button>').join('')+'</div>':sampleSize===50?'<div class="routeSamples" role="group" aria-label="模拟连接路径">'+[['混合路径',''],['全部直连','all-direct'],['全经 1 个中继','center'],['全经 2 个中继','dual']].map(([t,k])=>'<button data-act="routesDemo:'+routeSamples.indexOf(k)+'" aria-pressed="'+(relayLayout===k)+'">'+t+'</button>').join('')+'</div>':''}`
+}
+function meshPage(){
+ return (!mesh||offline()?note(offline()?'后台未连接，无法读取拓扑。':'组网已关闭，拓扑暂不可用。',offline()?B('retry','重新连接'):B('mesh','开启组网','','btn',blocked())):
+ [routeNotice()+panel('对端设备 · '+peersInView().length,peersInView().map((d,i)=>deviceRow(d,i)).join(''),search('搜索名称、IP 或中继'),'peerTable'),
+ '',
+ panel('本机共享出口',line('尚未共享线路','共享后，允许的组网设备可使用本机的出口。',B('share','新增共享','plus'))),
+ panel('家庭子网',line('192.168.10.0/24','经 Home PC · 10.20.0.2','<span class="chip good">已发布</span>'))][tab])
+}
+const flows=[['ai.example.com','Browser',2],['corp.example.com','Mail',0],['192.168.10.12','Finder',1],['docs.example.com','Browser',-1],['stream.example.com','Player',-1],['store.example.com','Store',-1]];
+function connections(){
+ if(!on())return note('接管未就绪，暂时没有实时连接数据。',link('go:5','查看诊断'))+traffic(true);
+ const views=['实时连接','速率趋势','出口线路','域名 / IP','应用进程','场景 / 对端'];
+ const rows=flows.map(([host,app,i],k)=>{const s=scenes[i],hit=s?.[2],r=hit?s[1]:exit;return `<div class="item" data-search="${esc([host,app,hit?s[0]:'默认',hit?routes[r][0]:name(r)].join(' '))}"><button class="detail flow" data-act="flow:${k}">${tile('globe','blue')}${title(host,app+' · TCP')}<div class="grow cut">${esc(hit?s[0]:'默认')}<small>${hit?routes[r][0]:name(r)}${online(r)?'':' · 不可用'}</small></div><span class="num extra">${online(r)?[226,115,74,60,34,18][k]+' KB/s':'不可用'}</span>${I('right')}</button></div>`}).join('');
+ const groups=[[],[],routes.map(r=>r[0]),flows.map(f=>f[0]),['Browser','Mail','Finder','Player','Store'],scenes.filter(s=>s[2]).map(s=>s[0])];
+ return tabs(views,tab)+(tab===0?`<div class="tools">${search('搜索目标、进程、场景或线路')}${B('history','已关闭记录','list')}</div>`+panel('活跃连接<small>6 条示例</small>',rows):tab===1?traffic(true):panel(views[tab]+' · 今日流量',!groups[tab].length?'<div class="empty">当前没有可展示的排行数据</div>':groups[tab].map((s,i)=>line(esc(s),`<div style="height:4px;background:var(--on);border-radius:4px;width:${85/(i+1)}%"></div>`,`<span class="num">${(4.52/(i+1)).toFixed(2)} GB</span>`)).join('')))
+}
+function diagnostics(){
+ const recovery=['offline','error','wait'].includes(phase);
+ const problem=recovery||!online(exit)||scenes.some(s=>s[2]&&!online(s[1]));
+ const remedy=busy()?'<span class="chip">处理中…</span>':recovery?B('retry',offline()?'重新连接':phase==='error'?'重试还原':'模拟联网','refresh'):
+  !online(exit)?link('pick','更换线路'):problem?link('go:3','检查组网'):B('check','重新检查','refresh');
+ return note(`<b>${phases[phase]}</b><small>${offline()?'请确认后台服务已安装并启动。':phase==='error'?'暂时无法确认路由与 DNS 已还原。':phase==='wait'?'联网后自动恢复接管。':problem?'部分线路依赖已关闭的组网。':'最近一次检查 · 刚刚'}</small>`,remedy,phase==='error'?'bad':problem?'warn':'')+
+ routeNotice()+
+ (conflictDemo&&mesh&&!offline()?note('Studio NAS 与本机使用相同的虚拟 IP，请核对设备身份。',link('mapOpen','查看拓扑'),'warn'):'')+
+ (sampleSize>=16&&mesh&&!offline()?note(relayLayout==='all-direct'?'Render 02 直连丢包 8.4%，请检查两端的网络。':relayLayout?`Render 02 丢包 8.4%，可对照 Relay 0${sampleRelayNumber(relayLayout,'p12')} 下的其他设备。`:'Render 02 丢包 8.4%，Travel PC 的下一跳未知。',link('mapOpen','查看拓扑'),'warn'):'')+
+ panel('网络检查',line('后台服务','znetd',offline()?'未连接':'已连接')+line('系统路由与 DNS','本机接管状态',on()?'正常':phase==='pause'?'已还原':'待确认')+line('组网','EasyTier',offline()?'未知':mesh?peersInView().length+' 台对端':'已关闭')+line('默认出口',name(exit),offline()?'未知':online(exit)?latency(exit,true):'不可用'))+
+ panel('诊断日志',line('详细日志','仅建议在排查问题时开启。',sw('pref:2',prefs[2],'详细日志',offline()))+line('最近事件','示例数据 · 已隐藏网络标识',B('logs','查看日志','list')))
+}
+function settings(){
+ const t=['常规','后台与更新','配置同步','隐私与数据'];
+ const pref=(i,n,s)=>line(n,s,sw('pref:'+i,prefs[i],n));
+ return tabs(t,tab)+[
+ panel('外观',line('深色模式','与顶部主题按钮同步',sw('theme',document.body.classList.contains('dark'),'深色模式')))+panel('开机启动',pref(0,'后台服务','开机后自动启动 znetd。')+pref(1,'桌面应用','登录系统后打开 z-net。')+line('关闭与退出','关闭窗口后保持连接。使用 ⌘Q 退出时，已安装的后台服务暂停本次代理，组网仍可运行。')),
+ panel('版本与服务',line('桌面客户端','稳定版 · 示例版本 0.0.42',B('update','检查更新','refresh'))+line('系统后台',offline()?'未连接':'已安装 · 示例版本 0.0.42',B('repair',offline()?'安装或修复':'管理服务','gear')))+panel('停止与卸载',line('停止后台服务','将中断本机接管、组网和共享出口。',B('stop','停止服务','','btn bad',offline()))+line('卸载后台服务','需要管理员授权。',B('remove','卸载服务','','btn bad'))),
+ panel('配置同步',line('从组网设备同步','选择来源后预览变更。',B('sync','选择设备','mesh','btn',!mesh||offline()))+line('脱敏快照','凭据需要在目标设备单独配置。',B('snapshot','导入或导出','switch'))),
+ panel('监控数据',pref(3,'记录域名与 IP 明细','用于目标流量排行。')+pref(4,'记录应用进程明细','用于应用流量排行。')+line('清空历史统计','删除后无法恢复。',B('clear','清空统计','','btn bad')))
+ ][tab]
+}
+const pages=[overview,routesPage,scenesPage,meshPage,connections,diagnostics,settings];
+function render(){
+ const focused=document.activeElement;
+ const oldAct=focused?.dataset?.act,wasSearch=focused?.type==='search';
+ const pos=wasSearch?[focused.selectionStart,focused.selectionEnd]:null;
+ const scroll=$('main').scrollTop;
+ const previous=$('main input[type=search]')?.value;
+ const samePage=$('main h1')?.textContent===nav[page];
+ const dark=document.body.classList.contains('dark');
+ $('aside').innerHTML=`<div class="brand">${logo}<b>z-net</b></div>${nav.map((n,i)=>`${i===5?'<div class="navlabel">系统</div>':''}<button class="nav ${page===i?'active':''}" title="${n}" aria-label="${n}" data-act="go:${i}" ${page===i?'aria-current="page"':''}>${I(navIcons[i])}<span>${['概览','出口线路','场景分流','组网设备','监控连接','网络诊断','系统设置'][i]}</span>${i===3&&mesh&&!offline()?`<small class="count">${peersInView().length}</small>`:''}</button>${i===3&&page===3?meshNav():''}`).join('')}<div class="host flex">${I('laptop')}<div class="grow"><b>MacBook Pro</b><small class="num">本机 · macOS</small></div></div>`;
+ // Leave the iframe mounted during navigation so the active instance,
+ // observer, selected pair and actual scroll positions survive a section change.
+ const host=$('.content'),showMap=page===3&&tab===1&&mesh&&!offline();
+ const existing=$('.mesh-frame');
+ for(const child of [...host.children])if(child!==existing)child.remove();
+ if(existing)existing.hidden=!showMap;
+ host.insertAdjacentHTML('afterbegin',`<header${page===3?' class="mesh-header"':''}><h1 class="grow" tabindex="-1">${nav[page]}</h1>${page===3?meshContext():''}${healthControl()}<i class="sep"></i>${icon('theme',dark?'sun':'moon',dark?'切换至浅色':'切换至深色')}${B('demo','模拟状态'+I('down'),'','demo')}</header><div class="stack">${page!==0&&page!==5&&['offline','error'].includes(phase)?note(phases[phase]+'，当前显示上次配置。',link('go:5','去排查'),'warn'):''}${pages[page]()}</div>`);
+ const field=$('main input[type=search]');
+ if(previous&&field&&samePage){field.value=previous;filterRows(field)}
+ if(samePage){
+  $('main').scrollTop=scroll;
+  if(!dialog.open){
+   const next=wasSearch?field:[...document.querySelectorAll('#app [data-act]')].find(el=>el.dataset.act===oldAct);
+   if(next&&!next.disabled&&!next.closest('[hidden]')){
+    next.focus({preventScroll:true});
+    if(wasSearch)next.setSelectionRange(...pos);
+   }else if(oldAct)($('main input[type=search]')||$('main h1'))?.focus({preventScroll:true});
+  }
+ }
+ if(showMap){
+  if(!existing){
+   host.insertAdjacentHTML('beforeend',networkMap());
+   $('.mesh-frame').onload=sendMapTheme;
+  }else{
+   if(independent&&$('aside .count'))$('aside .count').style.display='none';
+   sendMapTheme();
+   existing.contentWindow.postMessage({type:'resume'},'*');
+  }
+ }
+ $('.health').setAttribute('aria-label','网络诊断 · '+$('.health').textContent);
+}
+function show(h,content,confirm=false){
+ dialog.className=confirm?'confirm':'';
+ dialog.innerHTML=`<div class="head"><h2 id="sheetTitle">${h}</h2>${icon('close','close','关闭')}</div><div class="stack pad">${content}</div>`;
+ if(!dialog.open)dialog.showModal();
+ dialog.scrollTop=0;
+ const focus=confirm?dialog.querySelector('.tools [data-act=close]'):dialog.querySelector('input[type=search]');
+ (focus||dialog.querySelector('button'))?.focus({preventScroll:true});
+}
+function ask(h,desc,act,label,danger=false){
+ show(h,`<p>${desc}</p><div class="tools">${B('close','取消')}${B(act,label,'',danger?'btn danger':'btn primary')}</div>`,true)
+}
+function toast(s){clearTimeout(notifyTimer);$('#toast').textContent=s;notifyTimer=setTimeout(()=>$('#toast').textContent='',2600)}
+function finish(s=''){dialog.close();render();if(s)toast(s)}
+function go(i){page=i;tab=i===3?1:0;metric=0;finish();$('main').scrollTop=0;$('main h1').focus({preventScroll:true})}
+function picker(){
+ show('切换默认出口',`<p>${on()?'默认出口用于未匹配场景的流量。切换会断开 z-net 管理的现有连接，场景规则保留。':'恢复接管后应用。变更配置可能会中断现有共享连接。'}</p>${search('搜索线路或协议')}<div>${routes.map((r,i)=>routeRow(r,i,true)).join('')}</div>${link('go:1','管理全部线路')}`)
+}
+function routeDetail(i){
+ const r=routes[i],sub=r[1]==='订阅',refs=scenes.filter(s=>s[1]===i&&s[2]).map(s=>esc(s[0]));
+ show(r[0],`<div class="flex">${tile(r[3],r[4])}${title(endpoint(i),latency(i))}</div><div class="hint">${refs.length?'已启用场景引用此线路　'+refs.join('、'):'暂无已启用场景引用'}${exit===i?'<br>默认出口 · '+name(i):''}</div>${sub?`<h3>订阅节点 · 全部地区</h3><p>锁定会影响跟随全部地区的场景，${exit===i&&scope==='全部地区'?'默认出口也会使用该节点。':'当前默认出口保持不变。'}切换可能中断相关连接。</p><div>${['自动选优',...nodes].map((n,j)=>line(n,j? samples[j-1]+' ms':'根据测速选择可用节点',(locks[i]??-1)===j-1?'<span class="chip good" tabindex="-1" role="status">当前选择</span>':B('lock:'+i+':'+(j-1),j?'锁定':'恢复自动','','text',blocked(),j?'锁定 '+n:'恢复自动选优'))).join('')}</div>${B('region:'+i,'按地区设为默认出口','globe','btn',blocked())}`:''}${exit!==i?B('exit:'+i,'设为默认出口','switch','btn primary',!online(i)||blocked()):''}${B('pick','返回出口选择','','btn',blocked()) }`)
+}
+window.addEventListener('beforeunload',e=>{
+ if(dialog.open&&$('#editor')&&(saving||draftValue()!==initialScene)){
+  e.preventDefault();e.returnValue='';
+ }
+});
+let failNextSave=false, saving=false, initialScene='';
+const sceneFields=()=>[$('#sceneName'),$('#target'),$('#rule')];
+const draftValue=()=>JSON.stringify(sceneFields().map(el=>el.value));
+function closeSheet(){
+ if(saving)return;
+ if(dialog.open && $('#sceneName') && draftValue()!==initialScene)$('#discard').showModal();
+ else dialog.close();
+}
+dialog.addEventListener('cancel',e=>{e.preventDefault();closeSheet()});
+function saveScene(i){
+ if(saving||blocked())return;
+ const [field,target,rule]=sceneFields(),n=field.value.trim(),r=Number(target.value),value=rule.value.trim();
+ const errors=[!n?'请输入场景名称':scenes.some((s,k)=>k!==i&&s[0]===n)?'名称已存在，请换一个名称':'',
+  !online(r)&&r!==scenes[i]?.[1]?'此线路依赖组网，请选择可用线路':'',value?'':'请输入匹配规则'];
+ const fields=sceneFields(),first=errors.findIndex(Boolean);
+ $('#saveError').textContent='';
+ fields.forEach((el,k)=>{
+  el.setAttribute('aria-invalid',String(!!errors[k]));
+  $('#'+el.id+'Error').textContent=errors[k];
+ });
+ if(first>=0){fields[first].focus();return}
+ const form=$('#editor'),submit=$('#saveScene');
+ function pending(v){
+  saving=v;
+  form.setAttribute('aria-busy',String(v));
+  dialog.querySelectorAll('input,select,button').forEach(el=>el.disabled=v);
+  submit.textContent=v?'正在保存…':'重试保存';
+ }
+ pending(true);
+ setTimeout(()=>{
+  if(failNextSave||blocked()){
+   failNextSave=false;
+   pending(false);
+   $('#saveError').textContent='保存失败，'+(blocked()?'后台暂不可用':'模拟请求超时')+'。已保留输入，原配置未变。';
+   submit.focus();return;
+  }
+  if(i===-1){
+   scenes.push([n,r,0,'layers','blue',value,1]);
+   if(page===2){
+    tab=0;
+    const filter=$('main input[type=search]');
+    if(filter&&![n,routes[r][0],value].join(' ').toLowerCase().includes(filter.value.trim().toLowerCase()))filter.value='';
+   }
+  }else Object.assign(scenes[i],{0:n,1:r,5:value});
+  saving=false;
+  finish('已保存「'+n+'」'+(i<0?' · 默认关闭':''));
+ },650);
+}
+function editScene(i,seed=''){
+ const s=scenes[i]||['',0,0,'layers','',seed,1];
+ if(s[7]===true)return show(esc(s[0]),`<p>订阅场景组 · 共 ${s[6]} 条规则</p>${line('整组启用',on()?'按组内规则分流':'接管后生效',sw('toggle:'+i,!!s[2],'整组启用',blocked()))}${line('直连规则','本机直连',i===6?'1075 条':'177 条')}${line('代理规则',routes[s[1]][0],i===6?'3566 条':'438 条')}`);
+ show(i<0?'新增场景':'编辑场景',`<form id="editor" class="stack" autocomplete="off">
+ <label>场景名称<input id="sceneName" aria-describedby="sceneNameError" maxlength="50" value="${esc(s[0])}" placeholder="例如，工作应用"><small class="bad" id="sceneNameError"></small></label>
+ <label>目标线路<select id="target" aria-describedby="targetError">${routes.map((r,j)=>`<option value="${j}" ${j===s[1]?'selected':''}>${r[0]} · ${online(j)?r[1]:'组网已关闭'}</option>`).join('')}</select><small class="bad" id="targetError"></small></label>
+ <label>${s[6]>1?'首条匹配规则 · 其余 '+(s[6]-1)+' 条保持不变':'匹配规则'}<input id="rule" aria-describedby="ruleError" maxlength="100" value="${esc(s[5])}" placeholder="域名、IP 网段或进程"><small class="bad" id="ruleError"></small></label>
+ <p class="hint">${blocked()?'当前仅可查看已保存的配置。':i<0?'新场景保存后默认关闭。':s[2]&&on()?'修改已启用场景可能断开受影响的连接。':'保存不会改变启用状态。'}</p>
+ <div class="editorFoot"><p id="saveError" class="bad" role="alert"></p><div class="tools"><button type="button" class="btn" data-act="close">${blocked()?'关闭':'取消'}</button><button id="saveScene" class="btn primary" type="submit">保存场景</button></div></div></form>`);
+ initialScene=draftValue();
+ if(blocked()) [...sceneFields(),$('#saveScene')].forEach(el=>el.disabled=true);
+ else $('#sceneName').focus();
+ $('#editor').onsubmit=e=>{e.preventDefault();saveScene(i)};
+ $('#editor').oninput=e=>{
+  if(!e.target.id)return;
+  e.target.removeAttribute('aria-invalid');
+  $('#'+e.target.id+'Error').textContent='';
+ };
+}
+function device(i){
+ const d=peersInView()[i];
+ show(d[0],`<div class="flex">${tile(d[1],'blue')}${title(d[4],d[5])}</div>${d.pending?note(d.down+' 已离线，原路径待确认。',link('mapOpen','查看拓扑'),'warn'):''}${line(d.pending?'上次路径 · '+d.stamp:'连接路径',d[6]||d[2],d[3]==null?'—':(d.pending?'上次 ':'')+d[3]+' ms')}${line('可用出口',i<2?routes[i+4][0]:'未共享',i<2?link('route:'+(i+4),'查看线路'):'')}${B('speed:'+i,'组网测速','bolt','btn',!!d.pending)}${B('remote:'+i,'远程管理','pc','btn primary',!!d.pending)}`)
+}
+function setPhase(v){
+ clearTimeout(transition);phase=v;finish();
+ if(busy())transition=setTimeout(()=>{phase=v==='stopping'?'pause':'run';render();toast(phase==='pause'?'系统路由与 DNS 已还原':'已恢复接管')},1150)
+}
+function action(key){
+ const [a,val,param]=key.split(':'),i=Number(val),j=Number(param);
+ if(a==='mapOpen'){
+  entry='';go(3);
+  $('.mesh-frame')?.contentWindow?.postMessage({type:'currentRoutes'},'*');
+  return;
+ }
+ switch(a){
+ case 'resetSearch':{
+  const input=$(dialog.open?'dialog input[type=search]':'main input[type=search]');
+  input.value='';filterRows(input);input.focus();break}
+ case 'go':go(i);break;
+ case 'theme':{
+  const dark=document.body.classList.toggle('dark');
+  if($('.mesh-frame:not([hidden])')){
+    const b=$('header [data-act="theme"]');
+    b.innerHTML=I(dark?'sun':'moon');
+    b.title=dark?'切换至浅色':'切换至深色';
+    b.setAttribute('aria-label',b.title);sendMapTheme()
+  }else render();
+  break;
+ }
+ case 'routesDemo':dialog.close();switchScale(sampleSize,routeSamples[i]);$('.mesh-frame')?.contentWindow?.postMessage({type:'view',view:'local',routes:true},'*');break;
+ case 'layoutSample':
+  dialog.close();switchScale(sizes[i]);$('.mesh-frame')?.contentWindow?.postMessage({type:'view',view:'local',routes:true},'*');break;
+ case 'ipDemo':
+  discardMap();conflictDemo=!conflictDemo;
+  devices[1][5]=conflictDemo?'10.20.0.1':'10.20.0.3';
+  devices[1][6]=conflictDemo?'P2P 直连 · 地址冲突':'P2P 直连';
+  devices[1][7]=conflictDemo;
+  dialog.close();go(3);break;
+ case 'meshTab':if(tab===meshOrder[i])break;tab=meshOrder[i];render();$('main').scrollTop=0;break;
+ case 'tab':tab=i;render();$('main').scrollTop=0;break;
+ case 'metric':metric=i;render();break;
+ case 'close':closeSheet();break;
+ case 'continue':$('#discard').close();break;
+ case 'discard':$('#discard').close();dialog.close();break;
+ case 'failSave':failNextSave=!failNextSave;dialog.close();toast(failNextSave?'下次场景保存将模拟超时，可保留输入重试':'已取消模拟超时');break;
+ case 'demo':show('模拟状态',`<p>仅用于体验交互，所有数据均为示例。刷新页面可重置，不会访问网络或修改系统。</p>${page===3&&mesh&&!offline()?meshSample():''}${line('模拟组网地址冲突','Studio NAS 与本机使用相同虚拟 IP',sw('ipDemo',conflictDemo,'模拟组网地址冲突'))}${line('模拟下次场景保存失败','仅触发一次，重试可成功',sw('failSave',failNextSave,'模拟下次场景保存失败'))}<div>${['run','pause','wait','verify','error','offline'].map(v=>line(phases[v],'',v===phase?I('check'):B('phase:'+v,'预览','','text'))).join('')}</div>`);break;
+ case 'phase':setPhase(val);break;
+ case 'power':if(!blocked())on()||phase==='wait'?ask(phase==='wait'?'取消自动接管？':'暂停系统接管？','系统将恢复原有路由与 DNS，代理连接可能中断。场景和默认出口会保留，组网状态不变。','phase:stopping','确认暂停'):setPhase('starting');break;
+ case 'pick':if(!blocked())picker();break;
+ case 'route':routeDetail(i);break;
+ case 'exit':{
+  const nextScope=param||'全部地区';
+  if(i===exit&&scope===nextScope){finish('当前已使用此出口');break}
+  if(!online(i)||blocked())break;
+  const next=routes[i][0]+(nextScope==='全部地区'?'':' · '+nextScope);
+  ask('切换默认出口？',name(exit)+' → '+next+'<br><br>'+(on()?'这会断开 z-net 管理的现有连接，包括命中场景的连接。应用可能需要重新连接。场景规则会保留。':'恢复接管后应用。变更配置可能中断现有共享连接。'),'applyExit:'+i+':'+nextScope,'确认切换');
+  break}
+ case 'applyExit':if(online(i)&&!blocked()){exit=i;scope=param;finish((on()?'默认出口已切换为':'已保存，恢复接管后使用')+name(i))}break;
+ case 'probe':testing=true;render();setTimeout(()=>{testing=false;render();toast('示例测速完成，默认出口未改变')},1200);break;
+ case 'lock':{
+  if(blocked())break;
+  const top=dialog.scrollTop;
+  if(j===-1)delete locks[i];else locks[i]=j;
+  routeDetail(i);render();dialog.scrollTop=top;
+  const current=dialog.querySelector('.chip.good');
+  current?.setAttribute('aria-label','当前选择 · '+(nodes[j]||'自动选优'));
+  current?.focus({preventScroll:true});
+  break}
+ case 'region':show('按地区设为默认出口',`<p>确认切换后更改默认出口。仅跟随订阅的场景仍使用各自配置。</p><div>${['全部地区','新加坡','日本','中国香港'].map(r=>line(r,routes[i][0],i===exit&&r===scope?'<span class="chip good">当前默认</span>':B('exit:'+i+':'+r,'设为默认','','text',blocked(),r+' · 设为默认出口'))).join('')}</div>`);break;
+ case 'addRoute':show('新增线路',`<p>选择线路来源。原型仅展示配置流程，请勿输入真实凭据。</p>${line('本地代理','SOCKS5、HTTP 或 AnyTLS',B('example:0','使用示例'))}${line('导入订阅','从链接或文件导入',B('example:1','使用示例'))}`);break;
+ case 'example':routes.push([i?'示例订阅 '+routes.length:'本地代理 '+routes.length,i?'订阅':'本地',i?'4 个节点':'HTTP · 127.0.0.1:8080','route','blue',27]);tab=0;$('main input[type=search]').value='';finish('已新增示例线路，默认出口未改变');break;
+ case 'scene':editScene(i);break;
+ case 'toggle':if(!blocked()){let s=scenes[i];s[2]=1-s[2];finish((s[2]?'已启用':'已关闭')+'「'+s[0]+'」'+(on()?'':' · 接管后生效'))}break;
+ case 'save':saveScene(i);break;
+ case 'capture':show('捕获分流',`<p>选择目标后，先核对规则再保存。</p><div>${flows.map(([h,app],k)=>line(h,app,B('captured:'+k,'添加到新场景','','text'))).join('')}</div>`);break;
+ case 'captured':editScene(-1,flows[i][0]);break;
+ case 'lookup':show('查域名归属',`<p>仅按示例场景首条规则推演，实际连接还可能命中其他规则。</p><label>域名<input id="domain" value="ai.example.com"></label>${B('match','查询','search','btn primary')}<div id="result" aria-live="polite"></div>`);break;
+ case 'match':{
+ const domain=$('#domain').value.trim().toLowerCase(),s=scenes.find(x=>x[2]&&!x[7]&&x[5].toLowerCase()===domain);
+ $('#result').innerHTML=`<div class="hint">${on()?'匹配结果':'按已保存配置推演'}<br><b>${s?esc(s[0]):'未命中 · 默认出口'} → ${routes[s?s[1]:exit][0]}</b>${s?link('scene:'+scenes.indexOf(s),'查看场景'):''}</div>`;break}
+ case 'mesh':mesh?ask('关闭组网？','对端设备、家庭子网和共享出口将暂时不可用。系统接管保持原状。'+(routes[exit][1]==='组网'?'当前默认出口也会不可用。':''),'meshOff','关闭组网',true):(mesh=true,finish('已加入组网'));break;
+ case 'meshOff':discardMap();mesh=false;finish('组网已关闭');break;
+ case 'device':device(i);break;
+ case 'speed':show('组网测速',line(peersInView()[i][0],'本机与对端之间 · 示例结果',peersInView()[i][3]==null?'—':peersInView()[i][3]+' ms')+line('上行','本机发送','142 Mbps')+line('下行','本机接收','185 Mbps')+B('device:'+i,'返回设备'));break;
+ case 'remote':show('远程管理',note('即将管理 '+peersInView()[i][0]+'，远端操作仅影响该设备。','','warn')+`<p>正式版需校验管理端口和密钥，此处仅预览管理范围。</p>${B('peer:'+i,'预览远端控制台','pc','btn primary')}`);break;
+ case 'peer':show('远端 · '+peersInView()[i][0],note('当前为只读预览 · '+peersInView()[i][5],'','warn')+line('共享出口',i<2?routes[i+4][0]:'未共享')+line('订阅与线路','以远端设备的配置为准')+line('流量与连接','仅显示远端流量')+line('诊断与更新',peersInView()[i][4])+B('close','返回本机','','btn primary'));break;
+ case 'meshConfig':show('配置组网',line('网络名称','家庭网络')+line('本机虚拟 IP','10.20.0.1/24')+line('防扫端口保护','禁用对称 NAT 打洞',sw('pref:5',prefs[5],'防扫端口保护'))+line('低延迟优先','优先考虑延迟选择路径',sw('pref:6',prefs[6],'低延迟优先'))+'<p>组网和系统接管可独立开关。示例设置只在本次预览中有效。</p>');break;
+ case 'share':show('新增共享出口',line('本机线路','本机直连')+line('允许访问','仅 Home PC · 要求认证')+note('启用后，获准设备可经本机访问网络。','','warn')+B('close','结束预览'));break;
+ case 'flow':{const [host,app,n]=flows[i],s=scenes[n],hit=s?.[2],r=hit?s[1]:exit;
+ show('连接路径',line('进程',app)+line('目标',host)+line('命中规则',hit?esc(s[0]):'未匹配，使用默认出口',hit?link('scene:'+n,'查看场景'):'')+line(online(r)?'实际线路':'目标线路 · 不可用',hit?routes[r][0]:name(r),link('route:'+r,'查看线路'))+B('captured:'+i,'为此目标新建场景','plus','btn primary',blocked()));break}
+ case 'history':show('已关闭记录',line('static.example.com','Browser · 本机直连','1 分钟前')+line('update.example.com','Store · 本机直连','4 分钟前'));break;
+ case 'retry':setPhase(phase==='error'?'stopping':'verify');break;
+ case 'check':toast('已完成示例检查');break;
+ case 'logs':show('诊断日志','<div class="hint num">14:18:05　已读取本机配置<br>14:18:06　正在核对网络<br>14:18:07　'+phases[phase]+'</div>');break;
+ case 'pref':prefs[i]=!prefs[i];if(dialog.open)action('meshConfig');else render();break;
+ case 'update':toast('示例版本已是最新');break;
+ case 'repair':ask('修复后台服务？','真实操作需要管理员授权，服务重启时网络将短暂中断。','phase:verify','模拟修复');break;
+ case 'stop':case 'remove':case 'clear':ask(({stop:'停止后台服务？',remove:'卸载后台服务？',clear:'永久清空历史统计？'})[a],a==='clear'?'流量趋势与排行将被删除，无法恢复。':'接管、组网和共享出口会断开。系统授权取消时应保留当前服务。','close','结束确认预览',true);break;
+ case 'sync':show('选择同步来源',peersInView().map((d,i)=>line(d[0],d[4],link('diff:'+i,'预览差异'))).join(''));break;
+ case 'diff':show('从 '+peersInView()[i][0]+' 同步',line('新增场景','访客网络')+line('本机保留','设备标识、凭据与本机网卡绑定')+B('close','结束预览'));break;
+ case 'snapshot':show('脱敏快照',line('导出','先检查内容，再复制或保存。')+line('导入','检查差异后选择合并或替换。')+B('close','结束预览'));break;
+ }
+}
+document.addEventListener('click',e=>{
+ const el=e.target.closest('[data-act]');
+ if(!el){
+  if(e.target===dialog){
+   const b=dialog.getBoundingClientRect();
+   if(e.clientX<b.left||e.clientX>b.right||e.clientY<b.top||e.clientY>b.bottom)closeSheet();
+  }
+  return;
+ }
+ if(el.disabled)return;
+ const act=el.dataset.act;
+ action(act);
+ if(!dialog.open&&!el.isConnected&&document.activeElement===document.body){
+  const next=[...document.querySelectorAll('#app [data-act]')].find(x=>x.dataset.act===act&&!x.closest('[hidden]'));
+  if(next)next.focus({preventScroll:true});
+ }
+});
+function filterRows(input){
+ const box=input.closest('dialog,main'),q=input.value.trim().toLowerCase();
+ const rows=[...box.querySelectorAll('[data-search]')];
+ if(!rows.length)return;
+ let count=0;
+ rows.forEach(row=>{row.hidden=!row.dataset.search.toLowerCase().includes(q);if(!row.hidden)count++});
+ let result=box.querySelector('.searchResult');
+ if(!result){
+  result=document.createElement('div');
+  result.className='searchResult';
+  result.setAttribute('role','status');
+  rows[0].before(result);
+ }
+ result.innerHTML=q?`<span>${count?'匹配 '+count+' / '+rows.length+' 项':'没有匹配项，请更换关键词'}</span>${B('resetSearch','清空搜索','','text')}`:'';
+}
+document.addEventListener('change',e=>{
+ if(e.target.matches('.mesh-picker select')){
+  action('meshTab:'+e.target.value);
+  $('.mesh-picker select').focus({preventScroll:true});
+ }
+});
+document.addEventListener('input',e=>{if(e.target.type==='search')filterRows(e.target)});
+document.addEventListener('keydown',e=>{
+ if(dialog.open||!(e.metaKey||e.ctrlKey))return;
+ const i=({'1':0,'2':3,'3':4,'4':6,',':6})[e.key];
+ if(i!==undefined){e.preventDefault();go(i)}
+});
+if(mapSizes[location.hash]){page=3;tab=1}
+if(['#topology-50','#topology-50-40','#topology-dual50','#topology-split50'].includes(location.hash))document.body.classList.add('dark');
+window.addEventListener('hashchange',()=>{if(mapSizes[location.hash]&&!dialog.open){
+ discardMap();entry=location.hash;
+ sampleSize=mapSizes[entry];relayLayout=relayHashes[entry]||'';
+ if(['#topology-50','#topology-50-40','#topology-dual50','#topology-split50'].includes(entry))document.body.classList.add('dark');
+ go(3);
+}});
+render();
+</script>
+</html>

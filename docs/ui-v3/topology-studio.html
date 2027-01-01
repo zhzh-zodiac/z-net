@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>z-net · 拓扑设计对比</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#eff2f5;color:#15283c;font:14px/1.45 -apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif;font-variant-numeric:tabular-nums;--key:#027768;--soft:#e1f5ef;--line:#dee4eb}
+main{max-width:1376px;margin:auto;padding:clamp(12px,2vw,30px)}
+header,.controls,.seg,.viewbar,.actions,footer,.brand,.desc{display:flex;align-items:center}
+header{gap:18px;margin-bottom:18px;flex-wrap:wrap}
+.brand{gap:9px;font-size:21px;font-weight:720;letter-spacing:-.6px}
+h1{font-size:16px;margin:0;font-weight:600;padding-left:18px;border-left:1px solid #bac7cf}
+header a{margin-left:auto;color:#456174;text-underline-offset:4px}
+button,select{cursor:pointer;font:inherit;color:inherit;background:none;border:none;border-radius:7px}
+button:hover,select:hover{background:#ecf2f6}
+:focus-visible{outline:3px solid #2f81ac;outline-offset:2px}
+.controls{justify-content:space-between;flex-wrap:wrap;gap:12px;margin-bottom:16px}
+.seg{padding:3px;gap:3px;border-radius:10px;background:#e1e7ec}
+.seg button{font-weight:550;min-height:34px;padding:5px 15px;color:#576675;white-space:nowrap}
+.seg b{font-family:ui-monospace,monospace;font-size:12px;margin-right:9px;opacity:.75}
+.seg button[aria-pressed=true]{color:var(--key);box-shadow:0 1px 4px #1031441c;background:white}
+section{background:white;border-radius:16px;box-shadow:0 4px 20px #17253707,0 0 0 1px #dae1e8;overflow:hidden}
+.viewbar,footer{justify-content:space-between;padding:15px 22px;gap:12px;flex-wrap:wrap}
+.viewbar{border-bottom:1px solid var(--line)}
+.desc{flex-wrap:wrap;gap:6px 15px}
+.desc b,footer strong{font-size:16px}
+#info,.explain{font-size:13px;color:#56697a}
+#pane{overflow:auto;scrollbar-width:thin;background:var(--canvas)}
+#pane>svg{display:block;width:100%;min-width:940px;height:auto;max-height:max(470px,calc(100dvh - 300px))}
+#pane [data-key]{cursor:pointer;outline:none}
+#pane [data-key]:hover .hit,#pane [data-key]:focus-visible .hit{stroke:var(--focus);stroke-width:2}
+#pane [data-key][aria-pressed=true] .hit{stroke:var(--focus);stroke-width:1.6;fill:var(--focus);fill-opacity:.055}
+#pane>svg.relief{max-height:max(564px,calc(100dvh - 298px))}
+#pane .relief [data-key] ellipse{pointer-events:none}
+#pane .relief [data-key]:hover .hit,#pane .relief [data-key][aria-pressed=true] .hit{stroke:none;fill:var(--focus);fill-opacity:.065}
+#pane .relief [data-key]:focus-visible .hit{stroke:var(--focus);stroke-width:2}
+@media(max-width:500px){.seg[aria-label="拓扑形式"]{display:grid;grid-template-columns:repeat(2,1fr);width:100%}}
+footer{border-top:1px solid var(--line);min-height:80px}
+#info{margin-top:4px;overflow-wrap:anywhere}
+.actions{gap:8px;flex-wrap:wrap}
+.actions button,select{border:1px solid #d7dfe6;padding:7px 12px;font-size:13px;font-weight:530}
+.actions .primary{background:var(--soft);color:var(--key);border-color:transparent}
+.actions button:disabled{opacity:.48;cursor:default}
+select{max-width:250px}
+.hints{font-size:12px;color:#627685;line-height:1.8;margin:14px 2px}
+@media(max-width:760px){.seg button{padding:5px 9px;font-size:13px}.seg b{margin-right:5px}.viewbar,footer{padding:12px}.desc{flex-direction:column;align-items:start}h1{padding-left:12px}header{gap:12px}.hints{margin-top:8px}}
+</style>
+</head>
+<body>
+<main>
+<header><div class="brand"><svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="9" fill="#102638"/><path d="M8 9h15M9 23h15" stroke="white" stroke-width="3.5"/><path d="M9 23 23 9" stroke="#39deb6" stroke-width="3.5"/><g fill="#142737" stroke="#39deb6" stroke-width="2.6"><circle cx="23" cy="9" r="3.3"/><circle cx="9" cy="23" r="3.3"/></g></svg>z-net</div><h1>拓扑设计对比</h1><a href="topology-original.png" target="_blank" rel="noopener">查看第一版原图 ↗</a></header>
+<div class="controls">
+ <div class="seg" role="group" aria-label="拓扑形式">
+  <button data-view="0"><b>A</b>立体分组</button><button data-view="1"><b>B</b>环形分区</button><button data-view="2"><b>C</b>线路图</button><button data-view="3"><b>D</b>立体环形</button>
+ </div>
+ <div class="seg" role="group" aria-label="示例规模">
+  <button data-n="3">3 台</button><button data-n="8">8 台</button><button data-n="16">16 台</button>
+ </div>
+</div>
+<section>
+ <div class="viewbar">
+  <div class="desc"><b>家庭网络</b><span class="explain" id="tip"></span></div>
+  <div class="actions"><button id="tone" hidden>深色画布</button><select id="lookup" aria-label="定位设备"></select></div>
+ </div>
+ <div id="pane"></div>
+ <footer>
+  <div aria-live="polite"><strong id="trail"></strong><div id="info"></div></div>
+  <div class="actions"><button id="clear">全图</button><button class="primary" id="focus"></button></div>
+ </footer>
+</section>
+<p class="hints">示例数据　·　点击设备或中继查看路径，按 A / B / C / D 切换布局，Esc 返回全图。延迟和丢包率均从本机量到对端。</p>
+</main>
+<script src="topology-art.js"></script>
+<script>
+'use strict';
+const relayNames={r1:'Relay 01',r2:'Relay 02',r3:'Relay 03'};
+
+// Relay IDs are transit nodes, not extra endpoints. null denotes a missing next-hop ID.
+const samplePeers=[
+ [2,'Home PC','direct',12,'Windows',0,{exit:'家庭主机',lan:'192.168.10.0/24'}],
+ [3,'Studio NAS','direct',52,'Linux',0.1,{exit:'工作室出口'}],
+ [5,'Living Room','direct',7,'tvOS',0],
+ [6,'Pixel 9','direct',18,'Android',0],
+ [4,'Mac mini','r1',86,'macOS',0.3],
+ [7,'Office PC','r1',73,'Windows',0],
+ [8,'Lab Server','r1',81,'Linux',0.1],
+ [9,'ThinkPad','r1',89,'Windows',0],
+ [10,'Backup NAS','r2',124,'Linux',0.2],
+ [11,'Render 01','r2',118,'Linux',0],
+ [12,'Render 02','r2',326,'Linux',8.4,{issue:'高丢包'}],
+ [13,'Design Mac','r2',107,'macOS',0.1],
+ [14,'iPad Pro','r3',62,'iPadOS',0.1],
+ [15,'Nuc Server','r3',65,'Linux',0],
+ [16,'Surface Go','r3',71,'Windows',0.1],
+ [17,'Travel PC',null,143,'Windows',0.2,{issue:'下一跳未知'}]
+].map(([n,name,via,ms,os,loss,extra])=>({id:'p'+n,ip:'10.20.0.'+n,name,via,ms,os,loss,...extra}));
+let peers=samplePeers;
+const byId=id=>peers.find(p=>p.id===id);
+const members=via=>peers.filter(p=>p.via===via);
+const viaName=via=>via===null?'下一跳未知':via==='direct'?'P2P 直连':relayNames[via];
+const root='MacBook Pro',vias=['direct','r1','r2','r3',null];
+const labels=vias.map(viaName);
+const activeGroups=()=>vias.map((via,i)=>({i,items:members(via)})).filter(g=>g.items.length);
+const selectedPeer=()=>byId(selected);
+const $=s=>document.querySelector(s);
+
+const keys='abcd';
+const tips=['同一底座上的设备共用接入方式，金色天线表示中继。','外圈按路径分区，沿设备连线向内看经过的中继。','每个圆点代表一个独立的终端，同色支线共用一条路径。','本机在中心。点选内圈中继查看整组设备，点选外圈设备追踪单条路径。'];
+const count=()=>peers.length;
+let selected='',view=0,daytime=true;
+$('#tone').onclick=()=>{daytime=!daytime;refresh()};
+function refresh(){
+ const n=count(),p=selectedPeer();
+ document.querySelectorAll('[data-view]').forEach(b=>b.setAttribute('aria-pressed',String(+b.dataset.view===view)));
+ document.querySelectorAll('[data-n]').forEach(b=>b.setAttribute('aria-pressed',String(+b.dataset.n===n)));
+ $('#lookup').innerHTML='<option value="">定位设备 · '+n+' 台</option>'+peers.map(q=>'<option value="'+q.id+'">'+q.name+'　'+q.ip+'</option>').join('');
+ $('#lookup').value=p?.id||'';
+ $('#tip').textContent=tips[view];
+ const canvas=$('#pane');
+ const light=view===3&&daytime;
+ $('#tone').hidden=view!==3;
+ $('#tone').textContent=daytime?'切换至深色画布':'切换至浅色画布';
+ canvas.style.setProperty('--canvas',['#0a1f2d','#f8f9ff','#fcf8f0',light?'#f7fafc':'#091d2a'][view]);
+ canvas.innerHTML=topologyArtwork(peers,selected,{relayNames,light}).layouts[view]();
+ const f=$('#focus');
+ f.textContent=n===16?(selected==='p12'?'定位未知路径':'定位高丢包'):(selected==='p4'?'定位家庭出口':'定位中继设备');
+ f.dataset.id=n===16?(selected==='p12'?'p17':'p12'):(selected==='p4'?'p2':'p4');
+ $('#clear').disabled=!selected;
+ let pathText,detail;
+ if(p){
+  pathText=root+' → '+viaName(p.via)+' → '+p.name;
+  detail=[p.ip,p.os,p.ms+' ms','丢包 '+p.loss.toFixed(1)+'%',p.exit&&'可用出口',p.lan,p.via===null&&'已知经中继，身份未确认'].filter(Boolean).join('  ·  ');
+ }else if(selected){
+  const i=+selected.slice(3),items=members(vias[i]);
+  pathText=root+' → '+labels[i]+' · '+items.length+' 台对端';
+  const ms=items.map(q=>q.ms);
+  detail='对端延迟 '+(ms.length>1?Math.min(...ms)+'–':'')+Math.max(...ms)+' ms　'+items.map(q=>q.name).join('、');
+ }else{
+  pathText=n+' 台对端 · '+activeGroups().filter(g=>g.i>0&&g.i<4).length+' 个已知中继';
+  detail=members('direct').length+' 台直连　'+(n-members('direct').length)+' 台经中继'+(n===16?'　·　Render 02 丢包 8.4%　·　Travel PC 下一跳未知':'　·　Home PC 提供家庭子网');
+ }
+ $('#trail').textContent=pathText;
+ $('#info').textContent=detail;
+ if(!selected&&canvas.scrollWidth>canvas.clientWidth)canvas.scrollLeft=(canvas.scrollWidth-canvas.clientWidth)/2;
+ const target=selected&&canvas.querySelector('[data-key="'+selected+'"]');
+ if(target&&canvas.scrollWidth>canvas.clientWidth){
+  const r=target.getBoundingClientRect(),b=canvas.getBoundingClientRect();
+  if(r.left<b.left||r.right>b.right)canvas.scrollLeft+=r.left-b.left-(b.width-r.width)/2;
+ }
+}
+function loadSample(v,n){
+ if(![3,8,16].includes(n)||!keys[v])return;
+ view=v;
+ peers=samplePeers.filter(p=>+p.id.slice(1)<=n+1);
+ if(!byId(selected)&&!activeGroups().some(g=>'grp'+g.i===selected))selected='';
+ refresh()
+}
+function openHash(){
+ const [k,n]=location.hash.slice(1).split('-');
+ const index=keys.split('').indexOf(k);
+ loadSample(index<0?3:index,[3,8,16].includes(+n)?+n:16);
+}
+function choose(v,n){
+ const hash=keys[v]+'-'+n;
+ if(location.hash!=='#'+hash)location.hash=hash;
+}
+function inspect(el,keyboard){
+ const k=el.dataset.key;
+ selected=selected===k?'':k;
+ refresh();
+ if(keyboard)$('#pane').querySelector('[data-key="'+k+'"]').focus({preventScroll:true});
+}
+$('#lookup').onchange=e=>{selected=e.target.value;refresh()};
+$('#focus').onclick=e=>{selected=e.currentTarget.dataset.id;refresh()};
+$('#clear').onclick=()=>{selected='';refresh()};
+document.addEventListener('click',e=>{
+ const button=e.target.closest('[data-view],[data-n],[data-key]');
+ if(!button)return;
+ const d=button.dataset;
+ if(d.key)inspect(button,false);
+ else choose(+(d.view??view),+(d.n??count()));
+});
+document.addEventListener('keydown',e=>{
+ if(e.isComposing||e.ctrlKey||e.altKey||e.metaKey||e.target.tagName==='SELECT')return;
+ if(e.key==='Escape'){selected='';refresh();return}
+ const idx=keys.split('').indexOf(e.key.toLowerCase());
+ if(idx>=0){choose(idx,count());return}
+ const node=e.target.closest('[data-key]');
+ if(node&&['Enter',' '].includes(e.key)){e.preventDefault();inspect(node,true)}
+});
+window.addEventListener('hashchange',openHash);
+openHash();
+</script>
+</body>
+</html>
