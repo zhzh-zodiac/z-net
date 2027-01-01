@@ -73,7 +73,7 @@ lock=/usr/local/libexec/.znet-install.lock
 scratch=
 cleanup_preflight() {
   if [[ -n "$scratch" && -d "$scratch" && ! -L "$scratch" ]]; then
-    rm -f "$scratch/new/"{znetd,znet-cli,easytier-core,easytier-cli} "$scratch/"{cli,candidate,previous.plist,service.plist} || true
+    rm -f "$scratch/new/"{znetd,znet-cli,easytier-core,easytier-cli} "$scratch/"{cli,candidate,previous.plist,service.plist,maintenance.plist,znet-maintainer} || true
     if [[ -d "$scratch/new" ]]; then rmdir "$scratch/new" 2>/dev/null || true; fi
     rmdir "$scratch" 2>/dev/null || true
   fi
@@ -635,6 +635,100 @@ register_maintenance() (
   trap - EXIT HUP INT TERM
 )
 if [[ "$action_mode" == install && "$repair_only" == normal ]]; then prepare_maintenance; fi
+# A v1 daemon forgets expired handoffs. A later v0.0.45 install made while
+# the job was stopped could finish successfully without consuming the file.
+# Only that specific, proven replacement supersedes a failed v1 transaction.
+verified_v045_replacement() {
+  local failed=$1 profile=$2 marker=$3 receipt
+  for receipt in /usr/local/libexec/.znet-restore.*; do
+    [[ "$receipt" != "$failed" && -d "$receipt" && ! -L "$receipt" &&
+       "$(stat -f '%u:%Lp' "$receipt")" == 0:700 ]] || continue
+    trusted_directory "$receipt" && trusted_file "$receipt/phase" && trusted_file "$receipt/candidate" &&
+      trusted_file "$receipt/cli" && trusted_file "$receipt/service.plist" || continue
+    [[ "$receipt/phase" -nt "$failed/phase" && "$receipt/phase" -nt "$marker" &&
+       "$(cat "$receipt/phase")" == verified &&
+       "$(field version < "$receipt/candidate")" == 0.0.45 &&
+       "$(field config < "$receipt/candidate")" == "$profile" ]] || continue
+    same_plist "$receipt/service.plist" && cmp -s "$receipt/cli" "$helper_dir/znet-cli" || continue
+    return 0
+  done
+  return 1
+}
+
+archive_superseded_v1() {
+  local marker="$target_cfg.handoff-v1.json" id failed profile owner live pid job name
+  local matches instance
+  # Share ConfigFileLock with v1. FD 9 is scoped to this function call.
+  /usr/bin/lockf -s -t 0 9 || { echo '配置正在变更，请稍后重试后台更新。' >&2; exit 1; }
+  # Recheck the candidate snapshot under the same lock as the rename.
+  "$stage/new/znetd" --check-config "$target_cfg" | cmp -s - "$stage/candidate" || {
+    echo '交接或配置已变化，请刷新后重试。' >&2
+    exit 1
+  }
+  trusted_file "$marker" || return 1
+  id=$(field id < "$marker") || return 1
+  [[ "$id" =~ ^[A-Fa-f0-9]{32}$ && "$(field mode < "$marker")" == service &&
+     "$(field version < "$marker")" == 0.0.43 && "$(field target < "$marker")" == 0.0.45 ]] || return 1
+  matches=(/usr/local/libexec/.znet-restore."$id".*)
+  failed=${matches[0]}
+  [[ ${#matches[@]} == 1 && -d "$failed" && ! -L "$failed" &&
+     "$(stat -f '%u:%Lp' "$failed")" == 0:700 ]] || return 1
+  trusted_directory "$failed" || return 1
+  for name in candidate before phase cli; do trusted_file "$failed/$name" || return 1; done
+  for name in previous new candidate.sha superseded.handoff-v1.json; do
+    [[ ! -e "$failed/$name" && ! -L "$failed/$name" ]] || return 1
+  done
+  if field service_protocol < "$failed/candidate" >/dev/null 2>&1; then return 1; fi
+  profile=$(field config < "$stage/candidate") || return 1
+  owner=$(field owner < "$marker") || return 1
+  [[ -n "$profile" && -n "$owner" && "$(cat "$failed/phase")" == repair-required &&
+     "$(field config < "$marker")" == "$profile" &&
+     "$(field version < "$failed/candidate")" == 0.0.45 &&
+     "$(field config < "$failed/candidate")" == "$profile" &&
+     "$(field version < "$failed/before")" == 0.0.43 &&
+     "$(field config < "$failed/before")" == "$profile" &&
+     "$(field launch_mode < "$failed/before")" == service &&
+     "$(field instance_id < "$failed/before")" == "$owner" ]] || return 1
+  trusted_directory "$helper_dir" && trusted_directory "$failed/failed" || return 1
+  for name in znetd znet-cli easytier-core easytier-cli; do
+    trusted_file "$helper_dir/$name" && trusted_file "$failed/failed/$name" &&
+      cmp -s "$helper_dir/$name" "$failed/failed/$name" || return 1
+  done
+  cmp -s "$failed/cli" "$helper_dir/znet-cli" && verified_v045_replacement "$failed" "$profile" "$marker" || return 1
+  pid=$(managed_pids znetd) || return 1
+  job=$(launchctl print system/com.znet.daemon) || return 1
+  [[ "$pid" =~ ^[1-9][0-9]*$ &&
+     "$(awk '$1 == "pid" && $2 == "=" {print $3}' <<< "$job")" == "$pid" &&
+     "$(awk '$1 == "path" && $2 == "=" {print $3}' <<< "$job")" == "$plist" &&
+     "$(awk '$1 == "program" && $2 == "=" {print $3}' <<< "$job")" == "$helper" ]] || return 1
+  [[ "$(field id < "$marker")" == "$id" && ! -e "$target_cfg.service-upgrade.json" &&
+     ! -L "$target_cfg.service-upgrade.json" ]] || return 1
+  live=$(rpc upgrade-status) || return 1
+  instance=$(field instance_id <<< "$live") || return 1
+  [[ "$(field pid <<< "$live")" == "$pid" && "$(field launch_mode <<< "$live")" == service &&
+     "$(field version <<< "$live")" == 0.0.45 && "$(field config <<< "$live")" == "$profile" &&
+     -n "$instance" && "$instance" != "$owner" ]] || return 1
+  case "$(field state <<< "$live")" in paused|running|offline) ;; *) return 1 ;; esac
+  grep -Eq '"handoff"[[:space:]]*:[[:space:]]*null[[:space:]]*[,}]' <<< "$live" || return 1
+  # Keep the original receipt, never reuse its requested/was_active flags.
+  mv -n "$marker" "$failed/superseded.handoff-v1.json" || exit 1
+  [[ ! -e "$marker" && -f "$failed/superseded.handoff-v1.json" ]] || exit 1
+}
+
+reconcile_v1_install() {
+  [[ "$action_mode" == install && "$repair_only" == normal &&
+     "$(field handoff_present < "$stage/candidate")" == true &&
+     "$(field handoff_expired < "$stage/candidate")" == true &&
+     "$(field stop_requested < "$stage/candidate")" == false &&
+     -z "$(field rollback_id < "$stage/candidate" || echo unknown)" ]] || return 0
+  local candidate="$stage/candidate"
+  if trusted_file "$target_cfg.lock" && archive_superseded_v1 9< "$target_cfg.lock"; then
+    "$stage/new/znetd" --check-config "$target_cfg" > "$candidate"
+    check_idle_handoff "$candidate"
+  fi
+}
+reconcile_v1_install
+
 # 0.0.38 has no upgrade-status, PID in status, or --check-config. Pin the
 # job to launchd, the root process, the installed binary and the system profile.
 legacy_status() {
@@ -883,8 +977,11 @@ import_v045_backup() {
   [[ -f "$stage/cli" && ! -L "$stage/cli" ]] && cmp -s "$replacement/znet-cli" "$stage/cli" || exit 1
   previous=$("$original/znetd" --check-config "$target_cfg")
   next=$("$replacement/znetd" --check-config "$target_cfg")
-  [[ "$(field version <<< "$previous")" == "$(field version < "$marker")" &&
-     "$(field version <<< "$next")" == 0.0.45 &&
+  [[ "$(field version <<< "$previous")" == "$(field version < "$marker")" ]] || {
+    echo '历史升级记录与当前后台版本不符，无法核实后续安装。已保留现有服务和备份，请核对安装记录。' >&2
+    exit 1
+  }
+  [[ "$(field version <<< "$next")" == 0.0.45 &&
      "$(field config <<< "$previous")" == "$profile" && "$(field config <<< "$next")" == "$profile" ]] || exit 1
   (cd "$original" && /usr/bin/shasum -a 256 znetd) > "$stage/original.sha.new"
   (cd "$replacement" && /usr/bin/shasum -a 256 znetd znet-cli easytier-core easytier-cli) > "$stage/candidate.sha.new"

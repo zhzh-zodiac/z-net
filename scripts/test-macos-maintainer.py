@@ -331,6 +331,122 @@ cat report
     action("status", "0.0.47 0 0 0")
 
 
+def superseded_v1(work):
+    """Failed .43 -> .45, later verified .45, then administrator update."""
+    import fcntl
+
+    fragment = SOURCE[SOURCE.index("trusted_directory() {"):SOURCE.index("maintenance_root=")]
+    fragment += SOURCE[SOURCE.index("check_idle_handoff() {"):SOURCE.index("# Before any policy")]
+    fragment += SOURCE[SOURCE.index("same_plist() {"):SOURCE.index("start_owned() {")]
+    fragment += SOURCE[SOURCE.index("verified_v045_replacement() {"):SOURCE.index("# 0.0.38 has no")]
+    code = r'''
+root=$1
+stage=$root/fresh
+target_cfg=$root/config
+helper_dir=$root/active
+helper=$helper_dir/znetd
+plist=$root/current.plist
+action_mode=install
+repair_only=normal
+stat() {
+  case "$2" in
+    %u) echo 0 ;;
+    %u:%Lp) printf '0:'; /usr/bin/stat -f '%Lp' "$3" ;;
+    *) /usr/bin/stat "$@" ;;
+  esac
+}
+managed_pids() { echo 42; }
+launchctl() {
+  [[ "$1" == print && "$2" == system/com.znet.daemon ]] || exit 90
+  printf 'pid = 42\npath = %s\nprogram = %s\n' "$plist" "$helper"
+}
+rpc() { [[ "$1" == upgrade-status ]] || exit 91; cat "$root/live"; }
+''' + fragment.replace("/usr/local/libexec/", "$root/")
+    op = "a" * 32
+    for case in ("verified", "missing", "older", "wrong-config", "owner", "wrong-pid",
+                 "changed-cli", "changed-binary", "changed-plist", "linked", "archived",
+                 "active", "stopped", "rollback", "fresh", "v2", "other-target", "busy",
+                 "changed-snapshot", "reappeared"):
+        root = work.resolve() / "superseded" / case
+        failed = root / (".znet-restore." + op + ".fixture")
+        later = root / (".znet-restore." + "b" * 32 + ".fixture")
+        stage = root / "fresh"
+        for directory in (failed / "failed", later, root / "active", stage / "new"):
+            directory.mkdir(parents=True)
+        for directory in (failed, failed / "failed", later, root / "active"):
+            directory.chmod(0o700)
+        config = root / "config"
+        config.write_text("auto_takeover=false")
+        marker = root / "config.handoff-v1.json"
+        archive = failed / "superseded.handoff-v1.json"
+        original = json.dumps(dict(id=op, owner="old", version="0.0.43", config="p",
+                                   target="0.0.46" if case == "other-target" else "0.0.45",
+                                   mode="service", requested=True, was_active=True))
+        marker.write_text(original)
+        (failed / "before").write_text(json.dumps(dict(
+            config="p", version="0.0.43", launch_mode="service",
+            instance_id="other" if case == "owner" else "old")))
+        replacement = dict(version="0.0.45", config="p")
+        (failed / "candidate").write_text(json.dumps(replacement))
+        (later / "candidate").write_text(json.dumps(dict(
+            replacement, config="other" if case == "wrong-config" else "p")))
+        (failed / "phase").write_text("repair-required")
+        (later / "phase").write_text("pending" if case == "missing" else "verified")
+        for path in (marker, failed / "phase"):
+            os.utime(path, (1000, 1000))
+        if case == "older":
+            os.utime(later / "phase", (900, 900))
+        (later / "service.plist").write_text("plist")
+        (root / "current.plist").write_text("different" if case == "changed-plist" else "plist")
+        (later / "cli").write_text("changed" if case == "changed-cli" else "znet-cli")
+        (failed / "cli").write_text("znet-cli")
+        for name in ("znetd", "znet-cli", "easytier-core", "easytier-cli"):
+            (root / "active" / name).write_text(name)
+            (failed / "failed" / name).write_text(name)
+        if case == "changed-binary":
+            (root / "active/znetd").write_text("changed")
+        if case == "linked":
+            (later / "cli").unlink()
+            (later / "cli").symlink_to(failed / "cli")
+        if case == "archived":
+            archive.write_text("preserve")
+        if case == "v2":
+            (root / "config.service-upgrade.json").write_text("{}")
+        (root / "live").write_text(json.dumps(dict(
+            replacement, instance_id="new", launch_mode="service", state="paused",
+            pid=41 if case == "wrong-pid" else 42, requested=False,
+            handoff={"id": op} if case == "active" else None)))
+        pre = dict(config="p", stop_requested=case == "stopped", handoff_remaining_secs=0,
+                   rollback_id=op if case == "rollback" else "", handoff_present=True,
+                   handoff_expired=case != "fresh", auto_takeover=False)
+        (stage / "candidate").write_text(json.dumps(pre))
+        (root / "before").write_text(json.dumps(dict(pre, config="x") if case == "changed-snapshot" else pre))
+        post = dict(pre, handoff_present=case == "reappeared", handoff_expired=False)
+        (root / "after").write_text(json.dumps(post))
+        check = stage / "new/znetd"
+        check.write_text("""#!/bin/bash
+[[ $# == 2 && "$1" == --check-config && "$2" -ef config ]] || exit 92
+if [[ -e "$2.handoff-v1.json" ]]; then cat before; else cat after; fi
+""")
+        check.chmod(0o700)
+        with (root / "config.lock").open("w") as lock:
+            if case == "busy":
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            result = run(code, root)
+        expected = 1 if case in ("busy", "changed-snapshot", "reappeared") else 0
+        assert result.returncode == expected, (case, result.stderr)
+        assert config.read_text() == "auto_takeover=false"
+        if case in ("verified", "reappeared"):
+            assert not marker.exists() and archive.read_text() == original, (case, result.stderr)
+            assert json.loads((stage / "candidate").read_text()) == post
+            if case == "verified":
+                assert run(code, root).returncode == 0 and archive.read_text() == original
+        else:
+            assert marker.read_text() == original, case
+            assert (archive.read_text() == "preserve" if case == "archived" else not archive.exists()), case
+    print("PASS  superseded v1 handoff, evidence guards, concurrent changes and recheck")
+
+
 if __name__ == "__main__":
     if not __debug__ or sys.platform != "darwin" or os.geteuid() == 0:
         sys.exit("Run on macOS unprivileged with assertions enabled")
@@ -338,6 +454,7 @@ if __name__ == "__main__":
         registration(Path(work))
         actions(Path(work))
         status_lifecycle(Path(work))
+        superseded_v1(Path(work))
         # The isolated maintenance job does not compile the daemon. Exercise
         # the actual interruption dispatcher against synthetic, offline files.
         # Full release CI already exercises it with historical binaries.
