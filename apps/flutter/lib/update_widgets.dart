@@ -236,6 +236,18 @@ class SoftwareUpdateCard extends StatelessWidget {
                     palette: palette,
                   ),
                   const SizedBox(width: 4),
+                  if (state == 'available' || state == 'ready')
+                    IconButton(
+                      key: const Key('update-recheck'),
+                      tooltip: '重新检查更新',
+                      visualDensity: VisualDensity.compact,
+                      onPressed: installing ? null : onCheck,
+                      icon: Icon(
+                        Icons.refresh_rounded,
+                        size: 17,
+                        color: palette.textMuted,
+                      ),
+                    ),
                   IconButton(
                     key: const Key('update-settings'),
                     tooltip: '更新设置',

@@ -396,12 +396,13 @@ void main() {
       'check_interval_hours': 48,
       'ignored_version': '1.2.0',
     };
-    Widget card(String state) => MaterialApp(
+    Widget card(String state, {bool installing = false}) => MaterialApp(
       home: Scaffold(
         body: SingleChildScrollView(
           child: SoftwareUpdateCard(
             appVersion: '1.0.0',
             daemonVersion: '1.0.1',
+            installing: installing,
             status: {
               'state': state,
               'config': config,
@@ -429,6 +430,10 @@ void main() {
 
     // 发现新版本态主按钮切换为「立即更新」，并展示更新说明。
     await tester.pumpWidget(card('available'));
+    final recheck = find.byKey(const Key('update-recheck'));
+    await tester.tap(recheck);
+    expect(checked, 2);
+    expect(downloaded, 0);
     expect(find.text('最新版本 1.2.0'), findsOneWidget);
     expect(find.text('修复已知问题'), findsOneWidget);
     await tester.tap(find.byKey(const Key('update-download')));
@@ -461,6 +466,7 @@ void main() {
 
     // 下载中展示进度条与取消按钮。
     await tester.pumpWidget(card('downloading'));
+    expect(recheck, findsNothing);
     final progress = tester.widget<LinearProgressIndicator>(
       find.byKey(const Key('update-progress')),
     );
@@ -470,8 +476,13 @@ void main() {
 
     // 下载就绪态主按钮切换为「重启并安装」。
     await tester.pumpWidget(card('ready'));
+    await tester.tap(recheck);
+    expect(checked, 3);
+    expect(installed, 0);
     await tester.tap(find.byKey(const Key('update-install')));
     expect(installed, 1);
+    await tester.pumpWidget(card('ready', installing: true));
+    expect(tester.widget<IconButton>(recheck).onPressed, isNull);
   });
 
   test('mock updater follows available ready and ignored states', () async {
