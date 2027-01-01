@@ -24,13 +24,14 @@ extension _ConnectionsPageExt on _DashboardState {
   }
 
   Widget _metricsSubTabBar(ZnetPalette palette) {
-    const tabs = [
+    final tabs = [
+      if (!_mobile) ('connections', '实时连接'),
       ('overview', '实时总览'),
       ('outbound', '出口线路'),
       ('domain', '域名 / IP'),
       ('process', '应用进程'),
       ('scene', '场景 / 对端'),
-      ('connections', '实时连接'),
+      if (_mobile) ('connections', '实时连接'),
     ];
     return SingleChildScrollView(
       scrollDirection: Axis.horizontal,
@@ -95,6 +96,14 @@ extension _ConnectionsPageExt on _DashboardState {
   // -------------------------------------------------------------- 实时总览
 
   Future<void> _resetOutboundBilling(String outboundKey) async {
+    if (!await _confirmChange(
+          '重置「$outboundKey」计费？',
+          '此线路的计费计数将清零，无法撤销。',
+          '确认重置',
+        ) ||
+        !mounted) {
+      return;
+    }
     await _action(
       () => _client.metricsReset(target: 'outbound_counter', key: outboundKey),
       (_) => '已重置「$outboundKey」计费计数',
@@ -772,7 +781,7 @@ extension _ConnectionsPageExt on _DashboardState {
     final dialMs = conn['dial_latency_ms'];
     final closeReason = '${conn['close_reason'] ?? ''}'.trim();
 
-    return Column(
+    final body = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Row(
@@ -853,6 +862,58 @@ extension _ConnectionsPageExt on _DashboardState {
           ),
       ],
     );
+    if (_mobile) return body;
+    return Tooltip(
+      message: '查看连接与分流规则',
+      child: InkWell(
+        key: ValueKey('connection-${conn['id']}'),
+        onTap: () => _inspectConnection(conn),
+        child: body,
+      ),
+    );
+  }
+
+  Future<void> _inspectConnection(Map<String, dynamic> row) async {
+    final client = _client;
+    final make = await showDialog<bool>(
+      context: context,
+      builder: (dialog) => AlertDialog(
+        title: const Text('连接详情'),
+        content: SingleChildScrollView(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (final (name, value) in [
+                ('目标', row['target']),
+                ('应用进程', row['process_name']),
+                ('协议', row['protocol']),
+                ('命中场景', _sceneName(row['scene'])),
+                ('实际线路', _outboundDisplayName(row['outbound'] as String?)),
+                ('命中规则', row['rule']),
+                ('关闭原因', row['close_reason']),
+              ])
+                if (value != null && '$value'.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 10),
+                    child: SelectableText('$name  $value'),
+                  ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialog, false),
+            child: const Text('关闭'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialog, true),
+            child: const Text('分流到…'),
+          ),
+        ],
+      ),
+    );
+    if (make == true && mounted && client == _client) _ruleFromConnection(row);
   }
 
   Widget _connectionLine(

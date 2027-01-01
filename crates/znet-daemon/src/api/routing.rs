@@ -328,6 +328,7 @@ pub(super) fn save_outbound(
         }
         if let OutboundConfig::PeerExit { peer, .. } = outbound {
             let local_vip = config.network.virtual_ipv4.addr();
+            state.check_peer_exit_address(*peer)?;
             if *peer == local_vip {
                 return Err(NetError::Config(format!(
                     "peer-exit target {peer} matches this device's own virtual IP ({local_vip}); cannot point a peer exit to yourself"

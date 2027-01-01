@@ -322,3 +322,253 @@ class SceneGroupBadge extends StatelessWidget {
     );
   }
 }
+
+/// Stable row identity lets polling update labels without resetting the filter.
+class SceneList extends StatefulWidget {
+  const SceneList({super.key, required this.rows, required this.toolbar});
+  final List<DesktopSceneRow> rows;
+  final List<Widget> toolbar;
+  @override
+  State<SceneList> createState() => _SceneListState();
+}
+
+class _SceneListState extends State<SceneList> {
+  int _category = 0;
+  String _query = '';
+  @override
+  Widget build(BuildContext context) {
+    final p = ZnetColors.of(context);
+    final visible = widget.rows
+        .where(
+          (r) =>
+              (_category == 0 || r.group == (_category == 2)) &&
+              (_query.isEmpty || r.search.toLowerCase().contains(_query)),
+        )
+        .toList();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Wrap(
+          spacing: 8,
+          children: [
+            for (final entry in const ['全部场景', '普通场景', '场景组'].asMap().entries)
+              TextButton(
+                style: TextButton.styleFrom(
+                  foregroundColor: _category == entry.key
+                      ? p.accent
+                      : p.textSecondary,
+                  backgroundColor: _category == entry.key ? p.accentSoft : null,
+                ),
+                onPressed: () => setState(() => _category = entry.key),
+                child: Text(entry.value),
+              ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          alignment: WrapAlignment.spaceBetween,
+          children: [
+            SizedBox(
+              width: 265,
+              child: TextField(
+                key: const Key('scene-search'),
+                decoration: const InputDecoration(
+                  isDense: true,
+                  prefixIcon: Icon(Icons.search_rounded, size: 18),
+                  hintText: '搜索场景、线路或规则',
+                ),
+                onChanged: (v) =>
+                    setState(() => _query = v.trim().toLowerCase()),
+              ),
+            ),
+            Wrap(spacing: 6, runSpacing: 6, children: widget.toolbar),
+          ],
+        ),
+        const SizedBox(height: 16),
+        Material(
+          color: p.surface,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+            side: BorderSide(color: p.border),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Padding(
+                padding: const EdgeInsets.all(18),
+                child: Text(
+                  '全局已启用 ${widget.rows.where((r) => r.enabled).length} / ${widget.rows.length}',
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w600,
+                    color: p.textPrimary,
+                  ),
+                ),
+              ),
+              if (visible.isEmpty)
+                Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Text(
+                    widget.rows.isEmpty ? '还没有场景，可通过捕获分流添加应用或网站。' : '没有匹配的场景',
+                    textAlign: TextAlign.center,
+                  ),
+                ),
+              ...visible,
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class DesktopSceneRow extends StatelessWidget {
+  const DesktopSceneRow({
+    super.key,
+    required this.id,
+    required this.name,
+    required this.enabled,
+    required this.group,
+    required this.ruleCount,
+    required this.search,
+    required this.subtitle,
+    required this.onOpen,
+    required this.onToggle,
+    required this.index,
+    this.latency,
+    this.warning = false,
+    this.compact = false,
+  });
+  final String id, name, search, subtitle;
+  final int ruleCount, index;
+  final bool group, enabled, warning, compact;
+  final VoidCallback onOpen;
+  final ValueChanged<bool>? onToggle;
+  final Widget? latency;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = ZnetColors.of(context);
+    final colors = [
+      p.accent,
+      const Color(0xff5078d3),
+      const Color(0xff8769cf),
+      const Color(0xffc96d55),
+      p.amber,
+    ];
+    final iconColor = colors[index % colors.length];
+    return LayoutBuilder(
+      builder: (context, size) {
+        final w = size.maxWidth;
+        final showCount =
+            w > 365 && MediaQuery.textScalerOf(context).scale(14) <= 17;
+        final text = [subtitle, if (!showCount) '$ruleCount 条规则'].join(' · ');
+        return DecoratedBox(
+          decoration: BoxDecoration(
+            border: Border(top: BorderSide(color: p.border)),
+          ),
+          child: Row(
+            children: [
+              Expanded(
+                child: InkWell(
+                  key: Key(group ? 'scene-group-$id' : 'scene-$id'),
+                  onTap: onOpen,
+                  child: Padding(
+                    key: Key(
+                      group ? 'scene-group-details-$id' : 'edit-scene-$id',
+                    ),
+                    padding: EdgeInsets.fromLTRB(
+                      w < 350 ? 10 : 18,
+                      compact ? 10 : 13,
+                      8,
+                      compact ? 10 : 13,
+                    ),
+                    child: Row(
+                      children: [
+                        if (w >= 270) ...[
+                          Container(
+                            width: 34,
+                            height: 34,
+                            alignment: Alignment.center,
+                            decoration: BoxDecoration(
+                              color: iconColor.withValues(alpha: .12),
+                              borderRadius: BorderRadius.circular(9),
+                            ),
+                            child: Icon(
+                              group
+                                  ? Icons.layers_outlined
+                                  : Icons.route_outlined,
+                              color: iconColor,
+                              size: 18,
+                            ),
+                          ),
+                          const SizedBox(width: 11),
+                        ],
+                        Expanded(
+                          child: Tooltip(
+                            message: '$name\n$text',
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  name,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.w600,
+                                    fontSize: 14,
+                                    color: p.textPrimary,
+                                  ),
+                                ),
+                                const SizedBox(height: 3),
+                                Text(
+                                  text,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: warning ? p.amber : p.textSecondary,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              if (w > 465 && !compact && latency != null) latency!,
+              if (showCount)
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  child: Text(
+                    '$ruleCount 条规则',
+                    style: TextStyle(fontSize: 12, color: p.textSecondary),
+                  ),
+                ),
+              Padding(
+                padding: const EdgeInsets.only(right: 16, left: 6),
+                child: Semantics(
+                  label: '$name，${enabled ? '已启用' : '已关闭'}',
+                  child: ZnetSwitch(
+                    key: Key(
+                      group ? 'toggle-scene-group-$id' : 'toggle-scene-$id',
+                    ),
+                    value: enabled,
+                    onChanged: onToggle,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}

@@ -22,6 +22,8 @@ use crate::routes::SubnetRoute;
 /// 本机节点实时信息（来自 `easytier-cli -o json node`）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LocalNodeInfo {
+    /// 仅在上游明确提供节点 ID 时用于本机视图。
+    pub peer_id: Option<PeerId>,
     /// 实时虚拟 IP（静态或 DHCP 分配，含前缀，如 `10.144.144.10/24`）。
     pub vip: Option<IpNet>,
     /// 实例名 / 主机名。
@@ -76,11 +78,40 @@ impl PeerCost {
     }
 }
 
+/// 根据实际启动策略选择的本机路径。连接类别和路径彼此独立。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MeshRoute {
+    #[default]
+    Unknown,
+    Direct,
+    Relay(Option<PeerId>),
+}
+
+/// 仅包含本机拓扑需要的字段。ID 按十进制字符串传给客户端。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MeshReport {
+    pub node_id: String,
+    pub hostname: String,
+    pub ipv4: String,
+    pub direct_peers: Vec<MeshNeighbor>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MeshNeighbor {
+    pub node_id: String,
+    pub hostname: String,
+    pub ipv4: String,
+    pub latency_ms: Option<u32>,
+}
+
 /// 组网内一个对端。
 ///
 /// 不含 `Eq`：`loss_rate` 是浮点探测值，只保证 `PartialEq`。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PeerInfo {
+    /// 不进入已有序列化或远程协议。由本地 status 显式投影。
+    #[serde(skip)]
+    pub mesh_route: MeshRoute,
     pub peer_id: PeerId,
     /// 对端实例名（`hostname`）。
     pub hostname: String,
@@ -121,6 +152,7 @@ impl PeerInfo {
     /// 最小构造：只给定 ID 与实例名。
     pub fn new(peer_id: PeerId, hostname: impl Into<String>) -> Self {
         Self {
+            mesh_route: MeshRoute::Unknown,
             peer_id,
             hostname: hostname.into(),
             vip: None,
@@ -223,6 +255,16 @@ pub trait EasyTierProvider: Send + Sync {
 
     /// 对端列表。
     fn peers(&self) -> NetResult<Vec<PeerInfo>>;
+
+    /// 仅供 supervisor 刷新，避免子网等普通查询重复执行详细选路命令。
+    fn topology_peers(&self) -> NetResult<Vec<PeerInfo>> {
+        self.peers()
+    }
+
+    /// 当前实例的有向直连记录。仅由本机前台按需读取。
+    fn peer_center(&self) -> NetResult<Vec<MeshReport>> {
+        Err(znet_core::NetError::Unsupported("peer-center".into()))
+    }
 
     /// 子网路由（对端发布的 CIDR）。
     ///

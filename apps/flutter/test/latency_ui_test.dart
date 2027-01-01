@@ -97,6 +97,7 @@ Future<void> open(
   addTearDown(t.view.resetDevicePixelRatio);
   await t.pumpWidget(ZnetApp(client: c));
   await t.pumpAndSettle();
+  await tap(t, key('nav-outbounds'));
 }
 
 Future<void> manage(WidgetTester t) async {
@@ -113,6 +114,7 @@ void main() {
         await c.exitSet('Direct');
         await open(t, c);
         if (entry == 'target') {
+          await tap(t, key('nav-scenes'));
           await tap(t, key('edit-scene-company-vpn'));
           await tap(t, key('edit-outbound'));
         } else if (entry == 'picker') {
@@ -212,6 +214,7 @@ void main() {
         'region_groups': true,
       });
       await open(t, c);
+      await tap(t, key('nav-scenes'));
       await tap(t, key('edit-scene-company-vpn'));
       await tap(t, key('edit-outbound'));
       await t.enterText(key('target-search'), '香港 anytls');
@@ -235,7 +238,7 @@ void main() {
       expect((await c.subscriptionList()).first['select_mode'], 'auto-urltest');
       await tap(t, key('save-scene'));
       expect((await c.sceneList()).first['outbound'], hk);
-      expect(inside(key('scene-company-vpn'), '24 ms'), findsOneWidget);
+      expect(inside(key('scene-row-company-vpn'), '24 ms'), findsOneWidget);
     },
   );
 
@@ -253,10 +256,13 @@ void main() {
       expect(inside(key('probe-node-$sg'), '24 ms'), findsOneWidget);
       expect(inside(key('target-option-sub:demo'), summary), findsOneWidget);
       await tap(t, find.text('取消'));
+      await tap(t, key('nav-scenes'));
       expect(inside(key('probe-target-sub:demo'), '32 ms'), findsOneWidget);
+      await tap(t, key('nav-outbounds'));
       await manage(t);
       expect(find.textContaining(summary), findsOneWidget);
       await tap(t, find.text('关闭'));
+      await tap(t, key('nav-scenes'));
       await tap(t, key('edit-scene-company-vpn'));
       await tap(t, key('edit-outbound'));
       expect(inside(key('target-option-sub:demo'), summary), findsOneWidget);
@@ -302,6 +308,7 @@ void main() {
       await c.setScene(hk);
       await c.exitSet(hk);
       await open(t, c);
+      await tap(t, key('nav-scenes'));
       final sceneProbe = key('probe-target-$hk');
       await t.tap(sceneProbe);
       await t.pump();
@@ -309,6 +316,9 @@ void main() {
       await t.tap(sceneProbe);
       await t.pump();
       expect((await c.sceneList()).first['enabled'], isFalse);
+      await t.tap(key('nav-outbounds'));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 400));
       final pick = key('pick-subscription-demo');
       await t.ensureVisible(pick);
       await t.tap(pick);
@@ -400,11 +410,14 @@ void main() {
       );
       await c.exitSet('sub:demo:hk');
       await open(t, c);
+      await tap(t, key('nav-scenes'));
       expect(key('probe-target-Direct'), findsNothing);
       await tap(t, key('probe-target-sub:demo:hk'));
+      await tap(t, key('nav-outbounds'));
       await tap(t, key('probe-current'));
       await tap(t, key('probe-sub:demo'));
       expect((await c.sceneList()).first['enabled'], isTrue);
+      await tap(t, key('nav-scenes'));
       await tap(t, key('scene-group-details-sub:demo'));
       expect(key('probe-target-direct'), findsNothing);
       await tap(t, key('probe-target-sub:demo'));
@@ -431,6 +444,7 @@ void main() {
       await c.setScene(sg);
       await open(t, c);
       final before = await c.sceneList();
+      await tap(t, key('nav-scenes'));
       await tap(t, key('capture-active-targets'));
       await tap(t, key('capture-mode-append'));
       final probe = key('probe-target-$sg').last;
@@ -451,12 +465,15 @@ void main() {
       await c.setScene(hk);
       await c.exitSet(hk);
       await open(t, c);
+      await tap(t, key('nav-scenes'));
       await tap(t, key('probe-target-$hk'));
+      await tap(t, key('nav-outbounds'));
       expect(inside(key('probe-current'), '失败 · 重试'), findsOneWidget);
       c.failRequest = false;
       await tap(t, key('probe-current'));
-      expect(inside(key('probe-target-$hk'), '24 ms'), findsOneWidget);
       expect(inside(key('probe-sub:demo'), '24 ms'), findsOneWidget);
+      await tap(t, key('nav-scenes'));
+      expect(inside(key('probe-target-$hk'), '24 ms'), findsOneWidget);
       expect((await c.sceneList()).first['enabled'], isFalse);
     },
   );
@@ -505,6 +522,7 @@ void main() {
       await tap(t, find.text('关闭'));
       t.view.physicalSize = const Size(840, 540);
       await t.pumpAndSettle();
+      await tap(t, key('nav-scenes'));
       await tap(t, key('edit-scene-company-vpn'));
       await tap(t, key('probe-target-$hk').last);
       await tap(t, key('edit-outbound'));
@@ -522,6 +540,7 @@ void main() {
     await first.setScene(hk);
     await second.setScene(hk);
     await open(t, first);
+    await tap(t, key('nav-scenes'));
     await t.tap(key('probe-target-$hk'));
     await t.pump();
     await t.pumpWidget(ZnetApp(client: second));

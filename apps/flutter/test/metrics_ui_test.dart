@@ -156,7 +156,7 @@ void main() {
     if (narrow) tester.view.physicalSize = const Size(420, 840);
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
-    await tester.tap(find.text(narrow ? '监控' : '监控与连接'));
+    await tester.tap(find.byKey(const Key('nav-monitor')));
     await tester.pumpAndSettle();
     await tapKey(tester, 'metrics-tab-$tab');
   }
@@ -507,8 +507,10 @@ void main() {
       expect(find.textContaining('↓ '), findsWidgets);
 
       // 切换到「监控与连接」实时总览
-      await tester.tap(find.text('监控与连接'));
+      await tester.tap(find.byKey(const Key('nav-monitor')));
       await tester.pumpAndSettle();
+      expect(keyed('connection-search'), findsOneWidget);
+      await tapKey(tester, 'metrics-tab-overview');
       expect(find.byKey(const Key('kpi-host-physical')), findsOneWidget);
       expect(find.byKey(const Key('kpi-proxy-total')), findsOneWidget);
       expect(find.byKey(const Key('kpi-easytier')), findsOneWidget);
@@ -529,7 +531,7 @@ void main() {
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
 
-    await tester.tap(find.text('监控与连接'));
+    await tester.tap(find.byKey(const Key('nav-monitor')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('metrics-tab-outbound')));
     await tester.pumpAndSettle();
@@ -538,6 +540,8 @@ void main() {
     expect(find.textContaining('计费累计 168 MB'), findsOneWidget);
 
     await tester.tap(find.byKey(const Key('reset-billing-OpenClash-ET')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('确认重置'));
     await tester.pumpAndSettle();
 
     expect(find.textContaining('已重置「OpenClash-ET」计费计数'), findsOneWidget);
@@ -553,7 +557,7 @@ void main() {
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
 
-    await tester.tap(find.text('监控与连接'));
+    await tester.tap(find.byKey(const Key('nav-monitor')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('metrics-tab-domain')));
     await tester.pumpAndSettle();
@@ -579,7 +583,7 @@ void main() {
     final client = _DelayedMetricsClient();
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('监控与连接'));
+    await tester.tap(find.byKey(const Key('nav-monitor')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('metrics-tab-domain')));
     await tester.pumpAndSettle();
@@ -607,7 +611,7 @@ void main() {
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
 
-    await tester.tap(find.text('监控与连接'));
+    await tester.tap(find.byKey(const Key('nav-monitor')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('metrics-tab-connections')));
     await tester.pumpAndSettle();
@@ -635,7 +639,7 @@ void main() {
       await tester.pumpWidget(ZnetApp(client: client));
       await tester.pumpAndSettle();
 
-      await tester.tap(find.text('监控与连接'));
+      await tester.tap(find.byKey(const Key('nav-monitor')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('metrics-tab-connections')));
       await tester.pumpAndSettle();
@@ -668,40 +672,48 @@ void main() {
     },
   );
 
-  testWidgets('settings privacy toggles and history reset mutate daemon state', (
-    tester,
-  ) async {
-    setDesktopSize(tester);
-    final client = MockDaemonClient();
-    await tester.pumpWidget(ZnetApp(client: client));
-    await tester.pumpAndSettle();
+  testWidgets(
+    'settings privacy toggles and history reset mutate daemon state',
+    (tester) async {
+      setDesktopSize(tester);
+      final client = MockDaemonClient();
+      await tester.pumpWidget(ZnetApp(client: client));
+      await tester.pumpAndSettle();
 
-    await tester.tap(find.text('同步与设置'));
-    await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('nav-settings')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('settings-tab-3')));
+      await tester.pumpAndSettle();
 
-    expect(find.text('监控与数据管理'), findsOneWidget);
-    expect(find.textContaining('保留策略：分钟 24h · 小时 30d · 天 365d'), findsOneWidget);
+      expect(find.text('监控与数据管理'), findsOneWidget);
+      expect(
+        find.textContaining('保留策略：分钟 24h · 小时 30d · 天 365d'),
+        findsOneWidget,
+      );
 
-    final domainSwitch = find.byKey(const Key('metrics-record-domains-switch'));
-    await tester.ensureVisible(domainSwitch);
-    await tester.pumpAndSettle();
-    expect(tester.widget<ZnetSwitch>(domainSwitch).value, isTrue);
-    await tester.tap(domainSwitch);
-    await tester.pumpAndSettle();
-    expect(tester.widget<ZnetSwitch>(domainSwitch).value, isFalse);
+      final domainSwitch = find.byKey(
+        const Key('metrics-record-domains-switch'),
+      );
+      await tester.ensureVisible(domainSwitch);
+      await tester.pumpAndSettle();
+      expect(tester.widget<ZnetSwitch>(domainSwitch).value, isTrue);
+      await tester.tap(domainSwitch);
+      await tester.pumpAndSettle();
+      expect(tester.widget<ZnetSwitch>(domainSwitch).value, isFalse);
 
-    // 清空历史统计（需确认对话框）
-    final clearHistory = find.byKey(const Key('metrics-clear-history'));
-    await tester.ensureVisible(clearHistory);
-    await tester.pumpAndSettle();
-    await tester.tap(clearHistory);
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('confirm-clear-metrics-history')));
-    await tester.pumpAndSettle();
+      // 清空历史统计（需确认对话框）
+      final clearHistory = find.byKey(const Key('metrics-clear-history'));
+      await tester.ensureVisible(clearHistory);
+      await tester.pumpAndSettle();
+      await tester.tap(clearHistory);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('confirm-clear-metrics-history')));
+      await tester.pumpAndSettle();
 
-    expect(find.text('已清空历史统计数据'), findsOneWidget);
-    final overview = await client.metricsOverview();
-    expect(overview['db_size_bytes'], 16384);
-    expect(tester.takeException(), isNull);
-  });
+      expect(find.text('已清空历史统计数据'), findsOneWidget);
+      final overview = await client.metricsOverview();
+      expect(overview['db_size_bytes'], 16384);
+      expect(tester.takeException(), isNull);
+    },
+  );
 }

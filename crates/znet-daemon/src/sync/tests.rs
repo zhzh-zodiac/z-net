@@ -657,6 +657,63 @@ pub(crate) fn trusted() -> (Fixture, IpAddr, Value) {
 }
 
 #[test]
+fn sync_catalog_preserves_the_decimal_node_id() {
+    let (f, ip, _) = trusted();
+    f.state.update_overlay_snapshot(
+        vec![znet_overlay::PeerInfo::new(u64::MAX, "node").with_vip(ip)],
+        vec![],
+    );
+    let catalog = f.state.sync_catalog().unwrap();
+    assert_eq!(catalog["peers"][0]["peer_id_text"], u64::MAX.to_string());
+    assert_eq!(catalog["peers"][0]["peer_id"].as_u64(), Some(u64::MAX));
+}
+
+#[test]
+fn supervised_sync_requires_a_verified_direct_route() {
+    use znet_overlay::{mock::MockEasyTierProvider, EasyTierProvider, MeshRoute, PeerInfo};
+
+    let provider: Arc<dyn EasyTierProvider> = Arc::new(MockEasyTierProvider::new());
+    let ip = "10.144.0.2".parse().unwrap();
+    for latency_first in [false, true] {
+        let f = fixture(|c| {
+            c.network.enabled = true;
+            c.network.latency_first = latency_first;
+            c.network.network_secret = "network-passphrase".into();
+        });
+        let state = &f.state;
+        state.set_overlay_transport(Some(Arc::new(znet_overlay::OverlayOsTransport::new())));
+        state.set_overlay_status(true, None);
+        let mut peer = PeerInfo::new(2, "mac").with_vip(ip);
+        state.update_overlay_snapshot(vec![peer.clone()], vec![]);
+        assert_eq!(state.sync_direct_peer(ip), (!latency_first).then_some(2));
+
+        for (route, allowed) in [
+            // P2P with contradictory detailed routes remains Unknown.
+            (MeshRoute::Unknown, None),
+            (MeshRoute::Direct, Some(2)),
+            // A latency-first route via a relay can coexist with P2P.
+            (MeshRoute::Relay(Some(3)), None),
+            (MeshRoute::Relay(None), None),
+        ] {
+            peer.mesh_route = route;
+            state.update_supervised_snapshot(
+                state.overlay_generation(),
+                state.overlay_session(),
+                &provider,
+                Some(1),
+                vec![peer.clone(), PeerInfo::new(3, "hop")],
+                vec![],
+            );
+            assert_eq!(
+                state.sync_direct_peer(ip),
+                allowed,
+                "{latency_first} {route:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn grants_require_direct_unique_live_identity_and_exact_confirmed_selection() {
     for mode in 0..11 {
         let (f, peer, grant) = trusted();

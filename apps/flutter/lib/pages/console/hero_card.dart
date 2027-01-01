@@ -375,3 +375,309 @@ class ConsoleHeroCard extends StatelessWidget {
     );
   }
 }
+
+/// The background is decorative; only the separate speed chart uses telemetry.
+class DesktopHero extends StatelessWidget {
+  const DesktopHero({
+    super.key,
+    required this.title,
+    required this.description,
+    this.pending,
+    required this.running,
+    required this.fault,
+    required this.control,
+    required this.action,
+  });
+
+  final String title, description;
+  final String? pending;
+  final bool running, fault;
+  final Widget control, action;
+
+  @override
+  Widget build(BuildContext context) => DecoratedBox(
+    decoration: BoxDecoration(
+      borderRadius: BorderRadius.circular(17),
+      gradient: LinearGradient(
+        colors: fault
+            ? const [Color(0xff48252b), Color(0xff663039)]
+            : running
+            ? const [Color(0xff10262f), Color(0xff103c40), Color(0xff11343d)]
+            : const [Color(0xff24323e), Color(0xff354652)],
+      ),
+    ),
+    child: ClipRRect(
+      borderRadius: BorderRadius.circular(17),
+      child: CustomPaint(
+        painter: _SignalLines(
+          running
+              ? 1
+              : fault
+              ? .08
+              : .24,
+        ),
+        child: LayoutBuilder(
+          builder: (context, box) {
+            final narrow =
+                box.maxWidth < 515 ||
+                MediaQuery.textScalerOf(context).scale(14) > 19;
+            final status = Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Wrap(
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: 14,
+                  children: [
+                    Semantics(
+                      liveRegion: true,
+                      child: Text(
+                        title,
+                        style: const TextStyle(
+                          fontSize: 25,
+                          fontWeight: FontWeight.w700,
+                          color: Colors.white,
+                          letterSpacing: -.5,
+                        ),
+                      ),
+                    ),
+                    control,
+                    if (pending != null)
+                      Text(
+                        pending!,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 12,
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  description,
+                  style: TextStyle(
+                    fontSize: 13,
+                    height: 1.5,
+                    color: fault
+                        ? const Color(0xffffe4e4)
+                        : const Color(0xffcae7e3),
+                  ),
+                ),
+                if (pending != null)
+                  const Padding(
+                    padding: EdgeInsets.only(top: 10),
+                    child: LinearProgressIndicator(
+                      minHeight: 2,
+                      color: Color(0xff6fe3c2),
+                      backgroundColor: Colors.white24,
+                    ),
+                  ),
+              ],
+            );
+            return Container(
+              constraints: const BoxConstraints(minHeight: 164),
+              padding: EdgeInsets.symmetric(
+                horizontal: narrow ? 18 : 30,
+                vertical: narrow ? 16 : 24,
+              ),
+              child: narrow
+                  ? Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [status, const SizedBox(height: 14), action],
+                    )
+                  : Row(
+                      children: [
+                        Expanded(child: status),
+                        const SizedBox(width: 20),
+                        SizedBox(
+                          width: (box.maxWidth * .33).clamp(194.0, 300.0),
+                          child: action,
+                        ),
+                      ],
+                    ),
+            );
+          },
+        ),
+      ),
+    ),
+  );
+}
+
+class _SignalLines extends CustomPainter {
+  const _SignalLines(this.opacity);
+  final double opacity;
+  @override
+  void paint(Canvas canvas, Size size) {
+    canvas.save();
+    canvas.scale(size.width / 1000, size.height / 164);
+    final ink = Paint()..style = PaintingStyle.stroke;
+    const area = Rect.fromLTWH(195, 0, 885, 164);
+    for (int i = 0; i < 42; i++) {
+      final t = i / 41;
+      final alpha = (.25 + .57 * t) * opacity;
+      ink
+        ..strokeWidth = i % 8 == 0 ? 1.35 : .86
+        ..shader = LinearGradient(
+          colors: [
+            const Color(0x0034e9bb),
+            Color(0xff23d6bc).withValues(alpha: .45 * alpha),
+            Color(0xff64ffd7).withValues(alpha: .88 * alpha),
+            Color(0xff14bfb4).withValues(alpha: .40 * alpha),
+            const Color(0x0018a89f),
+          ],
+          stops: const [0, .29, .52, .8, 1],
+        ).createShader(area);
+      canvas.drawPath(
+        Path()
+          ..moveTo(195, 154 - 52 * t)
+          ..cubicTo(334, 155 + 50 * t, 358, -56 + 177 * t, 487, 63 + 30 * t)
+          ..cubicTo(616, 182 - 117 * t, 640, 214 - 260 * t, 814, 33 + 51 * t)
+          ..cubicTo(988, -148 + 362 * t, 1040, 115, 1080, 99),
+        ink,
+      );
+    }
+    for (final p in const [
+      Offset(366, 83),
+      Offset(485, 76),
+      Offset(621, 111),
+      Offset(703, 56),
+      Offset(556, 105),
+      Offset(419, 49),
+    ]) {
+      canvas.drawCircle(
+        p,
+        12,
+        Paint()
+          ..shader = RadialGradient(
+            colors: [
+              const Color(0xff4affca).withValues(alpha: .7 * opacity),
+              const Color(0x001cecc4),
+            ],
+          ).createShader(Rect.fromCircle(center: p, radius: 12)),
+      );
+      canvas.drawCircle(
+        p,
+        2.6,
+        Paint()..color = const Color(0xffbaffed).withValues(alpha: opacity),
+      );
+    }
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(_SignalLines oldDelegate) =>
+      oldDelegate.opacity != opacity;
+}
+
+class OverviewTraffic extends StatefulWidget {
+  const OverviewTraffic({
+    super.key,
+    required this.metrics,
+    required this.running,
+  });
+  final Map<String, dynamic>? metrics;
+  final bool running;
+  @override
+  State<OverviewTraffic> createState() => _OverviewTrafficState();
+}
+
+class _OverviewTrafficState extends State<OverviewTraffic> {
+  bool host = false;
+  @override
+  Widget build(BuildContext context) {
+    final p = ZnetColors.of(context);
+    final data = widget.metrics;
+    final allowed = host || widget.running;
+    final rate = allowed
+        ? (data?[host ? 'host_physical' : 'proxy_total'])
+        : null;
+    final series = data?[host ? 'series_host' : 'series_proxy'];
+    final blue = p.isDark ? const Color(0xff94b2ff) : const Color(0xff4b6cd9);
+    Widget field(bool down) {
+      final n = rate is Map ? rate[down ? 'down_bps' : 'up_bps'] : null;
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            down ? '↓ 下载' : '↑ 上传',
+            style: TextStyle(
+              color: down ? p.accent : blue,
+              fontWeight: FontWeight.w600,
+              fontSize: 12,
+            ),
+          ),
+          const SizedBox(height: 4),
+          FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(
+              n is num ? formatSpeed(n) : '—',
+              style: monoStyle(
+                color: p.textPrimary,
+                fontSize: 18,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+        ],
+      );
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            const Text(
+              '实时速率',
+              style: TextStyle(fontWeight: FontWeight.w600, fontSize: 16),
+            ),
+            SegmentedButton<bool>(
+              showSelectedIcon: false,
+              style: const ButtonStyle(
+                visualDensity: VisualDensity.compact,
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+              segments: const [
+                ButtonSegment(value: false, label: Text('代理')),
+                ButtonSegment(value: true, label: Text('整机')),
+              ],
+              selected: {host},
+              onSelectionChanged: (v) => setState(() => host = v.first),
+            ),
+          ],
+        ),
+        const SizedBox(height: 14),
+        Row(
+          children: [
+            Expanded(child: field(true)),
+            Expanded(child: field(false)),
+          ],
+        ),
+        const SizedBox(height: 14),
+        if (allowed && series is List && series.isNotEmpty)
+          Semantics(
+            label: '近期下载与上传速率趋势',
+            child: SpeedSparkline(
+              key: const Key('hero-sparkline'),
+              series: DaemonProtocol.objects(series),
+              height: 86,
+              upColor: blue,
+            ),
+          )
+        else
+          SizedBox(
+            height: 86,
+            child: Center(
+              child: Text(
+                !allowed && data != null ? '接管未就绪，可切换至整机速率' : '暂无速率数据',
+                style: TextStyle(color: p.textMuted, fontSize: 12),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+}

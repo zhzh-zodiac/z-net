@@ -1,0 +1,93 @@
+name: Desktop UI verification
+on:
+  push:
+    branches: [codex/ui-v39]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: desktop-ui-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: macos
+          - os: windows-latest
+            target: windows
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Local-only protocol, overlay, security and compatibility
+        run: cargo test --locked -p znet-overlay-api -p znet-overlay -p znet-daemon
+      - uses: subosito/flutter-action@v2
+        if: ${{ !cancelled() }}
+        with:
+          channel: stable
+          flutter-version: '3.44.8'
+          cache: true
+      - name: Resolve Flutter packages
+        if: ${{ !cancelled() }}
+        working-directory: apps/flutter
+        run: flutter pub get
+      - name: Analyze
+        if: ${{ !cancelled() }}
+        working-directory: apps/flutter
+        run: flutter analyze --no-fatal-infos
+      - name: Unit, widget, mobile and desktop regressions
+        if: ${{ !cancelled() }}
+        working-directory: apps/flutter
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            cargo build --manifest-path ../../Cargo.toml --locked -p znet-daemon
+            flutter test --no-pub --reporter expanded --dart-define="ZNET_TEST_DAEMON=$GITHUB_WORKSPACE/target/debug/znetd" --dart-define="ZNET_TEST_PWSH=$(command -v pwsh)"
+          else
+            flutter test --no-pub --reporter expanded
+          fi
+      - name: Desktop debug build
+        if: ${{ !cancelled() }}
+        working-directory: apps/flutter
+        run: flutter build ${{ matrix.target }} --debug --no-pub
+      - name: macOS window and menu tests in an isolated dry run
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        working-directory: apps/flutter
+        shell: bash
+        run: |
+          export TEST_RUNNER_ZNET_SOCKET="/tmp/znet-xctest-${GITHUB_RUN_ID}.sock"
+          export TEST_RUNNER_ZNET_CONFIG="${RUNNER_TEMP}/znet-xctest.toml"
+          export TEST_RUNNER_ZNET_DRY_RUN=1
+          xcodebuild test -workspace macos/Runner.xcworkspace -scheme Runner -configuration Debug -destination 'platform=macOS' -derivedDataPath "${RUNNER_TEMP}/znet-xctest" -parallel-testing-enabled NO
+      - name: Test-only CJK fallback for Windows Server
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          if (!(Test-Path 'C:\Windows\Fonts\msyh.ttc')) {
+            $font = Join-Path $env:RUNNER_TEMP 'NotoSansCJKsc-Regular.otf'
+            Invoke-WebRequest 'https://raw.githubusercontent.com/notofonts/noto-cjk/Sans2.004/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf' -OutFile $font -MaximumRetryCount 3
+            if ((git hash-object --no-filters $font) -ne 'dc15562470b4f842321894787a0d066879ccff8b') { throw 'Unexpected test font' }
+            "ZNET_CJK_FONT=$font" >> $env:GITHUB_ENV
+          }
+      - name: Flutter widget screenshots and frame smoke checks
+        if: ${{ !cancelled() }}
+        working-directory: apps/flutter
+        run: flutter test --no-pub --dart-define=UI_REVIEW=true test/ui_review_test.dart --reporter expanded
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: flutter-ui-${{ matrix.target }}
+          path: apps/flutter/build/ui-review/
+          if-no-files-found: error
+          retention-days: 14

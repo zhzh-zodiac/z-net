@@ -39,6 +39,7 @@ const peer = <String, dynamic>{
 };
 
 class _Daemon {
+  SyncMap candidate = peer;
   List<String> requests = [];
   SyncMap? grant;
   bool done = false;
@@ -50,7 +51,7 @@ class _Daemon {
         return <String, dynamic>{
           'network': 'mesh',
           'grant': grant,
-          'peers': [peer],
+          'peers': [candidate],
           'exit_peers': [peer],
           'undo_id': done ? 'op' : null,
           'items': [
@@ -142,10 +143,10 @@ Future<void> _tap(WidgetTester tester, Finder target) async {
   await tester.pumpAndSettle();
 }
 
-Future<_Daemon> _open(WidgetTester tester) async {
+Future<_Daemon> _open(WidgetTester tester, {SyncMap candidate = peer}) async {
   await tester.binding.setSurfaceSize(const Size(1060, 930));
   addTearDown(() => tester.binding.setSurfaceSize(null));
-  final daemon = _Daemon();
+  final daemon = _Daemon()..candidate = candidate;
   await tester.pumpWidget(
     MaterialApp(
       home: Scaffold(
@@ -219,6 +220,25 @@ void main() {
       expect(daemon.requests.last, 'sync-undo');
     },
   );
+
+  testWidgets('cannot grant access using a rounded large node ID', (t) async {
+    final daemon = await _open(
+      t,
+      candidate: {
+        ...peer,
+        'peer_id': 1.6640299489933177e19,
+        'peer_id_text': '16640299489933177212',
+      },
+    );
+    await _tap(t, find.text('分享配置'));
+    await _tap(t, find.byKey(const Key('share-scene:corp')));
+    await _tap(t, find.byKey(const Key('check-share')));
+    await _tap(t, find.byKey(const Key('sync-peer')));
+    await _tap(t, find.textContaining('office ·').last);
+    await _tap(t, find.text('允许此设备拉取一次'));
+    expect(daemon.requests, isNot(contains('sync-grant')));
+    expect(find.textContaining('无法无损传递此节点 ID'), findsOneWidget);
+  });
 
   testWidgets('share only the reviewed content and revoke the permission', (
     t,

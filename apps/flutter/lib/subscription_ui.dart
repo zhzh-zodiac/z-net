@@ -22,6 +22,7 @@ Future<void> showSubscriptionImport(
   DaemonClient client,
   VoidCallback changed, {
   bool remoteMode = false,
+  VoidCallback? verifySession,
 }) async {
   final messenger = ScaffoldMessenger.maybeOf(context);
   var offline = false;
@@ -36,7 +37,9 @@ Future<void> showSubscriptionImport(
   var regions = true;
   var importRules = !remoteMode;
   var busy = false;
+  var saved = false;
   String? error;
+  final autoId = 'import-${DateTime.now().microsecondsSinceEpoch}';
 
   InputDecoration fieldDecoration(
     BuildContext context, {
@@ -456,16 +459,18 @@ Future<void> showSubscriptionImport(
                           const SizedBox(width: 8),
                           FilledButton(
                             key: const Key('subscription-import-submit'),
-                            onPressed: busy
+                            onPressed: busy || saved
                                 ? null
                                 : () async {
+                                    if (busy || saved) return;
                                     update(() {
                                       busy = true;
                                       error = null;
                                     });
                                     try {
+                                      verifySession?.call();
                                       final key = id.trim().isEmpty
-                                          ? 'import-${DateTime.now().millisecondsSinceEpoch}'
+                                          ? autoId
                                           : id.trim();
                                       if (offline) {
                                         await client.subscriptionImportText(
@@ -494,11 +499,14 @@ Future<void> showSubscriptionImport(
                                             'exclude_regex': exclude,
                                         });
                                       }
+                                      saved = true;
+                                      verifySession?.call();
                                       final sub =
                                           (await client.subscriptionList())
                                               .firstWhere(
                                                 (s) => s['id'] == key,
                                               );
+                                      verifySession?.call();
                                       changed();
                                       final skipped = DaemonProtocol.objects(
                                         sub['skipped'] ?? [],
@@ -518,13 +526,21 @@ Future<void> showSubscriptionImport(
                                     } catch (e) {
                                       if (dialogContext.mounted) {
                                         update(() {
-                                          error = '$e';
+                                          error = saved
+                                              ? '已保存，请关闭并重新读取订阅。$e'
+                                              : '$e';
                                           busy = false;
                                         });
                                       }
                                     }
                                   },
-                            child: Text(busy ? '导入中…' : '导入'),
+                            child: Text(
+                              busy
+                                  ? '导入中…'
+                                  : saved
+                                  ? '已保存'
+                                  : '导入',
+                            ),
                           ),
                         ],
                       ),
@@ -548,6 +564,10 @@ Future<void> showSubscriptionDetail(
   required LatencyController latency,
   bool remoteMode = false,
   String? currentExit,
+  Future<bool> Function(String)? guardExit,
+  VoidCallback? verifySession,
+  List<String> sharedReferences = const [],
+  VoidCallback? onOpenSharing,
 }) async {
   await showDialog<void>(
     context: context,
@@ -577,6 +597,10 @@ Future<void> showSubscriptionDetail(
                 changed: changed,
                 remoteMode: remoteMode,
                 currentExit: currentExit,
+                guardExit: guardExit,
+                verifySession: verifySession,
+                sharedReferences: sharedReferences,
+                onOpenSharing: onOpenSharing,
               ),
             ),
           );
@@ -593,6 +617,10 @@ class SubscriptionDetail extends StatefulWidget {
     required this.changed,
     this.remoteMode = false,
     this.currentExit,
+    this.guardExit,
+    this.verifySession,
+    this.sharedReferences = const [],
+    this.onOpenSharing,
   });
   final bool remoteMode;
   final DaemonClient client;
@@ -600,6 +628,10 @@ class SubscriptionDetail extends StatefulWidget {
   final Map<String, dynamic> subscription;
   final VoidCallback changed;
   final String? currentExit;
+  final Future<bool> Function(String)? guardExit;
+  final VoidCallback? verifySession;
+  final List<String> sharedReferences;
+  final VoidCallback? onOpenSharing;
   @override
   State<SubscriptionDetail> createState() => _SubscriptionDetailState();
 }
@@ -637,14 +669,22 @@ class _SubscriptionDetailState extends State<SubscriptionDetail> {
       : (sub['region_selections'] as Map? ?? {}).containsKey(region);
   String? get selected => subscriptionLockedNode(sub, region);
 
-  Future<void> selectNode([Map<String, dynamic>? node]) => act(() async {
-    await widget.client.subscriptionSelect(
-      id: '${sub['id']}',
-      region: region,
-      mode: node == null ? 'auto-urltest' : 'manual-select',
-      node: node?['outbound_name'] as String?,
-    );
-  }, message: node == null ? '已切回自动选优' : '已锁定为「${node['raw_name']}」');
+  Future<void> selectNode([Map<String, dynamic>? node]) => act(
+    () async {
+      await widget.client.subscriptionSelect(
+        id: '${sub['id']}',
+        region: region,
+        mode: node == null ? 'auto-urltest' : 'manual-select',
+        node: node?['outbound_name'] as String?,
+      );
+    },
+    message: [
+      node == null ? '已切回自动选优' : '已锁定为「${node['raw_name']}」',
+      region == null ? '订阅全局' : '区域 $region',
+      if (widget.currentExit != null)
+        currentExit == group ? '当前默认出口使用此范围' : '默认出口未选择此范围',
+    ].join(' · '),
+  );
 
   num? nodeLatency(Map<String, dynamic> node) =>
       widget.latency[node['outbound_name'] as String]?.ms;
@@ -657,13 +697,26 @@ class _SubscriptionDetailState extends State<SubscriptionDetail> {
       feedback = null;
     });
     try {
+      widget.verifySession?.call();
       await run();
-      final subs = await widget.client.subscriptionList();
-      widget.changed();
-      if (mounted) {
-        widget.latency.syncSubscriptions(subs);
-        setState(() => feedback = message);
+      if (!mounted) return;
+      widget.verifySession?.call();
+      List<Map<String, dynamic>> subs;
+      try {
+        subs = await widget.client.subscriptionList();
+      } catch (e) {
+        if (mounted) {
+          widget.verifySession?.call();
+          widget.changed();
+          setState(() => error = '已保存，刷新失败：$e');
+        }
+        return;
       }
+      if (!mounted) return;
+      widget.verifySession?.call();
+      widget.changed();
+      widget.latency.syncSubscriptions(subs);
+      setState(() => feedback = message);
     } catch (e) {
       if (mounted) setState(() => error = '$e');
     } finally {
@@ -766,6 +819,23 @@ class _SubscriptionDetailState extends State<SubscriptionDetail> {
             '更新 ${date(sub['fetched_at_millis'])}',
             style: monoStyle(fontSize: 11, color: palette.textMuted),
           ),
+          if (widget.sharedReferences.isNotEmpty)
+            ListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              title: Text(
+                '以下共享出口仍在使用此订阅，暂不能删除 · ${widget.sharedReferences.join('、')}',
+              ),
+              trailing: widget.onOpenSharing == null
+                  ? null
+                  : const Icon(Icons.chevron_right),
+              onTap: busy || widget.onOpenSharing == null
+                  ? null
+                  : () {
+                      Navigator.pop(context);
+                      widget.onOpenSharing!();
+                    },
+            ),
           if (!widget.remoteMode)
             SwitchListTile(
               key: const Key('subscription-edit-import-rules'),
@@ -803,31 +873,76 @@ class _SubscriptionDetailState extends State<SubscriptionDetail> {
               ),
               if (!widget.remoteMode)
                 TextButton(
-                  onPressed: busy || isDefault
+                  onPressed: busy || isDefault || widget.guardExit == null
                       ? null
-                      : () => act(() async {
-                          await widget.client.exitSet(defaultTarget);
-                          if (mounted) {
-                            setState(() => currentExit = defaultTarget);
+                      : () async {
+                          if (busy) return;
+                          setState(() {
+                            busy = true;
+                            error = null;
+                            feedback = null;
+                          });
+                          try {
+                            widget.verifySession?.call();
+                            final saved = await widget.guardExit!(
+                              defaultTarget,
+                            );
+                            if (mounted && saved) {
+                              setState(() {
+                                currentExit = defaultTarget;
+                                feedback = '已设为默认出口';
+                              });
+                            }
+                          } catch (e) {
+                            if (mounted) setState(() => error = '$e');
+                          } finally {
+                            if (mounted) setState(() => busy = false);
                           }
-                        }, message: '已设为默认出口'),
+                        },
                   child: Text(isDefault ? '✓ 当前默认出口' : '设为默认出口'),
                 ),
               TextButton(
                 style: TextButton.styleFrom(
                   foregroundColor: Theme.of(context).colorScheme.error,
                 ),
-                onPressed: busy
+                onPressed: busy || widget.sharedReferences.isNotEmpty
                     ? null
                     : () async {
+                        if (busy) return;
                         setState(() {
                           busy = true;
                           error = null;
                         });
                         try {
+                          widget.verifySession?.call();
+                          final confirmed = await showDialog<bool>(
+                            context: context,
+                            builder: (dialog) => AlertDialog(
+                              title: Text('删除订阅「${sub['name']}」？'),
+                              content: const Text('此订阅的节点与订阅场景组将被移除。'),
+                              actions: [
+                                TextButton(
+                                  onPressed: () => Navigator.pop(dialog, false),
+                                  child: const Text('取消'),
+                                ),
+                                FilledButton(
+                                  onPressed: () => Navigator.pop(dialog, true),
+                                  child: const Text('确认删除'),
+                                ),
+                              ],
+                            ),
+                          );
+                          if (!mounted) return;
+                          if (confirmed != true) {
+                            setState(() => busy = false);
+                            return;
+                          }
+                          widget.verifySession?.call();
                           await widget.client.subscriptionDelete(
                             '${sub['id']}',
                           );
+                          if (!mounted) return;
+                          widget.verifySession?.call();
                           widget.changed();
                           if (context.mounted) Navigator.pop(context);
                         } catch (e) {

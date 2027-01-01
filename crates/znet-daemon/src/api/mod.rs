@@ -46,6 +46,7 @@ pub use auth::{
     CONTROL_TOKEN_ENV,
 };
 pub(crate) use auth::{sign_control_line, verify_control_line};
+pub(crate) use dispatch::status_response;
 pub use dispatch::{handle, handle_async, handle_async_shared};
 pub use handlers::dispatch_speedtest;
 
@@ -168,6 +169,8 @@ pub enum Request {
     },
     /// 状态总览。
     Status,
+    /// Read-only, local socket only. No user-supplied process arguments.
+    MeshPeerCenter,
     Diagnostics {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<usize>,

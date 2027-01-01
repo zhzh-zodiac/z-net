@@ -45,8 +45,8 @@ use znet_core::{NetError, NetResult};
 use znet_transport::{BoxDatagram, BoxFuture, BoxStreamAcceptor, BoxStreamConn};
 
 use crate::cli_json::{
-    attach_next_hops, attach_subnets, mark_exit_nodes, parse_node_info, parse_peers_json,
-    parse_routes_json, LocalNodeInfo,
+    attach_subnets, mark_exit_nodes, parse_node_info, parse_peers_json, parse_routes_json,
+    LocalNodeInfo,
 };
 use crate::config::EasyTierConfig;
 use crate::provider::{EasyTierProvider, OverlayDataPlane, OverlayStatus, PeerInfo};
@@ -73,6 +73,14 @@ pub trait EasyTierCli: Send + Sync {
 
     /// 执行 `easytier-cli -p <rpc> -o json route`，返回原始 stdout。
     fn route_json(&self, rpc_portal: &SocketAddr) -> NetResult<String>;
+
+    fn verbose_peer_json(&self, _rpc_portal: &SocketAddr) -> NetResult<String> {
+        Err(NetError::Unsupported("verbose peer".into()))
+    }
+
+    fn peer_center_json(&self, _rpc_portal: &SocketAddr) -> NetResult<String> {
+        Err(NetError::Unsupported("peer-center".into()))
+    }
 
     /// 执行 `easytier-cli -p <rpc> -o json node`，返回原始 stdout。
     fn node_json(&self, _rpc_portal: &SocketAddr) -> NetResult<String> {
@@ -158,12 +166,17 @@ impl ProcessEasyTierCli {
     }
 
     fn query(&self, rpc_portal: &SocketAddr, sub: &str) -> NetResult<String> {
+        self.query_mode(rpc_portal, sub, false)
+    }
+
+    fn query_mode(&self, rpc_portal: &SocketAddr, sub: &str, verbose: bool) -> NetResult<String> {
         let mut cmd = Command::new(&self.bin);
         remove_control_tokens(&mut cmd, &self.token_env);
         cmd.arg("-p")
             .arg(rpc_portal.to_string())
             .arg("-o")
             .arg("json")
+            .args(verbose.then_some("-v"))
             .arg(sub)
             .stdin(Stdio::null());
         #[cfg(windows)]
@@ -279,6 +292,28 @@ impl EasyTierCli for ProcessEasyTierCli {
         self.query(rpc_portal, "route")
     }
 
+    fn verbose_peer_json(&self, rpc_portal: &SocketAddr) -> NetResult<String> {
+        // Optional enrichment must not exhaust the 10s freshness budget.
+        self.clone()
+            .with_timeout(self.timeout.min(Duration::from_secs(2)))
+            .query_mode(rpc_portal, "peer", true)
+    }
+
+    fn peer_center_json(&self, rpc_portal: &SocketAddr) -> NetResult<String> {
+        self.clone()
+            .with_timeout(self.timeout.min(Duration::from_secs(4)))
+            .query(rpc_portal, "peer-center")
+            .map_err(|err| match err {
+                NetError::Other(ref text)
+                    if text.contains("unrecognized subcommand")
+                        || text.contains("wasn't recognized") =>
+                {
+                    NetError::Unsupported("peer-center".into())
+                }
+                other => other,
+            })
+    }
+
     fn node_json(&self, rpc_portal: &SocketAddr) -> NetResult<String> {
         self.query(rpc_portal, "node")
     }
@@ -321,6 +356,7 @@ struct RunningCore {
     plane: Option<Arc<SubprocessDataPlane>>,
     virtual_ipv4: Option<ipnet::IpNet>,
     config_file: Option<TempConfig>,
+    latency_first: Option<bool>,
 }
 
 impl SubprocessEasyTierProvider {
@@ -595,6 +631,13 @@ impl EasyTierProvider for SubprocessEasyTierProvider {
             plane,
             virtual_ipv4,
             config_file,
+            // Raw TOML can override the policy in a native configuration.
+            latency_first: (config.no_tun
+                || config
+                    .raw_toml
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty()))
+            .then_some(config.latency_first),
         });
         Ok(())
     }
@@ -646,6 +689,29 @@ impl EasyTierProvider for SubprocessEasyTierProvider {
             .map(|running| running.rpc_portal)
             .ok_or_else(|| NetError::Unsupported("easytier-core is not running".into()))?;
         self.query_peers(&rpc)
+    }
+
+    fn topology_peers(&self) -> NetResult<Vec<PeerInfo>> {
+        let (rpc, policy) = self
+            .lock()
+            .as_ref()
+            .map(|running| (running.rpc_portal, running.latency_first))
+            .ok_or_else(|| NetError::Unsupported("easytier-core is not running".into()))?;
+        let mut peers = self.query_peers(&rpc)?;
+        if !peers.is_empty() {
+            let verbose = self.cli.verbose_peer_json(&rpc).ok();
+            crate::mesh::attach_routes(&mut peers, verbose.as_deref(), policy);
+        }
+        Ok(peers)
+    }
+
+    fn peer_center(&self) -> NetResult<Vec<crate::MeshReport>> {
+        let rpc = self
+            .lock()
+            .as_ref()
+            .map(|running| running.rpc_portal)
+            .ok_or(NetError::Closed)?;
+        crate::mesh::parse_center(&self.cli.peer_center_json(&rpc)?)
     }
 
     fn is_alive(&self) -> bool {
@@ -724,7 +790,6 @@ impl SubprocessEasyTierProvider {
         // route 查询失败不该让整份对端列表作废：路由只是附加值。
         if let Ok(route_json) = self.cli.route_json(rpc) {
             if let Ok(routes) = parse_routes_json(&route_json, &peers) {
-                let _ = attach_next_hops(&route_json, &mut peers);
                 mark_exit_nodes(&mut peers, &routes);
                 attach_subnets(&mut peers, &routes);
             }
@@ -1044,6 +1109,29 @@ mod cli_tests {
         std::fs::write(&bin, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
         (dir, ProcessEasyTierCli::new(bin))
+    }
+
+    #[test]
+    fn mesh_queries_use_fixed_arguments_deadlines_and_cancellation() {
+        let rpc = "127.0.0.1:15888".parse().unwrap();
+        let (_dir, cli) = script(r#"echo "$*""#);
+        assert_eq!(
+            cli.verbose_peer_json(&rpc).unwrap().trim(),
+            "-p 127.0.0.1:15888 -o json -v peer"
+        );
+        assert_eq!(
+            cli.peer_center_json(&rpc).unwrap().trim(),
+            "-p 127.0.0.1:15888 -o json peer-center"
+        );
+        let (_dir, cli) = script("exec sleep 30");
+        let cli = cli.with_timeout(Duration::from_millis(150));
+        assert!(matches!(
+            cli.peer_center_json(&rpc),
+            Err(NetError::Timeout(_))
+        ));
+        cli.cancelled.store(true, Ordering::Release);
+        assert!(matches!(cli.verbose_peer_json(&rpc), Err(NetError::Closed)));
+        assert!(matches!(cli.peer_center_json(&rpc), Err(NetError::Closed)));
     }
 
     #[test]

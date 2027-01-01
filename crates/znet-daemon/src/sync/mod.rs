@@ -209,16 +209,7 @@ impl DaemonState {
     }
 
     pub(crate) fn unique_sync_peer(&self, ip: IpAddr) -> Option<u64> {
-        if !self.remote_peer_online(ip) {
-            return None;
-        }
-        let peers = self.peers();
-        let mut matches = peers.iter().filter(|p| p.vip == Some(ip));
-        let id = matches.next()?.peer_id;
-        (id != 0
-            && matches.next().is_none()
-            && peers.iter().filter(|p| p.peer_id == id).count() == 1)
-            .then_some(id)
+        self.sync_peer_snapshot(ip).map(|(peer, _)| peer.peer_id)
     }
 
     pub(crate) fn sync_session(&self) -> (u64, u64) {

@@ -193,6 +193,11 @@ pub struct StatusReport {
     pub takeover_requested: bool,
     #[serde(default)]
     pub overlay_snapshot_fresh: bool,
+    // Added to the local socket response explicitly, never forwarded remotely.
+    #[serde(skip)]
+    pub(crate) mesh_session: Option<String>,
+    #[serde(skip)]
+    pub(crate) local_peer_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_control: Option<RemoteControlStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -315,6 +320,11 @@ pub struct ReloadOutcome {
     pub runtime_rebuilt: bool,
 }
 
+struct MeshSource {
+    provider: std::sync::Weak<dyn znet_overlay::EasyTierProvider>,
+    local_peer_id: Option<u64>,
+}
+
 struct Inner {
     phase: Phase,
     tun: Option<String>,
@@ -354,6 +364,7 @@ struct Inner {
     /// 组网配置世代：`net join` 每次推进它，触发 supervisor 热重启 EasyTier。
     overlay_generation: u64,
     overlay_session: u64,
+    mesh: Option<MeshSource>,
 }
 
 pub(crate) struct NetworkResetGuard<'a>(&'a std::sync::atomic::AtomicBool);
@@ -507,6 +518,7 @@ pub struct DaemonState {
     pub links_changed: tokio::sync::Notify,
     pub link_revision: AtomicU64,
     speedtest_lock: Arc<tokio::sync::Semaphore>,
+    mesh_lock: Arc<tokio::sync::Semaphore>,
     pub(crate) control_socket: PathBuf,
     pub(crate) config_path: Option<PathBuf>,
     pub(crate) mutation: Mutex<()>,
@@ -583,6 +595,7 @@ impl DaemonState {
                 restore_retry_pending: false,
                 overlay_generation: 0,
                 overlay_session: 0,
+                mesh: None,
             }),
             registry,
             metrics: Mutex::new(metrics),
@@ -593,6 +606,7 @@ impl DaemonState {
             links_changed: Default::default(),
             link_revision: AtomicU64::new(0),
             speedtest_lock: Arc::new(tokio::sync::Semaphore::new(1)),
+            mesh_lock: Arc::new(tokio::sync::Semaphore::new(1)),
             updater,
             control_socket: crate::default_socket_path(),
             config_path: None,
@@ -914,6 +928,13 @@ impl DaemonState {
                     || prev.enable_kcp_proxy != config.network.enable_kcp_proxy
             }) {
                 inner.overlay_generation += 1;
+            }
+            if current
+                .as_ref()
+                .is_some_and(|r| r.config().network != config.network)
+            {
+                inner.mesh = None;
+                inner.peers_at = None;
             }
             self.advance_epoch(&mut inner);
         }
@@ -1667,6 +1688,8 @@ impl DaemonState {
         inner.peers_config = peers;
         inner.subnets_config = subnets;
         inner.overlay_generation += 1;
+        inner.mesh = None;
+        inner.peers_at = None;
         self.overlay_changed.notify_one();
         inner.overlay_generation
     }
@@ -1787,6 +1810,7 @@ impl DaemonState {
             let mut inner = self.inner.lock().unwrap();
             inner.overlay_session = inner.overlay_session.wrapping_add(1);
             inner.peers_at = None;
+            inner.mesh = None;
             inner.peers.clear();
             inner.routes.clear();
             inner.overlay_running = false;
@@ -1824,6 +1848,7 @@ impl DaemonState {
             inner.peers.clear();
             inner.routes.clear();
             inner.peers_at = None;
+            inner.mesh = None;
         }
         inner.overlay_running = running;
         inner.overlay_error = error;
@@ -1835,18 +1860,99 @@ impl DaemonState {
     /// 没挂到任何已知对端上的条目），因此先按对端派生，再用实时条目补齐并全量替换。
     pub fn update_overlay_snapshot(&self, peers: Vec<PeerInfo>, routes: Vec<SubnetRoute>) {
         let mut inner = self.inner.lock().unwrap();
+        self.publish_overlay_snapshot(&mut inner, peers, routes);
+    }
+
+    /// Publish identity, selected routes and the read-only provider as one
+    /// snapshot. A late query must never re-bind a new session to an old core.
+    pub fn update_supervised_snapshot(
+        &self,
+        generation: u64,
+        session: u64,
+        provider: &Arc<dyn znet_overlay::EasyTierProvider>,
+        local_peer_id: Option<u64>,
+        peers: Vec<PeerInfo>,
+        routes: Vec<SubnetRoute>,
+    ) {
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.overlay_running
+            || inner.overlay_generation != generation
+            || inner.overlay_session != session
+        {
+            return;
+        }
+        let previous_id = inner.mesh.as_ref().and_then(|m| m.local_peer_id);
+        if previous_id.is_some() && local_peer_id.is_some() && previous_id != local_peer_id {
+            inner.overlay_session = inner.overlay_session.wrapping_add(1);
+            self.invalidate_sync_transport();
+        }
+        inner.mesh = Some(MeshSource {
+            provider: Arc::downgrade(provider),
+            local_peer_id: local_peer_id.or(previous_id),
+        });
+        self.publish_overlay_snapshot(&mut inner, peers, routes);
+    }
+
+    fn mesh_session_key(&self, inner: &Inner) -> String {
+        format!("{}:{}", self.instance_id, inner.overlay_session)
+    }
+
+    /// No subprocess or await while holding the state lock. Keep the permit in
+    /// the worker even if the client disconnects before the subprocess exits.
+    pub(crate) async fn mesh_peer_center(&self) -> NetResult<serde_json::Value> {
+        let permit = self
+            .mesh_lock
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| NetError::Other("mesh_query_busy".into()))?;
+        let (session, provider) = {
+            let inner = self.inner.lock().unwrap();
+            let provider = inner
+                .mesh
+                .as_ref()
+                .filter(|_| inner.overlay_running)
+                .and_then(|m| m.provider.upgrade())
+                .ok_or_else(|| NetError::Other("mesh_unavailable".into()))?;
+            (self.mesh_session_key(&inner), provider)
+        };
+        let rows = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            provider.peer_center()
+        })
+        .await
+        .map_err(|_| NetError::Other("mesh_query_failed".into()))??;
+        let fetched_at = crate::pipeline::now_millis();
+        {
+            let inner = self.inner.lock().unwrap();
+            if !inner.overlay_running
+                || inner.mesh.is_none()
+                || session != self.mesh_session_key(&inner)
+            {
+                return Err(NetError::Other("mesh_session_changed".into()));
+            }
+        }
+        Ok(serde_json::json!({"session":session,"fetched_at":fetched_at,"rows":rows}))
+    }
+
+    fn publish_overlay_snapshot(
+        &self,
+        inner: &mut Inner,
+        peers: Vec<PeerInfo>,
+        routes: Vec<SubnetRoute>,
+    ) {
         let mut table = OverlayRoutes::from_peers(&peers, inner.virtual_ipv4);
         for route in routes {
             table.insert(route);
         }
         inner.routes = table.sorted();
-        if Self::expired(&inner)
+        if Self::expired(inner)
             || inner.peers.iter().any(|old| {
                 !peers.iter().any(|p| {
                     old.peer_id == p.peer_id
                         && old.vip == p.vip
                         && old.cost == p.cost
                         && old.next_hop_peer_id == p.next_hop_peer_id
+                        && old.mesh_route == p.mesh_route
                 })
             })
         {
@@ -2145,11 +2251,53 @@ impl DaemonState {
                 .peers_at
                 .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(10))
     }
+    // Keep manual configuration of an offline address possible. Do not let
+    // an expired snapshot, a DHCP self-address or a duplicate select a peer.
+    pub(crate) fn check_peer_exit_address(&self, ip: std::net::IpAddr) -> NetResult<()> {
+        let inner = self.inner.lock().unwrap();
+        if Self::expired(&inner) {
+            return Err(NetError::Config("组网设备信息已过期，请刷新".into()));
+        }
+        if inner.overlay_running && inner.virtual_ipv4.is_some_and(|local| local.addr() == ip) {
+            return Err(NetError::Config("出口目标不能是本机当前虚拟 IP".into()));
+        }
+        if inner.peers.iter().filter(|p| p.vip == Some(ip)).count() > 1 {
+            return Err(NetError::Config(
+                "多台设备使用相同虚拟 IP，无法确认出口目标".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Read identity, route and provider binding under the same lock. An
+    /// intervening snapshot must not turn an unverified route into a grant.
+    pub(crate) fn sync_peer_snapshot(&self, ip: std::net::IpAddr) -> Option<(PeerInfo, bool)> {
+        let inner = self.inner.lock().unwrap();
+        if !Self::fresh_snapshot(&inner) || inner.virtual_ipv4.is_some_and(|v| v.addr() == ip) {
+            return None;
+        }
+        let mut matches = inner.peers.iter().filter(|p| p.vip == Some(ip));
+        let peer = matches.next()?;
+        if peer.peer_id == 0
+            || matches.next().is_some()
+            || inner
+                .peers
+                .iter()
+                .filter(|p| p.peer_id == peer.peer_id)
+                .count()
+                != 1
+            || inner.mesh.as_ref().and_then(|m| m.local_peer_id) == Some(peer.peer_id)
+        {
+            return None;
+        }
+        Some((peer.clone(), inner.mesh.is_some()))
+    }
+
     pub fn remote_peer_online(&self, ip: std::net::IpAddr) -> bool {
         let inner = self.inner.lock().unwrap();
         Self::fresh_snapshot(&inner)
             && inner.virtual_ipv4.is_none_or(|local| local.addr() != ip)
-            && inner.peers.iter().any(|p| p.vip == Some(ip))
+            && inner.peers.iter().filter(|p| p.vip == Some(ip)).count() == 1
     }
     pub fn remote_control_running(&self) -> bool {
         self.inner.lock().unwrap().remote_control_running
@@ -2250,6 +2398,8 @@ impl DaemonState {
             }),
             takeover_requested: inner.takeover_desired,
             overlay_snapshot_fresh: Self::fresh_snapshot(&inner),
+            mesh_session: inner.mesh.as_ref().map(|_| self.mesh_session_key(&inner)),
+            local_peer_id: inner.mesh.as_ref().and_then(|m| m.local_peer_id),
             remote_control: Some(RemoteControlStatus {
                 enabled: remote.is_some_and(|c| c.enabled),
                 running: inner.remote_control_running,

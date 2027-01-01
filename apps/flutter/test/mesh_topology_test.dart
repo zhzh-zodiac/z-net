@@ -19,12 +19,20 @@ void main() {
       'cost': 'relay',
       'next_hop_hostname': 'tx-relay',
       'next_hop_peer_id': 3,
+      'route_kind': 'relay',
+      'route_next_hop_id': '3',
       'latency_ms': 20,
       'subnet_routes': ['192.168.1.0/24'],
       'is_exit_node': true,
     },
     {'peer_id': 3, 'hostname': 'tx-relay', 'cost': 'p2p'},
-    {'peer_id': 4, 'hostname': 'public-relay', 'cost': 'p2p'},
+    {
+      'peer_id': 4,
+      'hostname': 'public-relay',
+      'cost': 'p2p',
+      'is_relay': true,
+      'public_relay': true,
+    },
   ];
   Widget card({
     bool enabled = true,
@@ -73,9 +81,38 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('中继 · public-relay'), findsNothing);
       expect(find.text('显示公共中继'), findsOneWidget);
+      expect(find.byKey(const Key('mesh-node-d:4')), findsNothing);
+      expect(find.byKey(const Key('mesh-node-d:3')), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
   }
+  testWidgets('locate unknown skips self and keeps the proven target', (
+    t,
+  ) async {
+    await t.pumpWidget(
+      card(
+        data: [
+          {...peers.first, 'route_kind': 'direct'},
+        ],
+      ),
+    );
+    await t.pumpAndSettle();
+    expect(find.text('定位未知路径'), findsNothing);
+    await t.pumpWidget(
+      card(
+        data: [
+          {...peers.first, 'route_kind': 'direct'},
+          {...peers[1], 'route_next_hop_id': null},
+        ],
+      ),
+    );
+    await t.pumpAndSettle();
+    final locate = find.text('定位未知路径');
+    await t.ensureVisible(locate);
+    await t.tap(locate);
+    await t.pumpAndSettle();
+    expect(find.text('本机 ──▶ 下一跳未知 ──▶ remote'), findsOneWidget);
+  });
   testWidgets('empty and disabled', (tester) async {
     await tester.pumpWidget(card(data: []));
     expect(find.text('拓扑中暂无对端'), findsOneWidget);

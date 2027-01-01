@@ -14,6 +14,7 @@ import 'daemon_client.dart';
 import 'daemon_launcher.dart';
 import 'desktop_upgrade.dart';
 import 'desktop_maintenance.dart';
+import 'device_snapshot.dart';
 import 'latency.dart';
 import 'mesh_topology.dart';
 import 'metrics_widgets.dart';
@@ -43,6 +44,8 @@ import 'widgets/znet_logo_mark.dart';
 export 'services/platform_capabilities.dart';
 
 part 'macos_menu.dart';
+part 'pages/desktop_actions.dart';
+part 'pages/mesh_state.dart';
 part 'pages/capture_sheet.dart';
 part 'pages/console_page.dart';
 part 'pages/remote_peer_console_page.dart';
@@ -193,8 +196,9 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
       : null;
   TunnelController? _controller;
   String _demoMode = 'gateway-only';
-  List<String> get _labels =>
-      _mobile ? const ['控制台', '组网', '连接', '设置'] : _shortTitles;
+  List<String> get _labels => _mobile
+      ? const ['控制台', '组网', '连接', '设置']
+      : [for (final p in DesktopPage.values) p.shortTitle];
   final _probes = RemoteProbeCache();
   final _probing = <Object>{};
   final _scaffold = GlobalKey<ScaffoldState>();
@@ -216,7 +220,26 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
   String? _speedtestRunningKey;
   int _speedtestSeq = 0;
   final Map<String, Map<String, dynamic>> _speedtestResults = {};
-  bool _topologyExpanded = true;
+  MeshController _topology = MeshController();
+  final _devices = DeviceSnapshot();
+  _MeshSection _meshSection = _MeshSection.topology;
+  bool _onlyIssues = false;
+  final _deviceSearch = TextEditingController();
+  String? _deviceDetails;
+  final _expandedDevice = GlobalKey();
+  int _settingsTab = 0;
+  DateTime? _receivedAt;
+  final _failedReads = <String>{};
+  final _readTimes = <String, DateTime>{};
+  bool _choosingExit = false;
+  bool get _statusFresh =>
+      _mobile ||
+      (_menuOnline &&
+          _receivedAt != null &&
+          DateTime.now().difference(_receivedAt!) <
+              const Duration(seconds: 15));
+  bool _foreground = true;
+
   bool _helperOutdated = false;
   bool _installingService = false;
   int _serviceSeconds = 0;
@@ -232,10 +255,19 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
       _status['launch_mode'] == 'service' ||
       _autoStartStatus?.daemonInstalled == true ||
       _serviceStopped;
+  int _logRequest = 0;
   bool _loadingLogs = false;
   List<String> _logLines = [];
   String? _logPath;
-  int _page = 0;
+  DesktopPage _page = DesktopPage.overview;
+  static const _mobilePages = [
+    DesktopPage.overview,
+    DesktopPage.mesh,
+    DesktopPage.monitor,
+    DesktopPage.settings,
+  ];
+  int get _navIndex => _mobile ? _mobilePages.indexOf(_page) : _page.index;
+
   int _version = 0;
   int _metricsGeneration = 0;
   String? _loadError;
@@ -277,7 +309,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
   Map<String, dynamic>? _editing;
   String? _inspectedSceneGroup;
   Future<SceneGroupSummary>? _sceneGroupDetails;
-  Future<SubSceneDraft>? _subSceneEditor;
+
   final _sceneDraft = SceneDraft();
   final _ruleInput = TextEditingController();
   final _connSearchController = TextEditingController();
@@ -696,8 +728,9 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
   );
 
   static const _titles = ['主控台', '组网与设备', '监控与连接', '同步与设置'];
-  static const _shortTitles = ['主控台', '组网', '监控', '设置'];
-  static const _icons = [
+  List<IconData> get _icons =>
+      _mobile ? _mobileIcons : [for (final p in DesktopPage.values) p.icon];
+  static const _mobileIcons = [
     Icons.dashboard_outlined,
     Icons.hub_outlined,
     Icons.speed_outlined,
@@ -716,7 +749,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
         needsTelemetry: () =>
             !_busy &&
             !_loading &&
-            (_page == 0 || _page == 2) &&
+            (_page == DesktopPage.overview || _page == DesktopPage.monitor) &&
             _status.isNotEmpty,
       );
       _controller = controller;
@@ -726,6 +759,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
       controller.start();
       return;
     }
+    _metricsTab = 'connections';
     DesktopUpgrade.serviceBusy.addListener(_maintenanceChanged);
     if (_hasMacMenu) {
       _macChannel.setMethodCallHandler(_menuCommand);
@@ -733,11 +767,20 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
     }
     if (widget.onLoadAutoStart != null) unawaited(_refreshAutoStart());
     _resumeListener = AppLifecycleListener(
+      onStateChange: (state) {
+        final visible =
+            state != AppLifecycleState.hidden &&
+            state != AppLifecycleState.paused &&
+            state != AppLifecycleState.detached;
+        if (mounted && _foreground != visible) {
+          setState(() => _foreground = visible);
+        }
+      },
       onResume: () {
-        if (_hasMacMenu && !_busy && !_loading) {
+        if (!_busy && !_loading) {
           unawaited(_refresh(silent: true));
         }
-        if (_page == 3 && widget.onLoadAutoStart != null) {
+        if (_page == DesktopPage.settings && widget.onLoadAutoStart != null) {
           unawaited(_refreshAutoStart(silent: true));
         }
       },
@@ -767,13 +810,8 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
     _client = client;
     _update = {};
     _lastAutoCheckAttemptSec = 0;
-    _resetLatency();
-    _resetMetricsClient();
-    _speedtestRunningKey = null;
-    _speedtestResults.clear();
+    _resetDesktopSession();
     _status = {};
-    _probes.clear();
-    _resetDiagnostics();
     if (_mobile) {
       _controller
         ?..detach()
@@ -786,12 +824,14 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
   @override
   void dispose() {
     if (_hasMacMenu) _macChannel.setMethodCallHandler(null);
+    _topology.dispose();
     _controller?.dispose();
     _resumeListener?.dispose();
     _poll?.cancel();
     _updateStartup?.cancel();
     DesktopUpgrade.serviceBusy.removeListener(_maintenanceChanged);
     _localDownload?.cancel();
+    _deviceSearch.dispose();
     _ruleInput.dispose();
     _connSearchController.dispose();
     _latency.dispose();
@@ -918,7 +958,16 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
       final diagnostics = DaemonStatus.fromJson(status).diagnostics;
       String? notice;
       setState(() {
+        if (!_mobile &&
+            _status.isNotEmpty &&
+            _status['instance_id'] != status['instance_id']) {
+          _resetDesktopSession();
+          _takeoverPendingTarget = null;
+        }
         _status = status;
+        _receivedAt = DateTime.now();
+        _menuOnline = true;
+        if (!_mobile) _acceptMesh(status);
         if (status['launch_mode'] == 'service') {
           widget.launcher?.serviceStopped = false;
           widget.launcher?.serviceProblem = null;
@@ -934,7 +983,11 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
       final background =
           _hasMacMenu &&
           WidgetsBinding.instance.lifecycleState == AppLifecycleState.hidden;
-      if (!background) _probePeers(status);
+      if (!background) {
+        _probePeers(_mobile ? status : _devices.status);
+      } else if (!_mobile) {
+        _probes.reconcile(_devices.peers.where(_devices.allows).map(_probeKey));
+      }
       statusReceived = true;
       if (notice != null) _toast(notice!);
       if (_tunnel case final tunnel?) {
@@ -949,10 +1002,12 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
           _loading = false;
           _loadError = null;
         });
-        if (page == 0 || page == 2) {
+        if (page == DesktopPage.overview || page == DesktopPage.monitor) {
           final traffic = await tunnel.getTraffic();
           if (!mounted || version != _version) return;
-          final connections = page == 2 ? await tunnel.getConnections() : null;
+          final connections = page == DesktopPage.monitor
+              ? await tunnel.getConnections()
+              : null;
           if (!mounted || version != _version) return;
           setState(() {
             _metricsOverview = traffic;
@@ -961,15 +1016,41 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
         }
         return;
       }
+      // Keep good sections live even if a sibling endpoint is temporarily down.
+      final failed = <String>{};
+      final times = <String, DateTime>{};
+      Future<List<Map<String, dynamic>>> read(
+        String key,
+        Future<List<Map<String, dynamic>>> Function() load,
+        List<Map<String, dynamic>> previous,
+      ) async {
+        try {
+          final value = await load();
+          times[key] = DateTime.now();
+          return value;
+        } catch (_) {
+          failed.add(key);
+          return previous;
+        }
+      }
+
       final result = await Future.wait([
-        client.sceneList(),
-        client.outboundList(),
-        client.netRoutes(),
-        background ? Future.value(_conns) : client.conns(),
-        client.subscriptionList(),
+        read('场景', client.sceneList, _scenes),
+        read('线路', client.outboundList, _lines),
+        read('路由', client.netRoutes, _routes),
+        if (background)
+          Future.value(_conns)
+        else
+          read('连接', client.conns, _conns),
+        read('订阅', client.subscriptionList, _subscriptions),
       ]);
-      if (!mounted || version != _version) return;
+      if (!mounted || version != _version || !identical(client, _client)) {
+        return;
+      }
       setState(() {
+        _failedReads.removeAll(times.keys);
+        _failedReads.addAll(failed);
+        _readTimes.addAll(times);
         _scenes = result[0];
         _lines = result[1];
         _routes = result[2];
@@ -993,14 +1074,26 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
       _menuOnline = true;
       _publishMenu();
       if (background) return;
-      if (_page == 3 &&
+      if (_page == DesktopPage.diagnostics &&
           (_status['debug_logging'] == true || _logLines.isNotEmpty)) {
         unawaited(_refreshLogs(silent: true));
       }
-      await _refreshMetrics();
+      if (_page == DesktopPage.overview ||
+          _page == DesktopPage.monitor ||
+          (_page == DesktopPage.settings && _settingsTab == 3)) {
+        await _refreshMetrics();
+      }
     } catch (error) {
       if (!mounted || version != _version) return;
-      _menuOnline = false;
+      if (!statusReceived) {
+        setState(() {
+          _menuOnline = false;
+          if (!_mobile) {
+            _invalidateMeshReads();
+            _acceptMesh({..._status, 'overlay_snapshot_fresh': false});
+          }
+        });
+      }
       if (silent) _publishMenu();
       if (!statusReceived && _status.containsKey('direct_interface')) {
         setState(() => _status = {..._status}..remove('direct_interface'));
@@ -1015,7 +1108,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
         });
         return;
       }
-      if (silent) return;
+      if (silent && !_loading) return;
       setState(() {
         _loadError = _serviceStopped
             ? '后台服务已停止'
@@ -1136,18 +1229,21 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
     final filter = _metricsFilter;
     final (tab, range, originFilter, domainMode, sort) = filter;
     final client = _client;
-    if (tab == 'outbound' && _expandedOutbound != null) {
+    if (_page == DesktopPage.monitor &&
+        tab == 'outbound' &&
+        _expandedOutbound != null) {
       unawaited(_refreshOutboundDetail(silent: true));
     }
     final origin = originFilter == 'all' ? null : originFilter;
     final dim = tab == 'domain' ? domainMode : tab;
-    final loadClosed = _showClosedConns || (_page == 2 && tab == 'connections');
+    final loadClosed = _page == DesktopPage.monitor && tab == 'connections';
     final isBreakdownTab =
-        tab == 'outbound' ||
-        tab == 'domain' ||
-        tab == 'process' ||
-        tab == 'scene' ||
-        tab == 'peer';
+        _page == DesktopPage.monitor &&
+        (tab == 'outbound' ||
+            tab == 'domain' ||
+            tab == 'process' ||
+            tab == 'scene' ||
+            tab == 'peer');
 
     final reuseOutbound =
         isBreakdownTab &&
@@ -1161,10 +1257,12 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
     Map<String, Map<String, dynamic>>? outboundMap;
     List<Map<String, dynamic>>? closed;
 
+    final times = <String, DateTime>{};
     try {
       overview = await client.metricsOverview(seriesSecs: 60);
+      times['速率'] = DateTime.now();
     } catch (_) {
-      // 老版 daemon 不支持监控命令时静默降级，不影响主控台与连接列表。
+      // Keep the prior reading and mark this endpoint separately.
     }
 
     try {
@@ -1173,13 +1271,14 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
         range: 'session',
         sort: 'total',
         // Zero disables ranking truncation for the console's live filter.
-        limit: _page == 0 ? 0 : 50,
+        limit: _page == DesktopPage.overview ? 0 : 50,
       );
       final items = DaemonProtocol.objects(ob['items'] ?? const []);
       outboundMap = {
         for (final item in items)
           if (item['key'] is String) item['key'] as String: item,
       };
+      times['线路统计'] = DateTime.now();
       if (reuseOutbound) breakdown = ob;
     } catch (e) {
       if (reuseOutbound) breakdownError = '加载排行失败：$e';
@@ -1202,6 +1301,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
     if (loadClosed) {
       try {
         closed = await client.closedConns(limit: 200);
+        times['已关闭连接'] = DateTime.now();
       } catch (_) {}
     }
 
@@ -1211,6 +1311,14 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
       return;
     }
     setState(() {
+      for (final key in ['速率', '线路统计', if (loadClosed) '已关闭连接']) {
+        if (times.containsKey(key)) {
+          _failedReads.remove(key);
+        } else {
+          _failedReads.add(key);
+        }
+      }
+      _readTimes.addAll(times);
       if (overview != null) _metricsOverview = overview;
       if (outboundMap != null) _outboundMetrics = outboundMap;
       if (isBreakdownTab) {
@@ -1260,14 +1368,32 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
     }
   }
 
-  void _selectPage(int index) {
-    setState(() => _page = index);
+  void _selectPage(int index) =>
+      _goTo(_mobile ? _mobilePages[index] : DesktopPage.values[index]);
+
+  void _goTo(DesktopPage page) {
+    if (_mobile && !_mobilePages.contains(page)) return;
+    if (_scaffold.currentState?.isEndDrawerOpen == true) return;
+    setState(() => _page = page);
     if (_mobile) {
       unawaited(_refresh());
       return;
     }
-    if (index == 2 || index == 3) unawaited(_refreshMetrics());
-    if (index == 3) unawaited(_refreshAutoStart(silent: true));
+    if (page == DesktopPage.monitor || page == DesktopPage.overview) {
+      unawaited(_refreshMetrics());
+    }
+    if (page == DesktopPage.settings) {
+      unawaited(_refreshAutoStart(silent: true));
+    }
+    if (page == DesktopPage.diagnostics && _statusFresh) {
+      unawaited(_refreshLogs(silent: true));
+    }
+  }
+
+  void _openTopology() {
+    _meshSection = _MeshSection.topology;
+    _topology.showLocal();
+    _goTo(DesktopPage.mesh);
   }
 
   Future<bool> _authorizedInstall() async {
@@ -1372,14 +1498,8 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
       _client = value ? widget.demoClient! : widget.client;
       _update = {};
       _lastAutoCheckAttemptSec = 0;
-      _speedtestRunningKey = null;
-      _speedtestResults.clear();
-      _resetDiagnostics();
       _status = {};
-      _probes.clear();
-      _snapshot = null;
-      _resetLatency();
-      _resetMetricsClient();
+      _resetDesktopSession();
     });
     _publishMenu();
     await _refresh();
@@ -1414,7 +1534,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
         (_) => enabled ? '已请求连接' : '已请求断开',
       );
     }
-    if (_busy) return;
+    if (_busy || !_statusFresh || _status['phase'] == 'restore-failed') return;
     if (enabled && _servicePending) {
       _toast(_rollbackPending ? '请先完成后台回滚' : '请先完成后台更新');
       return;
@@ -1764,8 +1884,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
           _helperOutdated = false;
           _serviceFailure = null;
           _loadError = '后台服务已$verb';
-          _resetLatency();
-          _resetDiagnostics();
+          _resetDesktopSession();
         });
       }
       _publishMenu();
@@ -1803,35 +1922,36 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
     return null;
   }
 
-  String get _phase => _effectiveTakeoverPending != null
-      ? (_effectiveTakeoverPending! ? '正在开启单 TUN 接管...' : '正在暂停并还原系统网络...')
+  String get _phase => !_statusFresh
+      ? '后台不可用'
+      : _effectiveTakeoverPending != null
+      ? (_effectiveTakeoverPending! ? '正在开启系统接管…' : '正在暂停并还原系统网络...')
       : _waitingForNetwork
       ? '等待网络恢复后接管'
       : _verifyingNetwork
       ? '接管已启动，正在核对网络'
       : switch (_status['phase']) {
-          'running' =>
-            '${_status['platform']}' == 'windows-wintun'
-                ? '单 TUN 已接管'
-                : '已接管 · Wintun / utun',
-          'degraded' => '仅控制面（空跑）',
+          'running' => '系统已接管',
+          'degraded' => '仅控制面',
           'paused' => '已暂停接管（系统直连）',
           'restore-failed' => '系统网络还原失败',
           _ => '未连接',
         };
 
   /// 侧栏底部状态胶囊使用的短标签。
-  String get _phaseShort => _effectiveTakeoverPending != null
+  String get _phaseShort => !_statusFresh
+      ? '后台不可用'
+      : _effectiveTakeoverPending != null
       ? (_effectiveTakeoverPending! ? '开启中' : '还原中')
       : _waitingForNetwork
       ? '等待网络'
       : _verifyingNetwork
       ? '核对中'
       : switch (_status['phase']) {
-          'running' => '单 TUN 已接管',
+          'running' => '已接管',
           'paused' => '已暂停接管',
           'restore-failed' => '还原失败',
-          'degraded' => '仅控制面（空跑）',
+          'degraded' => '仅控制面',
           _ => '未连接',
         };
 
@@ -1859,33 +1979,46 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
 
   @override
   Widget build(BuildContext context) => ResponsiveShell(
+    mobile: _mobile,
     select: _selectPage,
     refresh: () => _refresh(),
     scaffoldKey: _scaffold,
-    page: _page,
+    page: _navIndex,
     icons: _icons,
     labels: _labels,
     sidebar: _sidebar,
     drawer: (width) => _inspectedSceneGroup != null
         ? _sceneGroupDrawer(_inspectedSceneGroup!, width)
-        : _editing == null
-        ? null
-        : SizedBox(width: 400, child: _editDrawer()),
+        : null,
     content: (desktop, palette) => _loading && _status.isEmpty
         ? const Center(child: CircularProgressIndicator())
-        : _loadError != null && _status.isEmpty && _page != 3
+        : _loadError != null &&
+              _status.isEmpty &&
+              _page != DesktopPage.settings &&
+              _page != DesktopPage.diagnostics
         ? _offline()
         : SingleChildScrollView(
+            key: PageStorageKey((
+              _page,
+              _page == DesktopPage.mesh ? _meshSection : null,
+              _page == DesktopPage.settings ? _settingsTab : null,
+            )),
             child: Align(
               alignment: Alignment.topCenter,
               child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 1040),
+                constraints: BoxConstraints(maxWidth: _mobile ? 1040 : 1320),
                 child: Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 18, 20, 24),
+                  padding: EdgeInsets.fromLTRB(
+                    _margin,
+                    _mobile ? 18 : 12,
+                    _margin,
+                    18,
+                  ),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       _pageHeader(palette),
+                      if (!_mobile) ..._readWarnings(palette),
                       if (!_serviceStopped &&
                           _update['state'] == 'available' &&
                           isVersionNewer(
@@ -1940,15 +2073,26 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
                         const SizedBox(height: 12),
                         _helperUpgradeBanner(palette),
                       ],
-                      const SizedBox(height: 16),
+                      SizedBox(
+                        height:
+                            _page == DesktopPage.mesh &&
+                                MediaQuery.sizeOf(context).width <= 730
+                            ? 8
+                            : 16,
+                      ),
                       switch (_page) {
-                        0 => _console(desktop),
-                        1 => _mobile ? _mobileNetwork() : _network(),
-                        2 =>
+                        DesktopPage.overview =>
+                          _mobile ? _console(desktop) : _overviewPage(),
+                        DesktopPage.outbounds => _outboundsPage(),
+                        DesktopPage.scenes => _scenesPage(),
+                        DesktopPage.mesh =>
+                          _mobile ? _mobileNetwork() : _network(),
+                        DesktopPage.monitor =>
                           _mobile
                               ? _connectionsListView(false, palette)
                               : _connections(desktop),
-                        _ => _settings(),
+                        DesktopPage.diagnostics => _diagnosticsPage(),
+                        DesktopPage.settings => _settings(),
                       },
                     ],
                   ),
@@ -1958,41 +2102,37 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
           ),
   );
 
-  Widget _pageHeader(ZnetPalette palette) => Row(
-    children: [
-      Expanded(
-        child: Text(
-          _titles[_page],
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: TextStyle(
-            fontSize: 16,
-            fontWeight: FontWeight.w600,
-            letterSpacing: -0.2,
-            color: palette.textPrimary,
-          ),
-        ),
-      ),
-      if (_demo) ...[_pill('演示模式', palette.accent), const SizedBox(width: 8)],
-      if (_page == 1 && !_mobile) ...[
-        _headerAction(
-          icon: Icons.refresh_rounded,
-          label: '刷新',
-          onPressed: () => _refresh(),
-        ),
-        const SizedBox(width: 8),
-        _headerAction(
-          key: const Key('mesh-config-button'),
-          icon: Icons.tune_rounded,
-          label: '配置组网',
-          accent: true,
-          onPressed: _showMeshConfig,
-        ),
-        const SizedBox(width: 10),
-      ],
-      _pill(_phaseShort, _phaseColor(palette)),
-    ],
-  );
+  double get _margin => _mobile
+      ? 20
+      : MediaQuery.sizeOf(context).width <= 730
+      ? 12
+      : MediaQuery.sizeOf(context).width <= 1100
+      ? 20
+      : 30;
+  Widget _pageHeader(ZnetPalette palette) => _mobile
+      ? Row(
+          children: [
+            Expanded(
+              child: Text(
+                _titles[_navIndex],
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: -0.2,
+                  color: palette.textPrimary,
+                ),
+              ),
+            ),
+            if (_demo) ...[
+              _pill('演示模式', palette.accent),
+              const SizedBox(width: 8),
+            ],
+            _pill(_phaseShort, _phaseColor(palette)),
+          ],
+        )
+      : _desktopHeader(palette);
 
   /// 顶栏上的紧凑动作按钮，沿用仪器面板的描边 / 主色风格。
   Widget _headerAction({
@@ -2031,7 +2171,10 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
     );
   }
 
-  Color _phaseColor(ZnetPalette palette) => _effectiveTakeoverPending != null
+  Color _phaseColor(ZnetPalette palette) =>
+      !_statusFresh || _status['phase'] == 'restore-failed'
+      ? Theme.of(context).colorScheme.error
+      : _effectiveTakeoverPending != null
       ? (_effectiveTakeoverPending! ? palette.accent : palette.amber)
       : _waitingForNetwork || _verifyingNetwork
       ? palette.amber
@@ -2046,16 +2189,18 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
   Widget _sidebar() {
     final palette = ZnetColors.of(context);
     final dark = Theme.of(context).brightness == Brightness.dark;
-    final platform = '${_status['platform'] ?? ''}';
-    final subtitle = platform == 'windows-wintun'
-        ? 'v0.2 · Wintun'
-        : platform.isEmpty
-        ? 'v0.2 · local'
-        : 'macOS';
-    final counts = <int, int>{1: _peerCount, 2: _conns.length};
+    final subtitle = _appVersion;
+    final counts = <int, int>{
+      (_mobile ? 1 : DesktopPage.mesh.index): _peerCount,
+      (_mobile ? 2 : DesktopPage.monitor.index): _conns.length,
+    };
     return Container(
       key: const Key('sidebar'),
-      width: 212,
+      width: _mobile
+          ? 212
+          : MediaQuery.sizeOf(context).width <= 1100
+          ? 166
+          : 196,
       decoration: BoxDecoration(
         color: palette.sidebar,
         border: Border(right: BorderSide(color: palette.border)),
@@ -2126,11 +2271,21 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
               ],
             ),
           ),
-          ...List.generate(
-            4,
-            (index) => _navItem(index, palette, counts[index]),
+          Expanded(
+            child: SingleChildScrollView(
+              child: Column(
+                children: [
+                  for (var index = 0; index < _labels.length; index++) ...[
+                    _navItem(index, palette, counts[index]),
+                    if (!_mobile &&
+                        _page == DesktopPage.mesh &&
+                        index == DesktopPage.mesh.index)
+                      _meshNav(palette),
+                  ],
+                ],
+              ),
+            ),
           ),
-          const Spacer(),
           _daemonCard(palette),
           const SizedBox(height: 10),
         ],
@@ -2166,79 +2321,100 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
   );
 
   Widget _navItem(int index, ZnetPalette palette, int? count) {
-    final selected = _page == index;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(10, 2, 10, 2),
-      child: Material(
-        color: Colors.transparent,
-        borderRadius: BorderRadius.circular(10),
-        child: InkWell(
-          borderRadius: BorderRadius.circular(10),
-          onTap: () => _selectPage(index),
-          child: AnimatedContainer(
-            duration: const Duration(milliseconds: 160),
-            curve: Curves.easeOutCubic,
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-            decoration: BoxDecoration(
-              color: selected ? palette.surface : Colors.transparent,
+    final selected = _navIndex == index;
+    return Semantics(
+      selected: selected,
+      child: Tooltip(
+        message: _mobile ? _titles[index] : DesktopPage.values[index].title,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(10, 2, 10, 2),
+          child: Material(
+            color: Colors.transparent,
+            borderRadius: BorderRadius.circular(10),
+            child: InkWell(
               borderRadius: BorderRadius.circular(10),
-              border: Border.all(
-                color: selected ? palette.border : Colors.transparent,
+              key: _mobile
+                  ? null
+                  : Key('nav-${DesktopPage.values[index].name}'),
+              onTap: () => _selectPage(index),
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 160),
+                curve: Curves.easeOutCubic,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 8,
+                ),
+                decoration: BoxDecoration(
+                  color: selected ? palette.accentSoft : Colors.transparent,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                    color: selected ? palette.border : Colors.transparent,
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      _icons[index],
+                      size: 18,
+                      color: selected ? palette.accent : palette.textSecondary,
+                    ),
+                    const SizedBox(width: 9),
+                    Expanded(
+                      child: Text(
+                        _mobile
+                            ? _titles[index]
+                            : DesktopPage.values[index].title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: selected
+                              ? FontWeight.w600
+                              : FontWeight.w500,
+                          color: selected
+                              ? palette.textPrimary
+                              : palette.textSecondary,
+                        ),
+                      ),
+                    ),
+                    if (count != null &&
+                        count > 0 &&
+                        (_mobile ||
+                            MediaQuery.sizeOf(context).width >= 1120)) ...[
+                      const SizedBox(width: 6),
+                      Container(
+                        constraints: const BoxConstraints(minWidth: 18),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 5,
+                          vertical: 1,
+                        ),
+                        decoration: BoxDecoration(
+                          color: selected
+                              ? palette.accentSoft
+                              : palette.surfaceHover,
+                          borderRadius: BorderRadius.circular(20),
+                          border: Border.all(
+                            color: selected
+                                ? palette.accentBorder
+                                : palette.border,
+                          ),
+                        ),
+                        child: Text(
+                          '$count',
+                          textAlign: TextAlign.center,
+                          style: monoStyle(
+                            fontSize: 9.5,
+                            fontWeight: FontWeight.w600,
+                            color: selected
+                                ? palette.accent
+                                : palette.textSecondary,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
               ),
-            ),
-            child: Row(
-              children: [
-                Icon(
-                  _icons[index],
-                  size: 15,
-                  color: selected ? palette.accent : palette.textSecondary,
-                ),
-                const SizedBox(width: 9),
-                Expanded(
-                  child: Text(
-                    _titles[index],
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-                      color: selected
-                          ? palette.textPrimary
-                          : palette.textSecondary,
-                    ),
-                  ),
-                ),
-                if (count != null && count > 0) ...[
-                  const SizedBox(width: 6),
-                  Container(
-                    constraints: const BoxConstraints(minWidth: 18),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 5,
-                      vertical: 1,
-                    ),
-                    decoration: BoxDecoration(
-                      color: selected
-                          ? palette.accentSoft
-                          : palette.surfaceHover,
-                      borderRadius: BorderRadius.circular(20),
-                      border: Border.all(
-                        color: selected ? palette.accentBorder : palette.border,
-                      ),
-                    ),
-                    child: Text(
-                      '$count',
-                      textAlign: TextAlign.center,
-                      style: monoStyle(
-                        fontSize: 9.5,
-                        fontWeight: FontWeight.w600,
-                        color: selected
-                            ? palette.accent
-                            : palette.textSecondary,
-                      ),
-                    ),
-                  ),
-                ],
-              ],
             ),
           ),
         ),
@@ -2247,8 +2423,11 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
   }
 
   Widget _daemonCard(ZnetPalette palette) {
-    final running = _status['phase'] == 'running' && !_verifyingNetwork;
-    final exit = _status['exit'] ?? '未设置';
+    final running =
+        _statusFresh && _status['phase'] == 'running' && !_verifyingNetwork;
+    final exit = _statusFresh && _status['exit'] != null
+        ? _targetTitle(_status['exit'].toString())
+        : '—';
     return Container(
       margin: const EdgeInsets.symmetric(horizontal: 10),
       padding: const EdgeInsets.all(10),
@@ -2294,33 +2473,11 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
             ],
           ),
           const SizedBox(height: 7),
-          Row(
-            children: [
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
-                decoration: BoxDecoration(
-                  color: palette.surfaceHover,
-                  borderRadius: BorderRadius.circular(5),
-                  border: Border.all(color: palette.border),
-                ),
-                child: Text(
-                  '${_status['platform']}' == 'macos-utun'
-                      ? '${_status['tun'] ?? 'utun'}'
-                      : '${_status['tun'] ?? 'znet0'}',
-                  style: monoStyle(fontSize: 9, color: palette.textSecondary),
-                ),
-              ),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Text(
-                  '${_status['virtual_ipv4'] ?? '未分配'}',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  textAlign: TextAlign.right,
-                  style: monoStyle(fontSize: 9.5, color: palette.textSecondary),
-                ),
-              ),
-            ],
+          Text(
+            _meshSummary,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(fontSize: 12, color: palette.textSecondary),
           ),
           const SizedBox(height: 4),
           Text(

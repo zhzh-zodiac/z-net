@@ -4,6 +4,7 @@ import '../../daemon_client.dart';
 import '../../theme.dart';
 import 'rule_editor.dart';
 import 'scene_cards.dart';
+import 'scene_editor.dart' show confirmDiscardChanges;
 import 'scene_drafts.dart';
 
 class SceneGroupDrawer extends StatelessWidget {
@@ -12,35 +13,23 @@ class SceneGroupDrawer extends StatelessWidget {
     required this.availableWidth,
     required this.currentGroup,
     required this.details,
-    required this.editor,
     required this.busy,
-    required this.ruleInput,
-    required this.targetField,
     required this.targetTitle,
     required this.targetLatency,
-    required this.update,
     required this.onClose,
-    required this.onBack,
     required this.onToggle,
     required this.onEdit,
-    required this.onSave,
   });
 
   final double availableWidth;
   final SceneGroupSummary? currentGroup;
   final Future<SceneGroupSummary>? details;
-  final Future<SubSceneDraft>? editor;
   final bool busy;
-  final TextEditingController ruleInput;
-  final TargetFieldBuilder targetField;
   final String Function(String) targetTitle;
   final Widget? Function(String) targetLatency;
-  final StateSetter update;
   final VoidCallback onClose;
-  final VoidCallback onBack;
   final void Function(SceneGroupSummary, SubSceneSummary, bool) onToggle;
   final void Function(SceneGroupSummary, SubSceneSummary) onEdit;
-  final void Function(SceneGroupSummary, SubSceneDraft) onSave;
 
   @override
   Widget build(BuildContext context) {
@@ -54,14 +43,7 @@ class SceneGroupDrawer extends StatelessWidget {
                 title: const Text('场景组已移除'),
                 trailing: _sceneGroupCloseButton(),
               )
-            : editor == null
-            ? _sceneGroupOverview(context, group)
-            : FutureBuilder<SubSceneDraft>(
-                key: ObjectKey(editor),
-                future: editor,
-                builder: (context, snapshot) =>
-                    _subSceneEditorView(context, group, snapshot),
-              ),
+            : _sceneGroupOverview(context, group),
       ),
     );
   }
@@ -165,10 +147,97 @@ class SceneGroupDrawer extends StatelessWidget {
       ],
     );
   }
+}
+
+// A modal route owns the draft. The scaffold drawer itself can be dismissed
+// by drag, Esc or scrim tap without consulting PopScope.
+class SubSceneEditor extends StatefulWidget {
+  const SubSceneEditor({
+    super.key,
+    required this.group,
+    required this.editor,
+    required this.targetField,
+    required this.onSave,
+  });
+
+  final SceneGroupSummary group;
+  final Future<SubSceneDraft> editor;
+  final TargetFieldBuilder targetField;
+  final Future<void> Function(SubSceneDraft) onSave;
+
+  @override
+  State<SubSceneEditor> createState() => _SubSceneEditorState();
+}
+
+class _SubSceneEditorState extends State<SubSceneEditor> {
+  final ruleInput = TextEditingController();
+  bool busy = false;
+  bool asking = false;
+
+  @override
+  void dispose() {
+    ruleInput.dispose();
+    super.dispose();
+  }
+
+  Future<void> leave(SubSceneDraft? draft, {bool back = false}) async {
+    if (busy || asking) return;
+    asking = true;
+    final dirty =
+        draft != null && (draft.hasChanges || ruleInput.text.trim().isNotEmpty);
+    final discard = !dirty || await confirmDiscardChanges(context);
+    if (mounted && discard) Navigator.pop(context, back);
+    asking = false;
+  }
+
+  Future<void> save(SubSceneDraft draft) async {
+    if (busy || asking) return;
+    if (ruleInput.text.trim().isNotEmpty) {
+      addRule(ruleInput, setState, draft.rules, draft.ruleType);
+    }
+    FocusScope.of(context).unfocus();
+    setState(() {
+      busy = true;
+      draft.error = null;
+    });
+    try {
+      await widget.onSave(draft);
+      draft.markSaved();
+    } catch (e) {
+      draft.error = '保存失败 · $e';
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder<SubSceneDraft>(
+    future: widget.editor,
+    builder: (context, snapshot) => PopScope<bool>(
+      canPop: false,
+      onPopInvokedWithResult: (popped, _) {
+        if (!popped) leave(snapshot.data);
+      },
+      child: Align(
+        alignment: Alignment.centerRight,
+        child: SizedBox(
+          width: 420,
+          child: Material(
+            color: ZnetColors.of(context).surface,
+            child: SafeArea(
+              child: AbsorbPointer(
+                absorbing: busy,
+                child: _subSceneEditorView(context, snapshot),
+              ),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
 
   Widget _subSceneEditorView(
     BuildContext context,
-    SceneGroupSummary group,
     AsyncSnapshot<SubSceneDraft> snapshot,
   ) {
     final draft = snapshot.data;
@@ -182,7 +251,7 @@ class SceneGroupDrawer extends StatelessWidget {
             children: [
               TextButton(
                 key: const Key('scene-group-sub-back'),
-                onPressed: onBack,
+                onPressed: busy ? null : () => leave(draft, back: true),
                 child: const Text('← 返回'),
               ),
               Expanded(
@@ -193,7 +262,11 @@ class SceneGroupDrawer extends StatelessWidget {
                   textAlign: TextAlign.center,
                 ),
               ),
-              _sceneGroupCloseButton(),
+              IconButton(
+                tooltip: '关闭',
+                onPressed: busy ? null : () => leave(draft),
+                icon: const Icon(Icons.close_rounded),
+              ),
             ],
           ),
           Expanded(
@@ -202,9 +275,14 @@ class SceneGroupDrawer extends StatelessWidget {
                 builder: (context, size) => SingleChildScrollView(
                   child: SizedBox(
                     height: size.maxHeight
-                        .clamp(480.0, double.infinity)
+                        .clamp(
+                          540.0 *
+                              (MediaQuery.textScalerOf(context).scale(14) / 14)
+                                  .clamp(1, 3),
+                          double.infinity,
+                        )
                         .toDouble(),
-                    child: _subSceneEditorFields(group, draft, palette),
+                    child: _subSceneEditorFields(widget.group, draft, palette),
                   ),
                 ),
               ),
@@ -239,16 +317,18 @@ class SceneGroupDrawer extends StatelessWidget {
               value: draft.enabled,
               onChanged: busy
                   ? null
-                  : (value) => update(() => draft.enabled = value),
+                  : (value) => setState(() => draft.enabled = value),
             ),
           ],
         ),
         const SizedBox(height: 10),
         const Text('目标线路'),
-        targetField(
+        widget.targetField(
           const Key('scene-group-sub-outbound'),
           draft.outbound,
-          (value) => update(() => draft.outbound = value),
+          (value) {
+            if (mounted && !busy) setState(() => draft.outbound = value);
+          },
         ),
         const SizedBox(height: 10),
         TextField(
@@ -257,7 +337,7 @@ class SceneGroupDrawer extends StatelessWidget {
             labelText: '搜索规则',
             prefixIcon: Icon(Icons.search),
           ),
-          onChanged: (value) => update(() => draft.query = value),
+          onChanged: (value) => setState(() => draft.query = value),
         ),
         Padding(
           padding: const EdgeInsets.symmetric(vertical: 6),
@@ -280,7 +360,7 @@ class SceneGroupDrawer extends StatelessWidget {
                 draft.rules[ruleIndex],
                 busy
                     ? null
-                    : () => update(() => draft.rules.removeAt(ruleIndex)),
+                    : () => setState(() => draft.rules.removeAt(ruleIndex)),
               );
             },
           ),
@@ -292,10 +372,10 @@ class SceneGroupDrawer extends StatelessWidget {
           inputKey: const Key('scene-group-sub-new-rule'),
           addKey: const Key('scene-group-sub-add-rule'),
           type: draft.ruleType,
-          onTypeChanged: (value) => update(() => draft.ruleType = value),
+          onTypeChanged: (value) => setState(() => draft.ruleType = value),
           onAdd: busy
               ? null
-              : () => addRule(ruleInput, update, draft.rules, draft.ruleType),
+              : () => addRule(ruleInput, setState, draft.rules, draft.ruleType),
         ),
         if (group.isSubscription)
           Padding(
@@ -305,13 +385,21 @@ class SceneGroupDrawer extends StatelessWidget {
               style: TextStyle(fontSize: 11, color: palette.textSecondary),
             ),
           ),
+        if (draft.error != null)
+          Text(
+            draft.error!,
+            key: const Key('scene-group-sub-error'),
+            style: TextStyle(color: palette.amber, fontSize: 12),
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+          ),
         const SizedBox(height: 10),
         SizedBox(
           width: double.infinity,
           child: FilledButton(
             key: const Key('scene-group-sub-save'),
-            onPressed: busy ? null : () => onSave(group, draft),
-            child: const Text('保存并热生效'),
+            onPressed: busy ? null : () => save(draft),
+            child: Text(busy ? '保存中…' : '保存并热生效'),
           ),
         ),
       ],

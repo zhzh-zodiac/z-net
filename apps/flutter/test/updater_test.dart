@@ -89,7 +89,9 @@ void main() {
       await t.pumpAndSettle();
       expect(client.checks, 0);
       expect(find.byKey(const Key('update-banner')), findsNothing);
-      await t.tap(find.text('同步与设置').first);
+      await t.tap(find.byKey(const Key('nav-settings')));
+      await t.pumpAndSettle();
+      await t.tap(find.byKey(const Key('settings-tab-1')));
       await t.pumpAndSettle();
       final check = find.byKey(const Key('update-check'));
       await t.ensureVisible(check);
@@ -495,7 +497,9 @@ void main() {
         await tester.pumpAndSettle();
         if (!auto) {
           expect((await client.updateStatus())['state'], 'idle');
-          await tester.tap(find.text('同步与设置').first);
+          await tester.tap(find.byKey(const Key('nav-settings')));
+          await tester.pumpAndSettle();
+          await tester.tap(find.byKey(const Key('settings-tab-1')));
           await tester.pumpAndSettle();
           final check = find.byKey(const Key('update-check'));
           await tester.ensureVisible(check);

@@ -4,7 +4,7 @@ const _macChannel = MethodChannel('znet/macos_menu');
 
 extension _MacMenu on _DashboardState {
   bool get _menuAvailable =>
-      _menuOnline &&
+      _statusFresh &&
       _status.isNotEmpty &&
       !_demo &&
       _client is! RemoteDaemonClient;
@@ -12,6 +12,7 @@ extension _MacMenu on _DashboardState {
       _menuAvailable &&
       !_loading &&
       !_busy &&
+      !_choosingExit &&
       !_systemUpdating &&
       !_installingUpdate &&
       widget.launcher?.updatingClient != true &&
@@ -24,10 +25,16 @@ extension _MacMenu on _DashboardState {
     for (final row in _routeRows) {
       final name = row['name'];
       if (name is! String || name.isEmpty || name.startsWith('sub:')) continue;
+      if (_failedReads.contains('线路') ||
+          _lineUnavailable(name) ||
+          row['enabled'] == false) {
+        continue;
+      }
       routes[name] = row['type'] == 'direct' && name != 'direct'
           ? '直连 · $name'
           : _exitTitle(name);
     }
+    if (_failedReads.contains('订阅')) return routes;
     for (final sub in _subscriptions) {
       if (sub['enabled'] != true) continue;
       final id = 'sub:${sub['id']}';
@@ -68,9 +75,7 @@ extension _MacMenu on _DashboardState {
           !_installingUpdate &&
           !widget.launcher!.updatingClient,
       if (available) ...{
-        'detail': _status['overlay_running'] == true
-            ? '组网运行中 · $_peerCount 个对端'
-            : '组网未运行',
+        'detail': _meshSummary,
         'enabled': _takeoverOn,
         'toggle': _waitingForNetwork
             ? '取消联网后自动接管'
@@ -78,7 +83,7 @@ extension _MacMenu on _DashboardState {
             ? '暂停代理'
             : '开启代理',
         'canToggle': _canToggleMenu,
-        'canSelect': _menuIdle,
+        'canSelect': _menuIdle && !_writesBlocked && routes.isNotEmpty,
         'exit': current,
         'current': routes[current] ?? _exitTitle(current),
         'routes': [
@@ -110,8 +115,7 @@ extension _MacMenu on _DashboardState {
             _takeoverStatusError() == null;
       case 'select':
         if (value is! String || !_menuRoutes.containsKey(value)) return false;
-        if (_status['exit'] != value) await _setDefaultTarget(value);
-        return mounted && _menuAvailable && _status['exit'] == value;
+        return _guardExit(value, fromMenu: true);
       default:
         throw MissingPluginException();
     }

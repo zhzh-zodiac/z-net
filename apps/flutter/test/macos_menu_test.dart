@@ -12,10 +12,44 @@ import 'package:znet_flutter/mock_daemon_client.dart';
 
 class _MenuClient extends MockDaemonClient {
   bool offline = false;
+  bool conflict = false;
+  bool missingCount = false;
+  final writes = <String>[];
+
   @override
-  Future<Map<String, dynamic>> status() {
+  Future<Map<String, dynamic>> exitSet(String outbound) {
+    writes.add(outbound);
+    return super.exitSet(outbound);
+  }
+
+  @override
+  Future<List<Map<String, dynamic>>> outboundList() async => [
+    ...await super.outboundList(),
+    {
+      'name': 'bound-broken',
+      'type': 'direct-interface',
+      'binding_error': 'missing NIC',
+    },
+    {
+      'name': 'peer-safe',
+      'type': 'peer-exit',
+      'peer': '10.144.0.2',
+      'port': 10801,
+    },
+  ];
+
+  @override
+  Future<Map<String, dynamic>> status() async {
     if (offline) throw const DaemonException('offline');
-    return super.status();
+    final result = await super.status();
+    if (missingCount) result.remove('connections');
+    if (conflict) {
+      result['peers'] = [
+        ...result['peers'] as List,
+        {'peer_id': 44, 'vip': '10.144.0.2/24'},
+      ];
+    }
+    return result;
   }
 }
 
@@ -132,8 +166,17 @@ void main() {
     (tester) async {
       const channel = MethodChannel('znet/macos_menu');
       final messenger = tester.binding.defaultBinaryMessenger;
+      final client = _MenuClient();
+      var approve = false;
+      var confirmations = 0;
+      var injectConflict = false;
       Map state = {};
       messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'confirmExit') {
+          confirmations++;
+          if (injectConflict) client.conflict = true;
+          return approve;
+        }
         if (call.method == 'state') state = call.arguments as Map;
         return null;
       });
@@ -154,7 +197,6 @@ void main() {
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
-      final client = _MenuClient();
       final launcher = _Launcher();
       await tester.pumpWidget(ZnetApp(client: client, launcher: launcher));
       await tester.pumpAndSettle();
@@ -163,11 +205,36 @@ void main() {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
       expect(await send('select', 'missing'), false);
+      expect(await send('select', 'bound-broken'), false);
+      expect(confirmations, 0);
+      final initial = (await client.status())['exit'];
+      expect(await send('select', 'sub:demo:sg'), false);
+      expect((await client.status())['exit'], initial);
+      expect(confirmations, 1);
+      expect(client.writes, isEmpty);
+      approve = true;
+      injectConflict = true;
+      expect(await send('select', 'peer-safe'), false);
+      expect(confirmations, 2);
+      expect(client.writes, isEmpty);
+      expect((await client.status())['exit'], initial);
+      injectConflict = false;
+      client.conflict = false;
       for (final name in ['sub:demo:sg', 'sub:demo/hk-01', 'Direct']) {
         expect(await send('select', name), true);
         expect((await client.status())['exit'], name);
         expect(state['exit'], name);
       }
+      // The first switch disconnects existing traffic. A known zero skips
+      // the prompt, while an absent count must still require approval.
+      expect(confirmations, 3);
+      expect(client.writes, ['sub:demo:sg', 'sub:demo/hk-01', 'Direct']);
+      client.missingCount = true;
+      approve = false;
+      expect(await send('select', 'sub:demo:sg'), false);
+      expect(confirmations, 4);
+      expect(client.writes, hasLength(3));
+      client.missingCount = false;
       expect(await send('takeover', false), true);
       expect(state['enabled'], false);
       expect(state['canToggle'], true);

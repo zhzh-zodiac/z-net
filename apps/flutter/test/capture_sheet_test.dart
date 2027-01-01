@@ -63,6 +63,8 @@ void main() {
       await tester.pumpWidget(ZnetApp(client: client));
       await tester.pumpAndSettle();
 
+      await tester.tap(find.byKey(const Key('nav-scenes')));
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('capture-active-targets')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('capture-mode-append')));
@@ -131,6 +133,8 @@ void main() {
       await tester.pumpWidget(ZnetApp(client: client));
       await tester.pumpAndSettle();
 
+      await tester.tap(find.byKey(const Key('nav-scenes')));
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('capture-active-targets')));
       await tester.pumpAndSettle();
 

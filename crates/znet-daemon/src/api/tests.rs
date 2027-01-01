@@ -11,6 +11,7 @@ use crate::config::ZnetConfig;
 use crate::runtime::Runtime;
 use crate::state::DaemonState;
 
+mod mesh;
 mod network;
 mod routing;
 

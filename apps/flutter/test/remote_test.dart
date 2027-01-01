@@ -60,7 +60,8 @@ Future<void> open(WidgetTester t, MockDaemonClient local, {String? key}) async {
   addTearDown(t.view.resetDevicePixelRatio);
   await t.pumpWidget(ZnetApp(client: local));
   await t.pumpAndSettle();
-  await tap(t, find.text('组网与设备').first);
+  await tap(t, find.byKey(const Key('nav-mesh')));
+  await tap(t, find.byKey(const Key('mesh-devices')));
   expect(find.text('管理'), findsOneWidget);
   await tap(t, find.byKey(const Key('peer-manage-$vip')));
   await t.enterText(find.byKey(const ValueKey('remote-token-0')), key ?? token);
@@ -288,7 +289,7 @@ void main() {
     );
     await tap(t, find.byTooltip('关闭详情'));
     await tap(t, find.text('断开并返回本机'));
-    await tap(t, find.text('主控台').first);
+    await tap(t, find.byKey(const Key('nav-outbounds')));
     await tap(t, find.byKey(const Key('pick-subscription-demo')));
     expect(
       find.descendant(of: probe, matching: find.text('32 ms')),

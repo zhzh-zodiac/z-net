@@ -11,6 +11,61 @@ use super::network::{apply_net_join, reset_network, reset_network_async, JoinReq
 use super::{remote, routing, ControlScope, Request, Response};
 use crate::state::DaemonState;
 
+/// Web metrics keeps its previous projection, including no mesh capability.
+pub(crate) fn status_response(state: &DaemonState, include_mesh: bool) -> Response {
+    let snapshot = state.status();
+    let mut value = serde_json::to_value(&snapshot).unwrap_or_default();
+    value["instance_id"] = json!(state.instance_id);
+    value["pid"] = json!(std::process::id());
+    value["launch_mode"] = json!(state.launch_mode);
+    value["capabilities"] = json!(["retry-restore", "underlay-v1", "sync-v2"]);
+    if cfg!(any(target_os = "macos", windows)) {
+        value["capabilities"].as_array_mut().unwrap().extend([
+            json!("direct-interface"),
+            json!("client-update"),
+            json!("upgrade-handoff"),
+        ]);
+    };
+    if include_mesh {
+        if let Some(session) = snapshot.mesh_session {
+            value["mesh_session"] = json!(session);
+            value["capabilities"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("mesh-peer-center"));
+            if let Some(id) = snapshot.local_peer_id {
+                value["local_peer_id"] = json!(id.to_string());
+            }
+        }
+        if let Some(rows) = value
+            .get_mut("peers")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for (row, peer) in rows.iter_mut().zip(&snapshot.peers) {
+                use znet_overlay::MeshRoute;
+                row["peer_id_text"] = json!(peer.peer_id.to_string());
+                let (kind, hop) = match peer.mesh_route {
+                    MeshRoute::Direct => ("direct", Some(peer.peer_id)),
+                    MeshRoute::Relay(next) => ("relay", next),
+                    MeshRoute::Unknown => ("unknown", None),
+                };
+                row["route_kind"] = json!(kind);
+                if let Some(id) = hop {
+                    row["route_next_hop_id"] = json!(id.to_string());
+                }
+            }
+        }
+    }
+    value["service_rollback_pending"] = json!(state.rollback_pending());
+    value["service_handoff_pending"] = json!(state.service_handoff_pending());
+    value["network_verified"] = json!(state.network_verified());
+    value["waiting_network"] = json!(state.waiting_network());
+    value["version"] = json!(znet_updater::VERSION);
+    value["git_sha"] = json!(znet_updater::GIT_SHA);
+    value["build_target"] = json!(znet_updater::BUILD_TARGET);
+    Response::ok(value)
+}
+
 /// 处理一条请求。
 ///
 /// 永不 panic：所有失败都转成 `ok=false` 的响应，因为 daemon 不能因为一条
@@ -35,28 +90,8 @@ fn handle_scoped(state: &DaemonState, request: &Request, scope: ControlScope) ->
         | Request::SubscriptionImportText { .. } => {
             crate::subscriptions::handle_scoped(state, request, scope)
         }
-        Request::Status => {
-            let mut value = serde_json::to_value(state.status()).unwrap_or_default();
-            value["instance_id"] = json!(state.instance_id);
-            value["pid"] = json!(std::process::id());
-            value["launch_mode"] = json!(state.launch_mode);
-            value["capabilities"] = json!(["retry-restore", "underlay-v1", "sync-v2"]);
-            if cfg!(any(target_os = "macos", windows)) {
-                value["capabilities"].as_array_mut().unwrap().extend([
-                    json!("direct-interface"),
-                    json!("client-update"),
-                    json!("upgrade-handoff"),
-                ]);
-            };
-            value["service_rollback_pending"] = json!(state.rollback_pending());
-            value["service_handoff_pending"] = json!(state.service_handoff_pending());
-            value["network_verified"] = json!(state.network_verified());
-            value["waiting_network"] = json!(state.waiting_network());
-            value["version"] = json!(znet_updater::VERSION);
-            value["git_sha"] = json!(znet_updater::GIT_SHA);
-            value["build_target"] = json!(znet_updater::BUILD_TARGET);
-            Response::ok(value)
-        }
+        Request::Status => status_response(state, true),
+        Request::MeshPeerCenter => Response::err("mesh-peer-center requires async dispatch"),
         Request::UpdateStatus => update_response(state),
         Request::UpdateCancel => {
             state.updater.cancel();
@@ -518,6 +553,18 @@ async fn handle_async_scoped(
     request: &Request,
     scope: ControlScope,
 ) -> Response {
+    if matches!(request, Request::MeshPeerCenter) {
+        if scope != ControlScope::Local {
+            return Response::err("remote_denied");
+        }
+        return match state.mesh_peer_center().await {
+            Ok(data) => Response::ok(data),
+            Err(NetError::Unsupported(_)) => Response::err("mesh_unsupported"),
+            Err(NetError::Timeout(_)) => Response::err("mesh_timeout"),
+            // No subprocess stderr, command arguments or source JSON on the wire.
+            Err(_) => Response::err("mesh_query_failed"),
+        };
+    }
     if let Request::RemoteControlExchange { .. } = request {
         return remote::exchange(state, request).await;
     }
@@ -538,9 +585,9 @@ async fn handle_async_scoped(
             return Response::err("overlay transport unavailable");
         };
         let session = state.sync_session();
-        let owner = (scope == ControlScope::Local)
-            .then(|| state.unique_sync_peer(*peer))
-            .flatten();
+        let Some(owner) = state.unique_sync_peer(*peer) else {
+            return Response::err("设备地址不可用或存在冲突");
+        };
         let catalog = match crate::exit_server::discover_peer_exits(
             transport.as_ref(),
             *peer,
@@ -551,7 +598,10 @@ async fn handle_async_scoped(
             Ok(c) => c,
             Err(e) => return Response::err(format!("peer discovery failed: {e}")),
         };
-        if let Some(owner) = owner {
+        if session != state.sync_session() || state.unique_sync_peer(*peer) != Some(owner) {
+            return Response::err("组网设备已变化，请刷新");
+        }
+        if scope == ControlScope::Local {
             state.remember_sync_exits(*peer, owner, session, &catalog.exits);
         }
         let mut data = json!({"peer":peer,"exits":catalog.exits});
@@ -718,6 +768,7 @@ async fn dispatch_shared(
     let is_async_cmd = matches!(
         request,
         Request::RemoteControlExchange { .. }
+            | Request::MeshPeerCenter
             | Request::SubscriptionRefresh { .. }
             | Request::SubscriptionUpsert { refresh: true, .. }
             | Request::PeerExitsDiscover { .. }
@@ -838,6 +889,7 @@ fn audit_request(request: &Request) -> Option<(&'static str, Option<AuditParamet
         )),
         Request::Logs { clear: true, .. } => Some(("logs-clear", Some(("clear", true)))),
         Request::Status
+        | Request::MeshPeerCenter
         | Request::Diagnostics { .. }
         | Request::NetRoutes
         | Request::NetSpeedtest { .. }

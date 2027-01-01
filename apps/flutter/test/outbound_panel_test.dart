@@ -92,6 +92,7 @@ void main() {
     await t.pumpAndSettle();
     expect(key('exit-row-direct'), findsNothing);
     expect(find.text('SUB · 3 节点'), findsOneWidget);
+    await t.ensureVisible(key('probe-sub:demo'));
     await t.tap(key('probe-sub:demo'));
     expect(testedGroup, 'sub:demo');
     expect(switched, isNull);
@@ -107,9 +108,11 @@ void main() {
       lessThan(t.getTopLeft(key('exit-row-proxy')).dy),
     );
     expect(key('fold-10.0.0.2'), findsNothing);
+    await t.ensureVisible(key('latency-proxy'));
     await t.tap(key('latency-proxy'));
     expect(tested, ['proxy']);
     expect(switched, isNull);
+    await t.ensureVisible(key('probe-peer-10.0.0.1'));
     await t.tap(key('probe-peer-10.0.0.1'));
     expect(tested, ['peer-0', 'peer-1']);
     await t.tap(key('fold-10.0.0.1'));
@@ -121,8 +124,10 @@ void main() {
     await t.pumpAndSettle();
     expect(key('exit-row-peer-1'), findsOneWidget);
     expect(t.widget<TextField>(key('route-search')).controller!.text, isEmpty);
+    await t.ensureVisible(key('probe-current'));
     await t.tap(key('probe-current'));
     expect(tested, ['peer-1']);
+    await t.ensureVisible(key('fold-auto'));
     await t.tap(key('fold-auto'));
     await t.pumpAndSettle();
     await t.ensureVisible(key('probe-auto'));
@@ -148,7 +153,11 @@ void main() {
       await t.pump(const Duration(seconds: 3));
       expect(key('exit-row-proxy'), findsNothing);
       await t.pumpWidget(panel(count: 8));
-      expect(key('route-search'), findsNothing);
+      expect(key('route-search'), findsOneWidget);
+      expect(key('exit-row-direct'), findsNothing);
+      await t.ensureVisible(key('route-active'));
+      await t.tap(key('route-active'));
+      await t.pumpAndSettle();
       expect(key('exit-row-direct'), findsOneWidget);
     },
   );

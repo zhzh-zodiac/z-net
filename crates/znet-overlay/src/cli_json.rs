@@ -64,11 +64,7 @@ struct RouteRow {
     #[serde(default)]
     ipv4: String,
     #[serde(default)]
-    hostname: String,
-    #[serde(default)]
     proxy_cidrs: String,
-    #[serde(default)]
-    next_hop_hostname: String,
     #[serde(default)]
     path_len: i32,
     #[serde(default)]
@@ -93,36 +89,6 @@ pub fn parse_routes_json(input: &str, peers: &[PeerInfo]) -> NetResult<Vec<Subne
     Ok(routes_from_rows(rows, peers))
 }
 
-/// 将 route 表中的下一跳信息合并到对端列表。
-pub(crate) fn attach_next_hops(input: &str, peers: &mut [PeerInfo]) -> NetResult<()> {
-    let rows: Vec<RouteRow> = parse_rows(input, "route")?;
-    for row in rows {
-        let hop = row.next_hop_hostname.trim();
-        if row.path_len <= 0
-            || hop.is_empty()
-            || ["-", "local", "direct"]
-                .iter()
-                .any(|v| hop.eq_ignore_ascii_case(v))
-        {
-            continue;
-        }
-        let hop_id = peers
-            .iter()
-            .find(|p| p.hostname.eq_ignore_ascii_case(hop))
-            .map(|p| p.peer_id);
-        let vip = parse_ip(&row.ipv4);
-        if let Some(peer) = peers.iter_mut().find(|p| {
-            vip.is_some() && p.vip == vip || !row.hostname.is_empty() && p.hostname == row.hostname
-        }) {
-            if peer.cost == PeerCost::Relay {
-                peer.next_hop_hostname = Some(hop.to_owned());
-                peer.next_hop_peer_id = hop_id.filter(|id| *id != 0 && *id != peer.peer_id);
-            }
-        }
-    }
-    Ok(())
-}
-
 fn routes_from_rows(rows: Vec<RouteRow>, peers: &[PeerInfo]) -> Vec<SubnetRoute> {
     let mut routes = Vec::new();
     for row in rows {
@@ -138,7 +104,7 @@ fn routes_from_rows(rows: Vec<RouteRow>, peers: &[PeerInfo]) -> Vec<SubnetRoute>
             routes.push(SubnetRoute::new(cidr, via_peer, vip));
         }
         // 版本不参与子网路由语义。
-        let _ = (&row.hostname, &row.next_hop_hostname, &row.version);
+        let _ = &row.version;
     }
     routes
 }
@@ -287,7 +253,12 @@ pub fn parse_node_info(input: &str) -> NetResult<LocalNodeInfo> {
         .and_then(|v| v.as_str())
         .and_then(opt_string)
         .or_else(|| get_str(&["nat_type", "udp_nat_type"]));
+    let peer_id = map
+        .get("peer_id")
+        .and_then(|id| id.as_u64().or_else(|| id.as_str()?.parse().ok()))
+        .filter(|id| *id != 0);
     Ok(LocalNodeInfo {
+        peer_id,
         vip,
         hostname,
         version,
@@ -425,12 +396,23 @@ mod tests {
     #[test]
     fn next_hops_round_trip_and_ignore_direct_markers() {
         let mut peers = parse_peers_json(PEER_JSON).unwrap();
-        attach_next_hops(ROUTE_JSON, &mut peers).unwrap();
+        let details = r#"[
+          {"route":{"peer_id":2233445566778899,"cost":1,"next_hop_peer_id":2233445566778899}},
+          {"route":{"peer_id":998877665544332211,"cost":2,"next_hop_peer_id":2233445566778899}}
+        ]"#;
+        crate::mesh::attach_routes(&mut peers, Some(details), Some(false));
         assert_eq!(peers[0].next_hop_hostname, None);
         assert_eq!(peers[1].next_hop_hostname.as_deref(), Some("router"));
         assert_eq!(peers[1].next_hop_peer_id, Some(peers[0].peer_id));
         let json = serde_json::to_string(&peers[1]).unwrap();
-        assert_eq!(serde_json::from_str::<PeerInfo>(&json).unwrap(), peers[1]);
+        assert_eq!(
+            peers[1].mesh_route,
+            crate::MeshRoute::Relay(Some(peers[0].peer_id))
+        );
+        // Existing PeerInfo JSON omits session-only metadata, preserving the legacy wire shape.
+        let mut legacy = peers[1].clone();
+        legacy.mesh_route = crate::MeshRoute::Unknown;
+        assert_eq!(serde_json::from_str::<PeerInfo>(&json).unwrap(), legacy);
         let old = serde_json::to_string(&PeerInfo::new(1, "old")).unwrap();
         assert!(!old.contains("next_hop"));
         assert_eq!(

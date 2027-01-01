@@ -6,7 +6,8 @@ pub mod routes;
 
 pub use config::{EasyTierConfig, PeerScheme, PeerUri, DEFAULT_MTU, DEFAULT_RPC_PORTAL};
 pub use provider::{
-    EasyTierProvider, LocalNodeInfo, OverlayDataPlane, OverlayStatus, PeerCost, PeerId, PeerInfo,
+    EasyTierProvider, LocalNodeInfo, MeshNeighbor, MeshReport, MeshRoute, OverlayDataPlane,
+    OverlayStatus, PeerCost, PeerId, PeerInfo,
 };
 pub use routes::{
     parse_cidr, OverlayRoutes, RouteKind, SubnetRoute, CAPTURE_ROUTE_A, CAPTURE_ROUTE_B,

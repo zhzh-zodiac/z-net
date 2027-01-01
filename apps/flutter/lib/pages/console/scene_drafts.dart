@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import '../../daemon_client.dart';
 
 class SceneDraft {
@@ -6,6 +8,7 @@ class SceneDraft {
   bool enabled = false;
   String outbound = '';
   List<String> rules = [];
+  List<String> exceptions = [];
   String ruleType = 'DOMAIN-SUFFIX';
 
   // Keep the last rule type when switching between standalone scenes.
@@ -17,6 +20,7 @@ class SceneDraft {
     name = '${scene?['name'] ?? ''}';
     enabled = scene?['enabled'] == true;
     outbound = '${scene?['outbound'] ?? defaultOutbound()}';
+    exceptions = List<String>.from(scene?['fake_ip_filter'] ?? []);
     rules = List<String>.from(scene?['rules'] ?? []);
   }
 }
@@ -25,7 +29,18 @@ class SubSceneDraft {
   SubSceneDraft(this.scene)
     : enabled = scene.enabled,
       outbound = scene.outbound,
-      rules = List.of(scene.rules);
+      rules = List.of(scene.rules) {
+    markSaved();
+  }
+
+  String? error;
+  late String baseline;
+  String get signature => jsonEncode([enabled, outbound, rules]);
+  void markSaved() {
+    baseline = signature;
+  }
+
+  bool get hasChanges => baseline != signature;
 
   final SubSceneSummary scene;
   bool enabled;

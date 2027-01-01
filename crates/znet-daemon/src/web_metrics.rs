@@ -285,7 +285,11 @@ pub(crate) fn dispatch_http_request(request_line: &str, state: &DaemonState) -> 
 }
 
 fn json_api(state: &DaemonState, req: &Request) -> HttpResponse {
-    let mut resp = api::handle(state, req);
+    let mut resp = if matches!(req, Request::Status) {
+        api::status_response(state, false)
+    } else {
+        api::handle(state, req)
+    };
     if matches!(req, Request::Status) {
         if let Some(serde_json::Value::Object(data)) = &mut resp.data {
             data.remove("remote_control");

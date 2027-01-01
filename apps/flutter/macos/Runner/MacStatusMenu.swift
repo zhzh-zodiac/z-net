@@ -6,6 +6,7 @@ final class MacStatusMenu: NSObject, NSMenuDelegate {
   private let channel: FlutterMethodChannel
   private let open: () -> Void
   private var state: [String: Any] = [:]
+  private var cancelledSelection = false
   private var quitting = false
   private var approved = false
 
@@ -27,6 +28,19 @@ final class MacStatusMenu: NSObject, NSMenuDelegate {
         self.state = call.arguments as? [String: Any] ?? [:]
         self.item.button?.toolTip = "z-net · " + self.status
         result(nil)
+      case "confirmExit":
+        guard let args = call.arguments as? [String: String],
+              let title = args["title"], let message = args["message"] else {
+          return result(false)
+        }
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "确认切换")
+        NSApp.activate(ignoringOtherApps: true)
+        self.cancelledSelection = alert.runModal() != .alertSecondButtonReturn
+        result(!self.cancelledSelection)
       case "exitFailed":
         let alert = NSAlert()
         alert.messageText = "无法确认后台已安全停止"
@@ -137,12 +151,13 @@ final class MacStatusMenu: NSObject, NSMenuDelegate {
 
   @objc private func selectRoute(_ sender: NSMenuItem) {
     guard let route = sender.representedObject as? String else { return }
+    cancelledSelection = false
     performChange("select", route)
   }
 
   private func performChange(_ method: String, _ value: Any) {
     channel.invokeMethod(method, arguments: value) { [weak self] result in
-      if result as? Bool != true { self?.open() }
+      if result as? Bool != true && (method != "select" || self?.cancelledSelection != true) { self?.open() }
     }
   }
 

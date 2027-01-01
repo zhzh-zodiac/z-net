@@ -41,6 +41,10 @@ void main() {
     await tester.ensureVisible(finder);
     await tester.tap(finder);
     await tester.pumpAndSettle();
+    if (find.byKey(const Key('confirm-exit')).evaluate().isNotEmpty) {
+      await tester.tap(find.text('确认切换'));
+      await tester.pumpAndSettle();
+    }
   }
 
   testWidgets('decoded partial refresh reports the failed subscription', (
@@ -49,6 +53,7 @@ void main() {
     desktop(tester);
     await tester.pumpWidget(ZnetApp(client: _PartialRefreshClient()));
     await tester.pumpAndSettle();
+    await tap(tester, find.byKey(const Key('nav-outbounds')));
     await tap(tester, find.byKey(const Key('more-sub:demo')));
     await tap(tester, find.byKey(const Key('manage-subscription-demo')));
     await tap(tester, find.text('刷新订阅'));
@@ -66,6 +71,7 @@ void main() {
     final client = MockDaemonClient();
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
+    await tap(tester, find.byKey(const Key('nav-outbounds')));
     final row = find.byKey(const Key('exit-row-sub:demo'));
     final action = find.byKey(const Key('exit-sub:demo'));
     expect(
@@ -76,10 +82,14 @@ void main() {
       find.byKey(const Key('subscription-node-sub:demo/hk-01')),
       findsNothing,
     );
+    final before = (await client.status())['exit'];
     await tap(
       tester,
       find.descendant(of: action, matching: find.text('AnyTLS 订阅')),
     );
+    expect((await client.status())['exit'], before);
+    await tap(tester, find.byTooltip('关闭详情'));
+    await tap(tester, find.byKey(const Key('set-default-sub:demo')));
     expect((await client.status())['exit'], 'sub:demo');
     expect(action, findsNothing);
     expect(
@@ -96,6 +106,7 @@ void main() {
       final client = MockDaemonClient();
       await tester.pumpWidget(ZnetApp(client: client));
       await tester.pumpAndSettle();
+      await tap(tester, find.byKey(const Key('nav-outbounds')));
       await tap(tester, find.byKey(const Key('more-sub:demo')));
       await tap(tester, find.byKey(const Key('manage-subscription-demo')));
       expect(find.textContaining('GiB · 到期'), findsOneWidget);
@@ -115,6 +126,10 @@ void main() {
       expect(
         (await client.subscriptionList()).first['region_selections']['sg'],
         'sub:demo/sg-01',
+      );
+      expect(
+        find.textContaining('已锁定为「新加坡 01」 · 区域 sg · 默认出口未选择此范围'),
+        findsOneWidget,
       );
       await tap(tester, find.text('设为默认出口'));
       expect((await client.status())['exit'], 'sub:demo/sg-01');
@@ -140,6 +155,7 @@ void main() {
     final client = MockDaemonClient();
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
+    await tap(tester, find.byKey(const Key('nav-outbounds')));
     await tap(tester, find.byKey(const Key('import-subscription')));
     expect(find.text('订阅链接'), findsOneWidget);
     expect(find.text('按地区自动分组'), findsOneWidget);
@@ -163,6 +179,7 @@ void main() {
     final client = MockDaemonClient();
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
+    await tap(tester, find.byKey(const Key('nav-scenes')));
     await tap(tester, find.byKey(const Key('edit-scene-company-vpn')));
     await tap(tester, find.byKey(const Key('edit-outbound')));
     await tap(tester, find.widgetWithText(ChoiceChip, '香港'));
@@ -178,6 +195,7 @@ void main() {
     final client = MockDaemonClient();
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
+    await tap(tester, find.byKey(const Key('nav-scenes')));
     await tap(tester, find.byKey(const Key('edit-scene-company-vpn')));
     await tap(tester, find.byKey(const Key('edit-outbound')));
     await tester.enterText(
@@ -197,7 +215,13 @@ void main() {
     );
     await tap(tester, find.byKey(const Key('save-scene')));
     expect((await client.sceneList()).first['outbound'], 'sub:demo/sg-01');
-    expect(find.text('→ AnyTLS 订阅 · 新加坡 01'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('scene-row-company-vpn')),
+        matching: find.text('AnyTLS 订阅 · 新加坡 01'),
+      ),
+      findsOneWidget,
+    );
     await tester.pumpWidget(const SizedBox());
   });
 
@@ -215,6 +239,7 @@ void main() {
     });
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
+    await tap(tester, find.byKey(const Key('nav-outbounds')));
     await tap(tester, find.byKey(const Key('pick-subscription-demo')));
     expect(find.text('AnyTLS 订阅 · 选择节点'), findsOneWidget);
     expect(find.text('策略范围'), findsOneWidget);
@@ -258,6 +283,7 @@ void main() {
 
     // Multi-source scenario picker offers source chips and shows locked wording
     // instead of contradicting "自动选优".
+    await tap(tester, find.byKey(const Key('nav-scenes')));
     await tap(tester, find.byKey(const Key('edit-scene-company-vpn')));
     await tap(tester, find.byKey(const Key('edit-outbound')));
     expect(find.byKey(const Key('target-source-all')), findsOneWidget);
@@ -294,6 +320,7 @@ void main() {
     });
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
+    await tap(tester, find.byKey(const Key('nav-outbounds')));
 
     final row = find.byKey(const Key('exit-row-sub:demo'));
     expect(
@@ -311,6 +338,7 @@ void main() {
     await client.exitSet('Direct');
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
+    await tap(tester, find.byKey(const Key('nav-outbounds')));
     final menu = find.byKey(const Key('exit-region-menu-demo'));
     await tap(tester, menu);
     await tap(tester, find.text('新加坡'));
@@ -342,6 +370,7 @@ void main() {
     final client = _LegacySelectionClient();
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
+    await tap(tester, find.byKey(const Key('nav-outbounds')));
     await tap(tester, find.byKey(const Key('more-sub:demo')));
     await tap(tester, find.byKey(const Key('manage-subscription-demo')));
     final node = find.byKey(const Key('subscription-node-sub:demo/hk-01'));
@@ -352,13 +381,16 @@ void main() {
     expect(check(node), findsNothing);
     await tap(tester, node);
     expect(find.text('全部 · 📌 已锁定节点：香港 01 · 32 ms'), findsOneWidget);
-    expect(find.text('已锁定为「香港 01」'), findsOneWidget);
+    expect(
+      find.textContaining('已锁定为「香港 01」 · 订阅全局 · 默认出口未选择此范围'),
+      findsOneWidget,
+    );
     expect(find.text('恢复自动'), findsOneWidget);
     expect(check(node), findsOneWidget);
     expect(check(auto), findsNothing);
     await tap(tester, auto);
     expect(find.text('全部 · ⚡ 自动选优（已测最低 · 香港 01 · 32 ms）'), findsOneWidget);
-    expect(find.text('已切回自动选优'), findsOneWidget);
+    expect(find.textContaining('已切回自动选优 · 订阅全局 · 默认出口未选择此范围'), findsOneWidget);
     expect(check(auto), findsOneWidget);
     expect(check(node), findsNothing);
     expect(tester.widget<TargetChoice>(node).selected, isFalse);
@@ -374,7 +406,8 @@ void main() {
     final client = MockDaemonClient();
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
-    await tap(tester, find.text('组网与设备').first);
+    await tap(tester, find.byKey(const Key('nav-mesh')));
+    await tap(tester, find.byKey(const Key('mesh-sharing')));
     await tap(tester, find.byKey(const Key('add-shared-exit')));
     await tap(tester, find.byKey(const Key('shared-exit-outbound')));
     await tap(tester, find.text('sub:demo:tw').last);

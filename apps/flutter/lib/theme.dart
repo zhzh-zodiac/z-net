@@ -1,10 +1,10 @@
 import 'package:flutter/material.dart';
 
 /// 主内容区窗口底色（浅色 / 深色）。
-const lightCanvas = Color(0xFFF4F6F9);
-const darkCanvas = Color(0xFF0B0E14);
+const lightCanvas = Color(0xFFF5F7F9);
+const darkCanvas = Color(0xFF10171C);
 
-/// 设计规范 v2「Precision Instrument」的完整调色板。
+/// 设计规范 v3.9的完整调色板。
 ///
 /// 所有视图只从这里取色，避免散落的 Material 默认色造成「塑料感」。
 @immutable
@@ -42,36 +42,36 @@ class ZnetPalette extends ThemeExtension<ZnetPalette> {
   final Color switchOff;
 
   static const dark = ZnetPalette(
-    bg: Color(0xFF0B0E14),
-    sidebar: Color(0xFF0F131B),
-    surface: Color(0xFF141923),
-    surfaceHover: Color(0xFF19202D),
-    border: Color(0x14FFFFFF),
+    bg: Color(0xFF10171C),
+    sidebar: Color(0xFF141D23),
+    surface: Color(0xFF19242B),
+    surfaceHover: Color(0xFF213039),
+    border: Color(0xFF2C3B44),
     borderStrong: Color(0x24FFFFFF),
-    accent: Color(0xFF10B981),
-    accentSoft: Color(0x1F10B981),
-    accentBorder: Color(0x5210B981),
-    amber: Color(0xFFF59E0B),
-    textPrimary: Color(0xFFF1F5F9),
-    textSecondary: Color(0xFF94A3B8),
-    textMuted: Color(0xFF7C8EA6),
+    accent: Color(0xFF51E0BF),
+    accentSoft: Color(0x1F51E0BF),
+    accentBorder: Color(0x5251E0BF),
+    amber: Color(0xFFFFC48A),
+    textPrimary: Color(0xFFEFF7F8),
+    textSecondary: Color(0xFFB5C5CE),
+    textMuted: Color(0xFF98ACB8),
     switchOff: Color(0xFF273042),
   );
 
   static const light = ZnetPalette(
-    bg: Color(0xFFF4F6F9),
-    sidebar: Color(0xFFECEFF4),
+    bg: Color(0xFFF5F7F9),
+    sidebar: Color(0xFFFCFDFD),
     surface: Color(0xFFFFFFFF),
-    surfaceHover: Color(0xFFF8FAFC),
-    border: Color(0x140F172A),
-    borderStrong: Color(0x290F172A),
-    accent: Color(0xFF0D9488),
-    accentSoft: Color(0x1A0D9488),
-    accentBorder: Color(0x520D9488),
-    amber: Color(0xFFD97706),
-    textPrimary: Color(0xFF0F172A),
-    textSecondary: Color(0xFF475569),
-    textMuted: Color(0xFF64748B),
+    surfaceHover: Color(0xFFF6F9FA),
+    border: Color(0xFFE2E8EB),
+    borderStrong: Color(0x2917252E),
+    accent: Color(0xFF007967),
+    accentSoft: Color(0x1A007967),
+    accentBorder: Color(0x52007967),
+    amber: Color(0xFFA55718),
+    textPrimary: Color(0xFF17252E),
+    textSecondary: Color(0xFF516370),
+    textMuted: Color(0xFF637480),
     switchOff: Color(0xFFCBD5E1),
   );
 
@@ -151,23 +151,23 @@ ThemeData znetTheme(Brightness brightness) {
         brightness: brightness,
       ).copyWith(
         primary: palette.accent,
-        onPrimary: Colors.white,
+        onPrimary: dark ? palette.bg : Colors.white,
         surface: palette.surface,
         onSurface: palette.textPrimary,
         onSurfaceVariant: palette.textSecondary,
         outline: palette.borderStrong,
         outlineVariant: palette.border,
-        error: dark ? const Color(0xFFF87171) : const Color(0xFFDC2626),
+        error: dark ? const Color(0xFFFF9799) : const Color(0xFFBD393E),
         onError: Colors.white,
         inverseSurface: dark
-            ? const Color(0xFFF1F5F9)
+            ? const Color(0xFFEFF7F8)
             : const Color(0xFF1E293B),
         onInverseSurface: dark
-            ? const Color(0xFF0F172A)
-            : const Color(0xFFF8FAFC),
+            ? const Color(0xFF17252E)
+            : const Color(0xFFF6F9FA),
       );
   final snackBg = dark ? palette.surfaceHover : const Color(0xFF1E293B);
-  final snackFg = dark ? palette.textPrimary : const Color(0xFFF8FAFC);
+  final snackFg = dark ? palette.textPrimary : const Color(0xFFF6F9FA);
   final baseTypography = Typography.material2021(
     platform: TargetPlatform.macOS,
     colorScheme: scheme,
@@ -186,7 +186,7 @@ ThemeData znetTheme(Brightness brightness) {
       elevation: 0,
       margin: EdgeInsets.zero,
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(16),
+        borderRadius: BorderRadius.circular(14),
         side: BorderSide(color: palette.border),
       ),
     ),
@@ -200,7 +200,7 @@ ThemeData znetTheme(Brightness brightness) {
       ),
       contentTextStyle: TextStyle(color: palette.textSecondary, fontSize: 13),
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(16),
+        borderRadius: BorderRadius.circular(14),
         side: BorderSide(color: palette.borderStrong),
       ),
     ),
@@ -225,7 +225,7 @@ ThemeData znetTheme(Brightness brightness) {
         borderRadius: BorderRadius.circular(6),
         border: dark ? Border.all(color: palette.borderStrong) : null,
       ),
-      textStyle: const TextStyle(color: Color(0xFFF8FAFC), fontSize: 12),
+      textStyle: const TextStyle(color: Color(0xFFF6F9FA), fontSize: 12),
     ),
     chipTheme: ChipThemeData(
       backgroundColor: palette.surfaceHover,
@@ -392,50 +392,60 @@ class ZnetSwitch extends StatelessWidget {
       toggled: value,
       button: true,
       enabled: enabled,
-      child: MouseRegion(
-        cursor: enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
+      child: Material(
+        type: MaterialType.transparency,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(height),
+          focusColor: palette.accent.withValues(alpha: .30),
+          canRequestFocus: enabled,
           onTap: enabled ? () => onChanged!(!value) : null,
-          child: AnimatedContainer(
-            duration: const Duration(milliseconds: 180),
-            curve: Curves.easeOutCubic,
-            width: width,
-            height: height,
-            padding: const EdgeInsets.all(2),
-            decoration: BoxDecoration(
-              color: value ? onColor : palette.switchOff,
-              borderRadius: BorderRadius.circular(height / 2),
+          child: Padding(
+            padding: EdgeInsets.symmetric(
+              vertical: height < 32 ? (32 - height) / 2 : 0,
+              horizontal: 3,
             ),
-            child: AnimatedAlign(
+            child: AnimatedContainer(
               duration: const Duration(milliseconds: 180),
               curve: Curves.easeOutCubic,
-              alignment: value ? Alignment.centerRight : Alignment.centerLeft,
-              child: Container(
-                width: thumb,
-                height: thumb,
-                alignment: Alignment.center,
-                decoration: const BoxDecoration(
-                  color: Colors.white,
-                  shape: BoxShape.circle,
-                  boxShadow: [
-                    BoxShadow(
-                      color: Color(0x33000000),
-                      blurRadius: 3,
-                      offset: Offset(0, 1),
-                    ),
-                  ],
+              width: width,
+              height: height,
+              padding: const EdgeInsets.all(2),
+              decoration: BoxDecoration(
+                color: value ? onColor : palette.switchOff,
+                borderRadius: BorderRadius.circular(height / 2),
+              ),
+              child: AnimatedAlign(
+                duration: const Duration(milliseconds: 180),
+                curve: Curves.easeOutCubic,
+                alignment: value ? Alignment.centerRight : Alignment.centerLeft,
+                child: Container(
+                  width: thumb,
+                  height: thumb,
+                  alignment: Alignment.center,
+                  decoration: const BoxDecoration(
+                    color: Colors.white,
+                    shape: BoxShape.circle,
+                    boxShadow: [
+                      BoxShadow(
+                        color: Color(0x33000000),
+                        blurRadius: 3,
+                        offset: Offset(0, 1),
+                      ),
+                    ],
+                  ),
+                  child: loading
+                      ? SizedBox(
+                          width: 10,
+                          height: 10,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 1.6,
+                            color: value
+                                ? onColor
+                                : activeColor ?? palette.amber,
+                          ),
+                        )
+                      : null,
                 ),
-                child: loading
-                    ? SizedBox(
-                        width: 10,
-                        height: 10,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 1.6,
-                          color: value ? onColor : activeColor ?? palette.amber,
-                        ),
-                      )
-                    : null,
               ),
             ),
           ),

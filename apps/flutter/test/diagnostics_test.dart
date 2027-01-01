@@ -126,6 +126,10 @@ Future<void> _mount(WidgetTester tester, DaemonClient client) async {
   addTearDown(tester.view.resetDevicePixelRatio);
   await tester.pumpWidget(ZnetApp(client: client));
   await tester.pumpAndSettle();
+  if (client is _DiagnosticsClient) {
+    await tester.tap(find.byKey(const Key('nav-diagnostics')));
+    await tester.pumpAndSettle();
+  }
 }
 
 Future<void> _poll(WidgetTester tester) async {

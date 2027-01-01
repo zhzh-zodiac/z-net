@@ -98,7 +98,7 @@ void main() {
     });
   });
 
-  testWidgets('console domain lookup dialog finds scenes and opens editor', (
+  testWidgets('scene domain lookup dialog finds scenes and opens editor', (
     tester,
   ) async {
     tester.view.physicalSize = const Size(1280, 860);
@@ -109,6 +109,8 @@ void main() {
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
 
+    await tester.tap(find.byKey(const Key('nav-scenes')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('query-domain-scenes')));
     await tester.pumpAndSettle();
 

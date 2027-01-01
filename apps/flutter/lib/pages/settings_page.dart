@@ -4,9 +4,12 @@ extension _SettingsPageExt on _DashboardState {
   // ------------------------------------------------------------- 同步与设置
 
   Future<void> _export() async {
+    final origin = _client, instance = _status['instance_id'];
     try {
-      final snapshot = await _client.exportSnapshot();
-      if (!mounted) return;
+      final snapshot = await origin.exportSnapshot();
+      if (!mounted || origin != _client || instance != _status['instance_id']) {
+        return;
+      }
       _updateState(() => _snapshot = snapshot);
       _toast('脱敏快照已生成');
     } catch (error) {
@@ -17,77 +20,130 @@ extension _SettingsPageExt on _DashboardState {
   Future<void> _showImport() async {
     final palette = ZnetColors.of(context);
     String raw = '';
-    bool replace = false;
+    bool replace = false, saving = false;
+    String? failure;
+    final origin = _client, instance = _status['instance_id'];
+    Future<void> close(BuildContext dialog) async {
+      if (saving) return;
+      if (raw.isNotEmpty &&
+          !await _confirmChange('放弃导入？', '已粘贴的快照将丢失。', '放弃导入')) {
+        return;
+      }
+      if (dialog.mounted) Navigator.pop(dialog);
+    }
+
     await showDialog<void>(
+      barrierDismissible: false,
       context: context,
       builder: (dialogContext) => StatefulBuilder(
-        builder: (context, setDialogState) => AlertDialog(
-          title: const Text(
-            '导入配置快照',
-            style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
-          ),
-          content: SizedBox(
-            width: 500,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                TextField(
-                  key: const Key('snapshot-input'),
-                  onChanged: (value) => raw = value,
-                  minLines: 6,
-                  maxLines: 12,
-                  style: monoStyle(fontSize: 11.5),
-                  decoration: const InputDecoration(
-                    hintText: '粘贴脱敏 JSON 快照。旧版直接写入，建议先导出备份。',
-                  ),
-                ),
-                const SizedBox(height: 6),
-                Row(
+        builder: (context, setDialogState) => PopScope(
+          canPop: false,
+          onPopInvokedWithResult: (popped, _) {
+            if (!popped) close(context);
+          },
+          child: AbsorbPointer(
+            absorbing: saving,
+            child: AlertDialog(
+              scrollable: true,
+              title: const Text(
+                '导入配置快照',
+                style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+              ),
+              content: SizedBox(
+                width: 500,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
                   children: [
-                    Expanded(
-                      child: Text(
-                        '替换现有可同步配置',
+                    if (failure != null)
+                      Text(
+                        failure!,
                         style: TextStyle(
-                          fontSize: 12.5,
-                          color: palette.textSecondary,
+                          color: Theme.of(context).colorScheme.error,
                         ),
                       ),
+                    TextField(
+                      key: const Key('snapshot-input'),
+                      onChanged: (value) => raw = value,
+                      minLines: 6,
+                      maxLines: 12,
+                      style: monoStyle(fontSize: 11.5),
+                      decoration: const InputDecoration(
+                        hintText: '粘贴脱敏 JSON 快照。旧版直接写入，建议先导出备份。',
+                      ),
                     ),
-                    ZnetSwitch(
-                      value: replace,
-                      onChanged: (value) =>
-                          setDialogState(() => replace = value),
+                    const SizedBox(height: 6),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            '替换现有可同步配置',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: palette.textSecondary,
+                            ),
+                          ),
+                        ),
+                        ZnetSwitch(
+                          value: replace,
+                          onChanged: (value) =>
+                              setDialogState(() => replace = value),
+                        ),
+                      ],
                     ),
                   ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: saving ? null : () => close(context),
+                  child: const Text('取消'),
+                ),
+                FilledButton(
+                  key: const Key('confirm-import'),
+                  onPressed: saving
+                      ? null
+                      : () async {
+                          if (saving) return;
+                          setDialogState(() {
+                            failure = null;
+                            saving = true;
+                          });
+                          try {
+                            if (origin != _client ||
+                                instance != _status['instance_id']) {
+                              throw const DaemonException('后台已切换，请重新核对快照');
+                            }
+                            final snapshot = jsonDecode(raw);
+                            if (snapshot is! Map<String, dynamic>) {
+                              throw const FormatException();
+                            }
+                            final ok = await _submitForm(
+                              () => origin.importSnapshot(
+                                snapshot,
+                                replace: replace,
+                              ),
+                              '快照已导入并热生效',
+                            );
+                            if (!ok) {
+                              throw const DaemonException('后台已变化，请核对当前配置');
+                            }
+                            if (context.mounted) Navigator.pop(context);
+                          } catch (e) {
+                            if (context.mounted) {
+                              setDialogState(() {
+                                saving = false;
+                                failure = e is FormatException
+                                    ? '请输入有效的 JSON 对象'
+                                    : '导入未确认，请核对配置后重试';
+                              });
+                            }
+                          }
+                        },
+                  child: Text(saving ? '正在导入…' : '导入'),
                 ),
               ],
             ),
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialogContext),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              key: const Key('confirm-import'),
-              onPressed: () async {
-                try {
-                  final snapshot = jsonDecode(raw);
-                  if (snapshot is! Map<String, dynamic>) {
-                    throw const FormatException('请输入 JSON 对象');
-                  }
-                  Navigator.pop(dialogContext);
-                  await _action(
-                    () => _client.importSnapshot(snapshot, replace: replace),
-                    (_) => '快照已导入并热生效',
-                  );
-                } catch (error) {
-                  _toast('导入失败：$error');
-                }
-              },
-              child: const Text('导入'),
-            ),
-          ],
         ),
       ),
     );
@@ -306,15 +362,23 @@ extension _SettingsPageExt on _DashboardState {
 
   Future<void> _refreshLogs({bool clear = false, bool silent = false}) async {
     if (_loadingLogs) return;
+    if (clear &&
+        (!await _confirmChange('清空诊断日志？', '已清空的日志无法恢复。', '确认清空') || !mounted)) {
+      return;
+    }
+    final origin = _client;
+    final request = ++_logRequest;
     if (!silent && mounted) _updateState(() => _loadingLogs = true);
     try {
       final result = await _client.logs(limit: 200, clear: clear);
-      if (!mounted) return;
+      if (!mounted || origin != _client || request != _logRequest) return;
       final rawLines = result['lines'];
       final lines = rawLines is List
           ? rawLines.map((e) => e.toString()).toList()
           : <String>[];
       _updateState(() {
+        _failedReads.remove('日志');
+        _readTimes['日志'] = DateTime.now();
         _logLines = lines;
         if (result['log_path'] is String) {
           _logPath = result['log_path'] as String;
@@ -325,9 +389,13 @@ extension _SettingsPageExt on _DashboardState {
       });
       if (clear) _toast('诊断日志已清空');
     } catch (error) {
-      if (!silent && mounted) _toast('读取日志失败：$error');
+      if (!mounted || origin != _client || request != _logRequest) return;
+      _updateState(() => _failedReads.add('日志'));
+      if (!silent) _toast('读取日志失败：$error');
     } finally {
-      if (mounted) _updateState(() => _loadingLogs = false);
+      if (mounted && request == _logRequest) {
+        _updateState(() => _loadingLogs = false);
+      }
     }
   }
 
@@ -539,10 +607,20 @@ extension _SettingsPageExt on _DashboardState {
                   key: const Key('metrics-clear-closed-conns'),
                   onPressed: _busy
                       ? null
-                      : () => _action(
-                          () => _client.metricsReset(target: 'closed_conns'),
-                          (_) => '已清空已关闭连接记录',
-                        ),
+                      : () async {
+                          if (await _confirmChange(
+                                '清空已关闭记录？',
+                                '此操作不可撤销，活跃连接不受影响。',
+                                '确认清空',
+                              ) &&
+                              mounted) {
+                            await _action(
+                              () =>
+                                  _client.metricsReset(target: 'closed_conns'),
+                              (_) => '已清空已关闭连接记录',
+                            );
+                          }
+                        },
                   icon: const Icon(Icons.cleaning_services_outlined, size: 15),
                   label: const Text('清空已关闭记录'),
                 ),
@@ -754,10 +832,278 @@ extension _SettingsPageExt on _DashboardState {
     );
   }
 
-  Widget _settings() {
+  Widget _diagnosticsPage() {
     final palette = ZnetColors.of(context);
+    final fault = _status['phase'] == 'restore-failed';
+    final fresh = _statusFresh;
+    final summary = _diagnostics;
+    final color = _phaseColor(palette);
+    final exit = _status['exit']?.toString();
+    final statusLine = !fresh
+        ? '请检查本机后台服务是否已启动。'
+        : fault
+        ? '系统路由或 DNS 还原尚未完成，请重试或检查后台版本。'
+        : _waitingForNetwork
+        ? '网络恢复后将自动接管。'
+        : _verifyingNetwork
+        ? '正在核对系统路由与 DNS。'
+        : summary == null
+        ? '尚未取得后台诊断结果。'
+        : '最近检查 ${_clockLabel(DateTime.fromMillisecondsSinceEpoch(summary.observedAtMillis))}';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _card(
+          Wrap(
+            spacing: 16,
+            runSpacing: 10,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    _phase,
+                    style: TextStyle(
+                      color: color,
+                      fontSize: 18,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  Text(
+                    statusLine,
+                    style: TextStyle(color: palette.textSecondary),
+                  ),
+                ],
+              ),
+              if (fault && fresh && _supportsDesktop('retry-restore'))
+                FilledButton(
+                  key: const Key('retry-restore'),
+                  onPressed: _busy ? null : _retryRestore,
+                  child: const Text('重试还原本机网络'),
+                )
+              else if (fault)
+                FilledButton(
+                  onPressed: () {
+                    _settingsTab = 1;
+                    _goTo(DesktopPage.settings);
+                  },
+                  child: const Text('检查后台与更新'),
+                )
+              else
+                OutlinedButton.icon(
+                  onPressed: _loading ? null : () => _refresh(),
+                  icon: const Icon(Icons.refresh, size: 16),
+                  label: Text(fresh ? '重新检查' : '重新连接'),
+                ),
+            ],
+          ),
+          borderColor: color.withValues(alpha: .3),
+          color: color.withValues(alpha: .06),
+        ),
+        const SizedBox(height: 12),
+        if (summary != null && fresh)
+          DiagnosticsCard(diagnostics: summary, onTap: _showDiagnostics),
+        const SizedBox(height: 12),
+        _section(
+          '网络检查',
+          _card(
+            Column(
+              children: [
+                _diagRow('后台服务', fresh ? '已连接' : '未连接', palette, mono: false),
+                _diagRow('系统接管', _phaseShort, palette, mono: false),
+                _diagRow('组网', _meshSummary, palette, mono: false),
+                _diagRow(
+                  '默认出口',
+                  !fresh || exit == null ? '待确认' : _targetTitle(exit),
+                  palette,
+                  mono: false,
+                  last: true,
+                ),
+                Wrap(
+                  spacing: 12,
+                  children: [
+                    TextButton(
+                      onPressed: _openTopology,
+                      child: const Text('查看拓扑'),
+                    ),
+                    TextButton(
+                      onPressed: () async {
+                        await Clipboard.setData(
+                          ClipboardData(
+                            text:
+                                '系统接管 $_phaseShort\n组网 $_meshSummary\n活动告警 ${summary?.activeCount ?? "未检查"}',
+                          ),
+                        );
+                        _toast('已复制脱敏诊断摘要');
+                      },
+                      child: const Text('复制脱敏摘要'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+        _diagnosticLogs(palette),
+        _section(
+          '诊断信息',
+          _card(
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _diagRow('状态', _phase, palette, mono: false),
+                _diagRow('平台', '${_status['platform'] ?? '未知'}', palette),
+                _diagRow('虚拟接口', '${_status['tun'] ?? '无'}', palette),
+                _diagRow(
+                  '本机虚拟 IP',
+                  '${_status['virtual_ipv4'] ?? '未分配'}',
+                  palette,
+                ),
+                _diagRow('活跃连接', '${_status['connections'] ?? 0}', palette),
+                _diagRow(
+                  '旁路',
+                  _status['tun_available'] == true ? '可用' : '不可用',
+                  palette,
+                  last: true,
+                  mono: false,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _diagnosticLogs(ZnetPalette palette) {
     final debugLogging = _status['debug_logging'] == true;
     final logText = _logLines.join('\n');
+    return _section(
+      '诊断日志',
+      _card(
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '开启详细诊断日志',
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                          color: palette.textPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        '实时记录路由自检/恢复、Fake-IP DNS 解析与 TCP 代理拨号详情（问题排查完可随时关闭）',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: palette.textSecondary,
+                        ),
+                      ),
+                      if (_logPath != null && _logPath!.isNotEmpty) ...[
+                        const SizedBox(height: 4),
+                        SelectableText(
+                          '日志文件：$_logPath',
+                          style: monoStyle(
+                            fontSize: 11,
+                            color: palette.textMuted,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 12),
+                ZnetSwitch(
+                  key: const Key('debug-logging-switch'),
+                  value: debugLogging,
+                  onChanged: _busy ? null : _setLogging,
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                OutlinedButton.icon(
+                  key: const Key('refresh-logs'),
+                  onPressed: _loadingLogs ? null : () => _refreshLogs(),
+                  icon: const Icon(Icons.refresh_rounded, size: 16),
+                  label: const Text('刷新日志'),
+                ),
+                OutlinedButton.icon(
+                  key: const Key('copy-logs'),
+                  onPressed: logText.isEmpty
+                      ? null
+                      : () async {
+                          if (!await _confirmChange(
+                                '复制日志原文？',
+                                '日志可能包含域名、IP、应用名或本机路径。请在分享前自行检查和脱敏。',
+                                '复制原文',
+                              ) ||
+                              !mounted) {
+                            return;
+                          }
+                          await Clipboard.setData(ClipboardData(text: logText));
+                          _toast('已复制诊断日志');
+                        },
+                  icon: const Icon(Icons.copy_rounded, size: 16),
+                  label: const Text('复制日志'),
+                ),
+                OutlinedButton.icon(
+                  key: const Key('clear-logs'),
+                  onPressed: _loadingLogs
+                      ? null
+                      : () => _refreshLogs(clear: true),
+                  icon: const Icon(Icons.delete_outline_rounded, size: 16),
+                  label: const Text('清空日志'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Container(
+              constraints: const BoxConstraints(minHeight: 110, maxHeight: 260),
+              width: double.infinity,
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: palette.surfaceHover,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: palette.border),
+              ),
+              child: SingleChildScrollView(
+                child: SelectableText(
+                  logText.isEmpty
+                      ? (debugLogging
+                            ? '诊断日志已开启，点击「刷新日志」查看最新记录...'
+                            : '诊断日志未开启。遇到网站打不开或连接异常时可打开上方开关排查。')
+                      : logText,
+                  key: const Key('diagnostic-log-view'),
+                  style: monoStyle(
+                    fontSize: 10.5,
+                    color: palette.textSecondary,
+                    height: 1.5,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _settings() {
+    final palette = ZnetColors.of(context);
     final json = _snapshot == null
         ? null
         : const JsonEncoder.withIndent('  ').convert(_snapshot);
@@ -765,337 +1111,244 @@ extension _SettingsPageExt on _DashboardState {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         if (!_mobile) ...[
-          ValueListenableBuilder<String?>(
-            valueListenable: DesktopUpgrade.notice,
-            builder: (_, notice, _) => notice == null
-                ? const SizedBox.shrink()
-                : Padding(
-                    padding: const EdgeInsets.only(bottom: 10),
-                    child: SelectableText(notice),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                for (final entry in const [
+                  '常规',
+                  '后台与更新',
+                  '配置同步',
+                  '隐私与数据',
+                ].asMap().entries)
+                  _metricsSegmentPill(
+                    key: Key('settings-tab-${entry.key}'),
+                    label: entry.value,
+                    selected: _settingsTab == entry.key,
+                    palette: palette,
+                    onTap: () {
+                      _updateState(() => _settingsTab = entry.key);
+                      if (entry.key == 3) unawaited(_refreshMetrics());
+                    },
                   ),
-          ),
-          _section('软件更新', _softwareUpdateCard()),
-          if (widget.onLoadAutoStart != null)
-            _section('开机启动', _autoStartCard(palette)),
-          _section(
-            '诊断日志',
-            _card(
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              '开启详细诊断日志',
-                              style: TextStyle(
-                                fontSize: 13.5,
-                                fontWeight: FontWeight.w600,
-                                color: palette.textPrimary,
-                              ),
-                            ),
-                            const SizedBox(height: 3),
-                            Text(
-                              '实时记录路由自检/恢复、Fake-IP DNS 解析与 TCP 代理拨号详情（问题排查完可随时关闭）',
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: palette.textSecondary,
-                              ),
-                            ),
-                            if (_logPath != null && _logPath!.isNotEmpty) ...[
-                              const SizedBox(height: 4),
-                              SelectableText(
-                                '日志文件：$_logPath',
-                                style: monoStyle(
-                                  fontSize: 11,
-                                  color: palette.textMuted,
-                                ),
-                              ),
-                            ],
-                          ],
-                        ),
-                      ),
-                      const SizedBox(width: 12),
-                      ZnetSwitch(
-                        key: const Key('debug-logging-switch'),
-                        value: debugLogging,
-                        onChanged: _busy ? null : _setLogging,
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: [
-                      OutlinedButton.icon(
-                        key: const Key('refresh-logs'),
-                        onPressed: _loadingLogs ? null : () => _refreshLogs(),
-                        icon: const Icon(Icons.refresh_rounded, size: 16),
-                        label: const Text('刷新日志'),
-                      ),
-                      OutlinedButton.icon(
-                        key: const Key('copy-logs'),
-                        onPressed: logText.isEmpty
-                            ? null
-                            : () async {
-                                await Clipboard.setData(
-                                  ClipboardData(text: logText),
-                                );
-                                _toast('已复制诊断日志');
-                              },
-                        icon: const Icon(Icons.copy_rounded, size: 16),
-                        label: const Text('复制日志'),
-                      ),
-                      OutlinedButton.icon(
-                        key: const Key('clear-logs'),
-                        onPressed: _loadingLogs
-                            ? null
-                            : () => _refreshLogs(clear: true),
-                        icon: const Icon(
-                          Icons.delete_outline_rounded,
-                          size: 16,
-                        ),
-                        label: const Text('清空日志'),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
-                  Container(
-                    constraints: const BoxConstraints(
-                      minHeight: 110,
-                      maxHeight: 260,
-                    ),
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: palette.surfaceHover,
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(color: palette.border),
-                    ),
-                    child: SingleChildScrollView(
-                      child: SelectableText(
-                        logText.isEmpty
-                            ? (debugLogging
-                                  ? '诊断日志已开启，点击「刷新日志」查看最新记录...'
-                                  : '诊断日志未开启。遇到网站打不开或连接异常时可打开上方开关排查。')
-                            : logText,
-                        key: const Key('diagnostic-log-view'),
-                        style: monoStyle(
-                          fontSize: 10.5,
-                          color: palette.textSecondary,
-                          height: 1.5,
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
+              ],
             ),
           ),
-          const SizedBox(height: 16),
-          _section(
-            '配置同步',
-            _card(
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: [
-                      if (_supportsDesktop('sync-v2'))
-                        FilledButton.icon(
-                          key: const Key('desktop-sync'),
-                          onPressed: _busy
-                              ? null
-                              : () async {
-                                  final client = _client;
-                                  await showDialog<bool>(
-                                    context: context,
-                                    barrierDismissible: false,
-                                    builder: (_) => DesktopSyncDialog(
-                                      local: client.desktopRequest,
-                                      pull: (catalog, peer) =>
-                                          pullDesktopBundle(
-                                            client,
-                                            catalog,
-                                            peer,
-                                          ),
-                                    ),
-                                  );
-                                  if (mounted) await _refresh(silent: true);
-                                },
-                          icon: const Icon(Icons.sync, size: 16),
-                          label: const Text('跨设备配置同步'),
-                        )
-                      else ...[
-                        FilledButton.icon(
-                          key: const Key('export-snapshot'),
-                          onPressed: _export,
-                          icon: const Icon(Icons.ios_share_rounded, size: 16),
-                          label: const Text('导出配置快照'),
-                        ),
-                        OutlinedButton.icon(
-                          key: const Key('import-snapshot'),
-                          onPressed: _showImport,
-                          icon: const Icon(Icons.download_rounded, size: 16),
-                          label: const Text('导入快照'),
-                        ),
-                      ],
-                      if (_supportsDesktop('retry-restore') &&
-                          _status['phase'] == 'restore-failed')
-                        FilledButton.icon(
-                          key: const Key('retry-restore'),
-                          onPressed: _busy
-                              ? null
-                              : () => _action(
-                                  () async => DaemonProtocol.object(
-                                    await _client.desktopRequest(
-                                      'retry-restore',
-                                    ),
-                                  ),
-                                  (_) => '已请求重试还原，等待后台复核',
-                                ),
-                          icon: const Icon(Icons.refresh, size: 16),
-                          label: const Text('重试还原本机网络'),
-                        ),
-                      if (widget.launcher != null &&
-                          !_mobile &&
-                          !widget.launcher!.isCustomEndpoint)
-                        TextButton.icon(
-                          onPressed: () async {
-                            await Clipboard.setData(
-                              const ClipboardData(
-                                text:
-                                    'https://github.com/zhzh-zodiac/z-net/releases/latest',
-                              ),
-                            );
-                            if (mounted) _toast('已复制官方完整安装包下载页地址');
-                          },
-                          icon: const Icon(Icons.link, size: 16),
-                          label: const Text('复制官方安装包链接'),
-                        ),
-                      if (widget.onInstallService != null)
-                        OutlinedButton.icon(
-                          key: const Key('install-windows-service'),
-                          onPressed:
-                              _busy || _serviceDisabled || _systemUpdating
-                              ? null
-                              : () => _installService(repair: true),
-                          icon: const Icon(Icons.security_rounded, size: 16),
-                          label: Text(
-                            _installingService
-                                ? '正在安装并核验…'
-                                : widget.launcher?.maintenanceRegistered == true
-                                ? '修复后台（需授权）'
-                                : _serviceStopped || _helperOutdated
-                                ? '更新后台服务'
-                                : _serviceRegistered
-                                ? '修复后台'
-                                : '安装后台服务',
-                          ),
-                        ),
-                      if (!_demo &&
-                          !_serviceStopped &&
-                          widget.launcher?.maintenanceRegistered == true &&
-                          !_serviceDisabled)
-                        OutlinedButton.icon(
-                          key: const Key('restart-background-service'),
-                          onPressed: _busy || _systemUpdating
-                              ? null
-                              : () => _installService(restart: true),
-                          icon: const Icon(Icons.restart_alt, size: 15),
-                          label: const Text('重启后台'),
-                        ),
-                      if (_serviceStopped && !_serviceDisabled)
-                        OutlinedButton.icon(
-                          key: const Key('start-background-service'),
-                          onPressed: _busy
-                              ? null
-                              : () => _installService(startOnly: true),
-                          icon: const Icon(Icons.play_arrow_rounded, size: 16),
-                          label: const Text('启动后台'),
-                        ),
-                      if (widget.onStopService != null && !_serviceStopped)
-                        OutlinedButton.icon(
-                          key: const Key('stop-background-service'),
-                          onPressed: _busy ? null : _stopService,
-                          icon: const Icon(
-                            Icons.stop_circle_outlined,
-                            size: 16,
-                          ),
-                          label: const Text('停止后台服务'),
-                        ),
-                      if (widget.onUninstallService != null)
-                        OutlinedButton.icon(
-                          key: const Key('uninstall-background-service'),
-                          onPressed: _busy || _systemUpdating
-                              ? null
-                              : _uninstallService,
-                          icon: const Icon(Icons.delete_outline, size: 16),
-                          label: const Text('卸载后台服务'),
-                        ),
+          const SizedBox(height: 18),
+          if (_settingsTab == 1) ...[
+            Text(
+              '客户端 $_appVersion · 后台 ${_status['version'] ?? "未连接"}',
+              style: TextStyle(color: palette.textSecondary),
+            ),
+            const SizedBox(height: 10),
+            ValueListenableBuilder<String?>(
+              valueListenable: DesktopUpgrade.notice,
+              builder: (_, notice, _) => notice == null
+                  ? const SizedBox.shrink()
+                  : Padding(
+                      padding: const EdgeInsets.only(bottom: 10),
+                      child: SelectableText(notice),
+                    ),
+            ),
+            _section('软件更新', _softwareUpdateCard()),
+
+            _section(
+              '后台服务',
+              _card(
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    if (widget.launcher != null &&
+                        !_mobile &&
+                        !widget.launcher!.isCustomEndpoint)
+                      TextButton.icon(
+                        onPressed: () async {
+                          await Clipboard.setData(
+                            const ClipboardData(
+                              text:
+                                  'https://github.com/zhzh-zodiac/z-net/releases/latest',
+                            ),
+                          );
+                          if (mounted) _toast('已复制官方完整安装包下载页地址');
+                        },
+                        icon: const Icon(Icons.link, size: 16),
+                        label: const Text('复制官方安装包链接'),
+                      ),
+                    if (widget.onInstallService != null)
                       OutlinedButton.icon(
-                        key: const Key('reset-network-button'),
+                        key: const Key('install-windows-service'),
+                        onPressed: _busy || _serviceDisabled || _systemUpdating
+                            ? null
+                            : () => _installService(repair: true),
+                        icon: const Icon(Icons.security_rounded, size: 16),
+                        label: Text(
+                          _installingService
+                              ? '正在安装并核验…'
+                              : widget.launcher?.maintenanceRegistered == true
+                              ? '修复后台（需授权）'
+                              : _serviceStopped || _helperOutdated
+                              ? '更新后台服务'
+                              : _serviceRegistered
+                              ? '修复后台'
+                              : '安装后台服务',
+                        ),
+                      ),
+                    if (!_demo &&
+                        !_serviceStopped &&
+                        widget.launcher?.maintenanceRegistered == true &&
+                        !_serviceDisabled)
+                      OutlinedButton.icon(
+                        key: const Key('restart-background-service'),
                         onPressed: _busy || _systemUpdating
                             ? null
-                            : _confirmResetNetwork,
-                        style: OutlinedButton.styleFrom(
-                          foregroundColor: palette.amber,
-                          side: BorderSide(
-                            color: palette.amber.withValues(alpha: 0.55),
-                          ),
-                        ),
-                        icon: const Icon(
-                          Icons.settings_backup_restore_rounded,
-                          size: 16,
-                        ),
-                        label: const Text('还原网络配置'),
+                            : () => _installService(restart: true),
+                        icon: const Icon(Icons.restart_alt, size: 15),
+                        label: const Text('重启后台'),
                       ),
-                      if (json != null)
-                        OutlinedButton.icon(
-                          key: const Key('copy-snapshot'),
-                          onPressed: () async {
-                            await Clipboard.setData(ClipboardData(text: json));
-                            _toast('已复制快照 JSON');
-                          },
-                          icon: const Icon(Icons.copy_rounded, size: 16),
-                          label: const Text('复制 JSON'),
-                        ),
-                    ],
-                  ),
-                  if (json != null) ...[
-                    const SizedBox(height: 12),
-                    Container(
-                      constraints: const BoxConstraints(maxHeight: 250),
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        color: palette.surfaceHover,
-                        borderRadius: BorderRadius.circular(10),
-                        border: Border.all(color: palette.border),
+                    if (_serviceStopped && !_serviceDisabled)
+                      OutlinedButton.icon(
+                        key: const Key('start-background-service'),
+                        onPressed: _busy
+                            ? null
+                            : () => _installService(startOnly: true),
+                        icon: const Icon(Icons.play_arrow_rounded, size: 16),
+                        label: const Text('启动后台'),
                       ),
-                      child: SingleChildScrollView(
-                        child: SelectableText(
-                          json,
-                          key: const Key('snapshot-json'),
-                          style: monoStyle(
-                            fontSize: 10.5,
-                            color: palette.textSecondary,
-                            height: 1.5,
-                          ),
+                    if (widget.onStopService != null && !_serviceStopped)
+                      OutlinedButton.icon(
+                        key: const Key('stop-background-service'),
+                        onPressed: _busy ? null : _stopService,
+                        icon: const Icon(Icons.stop_circle_outlined, size: 16),
+                        label: const Text('停止后台服务'),
+                      ),
+                    if (widget.onUninstallService != null)
+                      OutlinedButton.icon(
+                        key: const Key('uninstall-background-service'),
+                        onPressed: _busy || _systemUpdating
+                            ? null
+                            : _uninstallService,
+                        icon: const Icon(Icons.delete_outline, size: 16),
+                        label: const Text('卸载后台服务'),
+                      ),
+                    OutlinedButton.icon(
+                      key: const Key('reset-network-button'),
+                      onPressed: _busy || _systemUpdating
+                          ? null
+                          : _confirmResetNetwork,
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: palette.amber,
+                        side: BorderSide(
+                          color: palette.amber.withValues(alpha: 0.55),
                         ),
                       ),
+                      icon: const Icon(
+                        Icons.settings_backup_restore_rounded,
+                        size: 16,
+                      ),
+                      label: const Text('还原网络配置'),
                     ),
                   ],
-                ],
+                ),
               ),
             ),
-          ),
+          ],
+          if (_settingsTab == 0)
+            if (widget.onLoadAutoStart != null)
+              _section('开机启动', _autoStartCard(palette)),
+
+          if (_settingsTab == 2)
+            _section(
+              '配置同步',
+              _card(
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        if (_supportsDesktop('sync-v2'))
+                          FilledButton.icon(
+                            key: const Key('desktop-sync'),
+                            onPressed: _busy
+                                ? null
+                                : () async {
+                                    final client = _client;
+                                    await showDialog<bool>(
+                                      context: context,
+                                      barrierDismissible: false,
+                                      builder: (_) => DesktopSyncDialog(
+                                        local: client.desktopRequest,
+                                        pull: (catalog, peer) =>
+                                            pullDesktopBundle(
+                                              client,
+                                              catalog,
+                                              peer,
+                                            ),
+                                      ),
+                                    );
+                                    if (mounted) await _refresh(silent: true);
+                                  },
+                            icon: const Icon(Icons.sync, size: 16),
+                            label: const Text('跨设备配置同步'),
+                          )
+                        else ...[
+                          FilledButton.icon(
+                            key: const Key('export-snapshot'),
+                            onPressed: _export,
+                            icon: const Icon(Icons.ios_share_rounded, size: 16),
+                            label: const Text('导出配置快照'),
+                          ),
+                          OutlinedButton.icon(
+                            key: const Key('import-snapshot'),
+                            onPressed: _showImport,
+                            icon: const Icon(Icons.download_rounded, size: 16),
+                            label: const Text('导入快照'),
+                          ),
+                        ],
+                        if (json != null)
+                          OutlinedButton.icon(
+                            key: const Key('copy-snapshot'),
+                            onPressed: () async {
+                              await Clipboard.setData(
+                                ClipboardData(text: json),
+                              );
+                              _toast('已复制快照 JSON');
+                            },
+                            icon: const Icon(Icons.copy_rounded, size: 16),
+                            label: const Text('复制 JSON'),
+                          ),
+                      ],
+                    ),
+                    if (json != null) ...[
+                      const SizedBox(height: 12),
+                      Container(
+                        constraints: const BoxConstraints(maxHeight: 250),
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: palette.surfaceHover,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: palette.border),
+                        ),
+                        child: SingleChildScrollView(
+                          child: SelectableText(
+                            json,
+                            key: const Key('snapshot-json'),
+                            style: monoStyle(
+                              fontSize: 10.5,
+                              color: palette.textSecondary,
+                              height: 1.5,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
         ] else if (_tunnel case final tunnel?)
           _section(
             '隧道配置',
@@ -1121,105 +1374,80 @@ extension _SettingsPageExt on _DashboardState {
               ),
             ),
           ),
-        _section(
-          '外观与模式',
-          _card(
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Text(
-                  '主题模式',
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: palette.textPrimary,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                Row(
-                  children: [
-                    _themeSegment(ThemeMode.system, '跟随系统'),
-                    const SizedBox(width: 6),
-                    _themeSegment(ThemeMode.light, '浅色'),
-                    const SizedBox(width: 6),
-                    _themeSegment(ThemeMode.dark, '深色'),
-                  ],
-                ),
-                Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 12),
-                  child: Container(height: 1, color: palette.border),
-                ),
-                Row(
-                  children: [
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text(
-                            '演示模式',
-                            style: TextStyle(
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w600,
-                              color: palette.textPrimary,
-                            ),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            '使用本地示例数据体验界面',
-                            style: TextStyle(
-                              fontSize: 10.5,
-                              color: palette.textMuted,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    ZnetSwitch(
-                      key: const Key('demo-switch'),
-                      value: _demo,
-                      onChanged:
-                          widget.demoClient == null ||
-                              _busy ||
-                              _installingUpdate
-                          ? null
-                          : _switchDemo,
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-        ),
-        if (!_mobile) ...[
-          _metricsSettingsSection(palette),
+
+        if (_mobile || _settingsTab == 0)
           _section(
-            '诊断信息',
+            '外观与模式',
             _card(
               Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  _diagRow('状态', _phase, palette, mono: false),
-                  _diagRow('平台', '${_status['platform'] ?? '未知'}', palette),
-                  _diagRow('虚拟接口', '${_status['tun'] ?? '无'}', palette),
-                  _diagRow(
-                    '本机虚拟 IP',
-                    '${_status['virtual_ipv4'] ?? '未分配'}',
-                    palette,
+                  Text(
+                    '主题模式',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: palette.textPrimary,
+                    ),
                   ),
-                  _diagRow('活跃连接', '${_status['connections'] ?? 0}', palette),
-                  _diagRow(
-                    '旁路',
-                    _status['tun_available'] == true ? '可用' : '不可用',
-                    palette,
-                    last: true,
-                    mono: false,
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      _themeSegment(ThemeMode.system, '跟随系统'),
+                      const SizedBox(width: 6),
+                      _themeSegment(ThemeMode.light, '浅色'),
+                      const SizedBox(width: 6),
+                      _themeSegment(ThemeMode.dark, '深色'),
+                    ],
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 12),
+                    child: Container(height: 1, color: palette.border),
+                  ),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              '演示模式',
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                                color: palette.textPrimary,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              '使用本地示例数据体验界面',
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                color: palette.textMuted,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      ZnetSwitch(
+                        key: const Key('demo-switch'),
+                        value: _demo,
+                        onChanged:
+                            widget.demoClient == null ||
+                                _busy ||
+                                _installingUpdate
+                            ? null
+                            : _switchDemo,
+                      ),
+                    ],
                   ),
                 ],
               ),
             ),
           ),
-        ],
+
+        if (!_mobile && _settingsTab == 3) _metricsSettingsSection(palette),
       ],
     );
   }

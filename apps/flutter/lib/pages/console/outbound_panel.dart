@@ -14,11 +14,17 @@ class OutboundPanel extends StatefulWidget {
     this.paused = false,
     this.peerNames = const {},
     this.readOnly = false,
+    this.unavailable,
+    this.stale = false,
     required this.currentExit,
     required this.rows,
     required this.latency,
     required this.subscriptions,
     required this.scenes,
+    this.sharedExits = const [],
+    this.onOpenSharing,
+    this.onOpenScene,
+    this.onOpenGroup,
     required this.outboundMetrics,
     required this.busy,
     required this.targetTitle,
@@ -32,11 +38,16 @@ class OutboundPanel extends StatefulWidget {
   });
 
   final bool readOnly;
+  final bool Function(String)? unavailable;
+  final bool stale;
   final String? currentExit;
   final List<Map<String, dynamic>> rows;
   final LatencyController latency;
   final List<Map<String, dynamic>> subscriptions;
   final List<Map<String, dynamic>> scenes;
+  final List<Map<String, dynamic>> sharedExits;
+  final VoidCallback? onOpenSharing;
+  final ValueChanged<String>? onOpenScene, onOpenGroup;
   final Map<String, Map<String, dynamic>> outboundMetrics;
   final bool busy;
   final String Function(String) targetTitle;
@@ -182,10 +193,6 @@ class _OutboundPanelState extends State<OutboundPanel> {
         );
       }
     }
-    if ((_search.text.isNotEmpty || _source != '全部来源' || _activeOnly) &&
-        routes.length <= 8) {
-      clearFilters();
-    }
   }
 
   @override
@@ -316,6 +323,13 @@ class _OutboundPanelState extends State<OutboundPanel> {
   }
 
   Widget delay(_Route r, double width, {bool dock = false}) {
+    if (widget.stale) return label('—');
+    if (widget.unavailable?.call(r.name) == true) {
+      return Tooltip(
+        message: r.endpoint,
+        child: label('不可用', color: p.amber),
+      );
+    }
     if (r.type == 'direct-interface' || r.data['legacy_interface'] != null) {
       final error =
           r.data['binding_error'] != null || r.data['legacy_interface'] != null;
@@ -358,7 +372,7 @@ class _OutboundPanelState extends State<OutboundPanel> {
   }
 
   Widget dock(_Route? r, double w) => Container(
-    height: 46,
+    constraints: const BoxConstraints(minHeight: 54),
     color: widget.paused ? p.surfaceHover : p.accentSoft,
     padding: const EdgeInsets.symmetric(horizontal: 10),
     child: Row(
@@ -375,7 +389,11 @@ class _OutboundPanelState extends State<OutboundPanel> {
                 ? ''
                 : r!.directEndpoint,
             child: label(
-              '${widget.paused ? '已配置默认' : '当前默认'}：${current.isEmpty ? '未设置' : widget.targetTitle(current)}',
+              '${widget.stale
+                  ? '上次配置'
+                  : widget.paused
+                  ? '已配置默认'
+                  : '当前默认'}：${current.isEmpty ? '未设置' : widget.targetTitle(current)}',
               strong: true,
             ),
           ),
@@ -383,9 +401,16 @@ class _OutboundPanelState extends State<OutboundPanel> {
         if (r != null) ...[
           if (w >= 480)
             microTag(p, r.sub == null ? r.tag : 'SUB', p.textSecondary),
-          if (widget.paused) ...[
+          if (widget.paused || widget.stale) ...[
             if (w >= 320)
-              label(w >= 520 ? '系统接管已暂停（直连）' : '已暂停', color: p.amber),
+              label(
+                widget.stale
+                    ? '状态未知'
+                    : w >= 520
+                    ? '系统接管已暂停（直连）'
+                    : '已暂停',
+                color: p.amber,
+              ),
           ] else ...[
             if (w >= 445) rate(r, dock: true),
           ],
@@ -460,9 +485,124 @@ class _OutboundPanelState extends State<OutboundPanel> {
     ),
   );
 
+  List<({String title, VoidCallback? open})> references(_Route r) {
+    bool uses(_Data row) =>
+        row['outbound'] == r.name ||
+        (r.sub != null &&
+            targetSubscriptionId('${row['outbound']}') == r.sub!['id']);
+    return [
+      if (selected(r)) (title: '默认出口', open: null),
+      for (final s in widget.scenes.where(uses))
+        (
+          title: '${s['name']}',
+          open: s['groupId'] != null && widget.onOpenGroup != null
+              ? () => widget.onOpenGroup!('${s['groupId']}')
+              : s['id'] != null && widget.onOpenScene != null
+              ? () => widget.onOpenScene!('${s['id']}')
+              : null,
+        ),
+      // Disabled entries are still references according to daemon validation.
+      for (final exit in widget.sharedExits.where(uses))
+        (
+          title: '共享出口「${exit['name'] ?? exit['id']}」',
+          open: widget.onOpenSharing,
+        ),
+    ];
+  }
+
+  void details(_Route r) {
+    if (r.sub != null && !disabled) {
+      widget.onManage(r.sub!, current);
+      return;
+    }
+    final used = references(r);
+    showGeneralDialog<void>(
+      context: context,
+      barrierDismissible: true,
+      barrierLabel: '关闭线路详情',
+      pageBuilder: (dialog, _, _) => Align(
+        alignment: Alignment.centerRight,
+        child: Material(
+          color: Theme.of(dialog).colorScheme.surface,
+          child: SizedBox(
+            width: 430,
+            child: SafeArea(
+              child: ListView(
+                padding: const EdgeInsets.all(22),
+                children: [
+                  Row(
+                    children: [
+                      const Expanded(
+                        child: Text(
+                          '线路详情',
+                          style: TextStyle(
+                            fontWeight: FontWeight.w600,
+                            fontSize: 18,
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        onPressed: () => Navigator.pop(dialog),
+                        icon: const Icon(Icons.close),
+                        tooltip: '关闭详情',
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 18),
+                  SelectableText(
+                    r.title,
+                    style: const TextStyle(
+                      fontSize: 18,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Text('${r.source} · ${r.tag}'),
+                  const SizedBox(height: 12),
+                  SelectableText(
+                    r.subtitle ?? (r.endpoint.isEmpty ? '—' : r.endpoint),
+                  ),
+                  const SizedBox(height: 20),
+                  if (used.isNotEmpty) ...[
+                    const Text(
+                      '使用位置',
+                      style: TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                    for (final ref in used)
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        dense: true,
+                        title: Text(ref.title),
+                        trailing: ref.open == null
+                            ? null
+                            : const Icon(Icons.chevron_right_rounded),
+                        onTap: ref.open == null
+                            ? null
+                            : () {
+                                Navigator.pop(dialog);
+                                if (mounted) ref.open!();
+                              },
+                      ),
+                  ],
+                  if (r.type == 'urltest')
+                    Text(
+                      '上次组测最快 · ${widget.latency[r.name]?.fastest ?? '尚未测速'}',
+                    ),
+                  if (widget.unavailable?.call(r.name) == true)
+                    const Text('线路不可用，请检查组网或绑定网卡。'),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget menu(_Route r) {
     final sub = r.sub;
     final id = sub?['id'];
+    final used = references(r);
     return SizedBox(
       width: 28,
       height: 28,
@@ -515,7 +655,13 @@ class _OutboundPanelState extends State<OutboundPanel> {
               PopupMenuItem(
                 key: Key('delete-outbound-${r.name}'),
                 value: 'delete',
-                child: label('删除线路'),
+                enabled: used.isEmpty,
+                child: used.isEmpty
+                    ? label('删除线路')
+                    : Text(
+                        '被 ${used.first.title} 使用，无法删除',
+                        style: const TextStyle(fontSize: 12),
+                      ),
               ),
           ],
         ],
@@ -564,6 +710,7 @@ class _OutboundPanelState extends State<OutboundPanel> {
   Widget line(_Route r, double w, {bool nested = false}) {
     final sub = r.sub;
     final chosen = selected(r);
+    final invalid = widget.unavailable?.call(r.name) == true;
     final name = r.name;
     final fastest = widget.latency[name]?.fastest;
     final endpoint = r.type == 'urltest'
@@ -588,17 +735,37 @@ class _OutboundPanelState extends State<OutboundPanel> {
       ),
       child: InkWell(
         key: chosen ? _anchor : Key('exit-$name'),
-        onTap: disabled || chosen ? null : () => widget.onSetDefault(name),
+        onTap: widget.readOnly ? null : () => details(r),
         child: Padding(
           padding: EdgeInsets.only(left: indent, right: 6),
           child: Column(
             children: [
-              SizedBox(
-                height: 36,
+              ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 55),
                 child: Row(
                   children: [
-                    if (w >= 240) ...[
-                      _radioCircle(chosen, p),
+                    if (w >= 360) ...[
+                      Container(
+                        height: 32,
+                        width: 32,
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: p.accentSoft,
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Icon(
+                          switch (r.type) {
+                            'peer-exit' => Icons.hub_outlined,
+                            'urltest' => Icons.bolt_outlined,
+                            'subscription' => Icons.layers_outlined,
+                            'direct-interface' => Icons.settings_ethernet,
+                            'direct' => Icons.public,
+                            _ => Icons.route_outlined,
+                          },
+                          size: 17,
+                          color: p.accent,
+                        ),
+                      ),
                       const SizedBox(width: 8),
                     ],
                     Expanded(
@@ -613,7 +780,7 @@ class _OutboundPanelState extends State<OutboundPanel> {
                                 color: chosen ? p.accent : p.textPrimary,
                               ),
                             ),
-                            if (w >= (sub == null ? 355 : 435)) ...[
+                            if (w >= (sub == null ? 600 : 650)) ...[
                               const SizedBox(width: 6),
                               microTag(
                                 p,
@@ -625,15 +792,16 @@ class _OutboundPanelState extends State<OutboundPanel> {
                         ),
                       ),
                     ),
-                    if (sub == null && w >= 565)
+                    if (sub == null && w >= 695)
                       Expanded(
                         child: Tooltip(
                           message: endpoint,
                           child: label(endpoint, mono: true),
                         ),
                       ),
-                    if (w >= (sub == null ? 455 : 525)) rate(r),
-                    if (w >= 170 || widget.readOnly) delay(r, w),
+                    if (!widget.stale && w >= (sub == null ? 610 : 680))
+                      rate(r),
+                    if (w >= 375 || widget.readOnly) delay(r, w),
                     if (!widget.readOnly) ...[
                       if (sub != null)
                         action(
@@ -644,6 +812,46 @@ class _OutboundPanelState extends State<OutboundPanel> {
                               ? null
                               : () => widget.onPickNode(sub, current),
                           width: w >= 245 ? 54 : 26,
+                        ),
+                      if (w >= 270)
+                        action(
+                          'set-default-$name',
+                          '${r.title} · 设为默认出口',
+                          label(
+                            chosen
+                                ? (widget.stale
+                                      ? '上次配置'
+                                      : invalid
+                                      ? '默认不可用'
+                                      : widget.paused
+                                      ? '已配置'
+                                      : '✓ 默认出口')
+                                : invalid
+                                ? '不可用'
+                                : '设为默认',
+                            color: invalid
+                                ? p.amber
+                                : disabled
+                                ? p.textMuted
+                                : p.accent,
+                            strong: true,
+                          ),
+                          disabled || chosen || invalid
+                              ? null
+                              : () => widget.onSetDefault(name),
+                          width: 88,
+                        )
+                      else
+                        IconButton(
+                          key: Key('set-default-$name'),
+                          tooltip: '设为默认出口',
+                          onPressed: disabled || chosen || invalid
+                              ? null
+                              : () => widget.onSetDefault(name),
+                          icon: Icon(
+                            chosen ? Icons.check_circle : Icons.swap_horiz,
+                            size: 16,
+                          ),
                         ),
                       menu(r),
                     ],
@@ -779,7 +987,9 @@ class _OutboundPanelState extends State<OutboundPanel> {
                   ]),
                   iconOnly: true,
                   label: '测试该设备的全部线路',
-                  enabled: !disabled,
+                  enabled:
+                      !disabled &&
+                      !all.any((r) => widget.unavailable?.call(r.name) == true),
                 ),
         ),
       );
@@ -805,7 +1015,8 @@ class _OutboundPanelState extends State<OutboundPanel> {
         final w = constraints.maxWidth;
         final children = <Widget>[
           if (!widget.readOnly) dock(target, w),
-          if (all.length > 8) filters(all.where(active).length, w),
+          if (!widget.readOnly || all.length > 8)
+            filters(all.where(active).length, w),
         ];
         for (final source in sources) {
           final rows = visible.where((r) => r.source == source).toList();
@@ -861,30 +1072,4 @@ class _OutboundPanelState extends State<OutboundPanel> {
       },
     );
   }
-
-  Widget _radioCircle(bool selected, ZnetPalette palette) => AnimatedContainer(
-    duration: const Duration(milliseconds: 160),
-    width: 16,
-    height: 16,
-    decoration: BoxDecoration(
-      shape: BoxShape.circle,
-      color: selected ? palette.accent : Colors.transparent,
-      border: Border.all(
-        color: selected ? palette.accent : palette.borderStrong,
-        width: 1.5,
-      ),
-    ),
-    child: selected
-        ? Center(
-            child: Container(
-              width: 5,
-              height: 5,
-              decoration: const BoxDecoration(
-                shape: BoxShape.circle,
-                color: Colors.white,
-              ),
-            ),
-          )
-        : null,
-  );
 }

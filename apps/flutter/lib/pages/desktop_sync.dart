@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 
 import '../daemon_client.dart';
 import '../remote_credentials.dart';
+import '../device_snapshot.dart';
 
 typedef SyncMap = Map<String, dynamic>;
 typedef DesktopCommand = Future<Object?> Function(String, Map<String, Object?>);
@@ -18,18 +19,15 @@ Future<SyncMap> pullDesktopBundle(
   SyncMap peer,
 ) async {
   final vip = peer['vip'] as String;
-  final identity = jsonEncode([catalog['network'], peer['peer_id'], vip]);
+  final id = credentialPeerId(peer);
+  if (id == null) throw const DaemonException('无法完整识别设备 ID，请改用文件同步');
+  final identity = jsonEncode([catalog['network'], id, vip]);
   final credentials = RemoteCredentials();
   RemoteDaemonClient? remote;
   try {
     final key = await credentials.read(identity);
     if (key == null) {
       throw const DaemonException('没有该设备已保存的远控授权，请改用文件同步');
-    }
-    final discovery = await local.discoverPeerExits(vip);
-    final port = discovery['remote_control_port'];
-    if (port is! int || discovery['peer'] != vip) {
-      throw const DaemonException('对端未开放远控，请改用文件同步');
     }
     Future<void> check() async {
       final current = DaemonProtocol.object(
@@ -39,11 +37,17 @@ Future<SyncMap> pullDesktopBundle(
           current['network'] != catalog['network'] ||
           !_objects(
             current['peers'],
-          ).any((p) => p['vip'] == vip && p['peer_id'] == peer['peer_id'])) {
+          ).any((p) => p['vip'] == vip && credentialPeerId(p) == id)) {
         throw const DaemonException('组网或设备已变化，请刷新后重新选择');
       }
     }
 
+    await check();
+    final discovery = await local.discoverPeerExits(vip);
+    final port = discovery['remote_control_port'];
+    if (port is! int || discovery['peer'] != vip) {
+      throw const DaemonException('对端未开放远控，请改用文件同步');
+    }
     await check();
     remote = RemoteDaemonClient(
       local: local,
@@ -332,9 +336,13 @@ class _SyncState extends State<DesktopSyncDialog> {
               ? null
               : () => _run(() async {
                   if (grant) {
+                    final id = credentialPeerId(chosen);
+                    if (id is! int || id != chosen['peer_id']) {
+                      throw const DaemonException('当前授权协议无法无损传递此节点 ID，请改用文件同步');
+                    }
                     _catalog['grant'] = await _call('sync-grant', {
                       'peer': _peer,
-                      'peer_id': chosen['peer_id'],
+                      'peer_id': id,
                       'session': _catalog['session'],
                       'selection': _selected.toList(),
                       'confirmed': _out,

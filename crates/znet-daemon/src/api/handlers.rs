@@ -78,6 +78,9 @@ pub(super) fn speedtest_target<'a>(
     if local == Some(vip) {
         return Err("不能对本机执行测速");
     }
+    if status.peers.iter().filter(|p| p.vip == Some(vip)).count() > 1 {
+        return Err("多台设备使用相同虚拟 IP，无法确认测速目标");
+    }
     Ok((vip, peer))
 }
 
@@ -120,8 +123,15 @@ pub(super) async fn handle_speedtest(state: &DaemonState, request: &Request) -> 
     let Some(transport) = state.overlay_transport() else {
         return Response::err("组网传输尚未就绪，无法测速");
     };
+    if !status.overlay_snapshot_fresh {
+        return Response::err("组网设备信息已过期，请刷新");
+    }
     let topology_snapshot = peer.map_or_else(TopologySnapshot::default, |peer| TopologySnapshot {
-        route_cost: Some(peer.cost.as_str().to_owned()),
+        route_cost: match peer.mesh_route {
+            znet_overlay::MeshRoute::Direct => Some("p2p".into()),
+            znet_overlay::MeshRoute::Relay(_) => Some("relay".into()),
+            znet_overlay::MeshRoute::Unknown => None,
+        },
         next_hop: peer
             .next_hop_hostname
             .clone()
@@ -143,6 +153,12 @@ pub(super) async fn handle_speedtest(state: &DaemonState, request: &Request) -> 
     .await
     {
         Ok(mut report) => {
+            if status.mesh_session != state.status().mesh_session
+                || !state.remote_snapshot_valid()
+                || peer.is_some_and(|p| state.unique_sync_peer(target_vip) != Some(p.peer_id))
+            {
+                return Response::err("测速期间组网设备已变化，请刷新");
+            }
             report.topology_snapshot = topology_snapshot;
             to_response(serde_json::to_value(SpeedtestResponse {
                 target_vip,

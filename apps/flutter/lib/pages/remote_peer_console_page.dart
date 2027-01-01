@@ -33,12 +33,13 @@ class _RemoteConsoleState extends State<RemotePeerConsolePage> {
           : Platform.isIOS || Platform.isAndroid
           ? MobileCredentialStore()
           : RemoteCredentials());
-  late final vip = '${widget.peer['vip']}';
-  late final identity = jsonEncode([
-    widget.network,
-    widget.peer['peer_id'],
-    vip,
-  ]);
+  late final vip = deviceIp(widget.peer['vip']);
+  late final credentialId =
+      widget.local is MobileDaemonAdapter ||
+          credentials is MobileCredentialStore
+      ? widget.peer['peer_id']
+      : credentialPeerId(widget.peer);
+  late final identity = jsonEncode([widget.network, credentialId, vip]);
   final diagnosticSession = ValueNotifier(0);
   RemoteDaemonClient? client;
   LatencyController? latency;
@@ -127,7 +128,7 @@ class _RemoteConsoleState extends State<RemotePeerConsolePage> {
     String? saved;
     String? warning;
     try {
-      saved = await credentials.read(identity);
+      if (credentialId != null) saved = await credentials.read(identity);
     } catch (_) {
       warning = '无法读取已保存密钥，可使用会话密钥';
     }
@@ -161,30 +162,32 @@ class _RemoteConsoleState extends State<RemotePeerConsolePage> {
                   decoration: const InputDecoration(labelText: '64 位十六进制密钥'),
                   onChanged: (v) => token = v.trim(),
                 ),
-                CheckboxListTile(
-                  value: remember,
-                  title: const Text('记住此节点密钥'),
-                  onChanged: (v) => refresh(() => remember = v == true),
-                ),
-                TextButton(
-                  onPressed: () async {
-                    try {
-                      await credentials.clear(identity);
-                      if (ctx.mounted) {
-                        refresh(() {
-                          saved = null;
-                          remember = false;
-                          token = '';
-                          revision++;
-                          warning = '已清除';
-                        });
+                if (credentialId != null)
+                  CheckboxListTile(
+                    value: remember,
+                    title: const Text('记住此节点密钥'),
+                    onChanged: (v) => refresh(() => remember = v == true),
+                  ),
+                if (credentialId != null)
+                  TextButton(
+                    onPressed: () async {
+                      try {
+                        await credentials.clear(identity);
+                        if (ctx.mounted) {
+                          refresh(() {
+                            saved = null;
+                            remember = false;
+                            token = '';
+                            revision++;
+                            warning = '已清除';
+                          });
+                        }
+                      } catch (_) {
+                        if (ctx.mounted) refresh(() => warning = '清除失败');
                       }
-                    } catch (_) {
-                      if (ctx.mounted) refresh(() => warning = '清除失败');
-                    }
-                  },
-                  child: const Text('清除已保存密钥'),
-                ),
+                    },
+                    child: const Text('清除已保存密钥'),
+                  ),
                 if (warning != null) Text(warning!),
               ],
             ),
@@ -236,7 +239,9 @@ class _RemoteConsoleState extends State<RemotePeerConsolePage> {
       authenticated = true;
       try {
         if (!remember && saved != null) await credentials.clear(identity);
-        await credentials.save(identity, token, remember: remember);
+        if (credentialId != null) {
+          await credentials.save(identity, token, remember: remember);
+        }
       } catch (_) {
         error = credentials is MobileCredentialStore
             ? '无法保存到系统安全存储'
@@ -609,15 +614,28 @@ class _RemoteConsoleState extends State<RemotePeerConsolePage> {
                 ].asMap().entries)
                   Padding(
                     padding: const EdgeInsets.all(4),
-                    child: ChoiceChip(
-                      label: Text(entry.value),
+                    child: Semantics(
                       selected: tab == entry.key,
-                      onSelected: (_) {
-                        if (tab != entry.key) {
-                          setState(() => tab = entry.key);
-                          _run();
-                        }
-                      },
+                      child: TextButton(
+                        style: TextButton.styleFrom(
+                          foregroundColor: tab == entry.key
+                              ? ZnetColors.of(context).accent
+                              : ZnetColors.of(context).textSecondary,
+                          backgroundColor: tab == entry.key
+                              ? ZnetColors.of(context).accentSoft
+                              : null,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                        ),
+                        onPressed: () {
+                          if (tab != entry.key) {
+                            setState(() => tab = entry.key);
+                            _run();
+                          }
+                        },
+                        child: Text(entry.value),
+                      ),
                     ),
                   ),
               ],

@@ -81,8 +81,10 @@ void main() {
     addTearDown(tester.view.resetDevicePixelRatio);
   }
 
-  Future<void> page(WidgetTester tester, String title) async {
-    await tester.tap(find.text(title).first);
+  Future<void> page(WidgetTester tester, String key) async {
+    final destination = find.byKey(Key(key));
+    await tester.ensureVisible(destination);
+    await tester.tap(destination);
     await tester.pumpAndSettle();
   }
 
@@ -93,25 +95,31 @@ void main() {
     final client = _ProtectionClient();
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
-    await page(tester, '组网与设备');
+    await page(tester, 'nav-mesh');
+    await page(tester, 'mesh-advanced');
 
     final toggle = find.byKey(const Key('sym-hole-punching-protection'));
     final relayHint = find.textContaining('已启用防扫描保护');
     expect(tester.widget<ZnetSwitch>(toggle).value, isTrue);
     expect(find.text('本机 NAT 类型 · 完全锥形 NAT'), findsOneWidget);
+    await page(tester, 'mesh-devices');
     expect(find.text('对端 NAT 类型 · 对称 NAT'), findsOneWidget);
     expect(find.text('P2P 直连成功'), findsOneWidget);
-    expect(find.text('中继转发'), findsOneWidget);
+    expect(find.text('经中继'), findsOneWidget);
     expect(find.text('UDP'), findsOneWidget);
     expect(find.text('TCP'), findsOneWidget);
     expect(find.text('38 ms'), findsOneWidget);
     expect(relayHint, findsOneWidget);
 
+    await page(tester, 'mesh-advanced');
+    await tester.ensureVisible(toggle);
     await tester.tap(toggle);
     await tester.pumpAndSettle();
     expect(client.requests, [true]);
     expect(tester.widget<ZnetSwitch>(toggle).value, isFalse);
+    await page(tester, 'mesh-devices');
     expect(relayHint, findsNothing);
+    await page(tester, 'mesh-advanced');
 
     client.reject = true;
     await tester.tap(toggle);
@@ -124,6 +132,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(client.requests, [true, false, false]);
     expect(tester.widget<ZnetSwitch>(toggle).value, isTrue);
+    await page(tester, 'mesh-devices');
     expect(relayHint, findsOneWidget);
   });
 
@@ -135,12 +144,14 @@ void main() {
         ZnetApp(client: _ProtectionClient()..legacy = true),
       );
       await tester.pumpAndSettle();
-      await page(tester, '组网与设备');
+      await page(tester, 'nav-mesh');
+      await page(tester, 'mesh-advanced');
       final toggle = find.byKey(const Key('sym-hole-punching-protection'));
       expect(tester.widget<ZnetSwitch>(toggle).onChanged, isNull);
       expect(find.textContaining('本机 NAT 类型'), findsNothing);
+      await page(tester, 'mesh-devices');
       expect(find.textContaining('已启用防扫描保护'), findsNothing);
-      expect(find.text('中继转发'), findsOneWidget);
+      expect(find.text('经中继'), findsOneWidget);
     },
   );
 
@@ -156,7 +167,14 @@ void main() {
         await tester.pumpAndSettle();
       }
 
-      expect(find.textContaining('默认出口 直连 · en8'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('overview-exit')),
+          matching: find.text('直连 · en8'),
+        ),
+        findsOneWidget,
+      );
+      await page(tester, 'nav-outbounds');
       expect(find.text('当前默认：直连 · en8'), findsOneWidget);
       expect(find.text('en8 · 192.0.2.8 · USB LAN'), findsOneWidget);
 
@@ -181,28 +199,28 @@ void main() {
     },
   );
 
-  testWidgets('desktop has four sidebar views, topology and compact table', (
+  testWidgets('desktop has seven sidebar views, topology and compact table', (
     tester,
   ) async {
     size(tester, 920, 620);
     await tester.pumpWidget(ZnetApp(client: MockDaemonClient()));
     await tester.pumpAndSettle();
-    expect(find.text('主控台'), findsWidgets);
+    expect(find.text('网络概览'), findsWidgets);
     expect(find.text('快捷场景'), findsOneWidget);
     expect(find.byType(NavigationBar), findsNothing);
-    // 侧栏是 212px 的自绘导航，不再使用沉重的大号 ListTile。
-    expect(tester.getSize(find.byKey(const Key('sidebar'))).width, 212);
-    expect(find.byType(ListTile), findsNothing);
-    // Hero 总控卡：标题 + 接管开关 + 一体化默认出口面板。
-    expect(find.text('单 TUN 接管运行中'), findsOneWidget);
-    expect(find.text('默认出口与线路'), findsOneWidget);
-    expect(find.text('系统接管'), findsOneWidget);
-    expect(find.byType(ZnetSwitch), findsOneWidget);
-    await page(tester, '组网与设备');
+    final rail = find.byType(NavigationRail);
+    expect(tester.getSize(rail).width, 72);
+    expect(tester.widget<NavigationRail>(rail).destinations, hasLength(7));
+    expect(find.text('系统已接管'), findsOneWidget);
+    expect(find.byKey(const Key('overview-exit')), findsOneWidget);
+    expect(find.byKey(const Key('takeover-switch')), findsOneWidget);
+    await page(tester, 'nav-mesh');
+    await page(tester, 'mesh-devices');
     expect(find.text('10.144.0.8/24'), findsWidgets);
     expect(find.text('OpenWrt · 家庭旁路由'), findsOneWidget);
+    await page(tester, 'mesh-advanced');
     expect(find.text('192.168.31.0/24'), findsOneWidget);
-    await page(tester, '监控与连接');
+    await page(tester, 'nav-monitor');
     await tester.tap(find.byKey(const Key('metrics-tab-connections')));
     await tester.pumpAndSettle();
     expect(find.text('目标'), findsOneWidget);
@@ -211,31 +229,35 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('api.openai.com:443'), findsOneWidget);
     expect(find.text('git.corp.example:443'), findsNothing);
-    await page(tester, '同步与设置');
+    await page(tester, 'nav-settings');
+    await page(tester, 'settings-tab-2');
     expect(find.byKey(const Key('export-snapshot')), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
   testWidgets(
-    'mobile console toggles scenes, tests nodes and filters connections',
+    'compact desktop toggles scenes, tests nodes and filters connections',
     (tester) async {
       size(tester, 390, 844);
       final client = MockDaemonClient();
       await tester.pumpWidget(ZnetApp(client: client));
       await tester.pumpAndSettle();
       expect(find.byType(NavigationBar), findsOneWidget);
-      expect(find.text('主控台'), findsWidgets);
-      // 整卡即开关：点击卡片任意位置都能切换场景。
-      await tester.tap(find.byKey(const Key('scene-company-vpn')));
+      expect(find.text('网络概览'), findsWidgets);
+      await page(tester, 'nav-scenes');
+      final toggle = find.byKey(const Key('toggle-scene-company-vpn'));
+      await tester.ensureVisible(toggle);
+      await tester.tap(toggle);
       await tester.pump(const Duration(milliseconds: 100));
       expect((await client.sceneList()).first['enabled'], false);
       expect(find.textContaining('断开 1 条旧连接'), findsOneWidget);
+      await page(tester, 'nav-outbounds');
       await tester.ensureVisible(find.byKey(const Key('urltest-button')));
       await tester.tap(find.byKey(const Key('urltest-button')));
       await tester.pumpAndSettle();
       expect(client.testRuns, 1);
       expect(find.textContaining('AnyTLS · 新加坡'), findsWidgets);
-      await page(tester, '监控');
+      await page(tester, 'nav-monitor');
       await tester.ensureVisible(
         find.byKey(const Key('metrics-tab-connections')),
       );
@@ -250,9 +272,10 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('example.org:443'), findsOneWidget);
       expect(find.text('api.openai.com:443'), findsNothing);
-      await page(tester, '组网');
+      await page(tester, 'nav-mesh');
+      await page(tester, 'mesh-devices');
       expect(find.text('P2P 直连'), findsOneWidget);
-      expect(find.text('中继转发'), findsOneWidget);
+      expect(find.text('经中继'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );
@@ -264,7 +287,7 @@ void main() {
     final client = MockDaemonClient();
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
-    expect(find.text('系统接管'), findsOneWidget);
+    expect(find.text('系统已接管'), findsOneWidget);
     expect(find.byKey(const Key('takeover-switch')), findsOneWidget);
     // 全页只剩 Hero 卡上的一个自绘开关，没有 Material Switch。
     expect(find.byType(Switch), findsNothing);
@@ -366,18 +389,8 @@ void main() {
       expect(tester.widget<ZnetSwitch>(control).value, target);
     }
 
-    await checkTransition(
-      false,
-      '正在暂停并还原系统网络...',
-      '正在撤销路由与 NRPT DNS...',
-      '还原中',
-    );
-    await checkTransition(
-      true,
-      '正在开启单 TUN 接管...',
-      '正在创建 znet0 与下发路由...',
-      '开启中',
-    );
+    await checkTransition(false, '正在暂停并还原系统网络...', '正在恢复系统路由与 DNS', '还原中');
+    await checkTransition(true, '正在开启系统接管…', '正在准备网络接口', '开启中');
     expect(tester.takeException(), isNull);
   });
 
@@ -386,7 +399,7 @@ void main() {
   ) async {
     size(tester, 920, 620);
     for (final (phase, target, title, badge) in [
-      ('starting', true, '正在开启单 TUN 接管...', '开启中'),
+      ('starting', true, '正在开启系统接管…', '开启中'),
       ('stopping', false, '正在暂停并还原系统网络...', '还原中'),
     ]) {
       await tester.pumpWidget(
@@ -438,22 +451,24 @@ void main() {
     await tester.pumpAndSettle();
     expect((await client.status())['phase'], 'paused');
 
+    await page(tester, 'nav-scenes');
     final card = find.byKey(const Key('scene-company-vpn'));
-    Finder badge(String text) =>
-        find.descendant(of: card, matching: find.text(text));
-    // 总闸关掉后，配置里仍开启的场景必须显示「已开启 · 待接管」。
-    expect(badge('已开启 · 待接管'), findsOneWidget);
-    expect(badge('未开启'), findsNothing);
-
-    await tester.tap(card);
+    final toggle = find.byKey(const Key('toggle-scene-company-vpn'));
+    final pending = find.descendant(
+      of: card,
+      matching: find.textContaining('待接管'),
+    );
+    expect(pending, findsOneWidget);
+    expect(tester.widget<ZnetSwitch>(toggle).value, isTrue);
+    await tester.ensureVisible(toggle);
+    await tester.tap(toggle);
     await tester.pumpAndSettle();
     expect((await client.sceneList()).first['enabled'], false);
-    expect(badge('未开启'), findsOneWidget);
-    expect(badge('已开启 · 待接管'), findsNothing);
-
-    await tester.tap(card);
+    expect(tester.widget<ZnetSwitch>(toggle).value, isFalse);
+    expect(pending, findsNothing);
+    await tester.tap(toggle);
     await tester.pumpAndSettle();
-    expect(badge('已开启 · 待接管'), findsOneWidget);
+    expect(pending, findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
@@ -464,6 +479,8 @@ void main() {
     final client = MockDaemonClient();
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
+    await page(tester, 'nav-scenes');
+    await tester.ensureVisible(find.byKey(const Key('edit-scene-company-vpn')));
     await tester.tap(find.byKey(const Key('edit-scene-company-vpn')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('edit-outbound')), findsOneWidget);
@@ -478,7 +495,7 @@ void main() {
       (await client.sceneList()).first['rules'],
       contains('DOMAIN-SUFFIX,new.example'),
     );
-    await page(tester, '同步与设置');
+    await page(tester, 'nav-settings');
     await tester.ensureVisible(find.byKey(const Key('theme-dark')));
     await tester.tap(find.byKey(const Key('theme-dark')));
     await tester.pumpAndSettle();
@@ -493,6 +510,7 @@ void main() {
       Theme.of(tester.element(find.byType(Dashboard))).scaffoldBackgroundColor,
       lightCanvas,
     );
+    await page(tester, 'settings-tab-2');
     await tester.ensureVisible(find.byKey(const Key('export-snapshot')));
     await tester.tap(find.byKey(const Key('export-snapshot')));
     await tester.pumpAndSettle();
@@ -501,12 +519,19 @@ void main() {
     await tester.ensureVisible(find.byKey(const Key('import-snapshot')));
     await tester.tap(find.byKey(const Key('import-snapshot')));
     await tester.pumpAndSettle();
-    await tester.enterText(
-      find.byKey(const Key('snapshot-input')),
-      jsonEncode(snapshot),
-    );
+    final input = find.byKey(const Key('snapshot-input'));
+    await tester.enterText(input, '{"version":');
     await tester.tap(find.byKey(const Key('confirm-import')));
     await tester.pumpAndSettle();
+    expect(find.text('请输入有效的 JSON 对象'), findsOneWidget);
+    expect(
+      find.descendant(of: input, matching: find.text('{"version":')),
+      findsOneWidget,
+    );
+    await tester.enterText(input, jsonEncode(snapshot));
+    await tester.tap(find.byKey(const Key('confirm-import')));
+    await tester.pumpAndSettle();
+    expect(input, findsNothing);
     expect(
       (await client.sceneList()).first['rules'],
       contains('DOMAIN-SUFFIX,new.example'),
@@ -519,6 +544,8 @@ void main() {
     final client = MockDaemonClient();
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
+    await page(tester, 'nav-scenes');
+    await tester.ensureVisible(find.byKey(const Key('add-scene')));
     await tester.tap(find.byKey(const Key('add-scene')));
     await tester.pumpAndSettle();
     await tester.enterText(find.byKey(const Key('scene-id')), 'custom');
@@ -545,6 +572,8 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('delete-scene')));
     await tester.pumpAndSettle();
+    await tester.tap(find.text('确认删除'));
+    await tester.pumpAndSettle();
     expect(
       (await client.sceneList()).any((scene) => scene['id'] == 'custom'),
       false,
@@ -557,6 +586,7 @@ void main() {
     final client = MockDaemonClient();
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
+    await page(tester, 'nav-outbounds');
     await tester.tap(find.byKey(const Key('add-outbound')));
     await tester.pumpAndSettle();
     await tester.enterText(
@@ -605,10 +635,14 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('delete-outbound-custom-socks')));
     await tester.pumpAndSettle();
+    await tester.tap(find.text('确认删除'));
+    await tester.pumpAndSettle();
     await tester.ensureVisible(find.byKey(const Key('more-custom-tls')));
     await tester.tap(find.byKey(const Key('more-custom-tls')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('delete-outbound-custom-tls')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('确认删除'));
     await tester.pumpAndSettle();
     expect(
       (await client.outboundList()).any(
@@ -619,7 +653,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('scene card toggles on tap while edit stays independent', (
+  testWidgets('scene rows edit and switches toggle independently', (
     tester,
   ) async {
     size(tester, 920, 720);
@@ -627,6 +661,8 @@ void main() {
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
     // 「编辑 ↗」只打开抽屉，不触发整卡开关。
+    await page(tester, 'nav-scenes');
+    await tester.ensureVisible(find.byKey(const Key('edit-scene-ai-direct')));
     await tester.tap(find.byKey(const Key('edit-scene-ai-direct')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('edit-outbound')), findsOneWidget);
@@ -634,21 +670,23 @@ void main() {
     await tester.tap(find.byIcon(Icons.close_rounded).first);
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('edit-outbound')), findsNothing);
-    // 点击卡片本体即切换开关。
-    await tester.tap(find.byKey(const Key('scene-ai-direct')));
+    await tester.tap(find.byKey(const Key('toggle-scene-ai-direct')));
     await tester.pumpAndSettle();
     expect((await client.sceneList())[1]['enabled'], false);
-    await tester.tap(find.byKey(const Key('scene-ai-direct')));
+    await tester.tap(find.byKey(const Key('toggle-scene-ai-direct')));
     await tester.pumpAndSettle();
     expect((await client.sceneList())[1]['enabled'], true);
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('ordinary exit changes by tapping the row', (tester) async {
+  testWidgets('ordinary exit changes only after explicit selection', (
+    tester,
+  ) async {
     size(tester, 920, 900);
     final client = MockDaemonClient();
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
+    await page(tester, 'nav-outbounds');
     final row = find.byKey(const Key('exit-row-docker-atrust'));
     final name = find.descendant(of: row, matching: find.text('docker-atrust'));
     await tester.ensureVisible(row);
@@ -656,7 +694,27 @@ void main() {
     final position = tester.getTopLeft(row);
     await tester.tap(name);
     await tester.pumpAndSettle();
+    expect(find.text('线路详情'), findsOneWidget);
+    expect((await client.status())['exit'], 'AnyTLS-URLTest');
+    await tester.tap(find.byTooltip('关闭详情'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('set-default-docker-atrust')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('confirm-exit')), findsOneWidget);
+    expect((await client.status())['exit'], 'AnyTLS-URLTest');
+    final before = await client.conns();
+    expect(before, isNotEmpty);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('confirm-exit')), findsNothing);
+    expect((await client.status())['exit'], 'AnyTLS-URLTest');
+    expect(await client.conns(), before);
+    await tester.tap(find.byKey(const Key('set-default-docker-atrust')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('确认切换'));
+    await tester.pumpAndSettle();
     expect((await client.status())['exit'], 'docker-atrust');
+    expect(await client.conns(), isEmpty);
     expect(tester.getTopLeft(row), position);
     expect(find.descendant(of: row, matching: find.text('设为默认')), findsNothing);
     expect(tester.takeException(), isNull);
@@ -698,7 +756,8 @@ void main() {
     final client = MockDaemonClient();
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
-    await page(tester, '组网与设备');
+    await page(tester, 'nav-mesh');
+    await page(tester, 'mesh-advanced');
     expect(find.text('网络 rea-home'), findsOneWidget);
     expect(find.text('EasyTier 已联通'), findsOneWidget);
 
@@ -737,13 +796,21 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('all four pages render without overflow on mobile', (
+  testWidgets('all seven desktop pages render without overflow at 390px', (
     tester,
   ) async {
     size(tester, 390, 844);
     await tester.pumpWidget(ZnetApp(client: MockDaemonClient()));
     await tester.pumpAndSettle();
-    for (final title in ['组网', '监控', '设置', '主控台']) {
+    for (final title in [
+      'nav-outbounds',
+      'nav-scenes',
+      'nav-mesh',
+      'nav-monitor',
+      'nav-diagnostics',
+      'nav-settings',
+      'nav-overview',
+    ]) {
       await page(tester, title);
       expect(tester.takeException(), isNull);
     }
@@ -755,7 +822,15 @@ void main() {
     size(tester, 1280, 1400);
     await tester.pumpWidget(ZnetApp(client: MockDaemonClient()));
     await tester.pumpAndSettle();
-    final scrollRect = tester.getRect(find.byType(SingleChildScrollView).first);
+    expect(tester.getSize(find.byKey(const Key('sidebar'))).width, 196);
+    final scrollRect = tester.getRect(
+      find
+          .ancestor(
+            of: find.byKey(const Key('overview-exit')),
+            matching: find.byType(SingleChildScrollView),
+          )
+          .first,
+    );
     expect(scrollRect.top, 0);
     expect(scrollRect.height, 1400);
     expect(tester.takeException(), isNull);

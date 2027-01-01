@@ -43,16 +43,18 @@ impl DaemonState {
         {
             return None;
         }
-        let peer_id = self.unique_sync_peer(ip)?;
-        self.peers()
-            .iter()
-            .any(|p| {
-                p.peer_id == peer_id
-                    && p.vip == Some(ip)
-                    && matches!(p.cost, znet_overlay::PeerCost::P2p)
-                    && p.next_hop_peer_id.is_none_or(|id| id == peer_id)
-            })
-            .then_some(peer_id)
+        let (peer, supervised) = self.sync_peer_snapshot(ip)?;
+        // Supervised snapshots already handle older CLI versions. Unknown
+        // here may mean conflicting routes and cannot authorize a transfer.
+        let direct = match peer.mesh_route {
+            znet_overlay::MeshRoute::Direct => true,
+            znet_overlay::MeshRoute::Relay(_) => false,
+            znet_overlay::MeshRoute::Unknown => !supervised && !network.latency_first,
+        };
+        (direct
+            && matches!(peer.cost, znet_overlay::PeerCost::P2p)
+            && peer.next_hop_peer_id.is_none_or(|id| id == peer.peer_id))
+        .then_some(peer.peer_id)
     }
 
     fn eligible(&self, ip: IpAddr) -> Option<u64> {
@@ -71,7 +73,7 @@ impl DaemonState {
         self.peers().into_iter().filter_map(|peer|{
             let ip=peer.vip?;
             let id=self.sync_direct_peer(ip)?;
-            Some(json!({"vip":ip,"peer_id":peer.peer_id,"name":peer.hostname,"version":peer.version,
+            Some(json!({"vip":ip,"peer_id":peer.peer_id,"peer_id_text":peer.peer_id.to_string(),"name":peer.hostname,"version":peer.version,
                 "can_grant":self.eligible(ip)==Some(id)}))
         }).collect()
     }

@@ -16,6 +16,7 @@
 
 mod cli_json;
 mod instance;
+mod mesh;
 pub mod mock;
 mod socks5;
 mod subprocess;

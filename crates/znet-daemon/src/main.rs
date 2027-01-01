@@ -1165,8 +1165,19 @@ async fn supervise_overlay(
 
         if force_reprobe || last_poll.elapsed() >= Duration::from_secs(3) {
             last_poll = std::time::Instant::now();
+            let session = state.overlay_session();
             match refresh_overlay_snapshot(&provider).await {
-                Ok((peers, routes, node_vip)) => {
+                Ok((peers, routes, node)) => {
+                    if generation != state.overlay_generation()
+                        || session != state.overlay_session()
+                        || state
+                            .runtime()
+                            .is_none_or(|r| r.config().network != *network)
+                    {
+                        continue;
+                    }
+                    let local_id = node.as_ref().ok().and_then(|n| n.as_ref()?.peer_id);
+                    let node_vip = node.map(|node| node.and_then(|n| n.vip));
                     remote_vip = node_vip.as_ref().ok().copied().flatten();
                     match node_vip {
                         Ok(vip) => {
@@ -1177,9 +1188,14 @@ async fn supervise_overlay(
                                 state.set_live_virtual_ipv4(vip);
                             }
                         }
-                        Err(err) => eprintln!("znetd: warning: EasyTier VIP query failed: {err}"),
+                        Err(err) => eprintln!(
+                            "znetd: warning: EasyTier VIP query failed: {:?}",
+                            err.kind()
+                        ),
                     }
-                    state.update_overlay_snapshot(peers, routes);
+                    state.update_supervised_snapshot(
+                        generation, session, &provider, local_id, peers, routes,
+                    );
                 }
                 // 查询失败不代表子进程已死（例如 RPC 门户刚好在重启），
                 // 保留运行态等下一轮，避免把一次抖动误报成「覆盖网挂了」。
@@ -2105,7 +2121,7 @@ async fn stop_overlay(provider: &Arc<dyn EasyTierProvider>) -> Result<(), String
 type OverlaySnapshot = (
     Vec<PeerInfo>,
     Vec<SubnetRoute>,
-    znet_core::NetResult<Option<ipnet::IpNet>>,
+    znet_core::NetResult<Option<znet_overlay::LocalNodeInfo>>,
 );
 
 /// 拉一次实时对端、子网路由与本机 VIP（`easytier-cli` 是阻塞调用，必须挪出 async 上下文）。
@@ -2114,12 +2130,9 @@ async fn refresh_overlay_snapshot(
 ) -> Result<OverlaySnapshot, String> {
     let provider = Arc::clone(provider);
     tokio::task::spawn_blocking(move || -> Result<OverlaySnapshot, String> {
-        let peers = provider.peers().map_err(|err| err.to_string())?;
+        let peers = provider.topology_peers().map_err(|err| err.to_string())?;
         let routes = provider.subnet_routes().map_err(|err| err.to_string())?;
-        let node_vip = provider
-            .local_node()
-            .map(|node| node.and_then(|node| node.vip));
-        Ok((peers, routes, node_vip))
+        Ok((peers, routes, provider.local_node()))
     })
     .await
     .map_err(|err| format!("overlay snapshot task failed: {err}"))?

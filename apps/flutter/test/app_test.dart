@@ -134,7 +134,12 @@ class PeerExitClient extends MockDaemonClient {
 class AuthenticatedPeerExitClient extends PeerExitClient {
   AuthenticatedPeerExitClient()
     : super([
-        {'hostname': 'office-mac', 'vip': '10.144.0.2', 'cost': 'p2p'},
+        {
+          'peer_id': 2,
+          'hostname': 'office-mac',
+          'vip': '10.144.0.2',
+          'cost': 'p2p',
+        },
       ]);
 
   @override
@@ -219,7 +224,7 @@ void main() {
     await tester.pumpWidget(ZnetApp(client: MockDaemonClient()));
     await tester.pumpAndSettle();
 
-    for (final page in ['组网与设备', '监控与连接']) {
+    for (final page in ['组网设备', '监控与连接']) {
       final sidebar = find.byKey(const Key('sidebar'));
       await tester.tap(find.descendant(of: sidebar, matching: find.text(page)));
       await tester.pumpAndSettle();
@@ -231,7 +236,11 @@ void main() {
       expect(tester.getRect(content).right, 1200);
       expect(find.text('实时概览'), findsNothing);
     }
+    expect(find.byKey(const Key('connection-search')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('metrics-tab-overview')));
+    await tester.pumpAndSettle();
     expect(find.text('实时总览'), findsOneWidget);
+    expect(find.byKey(const Key('overview-sparkline')), findsOneWidget);
   });
 
   group('开机启动', () {
@@ -284,20 +293,24 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      await tester.tap(find.text('同步与设置'));
+      await tester.tap(find.byKey(const Key('nav-settings')));
       await tester.pumpAndSettle();
     }
 
     testWidgets('无探测回调时隐藏卡片', (tester) async {
       await open(tester);
-      expect(find.text('软件更新'), findsWidgets);
       expect(find.text('开机启动'), findsNothing);
       expect(control('master-switch'), findsNothing);
+      await tester.tap(find.byKey(const Key('settings-tab-1')));
+      await tester.pumpAndSettle();
+      expect(find.text('软件更新'), findsWidgets);
     });
 
     testWidgets('后台安装等待期间持续显示进度，失败后恢复按钮', (tester) async {
       final pending = Completer<bool>();
       await open(tester, install: () => pending.future);
+      await tester.tap(find.byKey(const Key('settings-tab-1')));
+      await tester.pumpAndSettle();
       final button = find.byKey(const Key('install-windows-service'));
       await tester.ensureVisible(button);
       await tester.pumpAndSettle();
@@ -537,6 +550,8 @@ void main() {
   });
 
   Future<void> openPeerExit(WidgetTester tester) async {
+    await tester.tap(find.byKey(const Key('nav-outbounds')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('add-outbound')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('outbound-type')));
@@ -563,9 +578,11 @@ void main() {
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
 
+    await tester.tap(find.byKey(const Key('nav-scenes')));
+    await tester.pumpAndSettle();
     final card = find.byKey(const Key('scene-group-sub:demo'));
     expect(
-      find.descendant(of: card, matching: find.text('场景组 · 订阅')),
+      find.descendant(of: card, matching: find.textContaining('订阅场景组')),
       findsOneWidget,
     );
     final details = find.byKey(const Key('scene-group-details-sub:demo'));
@@ -665,21 +682,23 @@ void main() {
       await tester.pumpWidget(ZnetApp(client: client));
       await tester.pumpAndSettle();
 
-      Finder cardFor(Finder child) =>
-          find.ancestor(of: child, matching: find.byType(Card)).first;
-
-      void expectSceneGroupStyle(Finder group, {required bool enabled}) {
-        final finder = cardFor(group);
-        final card = tester.widget<Card>(finder);
-        final palette = ZnetColors.of(tester.element(finder));
-        expect(card.color, enabled ? palette.accentSoft : palette.surface);
+      await tester.tap(find.byKey(const Key('nav-scenes')));
+      await tester.pumpAndSettle();
+      void expectSceneGroupStyle(Finder toggle, {required bool enabled}) {
+        final control = tester.widget<ZnetSwitch>(toggle);
+        expect(control.value, enabled);
+        expect(control.onChanged, isNotNull);
+        final semantics = find.descendant(
+          of: toggle,
+          matching: find.byType(Semantics),
+        );
         expect(
-          (card.shape! as RoundedRectangleBorder).side.color,
-          enabled ? palette.accentBorder : palette.border,
+          tester.widget<Semantics>(semantics.first).properties.toggled,
+          enabled,
         );
       }
 
-      final first = find.byKey(const Key('scene-group-sub:demo'));
+      final first = find.byKey(const Key('toggle-scene-group-sub:demo'));
       expectSceneGroupStyle(first, enabled: false);
       await tester.ensureVisible(first);
       await tester.tap(first);
@@ -694,7 +713,7 @@ void main() {
 
       expectSceneGroupStyle(first, enabled: true);
 
-      final second = find.byKey(const Key('scene-group-sub:second'));
+      final second = find.byKey(const Key('toggle-scene-group-sub:second'));
       await tester.ensureVisible(second);
       await tester.tap(second);
       await tester.pumpAndSettle();
@@ -705,10 +724,8 @@ void main() {
             .id,
         'sub:second',
       );
-      expect(
-        find.descendant(of: first, matching: find.text('未开启')),
-        findsOneWidget,
-      );
+      expectSceneGroupStyle(first, enabled: false);
+      expectSceneGroupStyle(second, enabled: true);
 
       final details = find.byKey(const Key('scene-group-details-sub:second'));
       await tester.ensureVisible(details);
@@ -727,22 +744,23 @@ void main() {
 
       await tester.tap(find.byTooltip('关闭'));
       await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('nav-outbounds')));
+      await tester.pumpAndSettle();
       final direct = find.byKey(const Key('scene-group-direct-exit'));
-      final suggestion = cardFor(direct);
-      final console = tester.widget<Column>(
-        find.ancestor(of: suggestion, matching: find.byType(Column)).first,
-      );
-      final suggestionIndex = console.children.indexOf(
-        tester.widget<Card>(suggestion),
-      );
-      expect(suggestionIndex, greaterThanOrEqualTo(0));
+      final suggestion = find.byKey(const Key('scene-group-suggestion'));
+      expect(find.descendant(of: suggestion, matching: direct), findsOneWidget);
+      final toolbar = find.byKey(const Key('urltest-button'));
       expect(
-        console.children[suggestionIndex + 1],
-        isA<SizedBox>().having((box) => box.height, 'height', 12),
+        tester.getTopLeft(toolbar).dy - tester.getBottomLeft(suggestion).dy,
+        greaterThanOrEqualTo(12),
       );
       await tester.ensureVisible(direct);
       await tester.tap(direct);
       await tester.pumpAndSettle();
+      if (find.byKey(const Key('confirm-exit')).evaluate().isNotEmpty) {
+        await tester.tap(find.text('确认切换'));
+        await tester.pumpAndSettle();
+      }
       expect((await client.status())['exit'], 'Direct');
       expect(direct, findsNothing);
     },
@@ -755,16 +773,21 @@ void main() {
     final client = OverlayToggleClient();
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('组网与设备'));
+    await tester.tap(find.byKey(const Key('nav-mesh')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('mesh-devices')));
     await tester.pumpAndSettle();
     final toggle = find.byKey(const Key('overlay-toggle'));
     expect(tester.widget<ZnetSwitch>(toggle).value, true);
 
     await tester.tap(toggle);
     await tester.pumpAndSettle();
+    expect(client.toggles, isEmpty);
+    await tester.tap(find.text('关闭组网'));
+    await tester.pumpAndSettle();
     expect(client.toggles, [false]);
     expect(tester.widget<ZnetSwitch>(toggle).value, false);
-    expect(find.text('组网已关闭'), findsOneWidget);
+    expect(find.text('组网已关闭'), findsWidgets);
     expect(find.text('组网已关闭，开启上方开关即可重新连接'), findsOneWidget);
 
     await tester.tap(toggle);
@@ -839,11 +862,11 @@ void main() {
       await tester.pump(const Duration(seconds: 5));
       await tester.pumpAndSettle();
       expect(find.text('接管已启动，正在核对网络'), findsOneWidget);
-      expect(find.text('单 TUN 接管运行中'), findsNothing);
+      expect(find.text('系统已接管'), findsNothing);
       client.verified = true;
       await tester.pump(const Duration(seconds: 5));
       await tester.pumpAndSettle();
-      expect(find.text('单 TUN 接管运行中'), findsOneWidget);
+      expect(find.text('系统已接管'), findsOneWidget);
       expect(client.toggles, isEmpty);
     },
   );
@@ -1000,7 +1023,9 @@ void main() {
     final client = MockDaemonClient();
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('组网与设备'));
+    await tester.tap(find.byKey(const Key('nav-mesh')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('mesh-sharing')));
     await tester.pumpAndSettle();
     final add = find.byKey(const Key('add-shared-exit'));
     await tester.ensureVisible(add);
@@ -1017,6 +1042,9 @@ void main() {
     await tester.tap(find.byKey(const Key('save-shared-exit')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('shared-exit-dialog')), findsOneWidget);
+    expect(find.byKey(const Key('confirm-delete-share')), findsNothing);
+    expect(find.text('请填写有效的名称、端口和对端 VIP'), findsOneWidget);
+    expect(find.text(DaemonProtocol.speedtestPort.toString()), findsOneWidget);
     expect((await client.status())['shared_exits'], isEmpty);
     await tester.enterText(port, '10802');
     await tester.tap(find.byKey(const Key('save-shared-exit')));
@@ -1036,6 +1064,9 @@ void main() {
       find.byKey(const Key('shared-exit-delete-docker-atrust-10802')),
     );
     await tester.pumpAndSettle();
+    expect((await client.status())['shared_exits'], isNotEmpty);
+    await tester.tap(find.byKey(const Key('confirm-delete-share')));
+    await tester.pumpAndSettle();
     expect((await client.status())['shared_exits'], isEmpty);
   });
 
@@ -1044,7 +1075,9 @@ void main() {
     final client = SharingAclClient();
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('组网与设备'));
+    await tester.tap(find.byKey(const Key('nav-mesh')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('mesh-sharing')));
     await tester.pumpAndSettle();
     expect(find.textContaining('仅本机回环（远端无法连接）'), findsOneWidget);
 
@@ -1146,7 +1179,9 @@ void main() {
     });
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('组网与设备'));
+    await tester.tap(find.byKey(const Key('nav-mesh')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('mesh-sharing')));
     await tester.pumpAndSettle();
     final edit = find.byKey(const Key('shared-exit-edit-office'));
     await tester.ensureVisible(edit);
@@ -1198,7 +1233,9 @@ void main() {
     await client.sharedExitUpsert(exit);
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('组网与设备'));
+    await tester.tap(find.byKey(const Key('nav-mesh')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('mesh-sharing')));
     await tester.pumpAndSettle();
     final edit = find.byKey(const Key('shared-exit-edit-office'));
     await tester.ensureVisible(edit);
@@ -1232,7 +1269,9 @@ void main() {
     );
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('组网与设备'));
+    await tester.tap(find.byKey(const Key('nav-mesh')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('mesh-sharing')));
     await tester.pumpAndSettle();
     expect(find.text('出口发现：运行中'), findsOneWidget);
     expect(find.text('默认直连出口 · 运行中 10.144.0.8:10801'), findsOneWidget);
@@ -1242,7 +1281,7 @@ void main() {
     size(tester);
     await tester.pumpWidget(ZnetApp(client: SharedExitStatusClient()));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('监控与连接'));
+    await tester.tap(find.byKey(const Key('nav-monitor')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('metrics-tab-connections')));
     await tester.pumpAndSettle();
@@ -1255,7 +1294,7 @@ void main() {
     size(tester);
     await tester.pumpWidget(ZnetApp(client: MockDaemonClient()));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('监控与连接'));
+    await tester.tap(find.byKey(const Key('nav-monitor')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('metrics-tab-connections')));
     await tester.pumpAndSettle();
@@ -1316,7 +1355,12 @@ void main() {
   testWidgets('PeerExit discovers and selects a shared port', (tester) async {
     size(tester);
     final client = PeerExitClient([
-      {'hostname': 'office-mac', 'vip': '10.144.0.2', 'cost': 'p2p'},
+      {
+        'peer_id': 2,
+        'hostname': 'office-mac',
+        'vip': '10.144.0.2',
+        'cost': 'p2p',
+      },
     ]);
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
@@ -1344,6 +1388,7 @@ void main() {
     size(tester);
     final client = PeerExitClient([
       {
+        'peer_id': 11,
         'hostname': 'zhzhdeMacBook-Pro',
         'vip': '10.144.144.11',
         'cost': 'p2p',
@@ -1407,6 +1452,8 @@ void main() {
     final client = PeerExitClient([]);
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('nav-outbounds')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('add-outbound')));
     await tester.pumpAndSettle();
     final name = find.byKey(const Key('outbound-name'));
@@ -1461,7 +1508,9 @@ void main() {
     final client = PeerExitClient(const []);
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('组网与设备'));
+    await tester.tap(find.byKey(const Key('nav-mesh')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('mesh-devices')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('mesh-config-button')));
     await tester.pumpAndSettle();
@@ -1494,7 +1543,9 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    await tester.tap(find.text('同步与设置'));
+    await tester.tap(find.byKey(const Key('nav-settings')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('settings-tab-1')));
     await tester.pumpAndSettle();
     final stop = find.byKey(const Key('stop-background-service'));
     await tester.ensureVisible(stop);
@@ -1520,7 +1571,9 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      await tester.tap(find.text('同步与设置'));
+      await tester.tap(find.byKey(const Key('nav-settings')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('settings-tab-1')));
       await tester.pumpAndSettle();
       final uninstall = find.byKey(const Key('uninstall-background-service'));
       await tester.ensureVisible(uninstall);
@@ -1549,7 +1602,9 @@ void main() {
       final client = MockDaemonClient();
       await tester.pumpWidget(ZnetApp(client: client));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('同步与设置'));
+      await tester.tap(find.byKey(const Key('nav-settings')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('settings-tab-1')));
       await tester.pumpAndSettle();
       final resetBtn = find.byKey(const Key('reset-network-button'));
       await tester.ensureVisible(resetBtn);
@@ -1575,7 +1630,9 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      await tester.tap(find.text('同步与设置').first);
+      await tester.tap(find.byKey(const Key('nav-settings')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('settings-tab-1')));
       await tester.pumpAndSettle();
       await tester.ensureVisible(resetBtn);
       await tester.tap(resetBtn);
@@ -1599,7 +1656,9 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      await tester.tap(find.text('同步与设置'));
+      await tester.tap(find.byKey(const Key('nav-settings')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('settings-tab-1')));
       await tester.pumpAndSettle();
       final reset = find.byKey(const Key('reset-network-button'));
       await tester.ensureVisible(reset);
@@ -1639,7 +1698,9 @@ void main() {
       await tester.pumpWidget(ZnetApp(client: client));
       await tester.pumpAndSettle();
 
-      await tester.tap(find.text('组网与设备'));
+      await tester.tap(find.byKey(const Key('nav-mesh')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('mesh-devices')));
       await tester.pumpAndSettle();
 
       final button = find.byKey(const Key('peer-speedtest-10.144.0.2'));
@@ -1703,7 +1764,9 @@ void main() {
     await tester.pumpWidget(ZnetApp(client: client));
     await tester.pumpAndSettle();
 
-    await tester.tap(find.text('组网与设备'));
+    await tester.tap(find.byKey(const Key('nav-mesh')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('mesh-devices')));
     await tester.pumpAndSettle();
 
     final button = find.byKey(const Key('peer-speedtest-10.144.0.2'));
