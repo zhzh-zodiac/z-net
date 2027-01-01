@@ -55,6 +55,10 @@ Future<void> _loadFonts() async {
           );
   final bytes = ByteData.sublistView(await font.readAsBytes());
   for (final name in [
+    '.AppleSystemUIFont',
+    'CupertinoSystemText',
+    'CupertinoSystemDisplay',
+    'monospace',
     '.SF Pro Text',
     '.SF Pro Display',
     'Roboto',
@@ -63,6 +67,9 @@ Future<void> _loadFonts() async {
   ]) {
     await (FontLoader(name)..addFont(Future.value(bytes))).load();
   }
+  await (FontLoader(
+    'MaterialIcons',
+  )..addFont(rootBundle.load('fonts/MaterialIcons-Regular.otf'))).load();
   await File('build/ui-review/font.txt').writeAsString(font.path);
 }
 
@@ -142,8 +149,47 @@ void main() {
         }
 
         await mount(8, 'normal', const Size(1360, 860));
+        // Decoding runs on a real worker, outside the test's fake clock.
+        final context = t.element(find.byType(Scaffold).first);
+        await t.runAsync(() async {
+          final manifest = await AssetManifest.loadFromAssetBundle(rootBundle);
+          final assets = manifest.listAssets().where(
+            (path) => path.startsWith('assets/mesh/') && path.endsWith('.png'),
+          );
+          expect(assets, isNotEmpty);
+          if (!context.mounted) return;
+          await Future.wait(
+            assets.map((path) => precacheImage(AssetImage(path), context)),
+          );
+        });
+        await t.pumpAndSettle();
+        // Ahem and missing system aliases can leave every label as squares
+        // while the layout still passes. Check the actual material body style.
+        final style = Theme.of(
+          t.element(find.byType(Scaffold).first),
+        ).textTheme.bodyMedium!;
+        double width(String sample) {
+          final painter = TextPainter(
+            text: TextSpan(text: sample, style: style),
+            textDirection: TextDirection.ltr,
+          )..layout();
+          final value = painter.width;
+          painter.dispose();
+          return value;
+        }
+
+        expect(
+          width('WWW'),
+          greaterThan(width('iii')),
+          reason: 'Review font missing for ${style.fontFamily}',
+        );
         for (final p in DesktopPage.values) {
           await tap('nav-${p.name}');
+          if (p == DesktopPage.mesh) {
+            final devices = t.widgetList<RawImage>(find.byType(RawImage));
+            expect(devices, isNotEmpty);
+            expect(devices.every((image) => image.image != null), isTrue);
+          }
           await capture(p.name);
         }
         await mount(8, 'normal', const Size(720, 540));
@@ -237,17 +283,22 @@ void main() {
             controller.reset();
             await t.pumpAndSettle();
           }
-          if (n != 52 && n != 8 && n != 50) continue;
+
           watch.reset();
           controller.changeView(MeshView.matrix);
           await t.pumpAndSettle();
           measure('$name-matrix');
           await capture('$name-matrix');
+          if (n != 52 && n != 8 && n != 50) continue;
           if (n == 8) {
             for (final size in [const Size(720, 540), const Size(600, 450)]) {
               t.view.physicalSize = size;
               await t.pumpAndSettle();
               await tap('mesh-cell-7001-7006');
+              expect(
+                find.byKey(const Key('mesh-cell-7001-7006')).hitTestable(),
+                findsOneWidget,
+              );
               final reading = find.text('478 ms').last;
               expect(t.getRect(reading).bottom, lessThanOrEqualTo(size.height));
               expect(reading.hitTestable(), findsOneWidget);

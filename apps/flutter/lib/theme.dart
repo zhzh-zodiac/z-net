@@ -276,7 +276,8 @@ ThemeData znetTheme(Brightness brightness) {
     filledButtonTheme: FilledButtonThemeData(
       style: FilledButton.styleFrom(
         backgroundColor: palette.accent,
-        foregroundColor: Colors.white,
+        foregroundColor: scheme.onPrimary,
+        overlayColor: dark ? scheme.onPrimary : Colors.black,
         elevation: 0,
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),

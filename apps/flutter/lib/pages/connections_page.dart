@@ -328,7 +328,7 @@ extension _ConnectionsPageExt on _DashboardState {
     final failure = failCount > 0
         ? Text(
             '$failCount 失败',
-            style: monoStyle(fontSize: 10, color: palette.amber),
+            style: monoStyle(fontSize: 11, color: palette.amber),
           )
         : null;
     final sharePct = ((item['share_pct'] as num?) ?? 0).toDouble().clamp(
@@ -373,7 +373,7 @@ extension _ConnectionsPageExt on _DashboardState {
           child: Text(
             '${sharePct.toStringAsFixed(1)}%',
             textAlign: TextAlign.right,
-            style: monoStyle(fontSize: 9.5, color: palette.textMuted),
+            style: monoStyle(fontSize: 11, color: palette.textMuted),
           ),
         ),
       ],
@@ -409,7 +409,7 @@ extension _ConnectionsPageExt on _DashboardState {
               rawKey,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: monoStyle(fontSize: 10, color: palette.textMuted),
+              style: monoStyle(fontSize: 11, color: palette.textMuted),
             ),
           ),
         const SizedBox(height: 5),
@@ -428,7 +428,7 @@ extension _ConnectionsPageExt on _DashboardState {
               children: [
                 Text(
                   '计费累计 ${formatBytes(billingTotal)}（↑ ${formatBytes(billingUp)} / ↓ ${formatBytes(billingDown)}）',
-                  style: monoStyle(fontSize: 10, color: palette.textMuted),
+                  style: monoStyle(fontSize: 11, color: palette.textMuted),
                 ),
                 _outboundAction(
                   'outbound-view-conns-$rawKey',
@@ -486,7 +486,7 @@ extension _ConnectionsPageExt on _DashboardState {
                           Text(
                             '↑ ${formatSpeed(upBps)}',
                             style: monoStyle(
-                              fontSize: 9.5,
+                              fontSize: 11,
                               color: upBps > 0
                                   ? palette.amber
                                   : palette.textMuted,
@@ -514,7 +514,7 @@ extension _ConnectionsPageExt on _DashboardState {
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: monoStyle(
-                              fontSize: 9.5,
+                              fontSize: 11,
                               color: palette.textMuted,
                             ),
                           ),
@@ -538,7 +538,7 @@ extension _ConnectionsPageExt on _DashboardState {
                           Text(
                             avgDial > 0 ? '$avgDial ms' : '—',
                             style: monoStyle(
-                              fontSize: 9.5,
+                              fontSize: 11,
                               color: latencyColor(
                                 context,
                                 avgDial > 0 ? avgDial : null,
@@ -565,19 +565,19 @@ extension _ConnectionsPageExt on _DashboardState {
                   children: [
                     Text(
                       '↓ ${formatSpeed(downBps)} · ↑ ${formatSpeed(upBps)}',
-                      style: monoStyle(fontSize: 10, color: palette.accent),
+                      style: monoStyle(fontSize: 11, color: palette.accent),
                     ),
                     Text(
                       '总计 ${formatBytes(totalBytes)}',
                       style: monoStyle(
-                        fontSize: 10,
+                        fontSize: 11,
                         color: palette.textPrimary,
                       ),
                     ),
                     ?failure,
                     Text(
                       '$activeConns 活 / $totalConns · ${avgDial > 0 ? '$avgDial ms' : '—'}',
-                      style: monoStyle(fontSize: 10, color: palette.textMuted),
+                      style: monoStyle(fontSize: 11, color: palette.textMuted),
                     ),
                   ],
                 ),
@@ -612,7 +612,7 @@ extension _ConnectionsPageExt on _DashboardState {
       visualDensity: VisualDensity.compact,
       side: BorderSide(color: palette.borderStrong),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
-      textStyle: const TextStyle(fontSize: 10, fontWeight: FontWeight.w600),
+      textStyle: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
     ),
     child: Text(label),
   );
@@ -733,13 +733,13 @@ extension _ConnectionsPageExt on _DashboardState {
         const SizedBox(width: 6),
         Text(
           '${share.toStringAsFixed(1)}%',
-          style: monoStyle(fontSize: 10, color: palette.accent),
+          style: monoStyle(fontSize: 11, color: palette.accent),
         ),
       ],
     );
     final stats = Text(
       '${formatSpeed(speed)} · ${formatBytes(total)} · ${formatCompactCount(_connInt(item['total_conns']))} 连接',
-      style: monoStyle(fontSize: 10, color: palette.textSecondary),
+      style: monoStyle(fontSize: 11, color: palette.textSecondary),
     );
     final row = Padding(
       padding: const EdgeInsets.symmetric(vertical: 6),
@@ -826,7 +826,7 @@ extension _ConnectionsPageExt on _DashboardState {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: monoStyle(
-                        fontSize: 10,
+                        fontSize: 11,
                         color: palette.textSecondary,
                       ),
                     ),
@@ -834,13 +834,13 @@ extension _ConnectionsPageExt on _DashboardState {
                 if (peer.isNotEmpty)
                   Text(
                     '对端 $peer',
-                    style: monoStyle(fontSize: 10, color: palette.textMuted),
+                    style: monoStyle(fontSize: 11, color: palette.textMuted),
                   ),
                 if (process.isNotEmpty)
                   Text(
                     process,
                     style: monoStyle(
-                      fontSize: 10,
+                      fontSize: 11,
                       color: palette.textSecondary,
                     ),
                   ),
@@ -848,14 +848,14 @@ extension _ConnectionsPageExt on _DashboardState {
                   Text(
                     '${dialMs.round()}ms',
                     style: monoStyle(
-                      fontSize: 10,
+                      fontSize: 11,
                       color: latencyColor(context, dialMs),
                     ),
                   ),
                 if (closeReason.isNotEmpty)
                   Text(
                     closeReason,
-                    style: monoStyle(fontSize: 9.5, color: palette.textMuted),
+                    style: monoStyle(fontSize: 11, color: palette.textMuted),
                   ),
               ],
             ),
@@ -1283,7 +1283,7 @@ extension _ConnectionsPageExt on _DashboardState {
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: monoStyle(
-                                  fontSize: 10,
+                                  fontSize: 11,
                                   color: palette.textPrimary,
                                 ),
                               ),
@@ -1293,7 +1293,7 @@ extension _ConnectionsPageExt on _DashboardState {
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: monoStyle(
-                                    fontSize: 9.5,
+                                    fontSize: 11,
                                     color: palette.accent,
                                   ),
                                 ),
@@ -1348,7 +1348,7 @@ extension _ConnectionsPageExt on _DashboardState {
                         Text(
                           _formatOpenedTime(conn['opened_millis']),
                           style: monoStyle(
-                            fontSize: 10,
+                            fontSize: 11,
                             color: palette.textMuted,
                           ),
                         ),
@@ -1375,7 +1375,7 @@ extension _ConnectionsPageExt on _DashboardState {
                         '↑ ${formatBytes(up)} · ↓ ${formatBytes(down)}'
                         '${!_showClosedConns && (upBps > 0 || downBps > 0) ? '  (↓ ${formatSpeed(downBps)})' : ''}',
                         style: monoStyle(
-                          fontSize: 10,
+                          fontSize: 11,
                           color: palette.textSecondary,
                         ),
                       ),
@@ -1392,7 +1392,7 @@ extension _ConnectionsPageExt on _DashboardState {
   Widget _columnLabel(String text, ZnetPalette palette) => Text(
     text,
     style: TextStyle(
-      fontSize: 10,
+      fontSize: 11,
       fontWeight: FontWeight.w600,
       letterSpacing: 0.3,
       color: palette.textMuted,
@@ -1776,14 +1776,14 @@ class _TrafficState extends State<TrafficPanel> with _PanelStyle {
           '累计 ↓ ${formatBytes(bytesDown)} · ↑ ${formatBytes(bytesUp)}',
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
-          style: monoStyle(fontSize: 10, color: palette.textSecondary),
+          style: monoStyle(fontSize: 11, color: palette.textSecondary),
         ),
         const SizedBox(height: 3),
         Text(
           footer,
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
-          style: monoStyle(fontSize: 9.5, color: palette.textMuted),
+          style: monoStyle(fontSize: 11, color: palette.textMuted),
         ),
       ],
     ),
@@ -1798,7 +1798,7 @@ class _TrafficState extends State<TrafficPanel> with _PanelStyle {
         decoration: BoxDecoration(color: color, shape: BoxShape.circle),
       ),
       const SizedBox(width: 5),
-      Text(text, style: monoStyle(fontSize: 10, color: palette.textSecondary)),
+      Text(text, style: monoStyle(fontSize: 11, color: palette.textSecondary)),
     ],
   );
 

@@ -843,11 +843,18 @@ mod tests {
         }
     }
 
-    async fn speedtest_state() -> (Arc<DaemonState>, BoxStreamAcceptor) {
+    async fn speedtest_state(
+        route: znet_overlay::MeshRoute,
+    ) -> (Arc<DaemonState>, BoxStreamAcceptor) {
         let state = Arc::new(DaemonState::new());
         let mut peer = znet_overlay::PeerInfo::new(2, "remote");
         let vip = "10.0.0.2".parse().unwrap();
         peer.vip = Some(vip);
+        // A connection can be P2P while the selected route is unknown or relayed.
+        peer.mesh_route = route;
+        if let znet_overlay::MeshRoute::Relay(hop) = route {
+            peer.next_hop_peer_id = hop;
+        }
         peer.tunnel_proto = Some("udp".into());
         state.update_overlay(vec![peer], Some("10.0.0.1/24".parse().unwrap()));
         state.set_overlay_status(true, None);
@@ -862,7 +869,7 @@ mod tests {
 
     #[tokio::test]
     async fn speedtest_bypasses_full_commands_and_disconnect_releases_lock_and_stream() {
-        let (state, mut listener) = speedtest_state().await;
+        let (state, mut listener) = speedtest_state(znet_overlay::MeshRoute::Direct).await;
         let commands = Arc::new(Semaphore::new(4));
         let _all_slots = commands.try_acquire_many(4).unwrap();
         let (client, stream) = tokio::io::duplex(256);
@@ -924,7 +931,7 @@ mod tests {
 
     #[tokio::test]
     async fn speedtest_preserves_pipelined_request_and_reports_topology() {
-        let (state, listener) = speedtest_state().await;
+        let (state, listener) = speedtest_state(znet_overlay::MeshRoute::Direct).await;
         let peer = tokio::spawn(crate::speedtest::serve_speedtest(
             listener,
             Arc::new(|_| true),
@@ -963,6 +970,44 @@ mod tests {
         drop(client);
         server.await.unwrap().unwrap();
         peer.abort();
+    }
+
+    #[tokio::test]
+    async fn speedtest_never_infers_a_route_from_the_connection_kind() {
+        use znet_overlay::MeshRoute;
+        for route in [MeshRoute::Unknown, MeshRoute::Relay(Some(3))] {
+            let (state, listener) = speedtest_state(route).await;
+            let peer = tokio::spawn(crate::speedtest::serve_speedtest(
+                listener,
+                Arc::new(|_| true),
+            ));
+            let (_client, stream) = tokio::io::duplex(1024);
+            let response = tokio::time::timeout(
+                Duration::from_secs(2),
+                dispatch(
+                    &state,
+                    SPEEDTEST,
+                    &mut BufReader::new(stream),
+                    &Semaphore::new(4),
+                    ControlScope::Local,
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            peer.abort();
+            assert!(response.is_ok(), "{response:?}");
+            let data = response.data.unwrap();
+            let snapshot = &data["topology_snapshot"];
+            assert_eq!(snapshot["tunnel_proto"], "udp");
+            if route == MeshRoute::Unknown {
+                assert!(snapshot["route_cost"].is_null());
+                assert!(snapshot["next_hop"].is_null());
+            } else {
+                assert_eq!(snapshot["route_cost"], "relay");
+                assert_eq!(snapshot["next_hop"], "3");
+            }
+        }
     }
 
     use tokio::net::UnixStream;

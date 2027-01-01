@@ -16,6 +16,24 @@ void main() {
       final theme = znetTheme(brightness);
       final palette = theme.extension<ZnetPalette>()!;
 
+      final primary = theme.filledButtonTheme.style!;
+      for (final states in [
+        <WidgetState>{},
+        {WidgetState.focused},
+        {WidgetState.hovered},
+      ]) {
+        final base = primary.backgroundColor!.resolve(states)!;
+        final overlay = primary.overlayColor?.resolve(states);
+        expect(
+          _contrastRatio(
+            primary.foregroundColor!.resolve(states)!,
+            overlay == null ? base : Color.alphaBlend(overlay, base),
+          ),
+          greaterThanOrEqualTo(4.5),
+          reason: '$brightness primary button, $states',
+        );
+      }
+
       // SnackBar text must be clearly readable against SnackBar background.
       final snackBg = theme.snackBarTheme.backgroundColor!;
       final snackFg = theme.snackBarTheme.contentTextStyle!.color!;
