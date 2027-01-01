@@ -244,6 +244,8 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
   bool _installingService = false;
   int _serviceSeconds = 0;
   String? _serviceFailure;
+  String? _failedInstallInstance;
+  bool _checkingRepair = false;
   bool get _serviceStopped => widget.launcher?.serviceStopped == true;
   bool get _serviceDisabled => _autoStartStatus?.daemonSystemDisabled == true;
   bool get _rollbackPending => _status['service_rollback_pending'] == true;
@@ -331,6 +333,87 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
     if (!_systemUpdating && !_busy) unawaited(_refresh(silent: true));
   }
 
+  // An administrator may complete the update outside this window. A status
+  // poll alone cannot prove the maintenance service was installed too.
+  Future<void> _checkExternalRepair(int generation) async {
+    final launcher = widget.launcher;
+    final previous = _failedInstallInstance;
+    final status = _status;
+    final instance = status['instance_id'];
+    final version = status['version'];
+    const bundled = String.fromEnvironment('ZNET_VERSION');
+    if (previous == null ||
+        previous.isEmpty ||
+        _checkingRepair ||
+        launcher == null ||
+        launcher.isCustomEndpoint ||
+        launcher.maintenance == null ||
+        _demo ||
+        _busy ||
+        _systemUpdating ||
+        _serviceDisabled ||
+        _serviceFault ||
+        _helperOutdated ||
+        status['launch_mode'] != 'service' ||
+        instance is! String ||
+        instance.isEmpty ||
+        instance == previous ||
+        version is! String ||
+        version.isEmpty ||
+        (bundled.isNotEmpty &&
+            version != bundled.replaceFirst(RegExp('^v'), '')) ||
+        status['service_handoff_pending'] != false ||
+        status['service_rollback_pending'] != false ||
+        status['phase'] == 'restore-failed') {
+      return;
+    }
+
+    bool current() =>
+        mounted &&
+        generation == _version &&
+        _failedInstallInstance == previous &&
+        !_demo &&
+        !_busy &&
+        !_systemUpdating &&
+        !_serviceDisabled &&
+        identical(widget.launcher, launcher);
+    _checkingRepair = true;
+    try {
+      // Read without changing launcher flags until both replies are current.
+      final receipt = await launcher.maintenance!.request('status');
+      if (!current() ||
+          receipt == null ||
+          receipt['version'] != version ||
+          receipt['running'] != true ||
+          receipt['pending_start'] != false) {
+        return;
+      }
+      final live = DaemonProtocol.object(
+        await _client.desktopRequest('upgrade-status'),
+      );
+      if (!current() ||
+          live['instance_id'] != instance ||
+          live['version'] != version ||
+          live['launch_mode'] != 'service' ||
+          live['service_protocol'] != 2 ||
+          live['service_ready'] != true ||
+          !live.containsKey('handoff') ||
+          live['handoff'] != null ||
+          !const {'paused', 'running', 'offline'}.contains(live['state'])) {
+        return;
+      }
+      setState(() {
+        launcher.acceptServiceStatus(receipt);
+        _serviceFailure = null;
+        _failedInstallInstance = null;
+      });
+    } catch (_) {
+      // Keep the original error until a later refresh can verify recovery.
+    } finally {
+      _checkingRepair = false;
+    }
+  }
+
   Future<void> _loadMaintenance() async {
     final launcher = widget.launcher;
     if (launcher?.maintenance == null || _demo || _systemUpdating) return;
@@ -341,7 +424,9 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
       launcher!.maintenanceRegistered = true;
       if (mounted) setState(() => launcher.serviceProblem = '上次维护中断，请继续修复后台。');
     } catch (e) {
-      if (mounted) setState(() => _serviceFailure = '无法确认维护登记。$e');
+      if (mounted && !_installingService && _failedInstallInstance == null) {
+        setState(() => _serviceFailure = '无法确认维护登记。$e');
+      }
     }
   }
 
@@ -1071,6 +1156,9 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
           _logPath = _status['log_path'] as String;
         }
       });
+      if (_failedInstallInstance != null) {
+        unawaited(_checkExternalRepair(version));
+      }
       _menuOnline = true;
       _publishMenu();
       if (background) return;
@@ -1771,6 +1859,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
     final admin = !recover && !startOnly && !restart;
     if (admin && !await _confirmTrustedInstall()) return;
     if (!mounted || _busy || _systemUpdating) return;
+    final previous = _status['instance_id'];
     final action = restart
         ? () => launcher!.restartBackgroundService(_client)
         : recover
@@ -1781,6 +1870,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
     setState(() {
       _busy = _installingService = true;
       _serviceSeconds = 0;
+      _failedInstallInstance = null;
       _serviceFailure = null;
     });
     final elapsed = Timer.periodic(const Duration(seconds: 1), (timer) {
@@ -1815,9 +1905,12 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
       );
     } catch (error) {
       if (mounted) {
-        setState(
-          () => _serviceFailure = '后台服务${startOnly ? "启动" : "维护"}失败：$error',
-        );
+        setState(() {
+          _serviceFailure = '后台服务${startOnly ? "启动" : "维护"}失败：$error';
+          _failedInstallInstance = admin && previous is String
+              ? previous
+              : null;
+        });
         _toast('后台操作未完成，请查看顶部提示');
       }
     } finally {
@@ -1882,6 +1975,7 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
           _loading = false;
           _takeoverPendingTarget = null;
           _helperOutdated = false;
+          _failedInstallInstance = null;
           _serviceFailure = null;
           _loadError = '后台服务已$verb';
           _resetDesktopSession();
