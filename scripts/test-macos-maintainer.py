@@ -331,7 +331,7 @@ cat report
     action("status", "0.0.47 0 0 0")
 
 
-def superseded_v1(work):
+def superseded_v1(work, daemon=None, profile=None):
     """Failed .43 -> .45, later verified .45, then administrator update."""
     import fcntl
 
@@ -363,10 +363,11 @@ launchctl() {
 rpc() { [[ "$1" == upgrade-status ]] || exit 91; cat "$root/live"; }
 ''' + fragment.replace("/usr/local/libexec/", "$root/")
     op = "a" * 32
-    for case in ("verified", "missing", "older", "wrong-config", "owner", "wrong-pid",
-                 "changed-cli", "changed-binary", "changed-plist", "linked", "archived",
-                 "active", "stopped", "rollback", "fresh", "v2", "other-target", "busy",
-                 "changed-snapshot", "reappeared"):
+    cases = ("verified", "missing", "older", "wrong-config", "owner", "wrong-pid",
+             "changed-cli", "changed-binary", "changed-plist", "linked", "archived",
+             "active", "stopped", "rollback", "fresh", "v2", "other-target", "busy",
+             "changed-snapshot", "reappeared")
+    for case in (("verified",) if daemon else cases):
         root = work.resolve() / "superseded" / case
         failed = root / (".znet-restore." + op + ".fixture")
         later = root / (".znet-restore." + "b" * 32 + ".fixture")
@@ -376,20 +377,28 @@ rpc() { [[ "$1" == upgrade-status ]] || exit 91; cat "$root/live"; }
         for directory in (failed, failed / "failed", later, root / "active"):
             directory.chmod(0o700)
         config = root / "config"
-        config.write_text("auto_takeover=false")
+        contents = profile or "auto_takeover=false"
+        config.write_text(contents)
+        digest = "p"
+        if daemon:
+            post = json.loads(subprocess.check_output([daemon, "--check-config", config], timeout=8))
+            assert not post["handoff_present"] and not post["auto_takeover"]
+            digest = post["config"]
         marker = root / "config.handoff-v1.json"
         archive = failed / "superseded.handoff-v1.json"
-        original = json.dumps(dict(id=op, owner="old", version="0.0.43", config="p",
+        original = json.dumps(dict(id=op, owner="old", version="0.0.43", config=digest,
                                    target="0.0.46" if case == "other-target" else "0.0.45",
-                                   mode="service", requested=True, was_active=True))
+                                   mode="service", requested=True, was_active=True,
+                                   strict=False, created=1, was_online=True))
         marker.write_text(original)
+        marker.chmod(0o600)
         (failed / "before").write_text(json.dumps(dict(
-            config="p", version="0.0.43", launch_mode="service",
+            config=digest, version="0.0.43", launch_mode="service",
             instance_id="other" if case == "owner" else "old")))
-        replacement = dict(version="0.0.45", config="p")
+        replacement = dict(version="0.0.45", config=digest)
         (failed / "candidate").write_text(json.dumps(replacement))
         (later / "candidate").write_text(json.dumps(dict(
-            replacement, config="other" if case == "wrong-config" else "p")))
+            replacement, config="other" if case == "wrong-config" else digest)))
         (failed / "phase").write_text("repair-required")
         (later / "phase").write_text("pending" if case == "missing" else "verified")
         for path in (marker, failed / "phase"):
@@ -416,26 +425,32 @@ rpc() { [[ "$1" == upgrade-status ]] || exit 91; cat "$root/live"; }
             replacement, instance_id="new", launch_mode="service", state="paused",
             pid=41 if case == "wrong-pid" else 42, requested=False,
             handoff={"id": op} if case == "active" else None)))
-        pre = dict(config="p", stop_requested=case == "stopped", handoff_remaining_secs=0,
-                   rollback_id=op if case == "rollback" else "", handoff_present=True,
-                   handoff_expired=case != "fresh", auto_takeover=False)
-        (stage / "candidate").write_text(json.dumps(pre))
-        (root / "before").write_text(json.dumps(dict(pre, config="x") if case == "changed-snapshot" else pre))
-        post = dict(pre, handoff_present=case == "reappeared", handoff_expired=False)
-        (root / "after").write_text(json.dumps(post))
         check = stage / "new/znetd"
-        check.write_text("""#!/bin/bash
+        if daemon:
+            check.symlink_to(daemon)
+            data = subprocess.check_output([daemon, "--check-config", config], timeout=8)
+            assert json.loads(data)["handoff_expired"]
+            (stage / "candidate").write_bytes(data)
+        else:
+            pre = dict(config=digest, stop_requested=case == "stopped", handoff_remaining_secs=0,
+                       rollback_id=op if case == "rollback" else "", handoff_present=True,
+                       handoff_expired=case != "fresh", auto_takeover=False)
+            (stage / "candidate").write_text(json.dumps(pre))
+            (root / "before").write_text(json.dumps(dict(pre, config="x") if case == "changed-snapshot" else pre))
+            post = dict(pre, handoff_present=case == "reappeared", handoff_expired=False)
+            (root / "after").write_text(json.dumps(post))
+            check.write_text("""#!/bin/bash
 [[ $# == 2 && "$1" == --check-config && "$2" -ef config ]] || exit 92
 if [[ -e "$2.handoff-v1.json" ]]; then cat before; else cat after; fi
 """)
-        check.chmod(0o700)
+            check.chmod(0o700)
         with (root / "config.lock").open("w") as lock:
             if case == "busy":
                 fcntl.flock(lock, fcntl.LOCK_EX)
             result = run(code, root)
         expected = 1 if case in ("busy", "changed-snapshot", "reappeared") else 0
         assert result.returncode == expected, (case, result.stderr)
-        assert config.read_text() == "auto_takeover=false"
+        assert config.read_text() == contents
         if case in ("verified", "reappeared"):
             assert not marker.exists() and archive.read_text() == original, (case, result.stderr)
             assert json.loads((stage / "candidate").read_text()) == post
@@ -444,7 +459,8 @@ if [[ -e "$2.handoff-v1.json" ]]; then cat before; else cat after; fi
         else:
             assert marker.read_text() == original, case
             assert (archive.read_text() == "preserve" if case == "archived" else not archive.exists()), case
-    print("PASS  superseded v1 handoff, evidence guards, concurrent changes and recheck")
+    print("PASS  superseded v1 handoff with znetd preflight" if daemon else
+          "PASS  superseded v1 handoff, evidence guards, concurrent changes and recheck")
 
 
 if __name__ == "__main__":

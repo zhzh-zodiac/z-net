@@ -77,6 +77,11 @@ jobs:
       - name: Local-only protocol, overlay, security and compatibility
         if: ${{ !cancelled() }}
         run: cargo test --locked -p znet-overlay-api -p znet-overlay -p znet-daemon
+      - name: Embedded installer and isolated daemon handoff
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: |
+          cargo build --locked -p znet-daemon -p znet-cli
+          python3 scripts/test-desktop-handoff.py target/debug
       - name: Unit, widget, mobile and desktop regressions
         if: ${{ !cancelled() }}
         working-directory: apps/flutter
@@ -84,7 +89,6 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$RUNNER_OS" == "macOS" ]]; then
-            cargo build --manifest-path ../../Cargo.toml --locked -p znet-daemon
             flutter test --no-pub --reporter expanded --dart-define="ZNET_TEST_DAEMON=$GITHUB_WORKSPACE/target/debug/znetd" --dart-define="ZNET_TEST_PWSH=$(command -v pwsh)"
           else
             flutter test --no-pub --reporter expanded

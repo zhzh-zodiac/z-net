@@ -7,6 +7,7 @@ local sockets and --dry-run processes are used. No real takeover or overlay.
 import hashlib
 import json
 import os
+import runpy
 import secrets
 import shutil
 import signal
@@ -978,6 +979,8 @@ if __name__ == "__main__":
             verify_uninstall_pending(Path(work))
             verify_installer_owner(installer, Path(work))
             verify_idle_handoff(installer, Path(work))
+            harness = runpy.run_path(str(ROOT / "scripts/test-macos-maintainer.py"))
+            harness["superseded_v1"](Path(work), DAEMON, PROFILE)
             verify_migration_pause(installer, Path(work))
             verify_interrupted_installer(installer, Path(work))
             verify_installer_receipts(installer, Path(work))
