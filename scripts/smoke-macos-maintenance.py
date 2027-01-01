@@ -12,8 +12,7 @@ EXPECTED = {
     "GITHUB_ACTIONS": "true",
     "CI": "true",
     "GITHUB_REPOSITORY": "zhzh-zodiac/z-net",
-    "GITHUB_REF": "refs/heads/codex/desktop-maintenance-phase2",
-    "GITHUB_EVENT_NAME": "push",
+    "GITHUB_REF": "refs/heads/main",
     "ZNET_RUNNER_ENVIRONMENT": "github-hosted",
     "RUNNER_OS": "macOS",
 }
@@ -23,6 +22,7 @@ def check_host():
     if (not __debug__ or sys.platform != "darwin" or os.geteuid() == 0
             or pwd.getpwuid(os.getuid()).pw_name != "runner"
             or any(os.getenv(key) != value for key, value in EXPECTED.items())
+            or os.getenv("GITHUB_EVENT_NAME") not in {"push", "workflow_dispatch"}
             or not os.getenv("RUNNER_TEMP") or not os.getenv("GITHUB_WORKSPACE")
             or ROOT != Path(os.environ["GITHUB_WORKSPACE"]).resolve()):
         sys.exit("Refusing maintenance smoke outside the isolated GitHub-hosted macOS job")

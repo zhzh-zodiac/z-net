@@ -6,7 +6,7 @@
 
 ## 最终自动化结果
 
-[非发布 GitHub Actions 第四轮](https://github.com/zhzh-zodiac/z-net/actions/runs/53089254633) 在两个平台均成功。可查看[工作流定义](../../.github/workflows/desktop-ui.yml)、[Flutter 用例](../../apps/flutter/test/)和[后台拓扑协议测试](../../crates/znet-daemon/src/api/tests/mesh.rs)。计数按平台分别列示，共用的用例未累计为独立测试。
+[非发布 GitHub Actions 第四轮](https://github.com/zhzh-zodiac/z-net/actions/runs/53089254633) 在两个平台均成功。可查看[当时的工作流定义](https://github.com/zhzh-zodiac/z-net/blob/e33845efda1c0f74a7a7152a7c761f3ac2a62ed3/.github/workflows/desktop-ui.yml)、[Flutter 用例](../../apps/flutter/test/)和[后台拓扑协议测试](../../crates/znet-daemon/src/api/tests/mesh.rs)。计数按平台分别列示，共用的用例未累计为独立测试。后续检查已合入 [Desktop CI](../../.github/workflows/desktop-ci.yml)。
 
 | 项目 | [macOS 日志](https://github.com/zhzh-zodiac/z-net/actions/runs/53089254633/job/164396728410) | [Windows 日志](https://github.com/zhzh-zodiac/z-net/actions/runs/53089254633/job/164396728217) |
 | --- | --- | --- |

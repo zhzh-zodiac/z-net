@@ -1,0 +1,216 @@
+name: Desktop CI
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FLUTTER_VERSION: '3.44.8'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+
+jobs:
+  rust:
+    name: Rust tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Maintenance protocol, updater and CLI
+        env:
+          ZNET_VERSION: '0.0.47'
+        run: cargo test --locked -p znet-maintainer -p znet-updater -p znet-cli
+      - name: Overlay, daemon and compatibility
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p znet-overlay-api -p znet-overlay -p znet-daemon
+
+  maintenance:
+    name: Service registration and installers (${{ matrix.os }})
+    # These checks register system services on disposable GitHub-hosted runners.
+    if: github.repository == 'zhzh-zodiac/z-net' && github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    env:
+      # The Windows smoke fixture checks the installed version explicitly.
+      ZNET_VERSION: '0.0.47'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Build maintenance client for isolated system checks
+        shell: bash
+        run: cargo build --locked -p znet-maintainer
+      - name: Exercise launchd on a disposable hosted Mac
+        if: runner.os == 'macOS'
+        env:
+          ZNET_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: python3 scripts/smoke-macos-maintenance.py
+      - name: Exercise SCM on a disposable hosted Windows runner
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/smoke-windows-maintenance.ps1
+      - name: Windows installer fixtures
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          foreach ($script in @('scripts/test-windows-service.ps1','scripts/test-windows-maintenance.ps1')) {
+            foreach ($hostExe in @('powershell','pwsh')) {
+              & $hostExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script
+              if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            }
+          }
+      - name: Mac installer fixtures
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: python3 scripts/test-macos-maintainer.py
+
+  flutter:
+    name: Flutter tests and debug build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: macos
+          - os: windows-latest
+            target: windows
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - name: Resolve Flutter packages
+        working-directory: apps/flutter
+        run: flutter pub get
+      - name: Analyze
+        if: ${{ !cancelled() }}
+        working-directory: apps/flutter
+        run: flutter analyze --no-fatal-infos
+      - uses: dtolnay/rust-toolchain@stable
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+      - uses: Swatinem/rust-cache@v2
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        with:
+          cache-on-failure: true
+      - name: Embedded installer and isolated daemon handoff
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: |
+          cargo build --locked -p znet-daemon -p znet-cli
+          python3 scripts/test-desktop-handoff.py target/debug
+      - name: Unit, widget, mobile and desktop regressions
+        if: ${{ !cancelled() }}
+        working-directory: apps/flutter
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            pwsh_path="$(command -v pwsh)"
+            flutter test --no-pub --reporter expanded --dart-define="ZNET_TEST_DAEMON=$GITHUB_WORKSPACE/target/debug/znetd" --dart-define="ZNET_TEST_PWSH=$pwsh_path"
+          else
+            flutter test --no-pub --reporter expanded
+          fi
+      - name: Desktop debug build
+        if: ${{ !cancelled() }}
+        working-directory: apps/flutter
+        run: flutter build ${{ matrix.target }} --debug --no-pub
+      - name: macOS window and menu tests in an isolated dry run
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        working-directory: apps/flutter
+        shell: bash
+        run: |
+          export TEST_RUNNER_ZNET_SOCKET="/tmp/znet-xctest-${GITHUB_RUN_ID}.sock"
+          export TEST_RUNNER_ZNET_CONFIG="${RUNNER_TEMP}/znet-xctest.toml"
+          export TEST_RUNNER_ZNET_DRY_RUN=1
+          xcodebuild test -workspace macos/Runner.xcworkspace -scheme Runner -configuration Debug -destination 'platform=macOS' -derivedDataPath "${RUNNER_TEMP}/znet-xctest" -parallel-testing-enabled NO
+
+  ui-review:
+    name: UI screenshots and rendering (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: macos
+          - os: windows-latest
+            target: windows
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - name: Resolve Flutter packages
+        working-directory: apps/flutter
+        run: flutter pub get
+      - name: Test-only CJK fallback for Windows Server
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          if (!(Test-Path 'C:\Windows\Fonts\msyh.ttc')) {
+            $font = Join-Path $env:RUNNER_TEMP 'NotoSansCJKsc-Regular.otf'
+            Invoke-WebRequest 'https://raw.githubusercontent.com/notofonts/noto-cjk/Sans2.004/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf' -OutFile $font -MaximumRetryCount 3
+            if ((git hash-object --no-filters $font) -ne 'dc15562470b4f842321894787a0d066879ccff8b') { throw 'Unexpected test font' }
+            "ZNET_CJK_FONT=$font" >> $env:GITHUB_ENV
+          }
+      - name: Flutter widget screenshots and frame smoke checks
+        if: ${{ !cancelled() }}
+        working-directory: apps/flutter
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/ui-review
+          flutter test --no-pub --dart-define=UI_REVIEW=true test/ui_review_test.dart --reporter expanded 2>&1 | tee build/ui-review/review.txt
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: flutter-ui-${{ matrix.target }}
+          path: apps/flutter/build/ui-review/
+          if-no-files-found: error
+          retention-days: 14
+
+  release-metadata:
+    name: Update manifest self-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 scripts/generate-update-manifest.py --self-test

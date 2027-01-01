@@ -157,5 +157,5 @@
 ### 自动化与平台签收
 
 - **Flutter。** 在[测试目录](../../apps/flutter/test/)补充快照、状态、布局和矩阵用例。修改 `mesh_topology_test.dart` 中依赖名称或无地址推断中继的断言，保留复制、出口、禁用和已确认公共中继折叠覆盖。扩展 `widget_test.dart`、`macos_menu_test.dart`、`outbound_panel_test.dart`、`subscription_test.dart`、`capture_sheet_test.dart`。用 `daemon_client_test.dart`、`remote_test.dart`、`mobile_wp5_test.dart` 核对协议与权限。
-- **后台与集成。** 在 [overlay 解析](../../crates/znet-overlay/src/cli_json.rs)、[子进程测试](../../crates/znet-overlay/src/subprocess/tests.rs)和 [daemon API 测试](../../crates/znet-daemon/src/api/tests/)补齐解析、取消、超时、会话与本机限定用例。后续在不发布的 GitHub Actions 中执行。[现有维护检查](../../.github/workflows/maintenance-check.yml)仅监听指定分支，开发时确认目标分支覆盖 Flutter 与上述 Rust 测试，不借发布任务代跑。
+- **后台与集成。** 在 [overlay 解析](../../crates/znet-overlay/src/cli_json.rs)、[子进程测试](../../crates/znet-overlay/src/subprocess/tests.rs)和 [daemon API 测试](../../crates/znet-daemon/src/api/tests/)补齐解析、取消、超时、会话与本机限定用例。[Desktop CI](../../.github/workflows/desktop-ci.yml) 在推送到 `main` 或手动触发时运行 Flutter 与 Rust 测试，不触发发布。
 - **平台。** macOS、Windows 分别检查深浅色、缩放、长名称、读屏、全屏与还原。组件测试覆盖[复审的九档窗口](DESIGN-REVIEW-v3.9.md)，真机遵循各平台可用尺寸，重点验证 [macOS 720 × 540](../../apps/flutter/macos/Runner/MainFlutterWindow.swift#L6) 和 [Windows 600 × 450](../../apps/flutter/windows/runner/window_geometry.h#L25)。记录 50 台样例首绘、滚动、刷新帧耗时、内存和查询次数，检查重复轮询与坐标漂移。对照[桌面验收表](README.md)复核原有功能。没有真实数据或真机证据的项标为待验，模拟截图仅证明显示和交互。
