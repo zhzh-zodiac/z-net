@@ -67,6 +67,14 @@ Future<void> _loadFonts() async {
   ]) {
     await (FontLoader(name)..addFont(Future.value(bytes))).load();
   }
+  final symbols = Platform.isWindows
+      ? File(r'C:\Windows\Fonts\seguisym.ttf')
+      : File('/System/Library/Fonts/Apple Symbols.ttf');
+  if (await symbols.exists()) {
+    final family = Platform.isWindows ? 'Segoe UI Symbol' : 'Apple Symbols';
+    final data = ByteData.sublistView(await symbols.readAsBytes());
+    await (FontLoader(family)..addFont(Future.value(data))).load();
+  }
   await (FontLoader(
     'MaterialIcons',
   )..addFont(rootBundle.load('fonts/MaterialIcons-Regular.otf'))).load();
@@ -103,6 +111,17 @@ void main() {
         Future<void> capture(String label) async {
           await t.pumpAndSettle();
           expect(t.takeException(), isNull);
+          final missing = t
+              .widgetList<RichText>(find.byType(RichText))
+              .where((w) {
+                return w.text.style?.fontFamily == null &&
+                    RegExp(r'[A-Za-z0-9一-龥]').hasMatch(w.text.toPlainText());
+              })
+              .map((w) => w.text.toPlainText())
+              .toSet();
+          if (missing.isNotEmpty) {
+            debugPrint('Unregistered text in $label: $missing');
+          }
           final b =
               boundary.currentContext!.findRenderObject()
                   as RenderRepaintBoundary;
@@ -186,6 +205,21 @@ void main() {
         for (final p in DesktopPage.values) {
           await tap('nav-${p.name}');
           if (p == DesktopPage.mesh) {
+            final buttons = t
+                .widgetList<RichText>(
+                  find.descendant(
+                    of: find.byType(TextButton),
+                    matching: find.byType(RichText),
+                  ),
+                )
+                .where((w) => w.text.toPlainText().contains('本机路径'));
+            expect(buttons, isNotEmpty);
+            expect(
+              buttons.every(
+                (w) => w.text.style?.fontFamily == style.fontFamily,
+              ),
+              isTrue,
+            );
             final devices = t.widgetList<RawImage>(find.byType(RawImage));
             expect(devices, isNotEmpty);
             expect(devices.every((image) => image.image != null), isTrue);
@@ -339,6 +373,10 @@ void main() {
               );
               await t.pumpAndSettle();
               expect(scroll.pixels, greaterThan(previous));
+              if (move.dx != 0) {
+                final columns = scroll.pixels / rect.width;
+                expect(columns, closeTo(columns.round(), .001));
+              }
               measure('$name-scroll-${move.dx == 0 ? "y" : "x"}');
             }
             await capture('$name-scroll');

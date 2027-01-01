@@ -132,10 +132,10 @@ pub(super) async fn handle_speedtest(state: &DaemonState, request: &Request) -> 
             znet_overlay::MeshRoute::Relay(_) => Some("relay".into()),
             znet_overlay::MeshRoute::Unknown => None,
         },
-        next_hop: peer
-            .next_hop_hostname
-            .clone()
-            .or_else(|| peer.next_hop_peer_id.map(|id| id.to_string())),
+        next_hop: match peer.mesh_route {
+            znet_overlay::MeshRoute::Relay(Some(id)) => Some(id.to_string()),
+            _ => None,
+        },
         tunnel_proto: peer.tunnel_proto.clone(),
     });
     let options = SpeedtestOptions {

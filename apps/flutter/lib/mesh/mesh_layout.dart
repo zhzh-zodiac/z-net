@@ -265,7 +265,9 @@ class MeshGeometry {
           );
           continue;
         }
-        final angle = math.pi / 2 + 2 * math.pi * i / n;
+        // Leave a gap above the local host for its link to a central relay.
+        final stagger = !outer && core != null && hubs.isNotEmpty && n.isEven;
+        final angle = math.pi / 2 + 2 * math.pi * (i + (stagger ? .5 : 0)) / n;
         final dx = math.cos(angle) * (width / 2 - 68);
         final dy = math.sin(angle) * (height / 2 - 48);
         place(id, center + Offset(dx, dy), Side.center, 116, 78);
@@ -352,4 +354,66 @@ class MeshGeometry {
           : null,
     );
   }
+}
+
+/// Keep a wire outside unrelated centre labels. Only the local orbit uses
+/// this, with at most three relays and the local seat. Unblocked links stay
+/// straight. Drawing and pointer hit testing use the same line segments.
+List<Offset> localWire(Offset from, Offset to, Iterable<Rect> obstacles) {
+  final boxes = [for (final rect in obstacles) rect.inflate(5)];
+  bool clear(Offset a, Offset b) {
+    for (final box in boxes) {
+      if (math.max(a.dx, b.dx) <= box.left ||
+          math.min(a.dx, b.dx) >= box.right ||
+          math.max(a.dy, b.dy) <= box.top ||
+          math.min(a.dy, b.dy) >= box.bottom) {
+        continue;
+      }
+      // A separating line through a and b also excludes the rectangle.
+      final d = b - a;
+      final c = box.center - a;
+      if ((c.dx * d.dy - c.dy * d.dx).abs() * 2 <
+          box.width * d.dy.abs() + box.height * d.dx.abs() - .001) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  if (clear(from, to)) return [from, to];
+  final points = [
+    from,
+    to,
+    for (final b in boxes) ...[
+      b.topLeft,
+      b.topRight,
+      b.bottomLeft,
+      b.bottomRight,
+    ],
+  ];
+  final cost = List.filled(points.length, double.infinity)..[0] = 0;
+  final previous = List.filled(points.length, -1);
+  final visited = <int>{};
+  while (true) {
+    var best = -1;
+    for (var i = 0; i < points.length; i++) {
+      if (!visited.contains(i) &&
+          cost[i].isFinite &&
+          (best < 0 || cost[i] < cost[best])) {
+        best = i;
+      }
+    }
+    if (best < 0) return [from, to];
+    if (best == 1) break;
+    visited.add(best);
+    for (var j = 1; j < points.length; j++) {
+      if (visited.contains(j)) continue;
+      final next = cost[best] + (points[j] - points[best]).distance;
+      if (next < cost[j] && clear(points[best], points[j])) {
+        previous[j] = best;
+        cost[j] = next;
+      }
+    }
+  }
+  return [for (var i = 1; i >= 0; i = previous[i]) points[i]].reversed.toList();
 }

@@ -612,7 +612,10 @@ extension _ConnectionsPageExt on _DashboardState {
       visualDensity: VisualDensity.compact,
       side: BorderSide(color: palette.borderStrong),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
-      textStyle: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
+      textStyle: Theme.of(context).textTheme.bodyMedium!.copyWith(
+        fontSize: 11,
+        fontWeight: FontWeight.w600,
+      ),
     ),
     child: Text(label),
   );

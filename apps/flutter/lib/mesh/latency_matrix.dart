@@ -63,7 +63,13 @@ class LatencyMatrixState extends State<LatencyMatrix> {
         0.0,
         axis.position.maxScrollExtent,
       );
-      if (axis.offset != offset) axis.jumpTo(offset);
+      final target = axis == _x
+          ? ((offset / unit).round() * unit).clamp(
+              0.0,
+              axis.position.maxScrollExtent,
+            )
+          : offset;
+      if (axis.offset != target) axis.jumpTo(target);
     }
 
     show(_x, j, i, _cell);
@@ -108,17 +114,42 @@ class LatencyMatrixState extends State<LatencyMatrix> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) =>
+      LayoutBuilder(builder: (context, box) => _matrix(context, box.maxWidth));
+
+  // A cropped 181 can look like 1. Fit an integer number of columns and
+  // return to the closest boundary once a horizontal drag/fling settles.
+  void _alignColumns() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_x.hasClients || _x.position.isScrollingNotifier.value) {
+        return;
+      }
+      final target = ((_x.offset / _cell).round() * _cell).clamp(
+        0.0,
+        _x.position.maxScrollExtent,
+      );
+      if ((_x.offset - target).abs() > .01) _x.jumpTo(target);
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  Widget _matrix(BuildContext context, double viewport) {
     final palette = ZnetColors.of(context), g = c.snapshot;
     final ids = g.sorted;
     final selected = pair;
     final pointed = _pointer ?? pair;
     final scale = MediaQuery.textScalerOf(context).scale(12) / 12;
+    final oldCell = _cell;
     _cell = math.max(68.0, scale * 60);
     _row = math.max(35.0, scale * 29);
     final height = math.max(48.0, _row);
-    final width = ids.length * _cell;
     final heading = MediaQuery.sizeOf(context).width < 740 ? 88.0 : 124.0;
+    final available = viewport - heading;
+    if (available.isFinite && available >= _cell) {
+      _cell = available / (available / _cell).floor();
+    }
+    if (oldCell != _cell) _alignColumns();
+    final width = ids.length * _cell;
     final amber = palette.isDark
         ? const Color(0xffffc07a)
         : const Color(0xff914300);
@@ -247,66 +278,74 @@ class LatencyMatrixState extends State<LatencyMatrix> {
     final cursorText = pointed.$1 == pointed.$2
         ? '自身'
         : g.read(pointed.$1, pointed.$2).text;
-    return Column(
-      children: [
-        SizedBox(
-          height: height,
-          child: Row(
-            children: [
-              SizedBox(
-                width: heading,
-                child: const Center(
-                  child: Text('上报 ↓  ms', style: TextStyle(fontSize: 11)),
+    return NotificationListener<ScrollEndNotification>(
+      onNotification: (event) {
+        if (event.metrics.axis == Axis.horizontal) _alignColumns();
+        return false;
+      },
+      child: Column(
+        children: [
+          SizedBox(
+            height: height,
+            child: Row(
+              children: [
+                SizedBox(
+                  width: heading,
+                  child: const Center(
+                    child: Text('上报 ↓  ms', style: TextStyle(fontSize: 11)),
+                  ),
                 ),
-              ),
-              Expanded(
-                child: floating(
-                  _x,
-                  Row(children: [for (final id in ids) header(id, true)]),
-                  horizontal: true,
+                Expanded(
+                  child: floating(
+                    _x,
+                    Row(children: [for (final id in ids) header(id, true)]),
+                    horizontal: true,
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
-        ),
-        Expanded(
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              SizedBox(
-                width: heading,
-                child: floating(
-                  _y,
-                  Column(children: [for (final id in ids) header(id, false)]),
-                  horizontal: false,
+          Expanded(
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                SizedBox(
+                  width: heading,
+                  child: floating(
+                    _y,
+                    Column(children: [for (final id in ids) header(id, false)]),
+                    horizontal: false,
+                  ),
                 ),
-              ),
-              Expanded(
-                child: Focus(
-                  focusNode: _focus,
-                  onFocusChange: (_) {
-                    if (mounted) setState(() {});
-                  },
-                  onKeyEvent: key,
-                  child: Semantics(
-                    liveRegion: _focus.hasFocus,
-                    label:
-                        '延迟矩阵。方向键移动，回车选择。${g.nodes[pointed.$1]?.label} → ${g.nodes[pointed.$2]?.label} $cursorText',
-                    child: Scrollbar(
-                      controller: _x,
-                      notificationPredicate: (n) =>
-                          n.metrics.axis == Axis.horizontal,
-                      child: SingleChildScrollView(
+                Expanded(
+                  child: Focus(
+                    focusNode: _focus,
+                    onFocusChange: (_) {
+                      if (mounted) setState(() {});
+                    },
+                    onKeyEvent: key,
+                    child: Semantics(
+                      liveRegion: _focus.hasFocus,
+                      label:
+                          '延迟矩阵。方向键移动，回车选择。${g.nodes[pointed.$1]?.label} → ${g.nodes[pointed.$2]?.label} $cursorText',
+                      child: Scrollbar(
                         controller: _x,
-                        scrollDirection: Axis.horizontal,
-                        child: SizedBox(
-                          width: width,
-                          child: ListView.builder(
-                            controller: _y,
-                            itemExtent: _row,
-                            itemCount: ids.length,
-                            itemBuilder: (context, i) => Row(
-                              children: [for (final b in ids) cell(ids[i], b)],
+                        notificationPredicate: (n) =>
+                            n.metrics.axis == Axis.horizontal,
+                        child: SingleChildScrollView(
+                          controller: _x,
+                          scrollDirection: Axis.horizontal,
+                          child: SizedBox(
+                            width: width,
+                            child: ListView.builder(
+                              controller: _y,
+                              itemExtent: _row,
+                              itemCount: ids.length,
+                              itemBuilder: (context, i) => Row(
+                                children: [
+                                  for (final b in ids) cell(ids[i], b),
+                                ],
+                              ),
                             ),
                           ),
                         ),
@@ -314,11 +353,11 @@ class LatencyMatrixState extends State<LatencyMatrix> {
                     ),
                   ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 }

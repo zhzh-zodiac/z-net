@@ -241,7 +241,7 @@ class _MeshTopologyCardState extends State<MeshTopologyCard>
       padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
       minimumSize: const Size(0, 30),
       tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-      textStyle: TextStyle(
+      textStyle: Theme.of(context).textTheme.bodyMedium!.copyWith(
         fontSize: 12,
         fontWeight: on ? FontWeight.w700 : FontWeight.w500,
       ),

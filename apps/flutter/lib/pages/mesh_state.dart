@@ -127,7 +127,9 @@ extension _MeshState on _DashboardState {
                 : p.textSecondary,
             backgroundColor: _meshSection == section ? p.accentSoft : null,
             minimumSize: const Size(0, 34),
-            textStyle: const TextStyle(fontSize: 13),
+            textStyle: Theme.of(
+              context,
+            ).textTheme.bodyMedium!.copyWith(fontSize: 13),
             padding: const EdgeInsets.symmetric(horizontal: 12),
             tapTargetSize: MaterialTapTargetSize.shrinkWrap,
             shape: RoundedRectangleBorder(

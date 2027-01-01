@@ -172,6 +172,18 @@ ThemeData znetTheme(Brightness brightness) {
     platform: TargetPlatform.macOS,
     colorScheme: scheme,
   );
+  // Standalone Material controls replace DefaultTextStyle. Keep the same
+  // typeface as the rest of the desktop even when only overriding size.
+  final typography = dark ? baseTypography.white : baseTypography.black;
+  final fallbacks = [
+    ...?typography.bodyMedium?.fontFamilyFallback,
+    'Segoe UI Symbol',
+    'Apple Symbols',
+  ];
+  final control = TextStyle(
+    fontFamily: typography.bodyMedium?.fontFamily,
+    fontFamilyFallback: fallbacks,
+  );
   return ThemeData(
     useMaterial3: true,
     brightness: brightness,
@@ -193,12 +205,15 @@ ThemeData znetTheme(Brightness brightness) {
     dialogTheme: DialogThemeData(
       backgroundColor: palette.surface,
       elevation: 0,
-      titleTextStyle: TextStyle(
+      titleTextStyle: control.copyWith(
         color: palette.textPrimary,
         fontSize: 17,
         fontWeight: FontWeight.w600,
       ),
-      contentTextStyle: TextStyle(color: palette.textSecondary, fontSize: 13),
+      contentTextStyle: control.copyWith(
+        color: palette.textSecondary,
+        fontSize: 13,
+      ),
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(14),
         side: BorderSide(color: palette.borderStrong),
@@ -210,7 +225,7 @@ ThemeData znetTheme(Brightness brightness) {
     ),
     snackBarTheme: SnackBarThemeData(
       backgroundColor: snackBg,
-      contentTextStyle: TextStyle(color: snackFg, fontSize: 13),
+      contentTextStyle: control.copyWith(color: snackFg, fontSize: 13),
       actionTextColor: dark ? palette.accent : const Color(0xFF5EEAD4),
       closeIconColor: dark ? palette.textSecondary : const Color(0xFFCBD5E1),
       shape: RoundedRectangleBorder(
@@ -225,15 +240,15 @@ ThemeData znetTheme(Brightness brightness) {
         borderRadius: BorderRadius.circular(6),
         border: dark ? Border.all(color: palette.borderStrong) : null,
       ),
-      textStyle: const TextStyle(color: Color(0xFFF6F9FA), fontSize: 12),
+      textStyle: control.copyWith(color: const Color(0xFFF6F9FA), fontSize: 12),
     ),
     chipTheme: ChipThemeData(
       backgroundColor: palette.surfaceHover,
       selectedColor: palette.accentSoft,
       checkmarkColor: palette.accent,
       side: BorderSide(color: palette.border),
-      labelStyle: TextStyle(color: palette.textPrimary, fontSize: 12.5),
-      secondaryLabelStyle: TextStyle(
+      labelStyle: control.copyWith(color: palette.textPrimary, fontSize: 12.5),
+      secondaryLabelStyle: control.copyWith(
         color: palette.accent,
         fontSize: 12.5,
         fontWeight: FontWeight.w600,
@@ -242,11 +257,14 @@ ThemeData znetTheme(Brightness brightness) {
     listTileTheme: ListTileThemeData(
       textColor: palette.textPrimary,
       iconColor: palette.textSecondary,
-      subtitleTextStyle: TextStyle(color: palette.textSecondary, fontSize: 12),
+      subtitleTextStyle: control.copyWith(
+        color: palette.textSecondary,
+        fontSize: 12,
+      ),
     ),
     popupMenuTheme: PopupMenuThemeData(
       color: palette.surface,
-      textStyle: TextStyle(color: palette.textPrimary, fontSize: 13),
+      textStyle: control.copyWith(color: palette.textPrimary, fontSize: 13),
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(10),
         side: BorderSide(color: palette.borderStrong),
@@ -258,8 +276,8 @@ ThemeData znetTheme(Brightness brightness) {
       fillColor: dark ? palette.surfaceHover : palette.surface,
       isDense: true,
       contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
-      hintStyle: TextStyle(color: palette.textMuted, fontSize: 13),
-      labelStyle: TextStyle(color: palette.textSecondary, fontSize: 13),
+      hintStyle: control.copyWith(color: palette.textMuted, fontSize: 13),
+      labelStyle: control.copyWith(color: palette.textSecondary, fontSize: 13),
       border: OutlineInputBorder(
         borderRadius: BorderRadius.circular(8),
         borderSide: BorderSide(color: palette.border),
@@ -281,7 +299,7 @@ ThemeData znetTheme(Brightness brightness) {
         elevation: 0,
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-        textStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+        textStyle: control.copyWith(fontSize: 13, fontWeight: FontWeight.w600),
       ),
     ),
     outlinedButtonTheme: OutlinedButtonThemeData(
@@ -290,7 +308,7 @@ ThemeData znetTheme(Brightness brightness) {
         side: BorderSide(color: palette.borderStrong),
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-        textStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+        textStyle: control.copyWith(fontSize: 13, fontWeight: FontWeight.w600),
       ),
     ),
     textButtonTheme: TextButtonThemeData(
@@ -298,7 +316,10 @@ ThemeData znetTheme(Brightness brightness) {
         foregroundColor: palette.accent,
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-        textStyle: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+        textStyle: control.copyWith(
+          fontSize: 12.5,
+          fontWeight: FontWeight.w600,
+        ),
       ),
     ),
     iconButtonTheme: IconButtonThemeData(
@@ -320,7 +341,7 @@ ThemeData znetTheme(Brightness brightness) {
         ),
       ),
       labelTextStyle: WidgetStateProperty.resolveWith(
-        (states) => TextStyle(
+        (states) => control.copyWith(
           fontSize: 11.5,
           fontWeight: FontWeight.w600,
           color: states.contains(WidgetState.selected)
@@ -329,7 +350,8 @@ ThemeData znetTheme(Brightness brightness) {
         ),
       ),
     ),
-    textTheme: (dark ? baseTypography.white : baseTypography.black).apply(
+    textTheme: typography.apply(
+      fontFamilyFallback: fallbacks,
       bodyColor: palette.textPrimary,
       displayColor: palette.textPrimary,
     ),

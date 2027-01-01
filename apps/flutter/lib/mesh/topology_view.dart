@@ -161,28 +161,40 @@ class TopologyViewState extends State<TopologyView> {
               end = end + offset;
             }
           }
-          final edge = _Edge(
-            a,
-            b,
-            start,
-            end,
-            color.withValues(
-              alpha: background
-                  ? .13
-                  : muted
-                  ? .18
-                  : pair
-                  ? 1
-                  : .67,
-            ),
-            dash,
-            pair
-                ? 2.3
-                : background
-                ? .75
-                : 1.2,
-          );
-          (background ? backdrop : edges).add(edge);
+          final points = local && ctrl.layout != MeshLayout.branch
+              ? localWire(
+                  from.hub ? from.port : start,
+                  to.hub ? to.port : end,
+                  [
+                    for (final seat in seats.values)
+                      if (seat.hub && seat != from && seat != to) seat.box,
+                  ],
+                )
+              : [start, end];
+          for (var i = 1; i < points.length; i++) {
+            final edge = _Edge(
+              a,
+              b,
+              points[i - 1],
+              points[i],
+              color.withValues(
+                alpha: background
+                    ? .13
+                    : muted
+                    ? .18
+                    : pair
+                    ? 1
+                    : .67,
+              ),
+              dash,
+              pair
+                  ? 2.3
+                  : background
+                  ? .75
+                  : 1.2,
+            );
+            (background ? backdrop : edges).add(edge);
+          }
         }
 
         if (local) {
@@ -249,7 +261,7 @@ class TopologyViewState extends State<TopologyView> {
           dual ? [wire, blue] : [],
           geometry.shield,
           mapColor,
-          hubMasks: local && geometry.dense
+          hubMasks: geometry.shield == null
               ? [
                   for (final seat in seats.values)
                     if (seat.hub) seat.box,
@@ -309,7 +321,7 @@ class TopologyViewState extends State<TopologyView> {
                                   ? channel(id, observer)
                                   : !local && !dual && g.links(observer, id) > 0
                                   ? channel(observer, id)
-                                  : n.relay
+                                  : local && n.relay
                                   ? amber
                                   : active
                                   ? wire
@@ -346,10 +358,18 @@ class TopologyViewState extends State<TopologyView> {
                               ].join(' · ');
                               final small =
                                   seat.row || seat.side != Side.center;
+                              final name = n.duplicate && geometry.dense
+                                  ? '#${n.id}'
+                                  : n.label;
+                              final uncertain =
+                                  local &&
+                                  geometry.dense &&
+                                  !n.local &&
+                                  (n.pending ||
+                                      (n.hop == null &&
+                                          n.route != RouteEvidence.direct));
                               final details = Text(
-                                n.duplicate && geometry.dense
-                                    ? '#${n.id}'
-                                    : n.label,
+                                uncertain ? '?  $name' : name,
                                 overflow: TextOverflow.ellipsis,
                                 maxLines: 1,
                                 textAlign: TextAlign.center,
@@ -516,6 +536,7 @@ class _MapPainter extends CustomPainter {
   final Rect? shield;
   final Color mapColor;
   _Edge? nearest(Offset position) {
+    if (hubMasks.any((box) => box.contains(position))) return null;
     var best = 5.0;
     _Edge? nearest;
     for (final edge in front.followedBy(back)) {
@@ -608,5 +629,8 @@ class _MapPainter extends CustomPainter {
       old.front != front ||
       old.back != back ||
       old.dark != dark ||
-      old.shield != shield;
+      old.shield != shield ||
+      old.mapColor != mapColor ||
+      old.hubMasks != hubMasks ||
+      old.rings != rings;
 }

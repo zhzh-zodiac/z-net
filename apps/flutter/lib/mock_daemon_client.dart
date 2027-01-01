@@ -523,6 +523,7 @@ class MockDaemonClient implements DaemonClient {
       'hostname': 'OpenWrt · 家庭旁路由',
       'vip': '10.144.0.2',
       'cost': 'p2p',
+      'route_kind': 'direct',
       'nat_type': 'PortRestricted',
       'tunnel_proto': 'udp',
       'latency_ms': 9,
@@ -534,6 +535,7 @@ class MockDaemonClient implements DaemonClient {
       'hostname': 'MacBook · 远端出口',
       'vip': '10.144.0.3',
       'cost': 'relay',
+      'route_kind': 'relay',
       'nat_type': 'Symmetric',
       'tunnel_proto': 'tcp',
       'latency_ms': 38,
@@ -1867,7 +1869,7 @@ class MockDaemonClient implements DaemonClient {
     if (peer == null) {
       throw const DaemonException('未找到在线节点');
     }
-    final isRelay = peer['cost'] == 'relay';
+    final isRelay = peer['route_kind'] == 'relay';
     final baseRtt =
         (peer['latency_ms'] as num?)?.toDouble() ?? (isRelay ? 68.0 : 9.6);
     final upMbps = isRelay ? 28.4 : 124.6;
@@ -1877,8 +1879,12 @@ class MockDaemonClient implements DaemonClient {
       'target_vip': '${peer['vip'] ?? normalized}',
       'hostname': peer['hostname'],
       'topology_snapshot': {
-        'route_cost': peer['cost'] ?? 'p2p',
-        'next_hop': peer['next_hop_hostname'],
+        'route_cost': switch (peer['route_kind']) {
+          'direct' => 'p2p',
+          'relay' => 'relay',
+          _ => null,
+        },
+        'next_hop': isRelay ? peer['route_next_hop_id']?.toString() : null,
         'tunnel_proto': peer['tunnel_proto'] ?? 'udp',
       },
       'mode': mode,

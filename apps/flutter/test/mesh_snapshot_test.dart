@@ -237,6 +237,73 @@ void main() {
       );
     }
   });
+  test('dense local paths bend around unrelated relay labels', () {
+    for (final n in [8, 50, 52, 54]) {
+      final g = loadFixture(
+        meshFixture(n, scenario: n == 50 ? 'crowd' : 'normal'),
+      );
+      final layout = MeshGeometry.local(
+        g,
+        g.sorted.skip(1).toList(),
+        const Size(1060, 650),
+      );
+      for (final entry in layout.seats.entries) {
+        if (entry.key == g.local) continue;
+        final from = layout.seats[g.nodes[entry.key]!.hop ?? g.local]!;
+        final to = entry.value;
+        final avoid = layout.seats.values
+            .where((s) => s.hub && s != from && s != to)
+            .map((s) => s.box)
+            .toList();
+        final path = localWire(from.port, to.port, avoid);
+        expect(path.first, from.port);
+        expect(path.last, to.port);
+        for (var i = 1; i < path.length; i++) {
+          for (var k = 0; k <= 100; k++) {
+            final p = Offset.lerp(path[i - 1], path[i], k / 100)!;
+            expect(
+              avoid.any((b) => b.contains(p)),
+              isFalse,
+              reason: '$n / ${entry.key}',
+            );
+          }
+        }
+      }
+    }
+  });
+
+  test('direct paths do not line up with the central relay', () {
+    final graph = loadFixture(meshFixture(8));
+    final layout = MeshGeometry.local(
+      graph,
+      graph.sorted.skip(1).toList(),
+      const Size(1100, 640),
+    );
+    final host = layout.seats[graph.local]!.port;
+    final hub = layout.seats[graph.relays.single]!.box;
+    for (final seat in layout.seats.values.where((s) => !s.hub)) {
+      final direction = seat.port - host;
+      if (seat.port.dy >= hub.center.dy) continue;
+      final t = (hub.center.dy - host.dy) / direction.dy;
+      expect(hub.contains(host + direction * t), isFalse);
+    }
+  });
+
+  test('dual relay protection follows the hubs at compact sizes', () {
+    final graph = loadFixture(meshFixture(52, scenario: 'split'));
+    final layout = MeshGeometry.global(
+      graph,
+      graph.sorted,
+      const Size(564, 390),
+      dual: true,
+      compactDetails: true,
+    );
+    final shield = layout.shield!;
+    for (final seat in layout.seats.values) {
+      expect(shield.overlaps(seat.box), seat.hub);
+    }
+  });
+
   test('no overlapping targets at 3, 8, 16, 50, 52 and 54 nodes', () {
     for (final n in [3, 8, 16, 50, 52, 54]) {
       final s = meshFixture(n);

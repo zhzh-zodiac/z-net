@@ -852,6 +852,7 @@ mod tests {
         peer.vip = Some(vip);
         // A connection can be P2P while the selected route is unknown or relayed.
         peer.mesh_route = route;
+        peer.next_hop_hostname = Some("non-unique-name".into());
         if let znet_overlay::MeshRoute::Relay(hop) = route {
             peer.next_hop_peer_id = hop;
         }
@@ -975,7 +976,11 @@ mod tests {
     #[tokio::test]
     async fn speedtest_never_infers_a_route_from_the_connection_kind() {
         use znet_overlay::MeshRoute;
-        for route in [MeshRoute::Unknown, MeshRoute::Relay(Some(3))] {
+        for route in [
+            MeshRoute::Unknown,
+            MeshRoute::Relay(None),
+            MeshRoute::Relay(Some(3)),
+        ] {
             let (state, listener) = speedtest_state(route).await;
             let peer = tokio::spawn(crate::speedtest::serve_speedtest(
                 listener,
@@ -1005,8 +1010,56 @@ mod tests {
                 assert!(snapshot["next_hop"].is_null());
             } else {
                 assert_eq!(snapshot["route_cost"], "relay");
-                assert_eq!(snapshot["next_hop"], "3");
+                if route == MeshRoute::Relay(None) {
+                    assert!(snapshot["next_hop"].is_null());
+                } else {
+                    assert_eq!(snapshot["next_hop"], "3");
+                }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn speedtest_discards_result_when_peer_or_session_changes_during_handshake() {
+        for switch_session in [false, true] {
+            let (state, listener) = speedtest_state(znet_overlay::MeshRoute::Direct).await;
+            let live = Arc::clone(&state);
+            let peer = tokio::spawn(crate::speedtest::serve_speedtest(
+                listener,
+                Arc::new(move |_| {
+                    // Keep the name and VIP, varying only the session or the node.
+                    if switch_session {
+                        live.invalidate_overlay_session();
+                    }
+                    let mut replacement =
+                        znet_overlay::PeerInfo::new(if switch_session { 2 } else { 9 }, "remote")
+                            .with_vip("10.0.0.2".parse().unwrap());
+                    replacement.mesh_route = znet_overlay::MeshRoute::Direct;
+                    live.update_overlay(vec![replacement], Some("10.0.0.1/24".parse().unwrap()));
+                    live.set_overlay_status(true, None);
+                    true
+                }),
+            ));
+            let (_client, stream) = tokio::io::duplex(1024);
+            let response = tokio::time::timeout(
+                Duration::from_secs(2),
+                dispatch(
+                    &state,
+                    SPEEDTEST,
+                    &mut BufReader::new(stream),
+                    &Semaphore::new(4),
+                    ControlScope::Local,
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            peer.abort();
+            assert_eq!(
+                response.error.as_deref(),
+                Some("测速期间组网设备已变化，请刷新")
+            );
+            assert!(response.data.is_none());
         }
     }
 
