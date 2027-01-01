@@ -299,6 +299,17 @@ class _OutboundPanelState extends State<OutboundPanel> {
       ),
     ),
   );
+  Widget _transferLabel(String value, Color color, {bool mono = false}) => Row(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      Icon(Icons.swap_vert, size: 14, color: color),
+      const SizedBox(width: 3),
+      Flexible(
+        child: label(value, color: color, mono: mono),
+      ),
+    ],
+  );
+
   Widget rate(_Route r, {bool dock = false}) {
     final m = metric(r);
     final bps = speed(m);
@@ -308,15 +319,9 @@ class _OutboundPanelState extends State<OutboundPanel> {
         width: 102,
         child: Align(
           alignment: Alignment.centerRight,
-          child: label(
-            bps > 0
-                ? '⇅ ${formatSpeed(bps)}'
-                : dock
-                ? '空闲'
-                : '—',
-            mono: true,
-            color: bps > 0 ? p.accent : p.textMuted,
-          ),
+          child: bps > 0
+              ? _transferLabel(formatSpeed(bps), p.accent, mono: true)
+              : label(dock ? '空闲' : '—', mono: true, color: p.textMuted),
         ),
       ),
     );
@@ -474,9 +479,9 @@ class _OutboundPanelState extends State<OutboundPanel> {
         action(
           'route-active',
           '仅显示传输中',
-          label(
-            '⇅ ${w >= 260 ? '传输中 ' : ''}$count',
-            color: _activeOnly ? p.accent : p.textSecondary,
+          _transferLabel(
+            '${w >= 260 ? '传输中 ' : ''}$count',
+            _activeOnly ? p.accent : p.textSecondary,
           ),
           () => setState(() => _activeOnly = !_activeOnly),
           width: w >= 260 ? 96 : 42,
@@ -970,7 +975,7 @@ class _OutboundPanelState extends State<OutboundPanel> {
         '$ok/${all.length} 可用',
         if (unknown > 0) '$unknown 未测',
         if (chosen != null) '● ${chosen.name}',
-        if (live > 0) '⇅ $live 条传输中',
+        if (live > 0) '$live 条传输中',
       ].join('   ');
       children.add(
         header(

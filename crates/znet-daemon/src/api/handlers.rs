@@ -112,6 +112,10 @@ pub(super) async fn handle_speedtest(state: &DaemonState, request: &Request) -> 
         return Response::err(SPEEDTEST_STREAMS_ERROR);
     }
 
+    // The public mesh token is absent without a peer-center provider. The
+    // internal session still changes even when a restarted instance reuses
+    // the same peer ID, name and address.
+    let session = state.overlay_session();
     let status = state.status();
     let (target_vip, peer) = match speedtest_target(&status, target) {
         Ok(target) => target,
@@ -123,7 +127,7 @@ pub(super) async fn handle_speedtest(state: &DaemonState, request: &Request) -> 
     let Some(transport) = state.overlay_transport() else {
         return Response::err("组网传输尚未就绪，无法测速");
     };
-    if !status.overlay_snapshot_fresh {
+    if !status.overlay_snapshot_fresh || session != state.overlay_session() {
         return Response::err("组网设备信息已过期，请刷新");
     }
     let topology_snapshot = peer.map_or_else(TopologySnapshot::default, |peer| TopologySnapshot {
@@ -156,6 +160,7 @@ pub(super) async fn handle_speedtest(state: &DaemonState, request: &Request) -> 
             if status.mesh_session != state.status().mesh_session
                 || !state.remote_snapshot_valid()
                 || peer.is_some_and(|p| state.unique_sync_peer(target_vip) != Some(p.peer_id))
+                || session != state.overlay_session()
             {
                 return Response::err("测速期间组网设备已变化，请刷新");
             }

@@ -332,7 +332,7 @@ class TopologyViewState extends State<TopologyView> {
                                         : n.pending
                                         ? '待确认'
                                         : n.relay
-                                        ? '中继'
+                                        ? '下一跳 · ${g.via(id).length} 台'
                                         : n.latency)
                                   : id == observer && !dual
                                   ? '观察节点'
@@ -384,7 +384,9 @@ class TopologyViewState extends State<TopologyView> {
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
                                   details,
-                                  if ((!geometry.dense || (dual && seat.hub)) &&
+                                  if ((!geometry.dense ||
+                                          ((dual || local && n.relay) &&
+                                              seat.hub)) &&
                                       note.isNotEmpty)
                                     Text(
                                       note,
@@ -405,7 +407,7 @@ class TopologyViewState extends State<TopologyView> {
                                           ? seat.box.height
                                           : 24
                                     : seat.hub
-                                    ? 56
+                                    ? 50
                                     : 48,
                                 fit: BoxFit.contain,
                                 excludeFromSemantics: true,

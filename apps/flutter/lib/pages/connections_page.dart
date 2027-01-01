@@ -613,6 +613,7 @@ extension _ConnectionsPageExt on _DashboardState {
       side: BorderSide(color: palette.borderStrong),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
       textStyle: Theme.of(context).textTheme.bodyMedium!.copyWith(
+        inherit: true,
         fontSize: 11,
         fontWeight: FontWeight.w600,
       ),

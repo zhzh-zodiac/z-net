@@ -242,6 +242,7 @@ class _MeshTopologyCardState extends State<MeshTopologyCard>
       minimumSize: const Size(0, 30),
       tapTargetSize: MaterialTapTargetSize.shrinkWrap,
       textStyle: Theme.of(context).textTheme.bodyMedium!.copyWith(
+        inherit: true,
         fontSize: 12,
         fontWeight: on ? FontWeight.w700 : FontWeight.w500,
       ),
@@ -496,6 +497,9 @@ class _MeshTopologyCardState extends State<MeshTopologyCard>
           ),
           if (subnets.isNotEmpty) _line('子网 ${subnets.join('、')}'),
           _line('选择设备查看路径和服务'),
+          if (MediaQuery.sizeOf(context).width < 850 &&
+              ctrl.layout != MeshLayout.list)
+            _line('滚动画布查看其余设备'),
           if (high != null) _button('定位高丢包', () => locate(high)),
           if (unknown != null) _button('定位未知路径', () => locate(unknown)),
         ],
@@ -597,22 +601,32 @@ class _MeshTopologyCardState extends State<MeshTopologyCard>
       );
     }
 
-    Widget relay(String h) => TextButton(
-      onPressed: () => _jump(h, id),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          _line('${g.nodes[h]!.label} · 对照矩阵 ↗', bold: true),
-          Wrap(
-            spacing: 4,
-            children: [
-              _line('中继'),
-              reading(h, id),
-              _line('设备'),
-              reading(id, h),
-            ],
-          ),
-        ],
+    Widget relay(String h) => Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 3),
+      child: TextButton(
+        style: TextButton.styleFrom(
+          alignment: Alignment.centerLeft,
+          backgroundColor: colors.surfaceHover,
+          side: BorderSide(color: colors.borderStrong),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        ),
+        onPressed: () => _jump(h, id),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _line('${g.nodes[h]!.label} · 对照矩阵 ↗', bold: true),
+            Wrap(
+              spacing: 4,
+              children: [
+                _line('中继'),
+                reading(h, id),
+                _line('设备'),
+                reading(id, h),
+              ],
+            ),
+          ],
+        ),
       ),
     );
     return SingleChildScrollView(
