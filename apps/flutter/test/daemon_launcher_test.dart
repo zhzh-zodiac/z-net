@@ -11,7 +11,22 @@ String installer(String name) => File(
   '../../scripts/install-$name',
 ).readAsStringSync().replaceAll('\r\n', '\n');
 
+class _CustomLauncher extends DaemonLauncher {
+  _CustomLauncher() : super(endpoint: 'isolated.sock', isCustomEndpoint: true);
+
+  @override
+  String? bundledDaemonFingerprint() =>
+      throw StateError('unexpected local comparison');
+}
+
 void main() {
+  test('custom endpoints never suggest replacing the system service', () {
+    final launcher = _CustomLauncher();
+    expect(launcher.isMacosHelperOutdated(), isFalse);
+    expect(launcher.isServiceOutdated({'daemon_fingerprint': '1:2'}), isFalse);
+    expect(launcher.isServiceOutdated({'version': '0.0.1'}), isFalse);
+  });
+
   const testDaemon = String.fromEnvironment('ZNET_TEST_DAEMON');
   if (testDaemon.isNotEmpty && Platform.isMacOS) {
     test(

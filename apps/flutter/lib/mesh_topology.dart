@@ -364,7 +364,7 @@ class _MeshTopologyCardState extends State<MeshTopologyCard>
                     () => setState(() => ctrl.showPublic = !ctrl.showPublic),
                     key: const Key('mesh-public-relay-toggle'),
                   ),
-                if (ctrl.stale)
+                if (ctrl.stale && ctrl.localAt != null)
                   _line(
                     '本机快照过期 · 上次 ${_clock(ctrl.localAt)}',
                     color: palette.amber,
@@ -433,7 +433,8 @@ class _MeshTopologyCardState extends State<MeshTopologyCard>
                     '${ctrl.expired ? '数据过期 · ' : ''}上次读取 ${_clock(ctrl.readAt)}',
                     color: ctrl.expired ? palette.amber : null,
                   ),
-                if (ctrl.stale) _line('本机路径已过期', color: palette.amber),
+                if (ctrl.stale && ctrl.localAt != null)
+                  _line('本机路径已过期', color: palette.amber),
                 if (ctrl.supported && !ctrl.canRead)
                   _line('已暂停读取', color: palette.amber),
                 if (ctrl.supported)
@@ -804,7 +805,10 @@ class _MeshTopologyCardState extends State<MeshTopologyCard>
     if (!widget.overlayEnabled) return Center(child: _line('组网已关闭，拓扑不可用'));
     if (!local) {
       String? message;
-      if (!ctrl.available) {
+      // The daemon advertises peer-center only during a mesh session.
+      if (widget.status?['overlay_running'] == false) {
+        message = '组网未联通，连接后可查看全网报告';
+      } else if (!ctrl.available) {
         message = '当前后台不支持全网报告，请更新后台';
       } else if (!ctrl.supported) {
         message = '本机组网身份尚未确认';

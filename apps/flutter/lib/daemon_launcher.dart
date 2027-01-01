@@ -448,6 +448,9 @@ try {
   /// differs from the bundled `znetd` (prefers `status['daemon_fingerprint']`,
   /// falling back to the macOS helper file stat check for older daemons).
   bool isServiceOutdated(Map<String, dynamic> status) {
+    // A custom socket can point to a different installation. Updating the
+    // machine service would not update the daemon behind that socket.
+    if (isCustomEndpoint) return false;
     const clientVersion = String.fromEnvironment('ZNET_VERSION');
     final version = status['version'];
     if (version is String && version.isNotEmpty && clientVersion.isNotEmpty) {
@@ -471,7 +474,7 @@ try {
   /// newer `znetd` (or its bundled companion binaries) shipped with this app
   /// (so the UI can prompt a 1-click update).
   bool isMacosHelperOutdated() {
-    if (!Platform.isMacOS) return false;
+    if (isCustomEndpoint || !Platform.isMacOS) return false;
     final bundledPath = _findDaemonBinary();
     if (bundledPath == null || bundledPath == macosHelperBinary) return false;
     return isMacosHelperOutdatedAt(

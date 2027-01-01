@@ -66,6 +66,38 @@ void main() {
     await t.pumpWidget(const SizedBox());
   });
   testWidgets(
+    'disconnected mesh does not imply an old daemon or expired data',
+    (t) async {
+      final c = MeshController();
+      addTearDown(c.dispose);
+      final offline = meshFixture(3);
+      offline.status
+        ..remove('mesh_session')
+        ..remove('local_peer_id')
+        ..['capabilities'] = <String>[]
+        ..['overlay_running'] = false
+        ..['overlay_snapshot_fresh'] = false;
+      offline.peers.clear();
+      await t.pumpWidget(host(c, offline, support: false));
+      await t.pumpAndSettle();
+      expect(find.textContaining('快照过期'), findsNothing);
+      for (final view in ['全网直连', '延迟矩阵']) {
+        await t.tap(find.text(view));
+        await t.pumpAndSettle();
+        expect(find.textContaining('组网未联通'), findsOneWidget);
+        expect(find.textContaining('更新后台'), findsNothing);
+        expect(find.textContaining('本机路径已过期'), findsNothing);
+      }
+      await t.pumpWidget(host(c, meshFixture(8)));
+      await t.pumpAndSettle();
+      expect(find.textContaining('组网未联通'), findsNothing);
+      await t.tap(find.text('全网直连'));
+      await t.pumpAndSettle();
+      expect(c.snapshot.bilateral, 22);
+      await t.pumpWidget(const SizedBox());
+    },
+  );
+  testWidgets(
     'legacy daemon retains local view and never loads unsupported reports',
     (t) async {
       final f = meshFixture(3);
