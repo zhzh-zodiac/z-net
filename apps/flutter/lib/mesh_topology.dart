@@ -820,7 +820,7 @@ class _MeshTopologyCardState extends State<MeshTopologyCard>
     if (local && ctrl.localSeats.isEmpty) {
       return Center(child: _line(ctrl.stale ? '本机路径待确认' : '拓扑中暂无对端'));
     }
-    final panel = width > (g.nodes.length > 20 ? 1100 : 830);
+    final panel = _panelAt(width);
     final list = matches.toList();
     final view = local && ctrl.layout == MeshLayout.list
         ? ListView.builder(
@@ -868,11 +868,11 @@ class _MeshTopologyCardState extends State<MeshTopologyCard>
         if (!local)
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-            child: _line(
-              matrix
-                  ? '· 自身   — 未列出   ··· 缺报   ＊ 单侧   缺值 无 RTT    <15 / 15–99 / ≥100 ms'
-                  : '实线 互报   虚线 单侧上报   ${comparing ? '青 / 蓝 区分中继' : '琥珀色 ≥100 ms'}',
-            ),
+            child: matrix
+                ? _matrixLegend()
+                : _line(
+                    '实线 互报   虚线 单侧上报   ${comparing ? '青 / 蓝 区分中继' : '琥珀色 ≥100 ms'}',
+                  ),
           ),
         if (local)
           ConstrainedBox(
@@ -887,16 +887,66 @@ class _MeshTopologyCardState extends State<MeshTopologyCard>
         else if (!panel && ctrl.details)
           SizedBox(
             key: _details,
-            height: comparing ? 184 : 165,
+            height: matrix ? 118 : (comparing ? 184 : 165),
             child: _detailsPanel(compact: true),
           ),
       ],
     );
   }
 
+  bool _panelAt(double width) => width > (g.nodes.length > 20 ? 1100 : 830);
+
+  Widget _matrixLegend() {
+    Widget mark(String label, Color color) => Padding(
+      padding: const EdgeInsets.only(right: 9),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            width: 9,
+            height: 9,
+            margin: const EdgeInsets.only(right: 4),
+            decoration: BoxDecoration(
+              color: color.withValues(alpha: .18),
+              border: Border.all(color: color, width: 1.4),
+            ),
+          ),
+          _line(label),
+        ],
+      ),
+    );
+    final low = palette.isDark
+        ? const Color(0xff74e5c8)
+        : const Color(0xff006654);
+    final mid = palette.isDark
+        ? const Color(0xff9ecaff)
+        : const Color(0xff235691);
+    final high = palette.isDark
+        ? const Color(0xffffc07a)
+        : const Color(0xff914300);
+    return Wrap(
+      spacing: 2,
+      runSpacing: 2,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        mark('· 自身', palette.textSecondary),
+        mark('— 未列出', palette.textMuted),
+        mark('··· 缺报', palette.textMuted),
+        mark('＊ 单侧', palette.accent),
+        _line('缺值 无 RTT', color: palette.textMuted),
+        const SizedBox(width: 7),
+        mark('<15 ms', low),
+        mark('15–99 ms', mid),
+        mark('≥100 ms', high),
+      ],
+    );
+  }
+
   Widget _content(BoxConstraints box) {
     final width = box.maxWidth;
-    final minHeight = width < 600 ? 590.0 : 480.0;
+    final minHeight = matrix && !_panelAt(width)
+        ? 470.0
+        : (width < 600 ? 590.0 : 480.0);
     final height = box.hasBoundedHeight
         ? box.maxHeight
         : math.max(540.0, MediaQuery.sizeOf(context).height * .72);

@@ -58,6 +58,7 @@ class TopologyViewState extends State<TopologyView> {
     final hit = highlighted == null ? null : g.nodes[highlighted];
     bool dim(String id) {
       final n = g.nodes[id]!;
+      if (dual && hubs.contains(id)) return false;
       if (!n.matches(ctrl.search)) return true;
       if (local) {
         if (!ctrl.accepts(n) && !n.relay && !n.local) return true;
@@ -137,16 +138,28 @@ class TopologyViewState extends State<TopologyView> {
           if (to.side == Side.center) {
             end -= dir * math.min(46.0, to.box.shortestSide * .54);
           }
-          if (dual && !background && hubs.contains(a)) {
-            // Fan pairs from separate rings to adjacent endpoints at the terminal.
-            final p = to.port - geometry.size.center(Offset.zero);
-            final normal = Offset(-p.dy, p.dx) / p.distance;
-            final delta = normal * (a == hubs.first ? 2.3 : -2.3);
-            start =
-                geometry.size.center(Offset.zero) +
-                p / p.distance * (a == hubs.first ? 68 : 58) +
-                delta;
-            end += delta;
+          final shield = geometry.shield;
+          if (shield != null && !background && from.hub && !to.hub) {
+            // Relay spokes start on the protection ellipse rim and stay offset
+            // so the two reporters never share a trunk through the hub labels.
+            final p = end - shield.center;
+            if (p.distance > 0) {
+              final k = hubs.contains(a) ? hubs.indexOf(a) : 0;
+              final rxk = shield.width / 2 - k * 10;
+              final ryk = shield.height / 2 - k * 9;
+              final fit =
+                  1 /
+                  math.sqrt(
+                    (p.dx / rxk) * (p.dx / rxk) + (p.dy / ryk) * (p.dy / ryk),
+                  );
+              final z = k == 0 ? -2.25 : 2.25;
+              final offset = Offset(
+                -z * p.dy / p.distance,
+                z * p.dx / p.distance,
+              );
+              start = shield.center + p * fit + offset;
+              end = end + offset;
+            }
           }
           final edge = _Edge(
             a,
@@ -226,14 +239,25 @@ class TopologyViewState extends State<TopologyView> {
           });
         }
         final size = geometry.size;
+        final mapColor = c.isDark
+            ? const Color(0xff091d2a)
+            : const Color(0xfff6fafc);
         final painter = _MapPainter(
           backdrop,
           edges,
           c.isDark,
           dual ? [wire, blue] : [],
+          geometry.shield,
+          mapColor,
+          hubMasks: local && geometry.dense
+              ? [
+                  for (final seat in seats.values)
+                    if (seat.hub) seat.box,
+                ]
+              : const [],
         );
         return ColoredBox(
-          color: c.isDark ? const Color(0xff091d2a) : const Color(0xfff6fafc),
+          color: mapColor,
           child: Scrollbar(
             controller: _x,
             notificationPredicate: (n) => n.metrics.axis == Axis.horizontal,
@@ -348,7 +372,7 @@ class TopologyViewState extends State<TopologyView> {
                                       overflow: TextOverflow.ellipsis,
                                       style: TextStyle(
                                         color: c.textSecondary,
-                                        fontSize: 10,
+                                        fontSize: 11,
                                         height: 1.2,
                                       ),
                                     ),
@@ -476,10 +500,21 @@ class _Edge {
 }
 
 class _MapPainter extends CustomPainter {
-  const _MapPainter(this.back, this.front, this.dark, this.rings);
+  const _MapPainter(
+    this.back,
+    this.front,
+    this.dark,
+    this.rings,
+    this.shield,
+    this.mapColor, {
+    required this.hubMasks,
+  });
+  final List<Rect> hubMasks;
   final List<_Edge> back, front;
   final bool dark;
   final List<Color> rings;
+  final Rect? shield;
+  final Color mapColor;
   _Edge? nearest(Offset position) {
     var best = 5.0;
     _Edge? nearest;
@@ -500,7 +535,6 @@ class _MapPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    final center = size.center(Offset.zero);
     final color = dark ? const Color(0xff74b9d7) : const Color(0xff618ba0);
     final paint = Paint()
       ..style = PaintingStyle.stroke
@@ -522,23 +556,14 @@ class _MapPainter extends CustomPainter {
         paint,
       );
     }
-    for (final (k, tint) in rings.indexed) {
-      canvas.drawCircle(
-        center,
-        k == 0 ? 68 : 58,
-        paint
-          ..color = tint
-          ..strokeWidth = 1.1,
-      );
-    }
-    for (final edge in back.followedBy(front)) {
+    void drawEdge(_Edge edge) {
       paint
         ..color = edge.color
         ..strokeWidth = edge.width
         ..strokeCap = StrokeCap.round;
       if (!edge.dashed) {
         canvas.drawLine(edge.start, edge.end, paint);
-        continue;
+        return;
       }
       final d = edge.end - edge.start;
       final len = d.distance;
@@ -550,9 +575,38 @@ class _MapPainter extends CustomPainter {
         );
       }
     }
+
+    back.forEach(drawEdge);
+    final shield = this.shield;
+    if (shield != null) {
+      canvas.drawOval(shield, Paint()..color = mapColor);
+      for (final (k, tint) in rings.indexed) {
+        final oval = Rect.fromCenter(
+          center: shield.center,
+          width: shield.width - k * 20,
+          height: shield.height - k * 18,
+        );
+        canvas.drawOval(
+          oval,
+          paint
+            ..color = tint.withValues(alpha: k == 0 ? .53 : .34)
+            ..strokeWidth = 1.3,
+        );
+      }
+    }
+    front.forEach(drawEdge);
+    for (final rect in hubMasks) {
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(rect, const Radius.circular(9)),
+        Paint()..color = mapColor,
+      );
+    }
   }
 
   @override
   bool shouldRepaint(_MapPainter old) =>
-      old.front != front || old.back != back || old.dark != dark;
+      old.front != front ||
+      old.back != back ||
+      old.dark != dark ||
+      old.shield != shield;
 }

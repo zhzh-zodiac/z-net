@@ -22,10 +22,13 @@ class Seat {
 
 /// All positioning, hit testing and painting share these logical-pixel bounds.
 class MeshGeometry {
-  MeshGeometry._(this.size, this.seats, this.dense);
+  MeshGeometry._(this.size, this.seats, this.dense, [this.shield]);
   final Size size;
   final Map<String, Seat> seats;
   final bool dense;
+
+  /// Protection ellipse around a pair of relay hubs; edges start on its rim.
+  final Rect? shield;
 
   factory MeshGeometry.local(
     MeshSnapshot graph,
@@ -189,6 +192,33 @@ class MeshGeometry {
       );
     }
 
+    if (local && n == 1 && hubs.length == 1 && core != null) {
+      // Keep a three-node network centred around its two known local paths.
+      place(
+        core,
+        Offset(width * .31, center.dy),
+        Side.center,
+        122,
+        88,
+        hub: true,
+      );
+      place(
+        hubs.single,
+        Offset(width * .66, height * .29),
+        Side.center,
+        114,
+        82,
+        hub: true,
+      );
+      place(
+        perimeter.single,
+        Offset(width * .66, height * .71),
+        Side.center,
+        116,
+        78,
+      );
+      return MeshGeometry._(Size(width, height), seats, false);
+    }
     if (dense) {
       final top = across ~/ 2;
       final bottom = across - top;
@@ -280,7 +310,21 @@ class MeshGeometry {
             3,
       ),
     );
+    final dualHubs = !local && core == null && hubs.length == 2;
+    final rx = math.max(138.0, math.min(158.0, width * .18));
+    final ry = math.min(111.0, height * .19);
     for (final (i, id) in hubs.indexed) {
+      if (dualHubs) {
+        place(
+          id,
+          Offset(center.dx + (i == 0 ? -1 : 1) * rx * .38, center.dy),
+          Side.center,
+          math.min(114.0, rx * .38 * 2 - 4),
+          82,
+          hub: true,
+        );
+        continue;
+      }
       final x = center.dx + (i - (hubs.length - 1) / 2) * gap;
       final shift = hubs.length == 3 && i != 1 ? 32.0 : 0.0;
       final y =
@@ -299,6 +343,13 @@ class MeshGeometry {
       final y = hubs.isEmpty ? 0.0 : 55.0;
       place(core, center + Offset(0, y), Side.center, 122, 88, hub: true);
     }
-    return MeshGeometry._(Size(width, height), seats, dense);
+    return MeshGeometry._(
+      Size(width, height),
+      seats,
+      dense,
+      dualHubs
+          ? Rect.fromCenter(center: center, width: rx * 2, height: ry * 2)
+          : null,
+    );
   }
 }
