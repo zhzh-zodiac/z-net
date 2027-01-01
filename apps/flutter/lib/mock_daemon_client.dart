@@ -423,7 +423,10 @@ class MockDaemonClient implements DaemonClient {
   ];
   // Per-client mutable fixtures. Demo edits never change the template library.
   late final Future<List<Map<String, dynamic>>> _demoScenes = rootBundle
-      .loadString('assets/scenes/demo.json')
+      .loadStructuredData<String>(
+        'assets/scenes/demo.json',
+        (text) async => text,
+      )
       .then((source) => DaemonProtocol.objects(jsonDecode(source)));
 
   final List<Map<String, dynamic>> _connections = [

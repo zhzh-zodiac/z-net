@@ -8,6 +8,9 @@ import 'package:znet_flutter/pages/console/scene_templates.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  setUpAll(() async {
+    await SceneTemplate.load(rootBundle);
+  });
 
   test(
     'templates copy only editable matches and avoid existing scenes',

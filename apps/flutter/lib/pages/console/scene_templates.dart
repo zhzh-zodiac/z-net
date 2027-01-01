@@ -10,23 +10,27 @@ class SceneTemplate {
   final String id, name;
   final List<String> rules;
 
-  static Future<List<SceneTemplate>> load(AssetBundle bundle) async {
-    final source = await bundle.loadString('assets/scenes/templates.json');
+  static Future<List<SceneTemplate>> load(AssetBundle bundle) =>
+      bundle.loadStructuredData('assets/scenes/templates.json', _parse);
+
+  static Future<List<SceneTemplate>> _parse(String source) async {
     final entries = jsonDecode(source) as List;
     final ids = <String>{};
-    return entries.map((entry) {
-      final id = (entry['id'] as String).trim();
-      final name = (entry['name'] as String).trim();
-      final rules = List<String>.unmodifiable(entry['rules'] as List);
-      if (id.isEmpty ||
-          !ids.add(id) ||
-          name.isEmpty ||
-          rules.isEmpty ||
-          rules.any((rule) => rule.trim().isEmpty)) {
-        throw const FormatException('场景模板缺少必要字段或 ID 重复');
-      }
-      return SceneTemplate._(id, name, rules);
-    }).toList();
+    return List<SceneTemplate>.unmodifiable(
+      entries.map((entry) {
+        final id = (entry['id'] as String).trim();
+        final name = (entry['name'] as String).trim();
+        final rules = List<String>.unmodifiable(entry['rules'] as List);
+        if (id.isEmpty ||
+            !ids.add(id) ||
+            name.isEmpty ||
+            rules.isEmpty ||
+            rules.any((rule) => rule.trim().isEmpty)) {
+          throw const FormatException('场景模板缺少必要字段或 ID 重复');
+        }
+        return SceneTemplate._(id, name, rules);
+      }),
+    );
   }
 
   void applyTo(SceneDraft draft, Set<String> occupied) {
