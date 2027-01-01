@@ -5,13 +5,17 @@ import 'package:flutter/material.dart';
 import '../../theme.dart';
 import 'rule_editor.dart';
 import 'scene_drafts.dart';
+import 'scene_templates.dart';
 
-Future<bool> confirmDiscardChanges(BuildContext context) async =>
+Future<bool> confirmDiscardChanges(
+  BuildContext context, {
+  bool replacing = false,
+}) async =>
     await showDialog<bool>(
       context: context,
       builder: (dialog) => AlertDialog(
-        title: const Text('放弃未保存的修改？'),
-        content: const Text('关闭后将丢失本次填写的内容。'),
+        title: Text(replacing ? '用模板替换当前草稿？' : '放弃未保存的修改？'),
+        content: Text(replacing ? '当前填写的内容将被替换，目标线路需要重新选择。' : '关闭后将丢失本次填写的内容。'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(dialog, false),
@@ -19,7 +23,7 @@ Future<bool> confirmDiscardChanges(BuildContext context) async =>
           ),
           FilledButton(
             onPressed: () => Navigator.pop(dialog, true),
-            child: const Text('放弃修改'),
+            child: Text(replacing ? '替换草稿' : '放弃修改'),
           ),
         ],
       ),
@@ -30,6 +34,7 @@ class SceneEditor extends StatefulWidget {
   const SceneEditor({
     super.key,
     required this.scene,
+    this.templateConflicts,
     required this.draft,
     required this.ruleInput,
     required this.targetField,
@@ -37,6 +42,7 @@ class SceneEditor extends StatefulWidget {
     required this.onDelete,
   });
   final Map<String, dynamic> scene;
+  final Set<String>? templateConflicts;
   final SceneDraft draft;
   final TextEditingController ruleInput;
   final TargetFieldBuilder targetField;
@@ -60,7 +66,9 @@ class _SceneEditorState extends State<SceneEditor> {
   late final String initial;
   bool busy = false, asking = false;
   String? error, ruleError;
-  final form = GlobalKey<FormState>();
+  var form = GlobalKey<FormState>();
+  bool get changed =>
+      signature != initial || widget.ruleInput.text.trim().isNotEmpty;
 
   @override
   void initState() {
@@ -71,11 +79,31 @@ class _SceneEditorState extends State<SceneEditor> {
   Future<void> close() async {
     if (busy || asking) return;
     asking = true;
-    final changed =
-        signature != initial || widget.ruleInput.text.trim().isNotEmpty;
     final discard = !changed || await confirmDiscardChanges(context);
     if (mounted && discard) Navigator.pop(context);
     asking = false;
+  }
+
+  Future<void> chooseTemplate() async {
+    if (busy || asking) return;
+    asking = true;
+    try {
+      final template = await pickSceneTemplate(context);
+      if (!mounted || template == null) return;
+      if (changed && !await confirmDiscardChanges(context, replacing: true)) {
+        return;
+      }
+      if (!mounted) return;
+      setState(() {
+        template.applyTo(draft, widget.templateConflicts!);
+        widget.ruleInput.clear();
+        error = ruleError = null;
+        // Recreate fields so their initial values reflect the new draft.
+        form = GlobalKey<FormState>();
+      });
+    } finally {
+      asking = false;
+    }
   }
 
   bool add() {
@@ -169,6 +197,16 @@ class _SceneEditorState extends State<SceneEditor> {
                         ),
                       ),
                     ),
+                    if (creating && widget.templateConflicts != null)
+                      TextButton.icon(
+                        key: const Key('scene-template-library'),
+                        onPressed: busy ? null : chooseTemplate,
+                        icon: const Icon(
+                          Icons.library_books_outlined,
+                          size: 16,
+                        ),
+                        label: const Text('模板库'),
+                      ),
                     IconButton(
                       onPressed: busy ? null : close,
                       tooltip: '关闭',
@@ -228,7 +266,11 @@ class _SceneEditorState extends State<SceneEditor> {
                               const Key('edit-outbound'),
                               draft.outbound,
                               (v) {
-                                if (mounted) setState(() => draft.outbound = v);
+                                if (!mounted) return;
+                                setState(() {
+                                  draft.outbound = v;
+                                  error = null;
+                                });
                               },
                             ),
                             const SizedBox(height: 16),

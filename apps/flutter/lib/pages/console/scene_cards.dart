@@ -413,7 +413,9 @@ class _SceneListState extends State<SceneList> {
                 Padding(
                   padding: const EdgeInsets.all(24),
                   child: Text(
-                    widget.rows.isEmpty ? '还没有场景，可通过捕获分流添加应用或网站。' : '没有匹配的场景',
+                    widget.rows.isEmpty
+                        ? '还没有场景。点击「新增场景」可从模板库创建，也可用「捕获分流」添加应用或网站。'
+                        : '没有匹配的场景',
                     textAlign: TextAlign.center,
                   ),
                 ),

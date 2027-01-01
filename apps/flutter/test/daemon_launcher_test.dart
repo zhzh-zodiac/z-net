@@ -745,6 +745,10 @@ sleep() { :; }
     );
     expect(config, contains('instance_name = "Office-PC"'));
     expect(config, isNot(contains('instance_name = "znet-desktop"')));
+    expect(config, isNot(contains('[[scenes]]')));
+    expect(config, isNot(contains('[[scene_groups]]')));
+    expect(config, isNot(contains('atrust')));
+    expect(config, contains('default_exit = "direct"'));
   });
 
   test('offline macOS repair uses bundled recovery only when needed', () async {

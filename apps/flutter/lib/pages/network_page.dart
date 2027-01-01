@@ -2030,7 +2030,7 @@ class _SharedExitsState extends State<SharedExitsPanel> with _PanelStyle {
             Text(
               widget.remoteMode
                   ? '暂无可见出口，可新增共享出口。'
-                  : '尚未共享本机线路，点击右上角「新增共享出口」可将本机直连或 atrust 等线路共享给同组网设备。',
+                  : '尚未共享本机线路，点击右上角「新增共享出口」可将本机直连或已配置的代理线路共享给同组网设备。',
               style: TextStyle(fontSize: 12.5, color: palette.textMuted),
             ),
           )

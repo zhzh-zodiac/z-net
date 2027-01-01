@@ -1,4 +1,7 @@
 import 'dart:convert';
+
+import 'package:flutter/services.dart' show rootBundle;
+
 import 'daemon_client.dart';
 
 /// Local demo with the same response shapes as api.rs and state.rs.
@@ -326,7 +329,7 @@ class MockDaemonClient implements DaemonClient {
         (name == 'sub:$id' ||
             name.startsWith('sub:$id:') ||
             name.startsWith('sub:$id/'));
-    if (_scenes.any((s) => references(s['outbound'])) ||
+    if ((await _demoScenes).any((s) => references(s['outbound'])) ||
         _sharedExits.any((s) => references(s['outbound']))) {
       throw DaemonException('订阅正在被场景或共享出口使用，请先修改对应引用');
     }
@@ -418,40 +421,11 @@ class MockDaemonClient implements DaemonClient {
       'password': 'demo',
     },
   ];
-  final List<Map<String, dynamic>> _scenes = [
-    {
-      'id': 'company-vpn',
-      'name': '公司内网',
-      'enabled': true,
-      'outbound': 'docker-atrust',
-      'rules': ['DOMAIN-SUFFIX,corp.example'],
-      'fake_ip_filter': [],
-    },
-    {
-      'id': 'ai-direct',
-      'name': 'AI 专线',
-      'enabled': true,
-      'outbound': 'OpenClash-ET',
-      'rules': ['DOMAIN-SUFFIX,openai.com'],
-      'fake_ip_filter': [],
-    },
-    {
-      'id': 'home-subnet',
-      'name': '家庭网段',
-      'enabled': true,
-      'outbound': 'Direct',
-      'rules': ['IP-CIDR,192.168.31.0/24'],
-      'fake_ip_filter': [],
-    },
-    {
-      'id': 'overseas',
-      'name': '常规出海',
-      'enabled': false,
-      'outbound': 'AnyTLS-URLTest',
-      'rules': ['GEOIP,!CN'],
-      'fake_ip_filter': [],
-    },
-  ];
+  // Per-client mutable fixtures. Demo edits never change the template library.
+  late final Future<List<Map<String, dynamic>>> _demoScenes = rootBundle
+      .loadString('assets/scenes/demo.json')
+      .then((source) => DaemonProtocol.objects(jsonDecode(source)));
+
   final List<Map<String, dynamic>> _connections = [
     {
       'id': 1,
@@ -799,7 +773,7 @@ class MockDaemonClient implements DaemonClient {
 
   @override
   Future<List<Map<String, dynamic>>> sceneList() async =>
-      _scenes.map((s) => Map<String, dynamic>.from(s)).toList();
+      (await _demoScenes).map((s) => Map<String, dynamic>.from(s)).toList();
 
   @override
   Future<List<Map<String, dynamic>>> outboundList() async =>
@@ -963,7 +937,7 @@ class MockDaemonClient implements DaemonClient {
     if (_outbounds.any((o) => o['name'] == name && o['type'] == 'direct')) {
       throw DaemonException('cannot delete direct outbound $name');
     }
-    if (_scenes.any((s) => s['outbound'] == name)) {
+    if ((await _demoScenes).any((s) => s['outbound'] == name)) {
       throw DaemonException('outbound $name is referenced by a scene');
     }
     if (name == 'AnyTLS · 新加坡' || name == 'OpenClash-ET') {
@@ -984,6 +958,7 @@ class MockDaemonClient implements DaemonClient {
 
   @override
   Future<Map<String, dynamic>> upsertScene(Map<String, dynamic> scene) async {
+    final scenes = await _demoScenes;
     final id = scene['id'];
     final target = scene['outbound'];
     if (id is! String ||
@@ -992,11 +967,11 @@ class MockDaemonClient implements DaemonClient {
         !_isOutbound(target)) {
       throw DaemonException('invalid scene or unknown outbound: $target');
     }
-    final index = _scenes.indexWhere((s) => s['id'] == id);
+    final index = scenes.indexWhere((s) => s['id'] == id);
     if (index < 0) {
-      _scenes.add(Map<String, dynamic>.from(scene));
+      scenes.add(Map<String, dynamic>.from(scene));
     } else {
-      _scenes[index] = Map<String, dynamic>.from(scene);
+      scenes[index] = Map<String, dynamic>.from(scene);
     }
     _epoch++;
     return {'id': id, 'epoch': _epoch, 'runtime_rebuilt': true};
@@ -1004,10 +979,11 @@ class MockDaemonClient implements DaemonClient {
 
   @override
   Future<Map<String, dynamic>> deleteScene(String id) async {
-    if (!_scenes.any((s) => s['id'] == id)) {
+    final scenes = await _demoScenes;
+    if (!scenes.any((s) => s['id'] == id)) {
       throw DaemonException('unknown scene: $id');
     }
-    _scenes.removeWhere((s) => s['id'] == id);
+    scenes.removeWhere((s) => s['id'] == id);
     _connections.removeWhere((c) => c['scene'] == id);
     _epoch++;
     return {'id': id, 'epoch': _epoch, 'runtime_rebuilt': true};
@@ -1015,9 +991,10 @@ class MockDaemonClient implements DaemonClient {
 
   @override
   Future<Map<String, dynamic>> sceneToggle(String id, {bool? enabled}) async {
-    final index = _scenes.indexWhere((s) => s['id'] == id || s['name'] == id);
+    final scenes = await _demoScenes;
+    final index = scenes.indexWhere((s) => s['id'] == id || s['name'] == id);
     if (index < 0) throw DaemonException('unknown scene: $id');
-    final scene = _scenes[index];
+    final scene = scenes[index];
     final next = enabled ?? !(scene['enabled'] as bool);
     final changed = next != scene['enabled'];
     final cancelled = changed
@@ -1152,7 +1129,7 @@ class MockDaemonClient implements DaemonClient {
         'OpenClash-ET',
         'AnyTLS-URLTest',
       ],
-      'scenes': _scenes.length,
+      'scenes': (await _demoScenes).length,
       'connections_cancelled': cancelled,
       'dns_cleared': true,
       'runtime_rebuilt': true,
@@ -1260,7 +1237,7 @@ class MockDaemonClient implements DaemonClient {
         'nodes': ['AnyTLS · 新加坡', 'OpenClash-ET'],
       },
     ],
-    'scenes': _scenes.map((s) => Map<String, dynamic>.from(s)).toList(),
+    'scenes': await sceneList(),
     'fake_ip_filter': <String>[],
     'bypass': {
       'cidrs': <String>[],
@@ -1275,17 +1252,18 @@ class MockDaemonClient implements DaemonClient {
     Map<String, dynamic> snapshot, {
     bool replace = false,
   }) async {
+    final scenes = await _demoScenes;
     if (snapshot['version'] != 1 || snapshot['scenes'] is! List) {
       throw DaemonException('invalid snapshot');
     }
     final incoming = DaemonProtocol.objects(snapshot['scenes']);
-    if (replace) _scenes.clear();
+    if (replace) scenes.clear();
     for (final scene in incoming) {
-      final index = _scenes.indexWhere((s) => s['id'] == scene['id']);
+      final index = scenes.indexWhere((s) => s['id'] == scene['id']);
       if (index < 0) {
-        _scenes.add(Map<String, dynamic>.from(scene));
+        scenes.add(Map<String, dynamic>.from(scene));
       } else {
-        _scenes[index] = Map<String, dynamic>.from(scene);
+        scenes[index] = Map<String, dynamic>.from(scene);
       }
     }
     _connections.clear();
@@ -1298,7 +1276,7 @@ class MockDaemonClient implements DaemonClient {
         'OpenClash-ET',
         'AnyTLS-URLTest',
       ],
-      'scenes': _scenes.length,
+      'scenes': scenes.length,
       'connections_cancelled': 0,
       'dns_cleared': true,
       'runtime_rebuilt': true,

@@ -1315,25 +1315,6 @@ cidrs = ["192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12"]
 name = "direct"
 type = "direct"
 
-[[outbounds]]
-name = "atrust"
-type = "socks5"
-server = "127.0.0.1:1080"
-
-[[scenes]]
-id = "company-vpn"
-name = "公司内网"
-enabled = false
-outbound = "atrust"
-rules = ["DOMAIN-SUFFIX,corp.internal"]
-
-[[scenes]]
-id = "home-lan"
-name = "家庭网段"
-enabled = false
-outbound = "direct"
-rules = ["IP-CIDR,192.168.50.0/24,no-resolve"]
-
 [daemon]
 default_exit = "direct"
 auto_takeover = false

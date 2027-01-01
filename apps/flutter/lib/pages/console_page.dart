@@ -1119,6 +1119,14 @@ extension _ConsolePageExt on _DashboardState {
             width: 430,
             child: SceneEditor(
               scene: editing,
+              templateConflicts: scene == null && initialRule == null
+                  ? {
+                      for (final item in _scenes) ...[
+                        '${item['id']}',
+                        '${item['name']}',
+                      ],
+                    }
+                  : null,
               draft: draft,
               ruleInput: _ruleInput,
               targetField: _targetField,

@@ -1,0 +1,30 @@
+[
+  {
+    "id": "ai",
+    "name": "AI 专线",
+    "rules": [
+      "DOMAIN-SUFFIX,openai.com",
+      "DOMAIN-SUFFIX,chatgpt.com",
+      "DOMAIN-SUFFIX,oaistatic.com",
+      "DOMAIN-SUFFIX,oaiusercontent.com",
+      "DOMAIN-SUFFIX,anthropic.com",
+      "DOMAIN-SUFFIX,claude.ai",
+      "DOMAIN-SUFFIX,gemini.google.com",
+      "DOMAIN-SUFFIX,generativelanguage.googleapis.com"
+    ]
+  },
+  {
+    "id": "global-proxy",
+    "name": "常规出海",
+    "rules": [
+      "DOMAIN,google.com",
+      "DOMAIN,www.google.com",
+      "DOMAIN-SUFFIX,youtube.com",
+      "DOMAIN-SUFFIX,googlevideo.com",
+      "DOMAIN-SUFFIX,ytimg.com",
+      "DOMAIN-SUFFIX,github.com",
+      "DOMAIN-SUFFIX,githubusercontent.com",
+      "DOMAIN-SUFFIX,githubassets.com"
+    ]
+  }
+]

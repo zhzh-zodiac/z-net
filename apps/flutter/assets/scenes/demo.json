@@ -1,0 +1,42 @@
+[
+  {
+    "id": "company-vpn",
+    "name": "公司内网",
+    "enabled": true,
+    "outbound": "docker-atrust",
+    "rules": [
+      "DOMAIN-SUFFIX,corp.example"
+    ],
+    "fake_ip_filter": []
+  },
+  {
+    "id": "ai-direct",
+    "name": "AI 专线",
+    "enabled": true,
+    "outbound": "OpenClash-ET",
+    "rules": [
+      "DOMAIN-SUFFIX,openai.com"
+    ],
+    "fake_ip_filter": []
+  },
+  {
+    "id": "home-subnet",
+    "name": "家庭网段",
+    "enabled": true,
+    "outbound": "Direct",
+    "rules": [
+      "IP-CIDR,192.168.31.0/24"
+    ],
+    "fake_ip_filter": []
+  },
+  {
+    "id": "overseas",
+    "name": "常规出海",
+    "enabled": false,
+    "outbound": "AnyTLS-URLTest",
+    "rules": [
+      "GEOIP,!CN"
+    ],
+    "fake_ip_filter": []
+  }
+]

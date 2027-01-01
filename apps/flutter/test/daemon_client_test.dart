@@ -6,6 +6,7 @@ import 'package:znet_flutter/daemon_client.dart';
 import 'package:znet_flutter/mock_daemon_client.dart';
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
   test(
     'symmetric hole punching uses the daemon command and defaults to protected',
     () async {
