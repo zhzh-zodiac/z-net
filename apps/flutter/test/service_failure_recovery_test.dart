@@ -5,6 +5,7 @@ import 'package:znet_flutter/app.dart';
 import 'package:znet_flutter/daemon_client.dart';
 import 'package:znet_flutter/daemon_launcher.dart';
 import 'package:znet_flutter/desktop_maintenance.dart';
+import 'package:znet_flutter/desktop_upgrade.dart';
 import 'package:znet_flutter/mock_daemon_client.dart';
 
 class _Client extends MockDaemonClient implements DaemonCommands {
@@ -14,6 +15,10 @@ class _Client extends MockDaemonClient implements DaemonCommands {
   bool rollback = false;
   bool unavailable = false;
   bool ready = true;
+  Completer<void>? statusDelay;
+  Completer<void>? subscriptionDelay;
+  int subscriptionReads = 0;
+  String fingerprint = '100:1';
   Completer<void>? delay;
   String? handoff;
   String? replyInstance;
@@ -21,11 +26,13 @@ class _Client extends MockDaemonClient implements DaemonCommands {
 
   @override
   Future<Map<String, dynamic>> status() async {
+    if (statusDelay != null) await statusDelay!.future;
     if (unavailable) throw const DaemonException('offline');
     return {
       ...await super.status(),
       'instance_id': instance,
       'version': installed,
+      'daemon_fingerprint': fingerprint,
       'launch_mode': 'service',
       'service_rollback_pending': rollback,
       'service_handoff_pending': pending,
@@ -34,6 +41,13 @@ class _Client extends MockDaemonClient implements DaemonCommands {
       'takeover_requested': false,
       'network_verified': false,
     };
+  }
+
+  @override
+  Future<List<Map<String, dynamic>>> subscriptionList() async {
+    subscriptionReads++;
+    if (subscriptionDelay != null) await subscriptionDelay!.future;
+    return super.subscriptionList();
   }
 
   @override
@@ -89,35 +103,109 @@ class _Launcher extends DaemonLauncher {
   @override
   bool isMacosHelperOutdated() => false;
   @override
+  String bundledDaemonFingerprint() => '100:2';
+  @override
   bool isServiceOutdated(Map<String, dynamic> status) =>
-      status['version'] == '0.0.45';
+      status['version'] == '0.0.45' || super.isServiceOutdated(status);
 }
 
 void main() {
-  testWidgets('only a confirmed external replacement clears a failed install', (
-    tester,
-  ) async {
+  const current = String.fromEnvironment(
+    'ZNET_VERSION',
+    defaultValue: '0.0.48',
+  );
+  final banner = find.byKey(const Key('helper-upgrade-banner'));
+
+  Future<_Client> showOldService(
+    WidgetTester tester, {
+    _Maintenance? service,
+    Future<bool> Function()? install,
+  }) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(1320, 880);
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
     final client = _Client();
-    final service = _Maintenance();
-    int installs = 0;
     await tester.pumpWidget(
       ZnetApp(
         client: client,
-        launcher: _Launcher(service),
-        onInstallService: () async {
-          installs++;
-          throw const DaemonException('fixture failure');
-        },
+        launcher: _Launcher(service ?? _Maintenance()),
+        onInstallService:
+            install ?? () async => throw StateError('unexpected install'),
       ),
     );
     await tester.pumpAndSettle();
-    final banner = find.byKey(const Key('helper-upgrade-banner'));
     expect(banner, findsOneWidget);
     expect(find.text('更新后台服务'), findsOneWidget);
+    return client;
+  }
+
+  testWidgets(
+    'new daemon status clears the old banner before subscriptions load',
+    (tester) async {
+      final client = await showOldService(tester);
+      final reads = client.subscriptionReads;
+      final delay = Completer<void>();
+      client
+        ..instance = 'replacement'
+        ..installed = current
+        ..subscriptionDelay = delay;
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pump();
+      expect(client.subscriptionReads, greaterThan(reads));
+      expect(banner, findsNothing);
+      delay.complete();
+      await tester.pumpAndSettle();
+      expect(banner, findsNothing);
+
+      // A matching version with a different binary size still needs an update.
+      client
+        ..instance = 'different-build'
+        ..fingerprint = '101:1';
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('后台 $current'), findsOneWidget);
+      expect(find.text('更新后台服务'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets('maintenance waits for fresh status and preserves real updates', (
+    tester,
+  ) async {
+    final client = await showOldService(tester);
+    addTearDown(() => DesktopUpgrade.serviceBusy.value = false);
+    DesktopUpgrade.serviceBusy.value = true;
+    await tester.pump();
+    expect(banner, findsNothing);
+
+    final delay = Completer<void>();
+    client.statusDelay = delay;
+    DesktopUpgrade.serviceBusy.value = false;
+    await tester.pump();
+    expect(banner, findsNothing);
+    // If the old service is still running, the prompt must return.
+    delay.complete();
+    await tester.pumpAndSettle();
+    expect(find.textContaining('后台 0.0.45'), findsOneWidget);
+    expect(find.text('更新后台服务'), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('only a confirmed external replacement clears a failed install', (
+    tester,
+  ) async {
+    final service = _Maintenance();
+    int installs = 0;
+    final client = await showOldService(
+      tester,
+      service: service,
+      install: () async {
+        installs++;
+        throw const DaemonException('fixture failure');
+      },
+    );
     await tester.tap(find.byKey(const Key('upgrade-helper-button')));
     await tester.pumpAndSettle();
     await tester.tap(find.text('已核对，继续授权'));

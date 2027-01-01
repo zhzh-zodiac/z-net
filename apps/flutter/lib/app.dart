@@ -328,7 +328,10 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
 
   void _maintenanceChanged() {
     if (!mounted || _demo) return;
-    setState(() {});
+    setState(() {
+      // The pre-upgrade daemon may be gone. Wait for its replacement's status.
+      if (!_systemUpdating) _helperOutdated = false;
+    });
     _publishMenu();
     if (!_systemUpdating && !_busy) unawaited(_refresh(silent: true));
   }
@@ -1050,6 +1053,11 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
           _takeoverPendingTarget = null;
         }
         _status = status;
+        // Publish the version and its update decision in the same frame,
+        // before waiting for unrelated dashboard requests.
+        if (!_mobile) {
+          _helperOutdated = widget.launcher?.isServiceOutdated(status) ?? false;
+        }
         _receivedAt = DateTime.now();
         _menuOnline = true;
         if (!_mobile) _acceptMesh(status);
@@ -1151,7 +1159,6 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
         }
         _loadError = null;
         _loading = false;
-        _helperOutdated = widget.launcher?.isServiceOutdated(_status) ?? false;
         if (_status['log_path'] is String) {
           _logPath = _status['log_path'] as String;
         }
@@ -1887,11 +1894,9 @@ class _DashboardState extends State<Dashboard> with _PanelStyle {
         _toast('后台文件已更新，服务保持停止，启动后验证');
         return;
       }
+      _helperOutdated = false;
       await _refresh(silent: true);
       if (!mounted) return;
-      setState(() {
-        _helperOutdated = widget.launcher?.isServiceOutdated(_status) ?? false;
-      });
       _toast(
         _serviceFault
             ? '后台已启动，请检查网络诊断'
